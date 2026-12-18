@@ -260,3 +260,44 @@ func (c *corruptingCore) AppendImported(ctx context.Context, cl core.Caller, req
 	}
 	return c.fakeCore.AppendImported(ctx, cl, req)
 }
+
+// A source whose HEAD is detached has no default branch: without a branch the
+// import keeps failing as before, with one it imports that branch (12.2).
+func TestImportDetachedHeadNeedsBranch(t *testing.T) {
+	src := newTestRepo(t)
+	src.write("a.txt", "one\n")
+	src.commit("one")
+	src.write("a.txt", "two\n")
+	src.commit("two")
+	src.git("checkout", "-q", "-b", "trunk")
+	src.write("b.txt", "three\n")
+	tip := src.commit("three")
+	src.git("checkout", "-q", "--detach", "main")
+
+	fc := newFakeCore()
+	fc.addRepo("hum")
+	b := newBridge(t, fc)
+	_, err := b.Import(context.Background(), admin, ImportRequest{Repo: "hum", RemoteURL: src.dir})
+	if err == nil || !strings.Contains(err.Error(), "remote has no default branch") {
+		t.Fatalf("detached HEAD without a branch: %v", err)
+	}
+	if l := fc.lines["legacy/hum"]; l != nil && len(l.sets) != 0 {
+		t.Fatalf("failed import wrote %d legacy changesets", len(l.sets))
+	}
+
+	res, err := b.Import(context.Background(), admin, ImportRequest{Repo: "hum", RemoteURL: src.dir, Branch: "trunk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain := strings.Fields(src.git("rev-list", "--first-parent", "--reverse", "trunk"))
+	if res.CommitsImported != len(chain) || res.SourceHead != chain[len(chain)-1] || res.TreeMismatches != 0 {
+		t.Fatalf("result %+v, chain %d", res, len(chain))
+	}
+	if res.SourceHead != strings.TrimSpace(tip) {
+		t.Fatalf("source head %s, trunk tip %s", res.SourceHead, tip)
+	}
+
+	if _, err := b.Import(context.Background(), admin, ImportRequest{Repo: "hum", RemoteURL: src.dir, Branch: "nope"}); err == nil {
+		t.Fatal("import of a missing branch succeeded")
+	}
+}
