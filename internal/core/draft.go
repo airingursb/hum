@@ -53,11 +53,13 @@ type Drafts interface {
 	Upload(ctx context.Context, c Caller, draftID string, sha256 Hash, size int64, body io.Reader) (UploadResult, error)
 
 	// WriteChanges adds one revision (POST /drafts/{id}/changes, 7.3). Checks,
-	// in order, all-or-nothing: key and paths (PATH_FORBIDDEN), draft owner and
+	// in order, all-or-nothing (a stacked draft first follows the draft below
+	// in its own transaction, 7.6: that may add a follow_stack revision, which
+	// expected_rev may predate, and may leave the draft conflicted without
+	// failing the write): key and paths (PATH_FORBIDDEN), draft owner and
 	// open (OP_FORBIDDEN / DRAFT_CLOSED), declared scope (OUT_OF_DRAFT_SCOPE),
 	// path rules (INVALID_PATH, CASE_COLLISION, FILE_DIR_CONFLICT against the
-	// draft view), stacked parent caught up (may produce MERGE_CONFLICT),
-	// expected_rev (REV_MISMATCH), base_blob per path (BASE_MISMATCH with the
+	// draft view), expected_rev (REV_MISMATCH), base_blob per path (BASE_MISMATCH with the
 	// current hash in details), unresolved conflicts (CONFLICT_UNRESOLVED unless
 	// Resolve is set), content available (BLOB_MISSING).
 	WriteChanges(ctx context.Context, c Caller, req WriteChangesRequest) (WriteChangesResult, error)
@@ -72,7 +74,9 @@ type Drafts interface {
 	// /drafts/{id}/rebase, `hum sync`, 7.5). Files that merge cleanly get a new
 	// base_blob and merged content; others are recorded in draft_conflicts and
 	// the call returns *Error{Code: MERGE_CONFLICT} after committing the new
-	// revision (the draft is now conflicted).
+	// revision (the draft is now conflicted). A stacked draft takes no target:
+	// it follows the draft below (7.6) and writes a follow_stack revision only
+	// when a file changed.
 	Rebase(ctx context.Context, c Caller, req RebaseRequest) (WriteChangesResult, error)
 
 	// Resolve settles conflicts explicitly (POST /drafts/{id}/resolve, 7.5).
@@ -274,7 +278,7 @@ type ScopeResult struct {
 type RebaseRequest struct {
 	DraftID     string
 	ExpectedRev int
-	To          string // "" | "main" | "main@N"
+	To          string // "" | "main" | "main@N"; stacked drafts: "" or "draft/<below>"
 	Idem        *Idempotency
 }
 

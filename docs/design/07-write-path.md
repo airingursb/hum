@@ -538,6 +538,24 @@ HTTP/1.1 409 Conflict
 
 > v0.1 做叠草稿（周日 Airing 那一块）。子草稿和分叉的字段（`target_kind = 2`、`forked_from`、`forked_from_rev`）在 v0.1 的表里先定好、标成预留，功能放后面。
 
+### v0.1 实现说明（`internal/core/pgcore/stack.go`）
+
+| 事 | 做法 |
+|---|---|
+| 读 B 的视图 | 逐层往下拼：最底下那层草稿的 `base_seq` 上的主线 + 每层草稿自己的 `draft_files`，上层盖下层。B 的 `base_seq`、`ref_id` 在开草稿和每次跟上时从底下抄过来；读的时候以底层为准，所以底下 rebase 了而 B 还没跟上时，读到的也是对的 |
+| B 的旧修订（`draft/B@r2`） | B 那一修订的文件盖在 A **当前**的样子上，不回溯 A 当时的修订（限制） |
+| 开叠草稿 | 底下的草稿要对调用方可见（看不到回 `NOT_FOUND`），要开着或有冲突（否则 `DRAFT_CLOSED`）；算上新的一层超过 `MaxStackDepth` 回 `INVALID_ARGUMENT`；`base` 参数忽略，`base_from` 抄底下的 |
+| 什么时候跟上 | 只在 B 被操作时当场跟上：B 交改动之前（单独一个事务）、B 调 rebase（`POST /drafts/{B}/rebase`，`to` 只能空着或写 `draft/<A>`）。第 1 步的后台任务没做 |
+| 跟上做什么 | 只看 B 自己改过、`base_blob` 和底下当前样子对不上的文件；已经有冲突且冲突里记的底下内容没变的，不重算。合得上的写成新行（和底下一样了就把这行去掉），合不上的写冲突（`against = draft/A@rN`，冲突表里只替换重算过的路径）。有文件变了才出 `follow_stack` 修订；`stacked_on_rev`、`base_seq` 每次都更新 |
+| 交改动时跟上 | 跟上出了新修订，调用方带的 `expected_rev` 还是跟上之前的号也算对（每个文件照样按 `base_blob` 检查）；跟上出了冲突不让这次交改动失败，草稿进"有冲突"、结果里 `state` 是 conflicted，冲突的文件照常要先解决才能改。跟上时自动合并的文件放进结果的 `auto_merged`（`with_seq` 为 0，`with_ref` 是 `draft/A@rN`） |
+| B 能不能合入 | `stacked_on` 不空就回 409 `STACK_NOT_READY`（`details.below` 是 A 的状态）。A 一合入，B 就不再叠着了，所以不会出现"A 已合入但 B 还挂着"的情况 |
+| A 合入（含"内容没变"的合入） | 合入事务里把开着/有冲突的 B 的 `stacked_on`、`stacked_on_rev` 清空，`base_seq` = A 合入后的主线版本；不发事件、不出修订 |
+| A 放弃或过期 | 同一事务里：B 不再叠着，`base_seq` = 主线头，`base_from` = 1；A 这一摞（含 A 底下的层）改过、B 也改过的文件写成 `stack_parent_gone` 冲突（base = B 记的 `base_blob`，target = 主线头上的内容，可选 draft/target/content）；只有 A 改过的文件直接变回主线。发 `draft.conflict`、`draft.state_changed`，操作记录 `draft.unstack` 的 detail 里列出变回去的文件（事件里没有这个字段） |
+| A 底下还有 Z，A 放弃了 | 照上表 B 回到主线头，不改叠到 Z 上（按设计；以后可以考虑） |
+| 恢复一个叠着的 B | 底下已合入：`base_seq` 改成那次合入的版本；底下已放弃或过期：按上表处理 |
+| 草稿差异（`GET /drafts/{B}/diff`，不带 `against`） | 和底下草稿的当前样子比，只列 B 自己的改动 |
+| 操作记录 | 跟上时有变化记 `draft.follow`；显式 rebase 记 `draft.rebase` |
+
 ## 7.7 幂等
 
 agent 超时重试很常见：多 agent 写的仓里，常能看到说明一字不差、内容重复的提交，就是"请求其实成功了、客户端以为失败又发了一遍"。幂等保证同一个请求只生效一次。
