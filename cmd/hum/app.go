@@ -27,6 +27,9 @@ Usage:
   hum draft show [<draft>]
   hum draft abandon [<draft>] [--reason R]     (also: hum abandon)
   hum write <path> [--from <file>|-] [--draft <draft>] [--base-blob sha256:...] [--rev N] [-m msg] [--mode file|exec]
+  hum rm [<draft>] <path>... [--rev N] [-m msg]
+  hum sync [<draft>] [--to main@N] [--rev N]   (no workspace: moves the draft's base)
+  hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
   hum submit [<draft>] [--rev N]
   hum whoami
   hum audit list [--after ID] [--principal P] [--action A] [--limit N] [--jsonl]
@@ -104,6 +107,9 @@ var commands = map[string]command{
 	"abandon":       {"abandon", (*app).abandon},
 	"write":         {"write", (*app).write},
 	"submit":        {"submit", (*app).submit},
+	"sync":          {"sync", (*app).sync},
+	"resolve":       {"resolve", (*app).resolve},
+	"rm":            {"rm", (*app).rm},
 	"whoami":        {"whoami", (*app).whoami},
 	"refs":          {"refs", (*app).refs},
 	"log":           {"log", (*app).log},
@@ -115,6 +121,7 @@ var commands = map[string]command{
 // writeCommands send exactly one write and take --idempotency-key.
 var writeCommands = map[string]bool{
 	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true,
+	"sync": true, "resolve": true, "rm": true,
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
