@@ -117,6 +117,9 @@ type Runner struct {
 	ids    core.IDs
 	caller CallerFunc
 	now    func() time.Time
+	// wake tells Run that a job was queued by this process, so it starts
+	// without waiting for the poll interval.
+	wake chan struct{}
 }
 
 var _ Jobs = (*Runner)(nil)
@@ -126,7 +129,7 @@ func NewRunner(b *Bridge, store JobStore, ids core.IDs, caller CallerFunc, now f
 	if now == nil {
 		now = time.Now
 	}
-	return &Runner{bridge: b, store: store, ids: ids, caller: caller, now: now}
+	return &Runner{bridge: b, store: store, ids: ids, caller: caller, now: now, wake: make(chan struct{}, 1)}
 }
 
 func requireAdmin(c core.Caller) error {
@@ -155,6 +158,10 @@ func (r *Runner) create(ctx context.Context, c core.Caller, kind JobKind, repo s
 		CreatedBy: c.Principal, KeyID: c.KeyID, CreatedAt: now, UpdatedAt: now}
 	if err := r.store.CreateJob(ctx, j); err != nil {
 		return Job{}, err
+	}
+	select {
+	case r.wake <- struct{}{}:
+	default:
 	}
 	return j, nil
 }
@@ -206,7 +213,8 @@ func (r *Runner) RunOnce(ctx context.Context) (ran bool, err error) {
 	return true, r.store.FinishJob(ctx, j.ID, JobSucceeded, result, "", "", now)
 }
 
-// Run processes jobs until ctx is done, polling every interval when idle.
+// Run processes jobs until ctx is done. When idle it waits for a job queued
+// by this Runner or, for jobs queued by other instances, the poll interval.
 func (r *Runner) Run(ctx context.Context, interval time.Duration) error {
 	for {
 		ran, err := r.RunOnce(ctx)
@@ -220,6 +228,7 @@ func (r *Runner) Run(ctx context.Context, interval time.Duration) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-r.wake:
 		case <-time.After(interval):
 		}
 	}
