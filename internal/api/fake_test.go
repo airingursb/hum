@@ -17,6 +17,7 @@ var (
 	secretWriter   = "hum_" + strings.Repeat("C", 42) + "A"
 	secretExpired  = "hum_" + strings.Repeat("D", 42) + "A"
 	secretUnknown  = "hum_" + strings.Repeat("E", 42) + "A"
+	secretNoRead   = "hum_" + strings.Repeat("G", 42) + "A"
 )
 
 var t0 = time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
@@ -28,6 +29,8 @@ var callers = map[string]core.Caller{
 		Paths: []string{"/hum/docs/"}, Ops: []core.Op{core.OpRead}},
 	secretWriter: {KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B3E", Principal: "user:carol", Kind: core.KeySession,
 		Paths: []string{"/hum/"}, Ops: []core.Op{core.OpRead, core.OpWrite}},
+	secretNoRead: {KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B4F", Principal: "app:issuer", Kind: core.KeyService,
+		Paths: []string{"/hum/"}, Ops: []core.Op{core.OpIssue}},
 }
 
 // fakeCore implements Core. Methods the tests do not set panic through the
@@ -37,6 +40,7 @@ type fakeCore struct {
 	core.Drafts
 	core.Merger
 	core.Keys
+	core.Repos
 
 	mu    sync.Mutex
 	calls map[string]int
@@ -47,6 +51,8 @@ type fakeCore struct {
 	merge        func(core.Caller, core.MergeRequest) (core.MergeResult, error)
 	readFiles    func(core.Caller, core.ReadFilesRequest) (core.ReadFilesResult, error)
 	getDraft     func(core.Caller, string) (core.Draft, error)
+	createRepo   func(core.Caller, core.CreateRepoRequest) (core.Repo, error)
+	listRepos    func(core.Caller) ([]core.Repo, error)
 }
 
 func newFakeCore() *fakeCore {
@@ -168,4 +174,14 @@ func (f *fakeCore) RevokeKey(_ context.Context, c core.Caller, id, reason string
 func (f *fakeCore) ListKeys(_ context.Context, _ core.Caller, req core.ListKeysRequest) (core.KeyPage, error) {
 	f.record("ListKeys", nil)
 	return core.KeyPage{}, nil
+}
+
+func (f *fakeCore) CreateRepo(_ context.Context, c core.Caller, req core.CreateRepoRequest) (core.Repo, error) {
+	f.record("CreateRepo", req.Idem)
+	return f.createRepo(c, req)
+}
+
+func (f *fakeCore) ListRepos(_ context.Context, c core.Caller) ([]core.Repo, error) {
+	f.record("ListRepos", nil)
+	return f.listRepos(c)
 }

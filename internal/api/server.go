@@ -27,6 +27,7 @@ type Core interface {
 	core.Drafts
 	core.Merger
 	core.Keys
+	core.Repos
 }
 
 // Config wires a Server.
@@ -160,6 +161,7 @@ func (s *Server) table() []route {
 	W := []core.Op{core.OpWrite}
 	M := []core.Op{core.OpMerge}
 	I := []core.Op{core.OpIssue}
+	A := []core.Op{core.OpAdmin}
 	return []route{
 		{method: "GET", path: "/refs", ops: R, read: (*reqCtx).listRefs},
 		{method: "GET", path: "/tree", ops: R, read: (*reqCtx).listTree},
@@ -176,6 +178,9 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/resolve", ops: W, write: (*reqCtx).resolveConflicts},
 		{method: "POST", path: "/drafts/{draft_id}/merge", ops: M, write: (*reqCtx).mergeDraft},
 		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
+
+		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
+		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
 
 		{method: "GET", path: "/whoami", read: (*reqCtx).whoami},
 		{method: "POST", path: "/keys", ops: I, write: (*reqCtx).issueKey},
