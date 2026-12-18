@@ -41,7 +41,8 @@ Usage:
   hum sync [<draft>] [--to main@N] [--rev N]   (no workspace: moves the draft's base)
   hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
   hum submit [<draft>] [--rev N]
-  hum whoami                                   (also: hum auth status)
+  hum auth set [--server URL] [--key-file FILE] [--output json|human]
+  hum auth status                              (also: hum whoami)
   hum key create --paths <p>[,<p>...] [--ops read,write,...|--can-merge=false] [--ttl 12h]
                  [--kind K] [--session S] [--name N] [--out <new file>]
   hum key list [--principal P] [--include-revoked] [--limit N] [--cursor C]
@@ -58,6 +59,7 @@ Usage:
   hum webhook rm <hook>                        (also: delete)
   hum audit list [--after ID] [--principal P] [--action A] [--limit N] [--jsonl]
   hum audit verify [--audit-only] [--from-id ID]   (exit 1 when a chain is broken)
+  hum help [paths]
   hum mcp [--fake]                             (MCP server on stdin/stdout)
 
 Flags every command takes:
@@ -67,8 +69,9 @@ Flags every command takes:
   -v                   log requests to stderr
 Writes also take --idempotency-key K to reuse a key across runs.
 
-Paths are absolute: /<repo>/dir/file. A draft can also come from HUM_DRAFT.
-Output is one JSON object on stdout ("ok": true|false); exit codes follow 9.10.
+Paths are absolute: /<repo>/dir/file (hum help paths). A draft can also come
+from HUM_DRAFT. Output is one JSON object on stdout ("ok": true|false);
+exit codes follow 9.10.
 `
 
 // app is one run of the CLI; fields are swapped in tests.
@@ -146,7 +149,7 @@ var groups = map[string]string{
 	"draft":     "new, list, show, scope, abandon or restore",
 	"audit":     "list or verify",
 	"key":       "create, list, show or revoke",
-	"auth":      "status",
+	"auth":      "set or status",
 	"repo":      "create or list",
 	"retention": "show",
 	"webhook":   "add, list or rm",
@@ -182,6 +185,7 @@ var commands = map[string]command{
 	"conflicts":      {"conflicts", (*app).conflicts},
 	"show":           {"show", (*app).show},
 	"mv":             {"mv", (*app).mv},
+	"auth set":       {"auth set", (*app).authSet},
 	"repo create":    {"repo create", (*app).repoCreate},
 	"repo list":      {"repo list", (*app).repoList},
 	"retention show": {"retention show", (*app).retentionShow},
@@ -210,7 +214,9 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return apierr.ExitUsage
 	}
 	switch args[0] {
-	case "help", "-h", "--help":
+	case "help":
+		return a.help(args[1:])
+	case "-h", "--help":
 		fmt.Fprint(a.stdout, usage)
 		return apierr.ExitOK
 	case "mcp":

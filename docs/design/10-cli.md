@@ -75,6 +75,8 @@
 
 `hum events` 不带 `--follow` 时读一页（`--jsonl` 一行一条）；`--follow` 带 `wait=30` 一直拉，每次从上一页的 `next_after` 接着拉，一行一条事件，按 Ctrl-C 退出（退出码 0）。`hum webhook add` 的返回里带签名密钥，只出现这一次；`hum webhook rm` 成功时接口回 204，命令行打出 `{"ok":true,"hook_id":…,"deleted":true}`。`hum webhook create` / `delete` 是 `add` / `rm` 的别名。
 
+`hum auth set` 只写配置文件（默认 `~/.hum/config.yaml`，`HUM_CONFIG` 可以改位置，权限 600），记 `server`、`key_file` 和 `output`，不读不存钥匙本身；`--key-file` 指向的文件必须已经存在，路径存成绝对路径。原文件里的其他行和注释保留。
+
 命令故意控制在二十来个（加上子命令）。Lit 号称 65 条以上命令，它自己文档里都对不上数；hum 先把核心做扎实。
 
 ## 10.2 工作区元数据：.hum/ 目录放什么
