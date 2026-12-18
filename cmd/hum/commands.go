@@ -1,0 +1,551 @@
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/client"
+	"github.com/airingursb/hum/internal/mcpserver"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// cat: GET /files for one path, POST /files:batchGet for several.
+func (a *app) cat(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	ref := fs.String("ref", "", "version to read (main, main@N, draft/d_...[@rN], legacy/<repo>[@N], git:<sha>)")
+	lines := fs.String("lines", "", "line ranges, e.g. 10-40,80-")
+	noHints := fs.Bool("no-hints", false, "leave out active-change hints")
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return usagef(cmd, "hum cat needs a path")
+	}
+	for _, p := range pos {
+		if _, err := absPath(cmd, p); err != nil {
+			return err
+		}
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	var hints *bool
+	if *noHints {
+		f := false
+		hints = &f
+	}
+
+	if len(pos) == 1 {
+		f, err := c.ReadFile(ctx, client.ReadFileRequest{Path: pos[0], Ref: *ref, Lines: *lines, Hints: hints})
+		if err != nil {
+			return err
+		}
+		if g.human {
+			return a.printFile(ctx, &f.FileResult)
+		}
+		return a.emit(f.Raw)
+	}
+
+	req := client.BatchGetRequest{Ref: *ref, Hints: hints}
+	for _, p := range pos {
+		req.Files = append(req.Files, client.BatchFile{Path: p, Lines: *lines})
+	}
+	res, err := c.BatchGetFiles(ctx, req)
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(res.Raw)
+	}
+	for i := range res.Files {
+		f := &res.Files[i]
+		fmt.Fprintf(a.stdout, "==> %s <==\n", f.Path)
+		if !f.Exists {
+			fmt.Fprintln(a.stdout, "(does not exist)")
+			continue
+		}
+		if err := a.printFile(ctx, f); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// printFile writes a file's content for -H: the requested ranges, the
+// text, the decoded binary, or the download for files over 1 MB.
+func (a *app) printFile(ctx context.Context, f *client.FileResult) error {
+	switch {
+	case f.Ranges != nil:
+		for _, r := range f.Ranges {
+			fmt.Fprint(a.stdout, r.Text)
+		}
+	case f.Content != nil:
+		fmt.Fprint(a.stdout, *f.Content)
+	case f.ContentB64 != nil:
+		data, err := base64.StdEncoding.DecodeString(*f.ContentB64)
+		if err != nil {
+			return localError(apierr.Internal, "bad content_b64 from server: "+err.Error())
+		}
+		_, _ = a.stdout.Write(data)
+	case f.DownloadURL != "":
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.DownloadURL, nil)
+		if err != nil {
+			return localError(apierr.Internal, "bad download_url from server: "+err.Error())
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return localError(apierr.Unavailable, "download failed: "+err.Error(), "hum cat "+f.Path)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return localError(apierr.Unavailable, fmt.Sprintf("download failed: HTTP %d", resp.StatusCode), "hum cat "+f.Path)
+		}
+		if _, err := io.Copy(a.stdout, resp.Body); err != nil {
+			return localError(apierr.Unavailable, "download failed: "+err.Error(), "hum cat "+f.Path)
+		}
+	}
+	return nil
+}
+
+// ls: GET /tree.
+func (a *app) ls(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	ref := fs.String("ref", "", "version to list")
+	depth := fs.Int("depth", 0, "levels to list (1-8, server default 1)")
+	limit := fs.Int("limit", 0, "entries per page (server default 100)")
+	cursor := fs.String("cursor", "", "cursor from next_cursor")
+	jsonl := fs.Bool("jsonl", false, "one entry per line, following every page")
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	dir := "/"
+	switch len(pos) {
+	case 0:
+	case 1:
+		if dir, err = absPath(cmd, pos[0]); err != nil {
+			return err
+		}
+		if !strings.HasSuffix(dir, "/") {
+			dir += "/"
+		}
+	default:
+		return usagef(cmd, "hum ls takes one directory")
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	req := client.TreeRequest{Path: dir, Ref: *ref, Depth: *depth, Limit: *limit, Cursor: *cursor}
+
+	if *jsonl {
+		for {
+			page, err := c.Tree(ctx, req)
+			if err != nil {
+				return err
+			}
+			var raw struct {
+				Entries []json.RawMessage `json:"entries"`
+			}
+			if err := json.Unmarshal(page.Raw, &raw); err != nil {
+				return localError(apierr.Internal, "cannot decode tree page: "+err.Error())
+			}
+			for _, e := range raw.Entries {
+				fmt.Fprintf(a.stdout, "%s\n", e)
+			}
+			if page.NextCursor == nil || *page.NextCursor == "" {
+				return nil
+			}
+			// Later pages are read at the version of the first (9.8).
+			req.Cursor = *page.NextCursor
+		}
+	}
+
+	page, err := c.Tree(ctx, req)
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(page.Raw)
+	}
+	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintf(tw, "TYPE\tSIZE\tNAME\n")
+	var walk func(es []client.TreeEntry, indent string)
+	walk = func(es []client.TreeEntry, indent string) {
+		for _, e := range es {
+			name, size := e.Name, ""
+			if e.Type == "dir" {
+				name += "/"
+			} else {
+				size = fmt.Sprint(e.Size)
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s%s\n", e.Type, size, indent, name)
+			walk(e.Children, indent+"  ")
+		}
+	}
+	walk(page.Entries, "")
+	_ = tw.Flush()
+	if page.NextCursor != nil && *page.NextCursor != "" {
+		fmt.Fprintf(a.stdout, "more: hum ls %s --cursor %s\n", dir, *page.NextCursor)
+	}
+	return nil
+}
+
+// draft new: POST /drafts.
+func (a *app) draftNew(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	var paths stringList
+	fs.Var(&paths, "paths", "paths the draft will change; files or prefixes ending with /, comma separated or repeated")
+	base := fs.String("base", "", "base version, main (default) or main@N")
+	on := fs.String("on", "", "stack on this draft")
+	ticket := fs.String("ticket", "", "ticket, when the key carries none")
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef(cmd, "hum draft new takes one title (quote it)")
+	}
+	if len(paths) == 0 {
+		return usagef(cmd, "hum draft new needs --paths")
+	}
+	for _, p := range paths {
+		if _, err := absPath(cmd, p); err != nil {
+			return err
+		}
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	req := client.OpenDraftRequest{Title: pos[0], Paths: paths, Base: *base, Ticket: *ticket}
+	if *on != "" {
+		req.StackedOn = on
+	}
+	d, err := c.OpenDraft(ctx, req, g.idemKey)
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(d.Raw)
+	}
+	fmt.Fprintf(a.stdout, "opened %s on %s@%d (rev %d)\n", d.DraftID, d.Base.Ref, d.Base.Seq, d.Rev)
+	fmt.Fprintf(a.stdout, "paths:   %s\n", strings.Join(d.Paths, " "))
+	fmt.Fprintf(a.stdout, "expires: %s\n", d.ExpiresAt)
+	a.printActive(d.ActiveChanges)
+	return nil
+}
+
+func (a *app) printActive(acs []client.ActiveChange) {
+	if len(acs) == 0 {
+		return
+	}
+	fmt.Fprintln(a.stdout, "also being changed by other drafts:")
+	for _, ac := range acs {
+		title := ""
+		if ac.Title != nil {
+			title = " " + *ac.Title
+		}
+		fmt.Fprintf(a.stdout, "  %s  %s by %s (%s)%s\n", ac.Path, ac.DraftID, ac.Owner, ac.How, title)
+	}
+}
+
+// draft show: GET /drafts/{id}.
+func (a *app) draftShow(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	draftFlag := fs.String("draft", "", "draft id")
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	id, err := a.draftID(cmd, pos, *draftFlag)
+	if err != nil {
+		return err
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	d, err := c.GetDraft(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(d.Raw)
+	}
+	a.printDraft(d)
+	return nil
+}
+
+func (a *app) printDraft(d *client.Draft) {
+	title := ""
+	if d.Title != nil {
+		title = *d.Title
+	}
+	fmt.Fprintf(a.stdout, "draft:     %s  %s\n", d.DraftID, title)
+	fmt.Fprintf(a.stdout, "state:     %s (rev %d)\n", d.State, d.Rev)
+	fmt.Fprintf(a.stdout, "base:      %s@%d\n", d.Base.Ref, d.Base.Seq)
+	fmt.Fprintf(a.stdout, "owner:     %s\n", d.Owner)
+	fmt.Fprintf(a.stdout, "paths:     %s\n", strings.Join(d.Paths, " "))
+	if d.Conflicts > 0 {
+		fmt.Fprintf(a.stdout, "conflicts: %d (hum conflicts %s)\n", d.Conflicts, d.DraftID)
+	}
+	if d.MergedSeq != nil {
+		fmt.Fprintf(a.stdout, "merged:    %s@%d\n", d.Ref, *d.MergedSeq)
+	}
+	fmt.Fprintf(a.stdout, "expires:   %s\n", d.ExpiresAt)
+	if len(d.Files) > 0 {
+		tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "OP\tREV\tPATH")
+		for _, f := range d.Files {
+			fmt.Fprintf(tw, "%s\t%d\t%s\n", f.Op, f.Rev, f.Path)
+		}
+		_ = tw.Flush()
+	}
+}
+
+// abandon (and draft abandon): POST /drafts/{id}/abandon.
+func (a *app) abandon(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	draftFlag := fs.String("draft", "", "draft id")
+	reason := fs.String("reason", "", "why, kept with the draft")
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	id, err := a.draftID(cmd, pos, *draftFlag)
+	if err != nil {
+		return err
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	d, err := c.Abandon(ctx, id, *reason, g.idemKey)
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(d.Raw)
+	}
+	fmt.Fprintf(a.stdout, "abandoned %s", d.DraftID)
+	if d.RestoreUntil != nil {
+		fmt.Fprintf(a.stdout, "; restorable until %s with hum draft restore %s", *d.RestoreUntil, d.DraftID)
+	}
+	fmt.Fprintln(a.stdout)
+	return nil
+}
+
+// write: one file into a draft as a new revision (POST /drafts/{id}/changes).
+//
+// Without --base-blob it reads the path in the draft view first: an
+// existing file becomes a modify against the blob just read, a missing one
+// an add. Without --rev it uses the draft's current revision.
+func (a *app) write(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	from := fs.String("from", "", "file to read the content from; - or omitted for stdin")
+	draftFlag := fs.String("draft", "", "draft id (else HUM_DRAFT)")
+	baseBlob := fs.String("base-blob", "", "content hash this write replaces (sha256:...); default: what the draft holds now")
+	rev := fs.Int("rev", -1, "expected draft revision; default: the draft's current one")
+	msg := fs.String("m", "", "revision message")
+	mode := fs.String("mode", "", "file or exec; default: keep")
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef(cmd, "hum write takes one path (writing every changed file needs a workspace, not supported yet)")
+	}
+	path, err := absPath(cmd, pos[0])
+	if err != nil {
+		return err
+	}
+	id, err := a.draftID(cmd, nil, *draftFlag)
+	if err != nil {
+		return err
+	}
+	if *mode != "" && *mode != "file" && *mode != "exec" {
+		return usagef(cmd, "--mode is file or exec")
+	}
+
+	data, err := a.readContent(cmd, *from)
+	if err != nil {
+		return err
+	}
+	if len(data) > client.InlineContentLimit {
+		return localError(apierr.TooLarge, fmt.Sprintf("%s is %d bytes; this hum sends at most %d inline and cannot upload larger content yet",
+			path, len(data), client.InlineContentLimit))
+	}
+
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	expected := *rev
+	if expected < 0 {
+		d, err := c.GetDraft(ctx, id)
+		if err != nil {
+			return err
+		}
+		expected = d.Rev
+	}
+
+	change := client.Change{Path: path, Op: "add", Mode: *mode, ContentB64: client.InlineContent(data)}
+	if *baseBlob != "" {
+		change.Op, change.BaseBlob = "modify", baseBlob
+	} else {
+		noHints := false
+		f, err := c.ReadFile(ctx, client.ReadFileRequest{Path: path, Ref: "draft/" + id, Hints: &noHints})
+		ce, isAPI := client.AsError(err)
+		switch {
+		case err == nil && f.Exists:
+			blob := f.Blob
+			change.Op, change.BaseBlob = "modify", &blob
+		case err == nil, isAPI && ce.Code == apierr.NotFound:
+			// stays an add
+		default:
+			return err
+		}
+	}
+
+	res, err := c.WriteChanges(ctx, id, client.ChangesRequest{ExpectedRev: expected, Message: *msg,
+		Changes: []client.Change{change}}, g.idemKey)
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(res.Raw)
+	}
+	fmt.Fprintf(a.stdout, "wrote %s to %s (%s), now rev %d\n", path, res.DraftID, change.Op, res.Rev)
+	for _, m := range res.AutoMerged {
+		fmt.Fprintf(a.stdout, "auto-merged %s with %s (%s)\n", m.Path, m.With, m.Strategy)
+	}
+	a.printActive(res.ActiveChanges)
+	return nil
+}
+
+func (a *app) readContent(cmd, from string) ([]byte, error) {
+	if from != "" && from != "-" {
+		data, err := os.ReadFile(from)
+		if err != nil {
+			return nil, usagef(cmd, "read --from: %v", err)
+		}
+		return data, nil
+	}
+	if isTerminal(a.stdin) {
+		return nil, usagef(cmd, "no content: pass --from <file> or pipe it on stdin")
+	}
+	data, err := io.ReadAll(io.LimitReader(a.stdin, client.InlineContentLimit+1))
+	if err != nil {
+		return nil, usagef(cmd, "read stdin: %v", err)
+	}
+	return data, nil
+}
+
+// submit: POST /drafts/{id}/merge.
+func (a *app) submit(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	draftFlag := fs.String("draft", "", "draft id (else HUM_DRAFT)")
+	rev := fs.Int("rev", -1, "revision to merge; default: the draft's current one")
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	id, err := a.draftID(cmd, pos, *draftFlag)
+	if err != nil {
+		return err
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	r := *rev
+	if r < 0 {
+		d, err := c.GetDraft(ctx, id)
+		if err != nil {
+			return err
+		}
+		r = d.Rev
+	}
+	m, err := c.Merge(ctx, id, r, g.idemKey)
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(m.Raw)
+	}
+	if m.Unchanged {
+		fmt.Fprintf(a.stdout, "%s already matched %s@%d; closed without a new version\n", id, m.Ref, m.Seq)
+	} else {
+		fmt.Fprintf(a.stdout, "merged %s rev %d as %s@%d\n", id, r, m.Ref, m.Seq)
+	}
+	for _, x := range m.AutoMerged {
+		fmt.Fprintf(a.stdout, "auto-merged %s with %s (%s)\n", x.Path, x.With, x.Strategy)
+	}
+	return nil
+}
+
+// whoami: GET /whoami.
+func (a *app) whoami(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usagef(cmd, "hum whoami takes no arguments")
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	k, err := c.Whoami(ctx)
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(k.Raw)
+	}
+	fmt.Fprintf(a.stdout, "key:       %s (%s)\n", k.KeyID, k.Kind)
+	fmt.Fprintf(a.stdout, "principal: %s\n", k.Principal)
+	fmt.Fprintf(a.stdout, "ops:       %s\n", strings.Join(k.Ops, ","))
+	fmt.Fprintf(a.stdout, "paths:     %s\n", strings.Join(k.Paths, " "))
+	if k.ExpiresAt != nil {
+		fmt.Fprintf(a.stdout, "expires:   %s\n", *k.ExpiresAt)
+	}
+	return nil
+}
+
+// mcp keeps the spike: "hum mcp --fake" serves the MCP tools over stdio on
+// an in-memory backend. The humd-backed server comes in a later change.
+func (a *app) mcp(ctx context.Context, args []string) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(a.stderr)
+	fake := fs.Bool("fake", false, "serve an in-memory backend instead of humd")
+	if err := fs.Parse(args); err != nil {
+		return apierr.ExitUsage
+	}
+	if !*fake {
+		fmt.Fprintln(a.stderr, "hum mcp: the humd backend is not wired yet; run with --fake")
+		return apierr.ExitUsage
+	}
+	backend := mcpserver.NewFake(map[string]string{
+		"/hum/README.md": "# hum\n\nfake backend for the hum mcp spike\n",
+	})
+	if err := mcpserver.New(backend, nil).Run(ctx, &mcp.StdioTransport{}); err != nil {
+		fmt.Fprintln(a.stderr, "hum mcp:", err)
+		return apierr.ExitOther
+	}
+	return apierr.ExitOK
+}
