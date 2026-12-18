@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,58 +23,54 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/client"
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/events"
-	"github.com/airingursb/hum/internal/gitbridge"
-	"github.com/airingursb/hum/internal/store"
 )
-
-// notImplemented reports whether err is pgcore's "not implemented in this
-// core yet" error (internal/core/pgcore/stubs.go).
-func notImplemented(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "not implemented")
-}
 
 // Row 3: import git history. 19.7: import hum's own GitHub repo with its
 // whole history; the commit count and every file's content match.
 //
 // The source is a small repo built here (adds, edits, a delete, a nested
 // directory, an executable bit), or HUM_E2E_IMPORT_REPO (a local clone with
-// full history, e.g. of hum itself).
+// full history, e.g. of hum itself). The import runs on the server through
+// POST /imports, so the source path must be readable by the server.
 func TestRow03Import(t *testing.T) {
 	r := row(t, 3, "import git history: commit count and every file match")
-	if E.srv == nil {
-		r.Skipf("POST /imports is not served (internal/api, PR #7) and an external server cannot run the bridge in-process")
-	}
 	src := os.Getenv("HUM_E2E_IMPORT_REPO")
 	if src == "" {
 		src = makeGitRepo(r)
 	} else {
 		r.note("source repo from HUM_E2E_IMPORT_REPO")
 	}
+	if E.srv == nil {
+		r.note("external server: it must be able to read %s", src)
+	}
 	repo := repoName(3)
 	E.createRepo(r, repo)
-	x := E.do(r, http.MethodPost, "/api/v1/imports", E.adminKey, map[string]any{"repo": repo, "remote_url": src}, "imp-"+repo)
-	if !x.routeMissing() {
-		r.Skipf("POST /imports answers now (HTTP %d): switch this row from the in-process bridge to the route", x.status)
+	E.cliNote(r, "import-git", "POST /imports")
+	body := map[string]any{"repo": repo, "remote_url": src}
+	job := E.startJob(r, "imports", body, "imp-"+repo)
+	if again := E.startJob(r, "imports", body, "imp-"+repo); again.JobID != job.JobID || !again.replayed {
+		r.Fatalf("POST /imports replayed with the same Idempotency-Key gave job %s (replayed %v), want %s", again.JobID, again.replayed, job.JobID)
 	}
-	r.gap("POST /imports and GET /imports/{id} routes (internal/api, PR #7): the bridge was run in-process")
-	ctx, cancel := ctxT()
-	defer cancel()
-	br := gitbridge.New(E.srv.Core, gitbridge.Config{WorkDir: E.tmp, Committer: gitbridge.Identity{Name: "hum", Email: "hum@example.com"}})
-	res, err := br.Import(ctx, E.srv.Admin, gitbridge.ImportRequest{Repo: repo, RemoteURL: src})
-	if notImplemented(err) {
-		r.Skipf("import cannot run: %v (pgcore AppendImported/SnapshotToMain are stubs, PR #38, being finished on another branch); POST /imports route missing (PR #7)", err)
+	job = E.waitJob(r, "imports", job.JobID)
+	var res struct {
+		CommitsImported int    `json:"commits_imported"`
+		FilesVerified   int    `json:"files_verified"`
+		TreeMismatches  int    `json:"tree_mismatches"`
+		LegacyRef       string `json:"legacy_ref"`
+		SnapshotSeq     int64  `json:"snapshot_seq"`
+		SourceHead      string `json:"source_head"`
 	}
-	if err != nil {
-		r.Fatalf("import %s: %v", src, err)
-	}
+	decode(r, job.Result, &res)
 	shas := gitLines(r, src, "rev-list", "--first-parent", "--reverse", "HEAD")
-	if res.CommitsImported != len(shas) {
-		r.Fatalf("imported %d commits, git has %d on the first-parent chain", res.CommitsImported, len(shas))
+	if res.CommitsImported != len(shas) || res.TreeMismatches != 0 || res.SourceHead != shas[len(shas)-1] {
+		r.Fatalf("import result %s: git has %d commits on the first-parent chain, head %s", job.Result, len(shas), shas[len(shas)-1])
 	}
-	r.ok("%d commits imported, as many as git rev-list --first-parent", res.CommitsImported)
+	r.ok("POST /imports job %s succeeded: %d commits imported, as many as git rev-list --first-parent, 0 tree mismatches, %d files verified by the server; the same Idempotency-Key replays the job",
+		job.JobID, res.CommitsImported, res.FilesVerified)
 
 	key := E.writerKey(r, repo)
 	c := E.client(key)
@@ -95,8 +90,77 @@ func TestRow03Import(t *testing.T) {
 			r.Fatalf("%s on main differs from git HEAD", f)
 		}
 	}
-	r.ok("every file of every imported commit reads back identical (%d reads), and main equals HEAD", checked)
+	r.ok("every file of every imported commit reads back identical by git sha (%d reads), and main equals HEAD", checked)
 	r.finish()
+}
+
+// jobReply is a bridge job as GET /imports|exports/{job_id} returns it.
+type jobReply struct {
+	JobID  string          `json:"job_id"`
+	Kind   string          `json:"kind"`
+	State  string          `json:"state"`
+	Result json.RawMessage `json:"result"`
+	Error  *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+	replayed bool
+}
+
+// startJob POSTs /imports or /exports and expects 202; a server without a
+// git bridge (503) or without the route skips the row.
+func (e *env) startJob(r *R, kind string, body map[string]any, idemKey string) jobReply {
+	r.Helper()
+	x := e.do(r, http.MethodPost, "/api/v1/"+kind, e.adminKey, body, idemKey)
+	switch {
+	case x.status == http.StatusAccepted:
+	case x.routeMissing():
+		r.Skipf("POST /%s is not served by this server", kind)
+	case x.status == http.StatusServiceUnavailable && x.errCode() == string(apierr.Unavailable):
+		r.Skipf("POST /%s answers 503 UNAVAILABLE: this server runs without the git bridge (api.Config.Jobs unset)", kind)
+	default:
+		r.Fatalf("POST /%s: HTTP %d %s", kind, x.status, x.body)
+	}
+	var j jobReply
+	decode(r, x.body, &j)
+	j.replayed = x.hdr.Get("Idempotent-Replayed") == "true"
+	return j
+}
+
+// waitJob polls GET /imports|exports/{id} until the job ends; a failed job
+// fails the row with its error.
+func (e *env) waitJob(r *R, kind, id string) jobReply {
+	r.Helper()
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		x := e.do(r, http.MethodGet, "/api/v1/"+kind+"/"+id, e.adminKey, nil, "")
+		if x.status != http.StatusOK {
+			r.Fatalf("GET /%s/%s: HTTP %d %s", kind, id, x.status, x.body)
+		}
+		var j jobReply
+		decode(r, x.body, &j)
+		switch j.State {
+		case "succeeded":
+			return j
+		case "failed":
+			r.Fatalf("%s job %s failed: %s", kind, id, x.body)
+		}
+		if time.Now().After(deadline) {
+			r.Fatalf("%s job %s still %s after 2 minutes", kind, id, j.State)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// cliNote notes when the hum CLI has no command for what a row drives over
+// HTTP (siyao/cli-audit adds the git bridge and webhook commands).
+func (e *env) cliNote(r *R, cmd, route string) {
+	r.Helper()
+	if res := e.hum(r, e.adminKey, nil, cmd, "--help"); commandMissing(res) {
+		r.note("`hum %s` is not in this CLI yet; driven through %s", cmd, route)
+	} else {
+		r.note("`hum %s` exists; this row still drives %s directly", cmd, route)
+	}
 }
 
 // makeGitRepo builds a small first-parent history and returns its path.
@@ -255,52 +319,53 @@ func TestRow08Concurrent(t *testing.T) {
 // gives identical git commit ids and the push works; in a second repo with
 // a keep-latest retention rule those paths are not exported and changesets
 // touching only them make no git commit (12.11).
+//
+// Exports run on the server through POST /exports and push to local bare
+// repos (GitHub needs deploy credentials, D22), so the server must be able
+// to write E.tmp.
 func TestRow13Export(t *testing.T) {
 	r := row(t, 13, "deterministic export; retention paths skipped")
 	if E.srv == nil {
-		r.Skipf("POST /exports is not served (internal/api, PR #7) and an external server cannot run the bridge in-process")
+		r.note("external server: it must be able to write the bare remotes under %s", E.tmp)
 	}
 	repo := repoName(13)
 	E.createRepo(r, repo)
+	E.cliNote(r, "export-git", "POST /exports")
 	c := E.client(E.writerKey(r, repo))
 	commit(r, c, repo, "one", map[string]string{"/" + repo + "/a.txt": "a\n", "/" + repo + "/dir/b.txt": "b\n"})
 	commit(r, c, repo, "two", map[string]string{"/" + repo + "/a.txt": "a2\n"})
 	commit(r, c, repo, "three", map[string]string{"/" + repo + "/dir/c.txt": "c\n"})
 
-	x := E.do(r, http.MethodPost, "/api/v1/exports", E.adminKey, map[string]any{"repo": repo, "push": true}, "exp-"+repo)
-	if !x.routeMissing() {
-		r.Skipf("POST /exports answers now (HTTP %d): switch this row from the in-process bridge to the route", x.status)
+	type exportRes struct {
+		CommitsWritten int    `json:"commits_written"`
+		Head           string `json:"head"`
+		Pushed         bool   `json:"pushed"`
 	}
-	r.gap("POST /exports and GET /exports/{id} routes (internal/api, PR #7): the bridge was run in-process")
-	recordStub := false
-	export := func(repo string) (string, []string) {
+	n := 0
+	export := func(repo string) (exportRes, string, []string) {
 		r.Helper()
-		remote := filepath.Join(E.tmp, fmt.Sprintf("remote-%s-%d.git", repo, time.Now().UnixNano()))
+		n++
+		remote := filepath.Join(E.tmp, fmt.Sprintf("remote-%s-%d.git", repo, n))
 		git(r, "", "init", "-q", "--bare", "-b", "main", remote)
-		ctx, cancel := ctxT()
-		defer cancel()
-		br := gitbridge.New(E.srv.Core, gitbridge.Config{WorkDir: E.tmp, Committer: gitbridge.Identity{Name: "hum", Email: "hum@example.com"}})
-		_, err := br.Export(ctx, E.srv.Admin, gitbridge.ExportRequest{Repo: repo, Push: true, Remote: remote})
-		switch {
-		case notImplemented(err):
-			// The push happens before RecordExport (exporter.go flush), so
-			// the remote can still be compared.
-			recordStub = true
-		case err != nil:
-			r.Fatalf("export %s: %v", repo, err)
-		}
+		job := E.startJob(r, "exports", map[string]any{"repo": repo, "push": true, "remote": remote}, fmt.Sprintf("exp-%s-%d", repo, n))
+		job = E.waitJob(r, "exports", job.JobID)
+		var res exportRes
+		decode(r, job.Result, &res)
 		head := strings.TrimSpace(git(r, remote, "rev-parse", "refs/heads/main"))
-		return head, gitLines(r, remote, "rev-list", "refs/heads/main")
+		if !res.Pushed || res.Head != head {
+			r.Fatalf("export job %s: result %s, remote head %s", job.JobID, job.Result, head)
+		}
+		return res, head, gitLines(r, remote, "rev-list", "refs/heads/main")
 	}
-	h1, l1 := export(repo)
-	h2, l2 := export(repo)
+	_, h1, l1 := export(repo)
+	_, h2, l2 := export(repo)
 	if h1 != h2 || !slices.Equal(l1, l2) {
 		r.Fatalf("two exports differ: head %s vs %s", h1, h2)
 	}
 	if len(l1) != 3 {
 		r.Fatalf("export has %d commits, want 3 (one per changeset)", len(l1))
 	}
-	r.ok("two exports pushed to two bare remotes give the same 3 commit ids (head %s)", h1[:12])
+	r.ok("two POST /exports jobs pushed to two empty bare remotes give the same 3 commit ids (head %s)", h1[:12])
 	r.note("pushed to local bare repos; pushing to GitHub needs deploy credentials (D22) and is not part of this run")
 
 	ret := repoName(13) + "-ret"
@@ -313,7 +378,7 @@ func TestRow13Export(t *testing.T) {
 	})
 	commit(r, admin, ret, "state only", map[string]string{"/" + ret + "/state/s.json": "{\"n\":2}\n"})
 	commit(r, admin, ret, "docs", map[string]string{"/" + ret + "/docs/a.md": "a2\n"})
-	rh, rl := export(ret)
+	_, rh, rl := export(ret)
 	if len(rl) != 2 {
 		r.Fatalf("retention repo exported %d commits, want 2 (the state-only changeset makes none)", len(rl))
 	}
@@ -322,12 +387,21 @@ func TestRow13Export(t *testing.T) {
 		r.Fatalf("exported tree %v: want docs/a.md and no state/", tree)
 	}
 	r.ok("with retention on state/**: 2 commits for 3 changesets, no state/ in the tree")
-	if x := E.do(r, http.MethodGet, "/api/v1/retention?path=/"+ret+"/state/s.json", E.adminKey, nil, ""); x.routeMissing() {
-		r.note("GET /retention (docs/acceptance.md row 13) is not served by internal/api (PR #7)")
+	x := E.do(r, http.MethodGet, "/api/v1/retention?path=/"+ret+"/state/s.json", E.adminKey, nil, "")
+	var ri struct {
+		Keep string `json:"keep"`
+		Rule struct {
+			Export string `json:"export"`
+		} `json:"rule"`
 	}
-	if recordStub {
-		r.gap("pgcore RecordExport is a stub (PR #38, being finished on another branch): exports are pushed but not recorded, so repos.last_exported_* and git_map stay empty")
+	if x.status != http.StatusOK {
+		r.Fatalf("GET /retention: HTTP %d %s", x.status, x.body)
 	}
+	decode(r, x.body, &ri)
+	if ri.Keep != "limited" || ri.Rule.Export != "skip" {
+		r.Fatalf("GET /retention for state/s.json: %s", x.body)
+	}
+	r.ok("GET /retention reports the rule on state/s.json (keep limited, export skip)")
 	r.finish()
 }
 
@@ -478,7 +552,7 @@ func TestRow16Webhook(t *testing.T) {
 	}
 	var delivered []got
 	var refused atomic.Int32
-	secret := []byte("e2e-webhook-secret-" + runID)
+	var secret []byte // set from POST /webhooks before anything is merged
 	recv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		body, _ := io.ReadAll(req.Body)
 		if down.Load() {
@@ -494,37 +568,43 @@ func TestRow16Webhook(t *testing.T) {
 			} `json:"data"`
 		}
 		_ = json.Unmarshal(body, &ev)
-		sigErr := events.Verify(req.Header.Get(events.HeaderSignature), body, secret, time.Now(), events.DefaultTolerance)
 		mu.Lock()
+		defer mu.Unlock()
+		sigErr := events.Verify(req.Header.Get(events.HeaderSignature), body, secret, time.Now(), events.DefaultTolerance)
 		delivered = append(delivered, got{id: ev.ID, seq: ev.Data.Seq, typ: ev.Type, attempt: req.Header.Get(events.HeaderAttempt), sigOK: sigErr == nil})
-		mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer recv.Close()
 
+	E.cliNote(r, "webhook", "POST/GET/DELETE /webhooks")
 	x := E.do(r, http.MethodPost, "/api/v1/webhooks", E.adminKey, map[string]any{"url": recv.URL,
 		"types": []string{"changeset.merged"}, "prefixes": []string{"/" + repo + "/"}}, "wh-"+repo)
 	switch {
-	case !x.routeMissing():
-		r.Skipf("POST /webhooks answers now (HTTP %d): switch this row to the route and the secret it returns", x.status)
+	case x.status == http.StatusCreated:
+	case x.routeMissing():
+		r.Skipf("POST /webhooks is not served by this server")
+	case x.status == http.StatusServiceUnavailable && x.errCode() == string(apierr.Unavailable):
+		r.Skipf("POST /webhooks answers 503 UNAVAILABLE: this server runs without webhooks (api.Config.Webhooks unset, e.g. humd without HUM_MASTER_KEY)")
 	default:
-		if E.srv == nil {
-			r.Skipf("POST /webhooks is not served (internal/api, PR #7), so no webhook can be registered on an external server")
-		}
-		r.gap("POST /webhooks, GET /webhooks, DELETE /webhooks/{id} routes (internal/api, PR #7): the webhook row was written with store.EventStore")
-		ctx, cancel := ctxT()
-		defer cancel()
-		cur, err := E.srv.Events.MaxEventID(ctx)
-		if err != nil {
-			r.Fatalf("max event id: %v", err)
-		}
-		hookID := store.NewULIDs(time.Now, rand.Reader).New("wh")
-		if err := E.srv.Events.PutWebhook(ctx, events.Webhook{HookID: hookID, KeyID: E.srv.Admin.KeyID, URL: recv.URL,
-			Types: []core.EventType{core.EventChangesetMerged}, Prefixes: []string{"/" + repo + "/"}, SecretEnc: secret,
-			Owner: E.srv.Admin.Principal, Cursor: cur}); err != nil {
-			r.Fatalf("put webhook: %v", err)
-		}
+		r.Fatalf("POST /webhooks: HTTP %d %s", x.status, x.body)
 	}
+	var created struct {
+		Webhook struct {
+			HookID string `json:"hook_id"`
+			Cursor int64  `json:"cursor"`
+			State  string `json:"state"`
+		} `json:"webhook"`
+		Secret string `json:"secret"`
+	}
+	decode(r, x.body, &created)
+	if created.Secret == "" || created.Webhook.State != "active" {
+		r.Fatalf("POST /webhooks reply %s", x.body)
+	}
+	mu.Lock()
+	secret = []byte(created.Secret)
+	mu.Unlock()
+	hookID, startCursor := created.Webhook.HookID, created.Webhook.Cursor
+	r.ok("POST /webhooks registered %s from event %d; the secret is returned once", hookID, startCursor)
 
 	wait := func(what string, cond func() bool) {
 		r.Helper()
@@ -564,20 +644,76 @@ func TestRow16Webhook(t *testing.T) {
 	down.Store(false)
 	wait(fmt.Sprintf("redelivery of main@%d after recovery", s2), has(s2))
 	mu.Lock()
-	defer mu.Unlock()
-	for _, d := range delivered {
+	seen := slices.Clone(delivered)
+	mu.Unlock()
+	for _, d := range seen {
 		if !d.sigOK {
 			r.Fatalf("delivery %+v has a bad Hum-Signature", d)
 		}
 	}
-	last := delivered[len(delivered)-1]
-	if len(delivered) != 2 || last.seq != s2 || last.attempt == "1" {
-		r.Fatalf("deliveries %+v: want main@%d then main@%d on a retry", delivered, s1, s2)
+	last := seen[len(seen)-1]
+	if len(seen) != 2 || last.seq != s2 || last.attempt == "1" {
+		r.Fatalf("deliveries %+v: want main@%d then main@%d on a retry", seen, s1, s2)
 	}
 	r.ok("receiver down: %d refused attempts; after recovery main@%d arrived on attempt %s, in order, nothing duplicated", refused.Load(), s2, last.attempt)
-	if x := E.do(r, http.MethodGet, "/api/v1/events?after=0", E.adminKey, nil, ""); x.routeMissing() {
-		r.note("GET /events (docs/acceptance.md row 16) is not served by internal/api (PR #7)")
+	lastEvent := last.id
+
+	x = E.do(r, http.MethodGet, "/api/v1/webhooks", E.adminKey, nil, "")
+	type hookRow struct {
+		HookID string `json:"hook_id"`
+		Cursor int64  `json:"cursor"`
+		State  string `json:"state"`
 	}
+	var hooks struct {
+		Webhooks []hookRow `json:"webhooks"`
+	}
+	decode(r, x.body, &hooks)
+	i := slices.IndexFunc(hooks.Webhooks, func(h hookRow) bool { return h.HookID == hookID })
+	if x.status != http.StatusOK || i < 0 || hooks.Webhooks[i].Cursor < lastEvent || hooks.Webhooks[i].State != "active" {
+		r.Fatalf("GET /webhooks: HTTP %d %s; want %s active with cursor >= %d", x.status, x.body, hookID, lastEvent)
+	}
+	r.ok("GET /webhooks shows the hook active with its cursor at event %d", hooks.Webhooks[i].Cursor)
+
+	// Pull: the same events by cursor, filtered by the key's paths.
+	pull := func(key string) []int64 {
+		r.Helper()
+		q := fmt.Sprintf("/api/v1/events?after=%d&types=changeset.merged&limit=100", startCursor)
+		x := E.do(r, http.MethodGet, q, key, nil, "")
+		if x.status != http.StatusOK {
+			r.Fatalf("GET %s: HTTP %d %s", q, x.status, x.body)
+		}
+		var page struct {
+			Events []struct {
+				Data struct {
+					Seq int64 `json:"seq"`
+				} `json:"data"`
+			} `json:"events"`
+			NextAfter int64 `json:"next_after"`
+		}
+		decode(r, x.body, &page)
+		var seqs []int64
+		for _, e := range page.Events {
+			seqs = append(seqs, e.Data.Seq)
+		}
+		return seqs
+	}
+	if seqs := pull(key); !slices.Contains(seqs, s1) || !slices.Contains(seqs, s2) {
+		r.Fatalf("GET /events with the repo's writer key: seqs %v, want main@%d and main@%d", seqs, s1, s2)
+	}
+	other := repoName(16) + "-other"
+	E.createRepo(r, other)
+	if seqs := pull(E.writerKey(r, other)); slices.Contains(seqs, s1) || slices.Contains(seqs, s2) {
+		r.Fatalf("GET /events with another repo's key shows main@%d/%d: %v", s1, s2, seqs)
+	}
+	r.ok("GET /events returns both merges to the repo's key and neither to a key on another repo")
+
+	if x := E.do(r, http.MethodDelete, "/api/v1/webhooks/"+hookID, E.adminKey, nil, "whdel-"+repo); x.status != http.StatusNoContent {
+		r.Fatalf("DELETE /webhooks/%s: HTTP %d %s", hookID, x.status, x.body)
+	}
+	if x := E.do(r, http.MethodDelete, "/api/v1/webhooks/"+hookID, E.adminKey, nil, "whdel2-"+repo); x.status != http.StatusNotFound {
+		r.Fatalf("second DELETE /webhooks/%s: HTTP %d %s, want 404", hookID, x.status, x.body)
+	}
+	r.ok("DELETE /webhooks/{id} answers 204, then 404")
 	r.finish()
 }
 
