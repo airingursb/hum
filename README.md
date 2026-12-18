@@ -32,7 +32,7 @@ hum/
 │   ├── store/                PostgreSQL、对象存储，实现 core.Service
 │   ├── gitbridge/            git 导入、导出
 │   └── audit/                操作记录哈希链
-├── deploy/                   docker compose：humd + PostgreSQL + MinIO
+├── deploy/                 ✓ docker compose：humd + PostgreSQL + SeaweedFS（S3 兼容）
 ├── testdata/golden/        ✓ 三方合并标准用例（保留原许可声明）
 ├── tests/e2e/                验收清单的自动化脚本
 ├── tools/genrepo/            造数脚本：造一份大知识库仓那样的假数据，模拟多个写入方同时写

@@ -315,3 +315,10 @@
 - 分歧：`migrations/0001_init.sql` 和第 6.7 节把 `idempotency_keys.response` 定成 `jsonb`；接口层重放时要回「和第一次逐字节相同」的响应体（`Idempotent-Replayed: true`，`internal/api` 的测试按字节比）。`jsonb` 存进去会重排键（先按长度再按名字）、去掉空白、去掉重复键，读出来的字节和当时发出的不一样。
 - **建议：改成 `bytea`，存接口层发出的原样字节。** 0001 已经在 main 上，不改它，加 `migrations/0002_idempotency_response_bytes.sql`（Up 把列转成 `bytea`，Down 转回 `jsonb`）。
 - 影响：核心层在业务事务里写最终结果时（D21）写的是 `Idempotency.Encode` 给的字节，不要先转成 JSON 值再存；`internal/store` 的 PG 实现按字节读写。
+
+### D38. docker compose 里的对象存储用 SeaweedFS，不用 MinIO
+
+- 原定：第 16 节、第 19 节和验收第 1 条写的是「humd + PG + MinIO」。
+- 变化：MinIO 社区版 2025 年 10 月起不再发安装包和镜像，2026 年仓库归档，安全修复只给商业版。官方下载地址现在回 `410 Gone`（12-19 实测）。
+- **决定：`deploy/docker-compose.yml` 默认用 SeaweedFS**（Apache-2.0，单容器带 S3 接口，项目从 2012 年起一直在维护）。humd 只用标准 S3 接口，换成 Garage、RustFS、Ceph RGW 或云厂商的对象存储只改 `HUM_S3_*` 几个变量。
+- 影响：humd 新增 `HUM_S3_CREATE_BUCKET=true`（启动时桶不存在就建，给 compose 和测试用）和 `humd health`（容器健康检查，运行镜像里没有 curl）。
