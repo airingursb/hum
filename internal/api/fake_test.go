@@ -1,0 +1,171 @@
+package api
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/core"
+)
+
+// Secrets used by the tests (valid format, no meaning).
+var (
+	secretAdmin    = "hum_" + strings.Repeat("A", 43)
+	secretReadOnly = "hum_" + strings.Repeat("B", 42) + "A"
+	secretWriter   = "hum_" + strings.Repeat("C", 42) + "A"
+	secretExpired  = "hum_" + strings.Repeat("D", 42) + "A"
+	secretUnknown  = "hum_" + strings.Repeat("E", 42) + "A"
+)
+
+var t0 = time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+
+var callers = map[string]core.Caller{
+	secretAdmin: {KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B1C", Principal: "user:alice", Kind: core.KeyPerson,
+		Paths: []string{"/"}, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin, core.OpIssue}},
+	secretReadOnly: {KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B2D", Principal: "user:bob", Kind: core.KeyPerson,
+		Paths: []string{"/hum/docs/"}, Ops: []core.Op{core.OpRead}},
+	secretWriter: {KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B3E", Principal: "user:carol", Kind: core.KeySession,
+		Paths: []string{"/hum/"}, Ops: []core.Op{core.OpRead, core.OpWrite}},
+}
+
+// fakeCore implements Core. Methods the tests do not set panic through the
+// nil embedded interfaces, which the server turns into INTERNAL.
+type fakeCore struct {
+	core.Reader
+	core.Drafts
+	core.Merger
+	core.Keys
+
+	mu    sync.Mutex
+	calls map[string]int
+	idems map[string]*core.Idempotency
+
+	openDraft    func(core.Caller, core.OpenDraftRequest) (core.OpenDraftResult, error)
+	writeChanges func(core.Caller, core.WriteChangesRequest) (core.WriteChangesResult, error)
+	merge        func(core.Caller, core.MergeRequest) (core.MergeResult, error)
+	readFiles    func(core.Caller, core.ReadFilesRequest) (core.ReadFilesResult, error)
+	getDraft     func(core.Caller, string) (core.Draft, error)
+}
+
+func newFakeCore() *fakeCore {
+	return &fakeCore{calls: map[string]int{}, idems: map[string]*core.Idempotency{}}
+}
+
+func (f *fakeCore) record(name string, idem *core.Idempotency) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls[name]++
+	if idem != nil {
+		f.idems[name] = idem
+	}
+}
+
+func (f *fakeCore) count(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls[name]
+}
+
+func (f *fakeCore) lastIdem(name string) *core.Idempotency {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.idems[name]
+}
+
+func (f *fakeCore) Authenticate(_ context.Context, secret string) (core.Caller, error) {
+	if secret == secretExpired {
+		return core.Caller{}, &core.Error{Code: apierr.KeyExpired, Message: "key k_x expired"}
+	}
+	c, ok := callers[secret]
+	if !ok {
+		return core.Caller{}, &core.Error{Code: apierr.Unauthenticated, Message: "unknown key"}
+	}
+	return c, nil
+}
+
+func (f *fakeCore) GetKey(_ context.Context, c core.Caller, id string) (core.KeyInfo, error) {
+	f.record("GetKey", nil)
+	if id != c.KeyID {
+		return core.KeyInfo{}, &core.Error{Code: apierr.NotFound, Message: "no key " + id}
+	}
+	return core.KeyInfo{KeyID: c.KeyID, Kind: c.Kind, Principal: c.Principal, Paths: c.Paths, Ops: c.Ops, IssuedBy: "user:root", CreatedAt: t0}, nil
+}
+
+func (f *fakeCore) OpenDraft(_ context.Context, c core.Caller, req core.OpenDraftRequest) (core.OpenDraftResult, error) {
+	f.record("OpenDraft", req.Idem)
+	return f.openDraft(c, req)
+}
+
+func (f *fakeCore) GetDraft(_ context.Context, c core.Caller, id string) (core.Draft, error) {
+	f.record("GetDraft", nil)
+	return f.getDraft(c, id)
+}
+
+func (f *fakeCore) WriteChanges(_ context.Context, c core.Caller, req core.WriteChangesRequest) (core.WriteChangesResult, error) {
+	f.record("WriteChanges", req.Idem)
+	return f.writeChanges(c, req)
+}
+
+func (f *fakeCore) Merge(_ context.Context, c core.Caller, req core.MergeRequest) (core.MergeResult, error) {
+	f.record("Merge", req.Idem)
+	return f.merge(c, req)
+}
+
+func (f *fakeCore) ReadFiles(_ context.Context, c core.Caller, req core.ReadFilesRequest) (core.ReadFilesResult, error) {
+	f.record("ReadFiles", nil)
+	return f.readFiles(c, req)
+}
+
+func (f *fakeCore) Refs(context.Context, core.Caller) ([]core.RefInfo, error) {
+	f.record("Refs", nil)
+	return []core.RefInfo{{Name: "main", Kind: core.RefMain, HeadSeq: 1236, HeadHash: hashOf(7), CreatedAt: t0},
+		{Name: "legacy/hum", Kind: core.RefLegacy, HeadSeq: 88, Frozen: true, Reason: "import"}}, nil
+}
+
+func (f *fakeCore) ListTree(_ context.Context, _ core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
+	f.record("ListTree", nil)
+	return core.TreePage{Version: core.ResolvedVersion{Kind: core.VersionRefSeq, Ref: "main", Seq: 1236}, Path: req.Path,
+		Entries:    []core.TreeEntry{{Name: "api", Type: core.EntryDir}, {Name: "doc.go", Type: core.EntryFile, Mode: core.ModeFile, Blob: hashOf(4), Size: 312}},
+		NextCursor: ""}, nil
+}
+
+func (f *fakeCore) History(_ context.Context, _ core.Caller, req core.HistoryRequest) (core.HistoryPage, error) {
+	f.record("History", nil)
+	nb := hashOf(5)
+	return core.HistoryPage{Entries: []core.HistoryEntry{{Kind: core.HistoryChange, Ref: "main", Seq: 1237, Op: core.OpModify, NewBlob: &nb,
+		Message: "m", DraftID: "d_x", DraftRev: 1, By: core.Provenance{Author: "user:alice", Ticket: "hum#42"}, CreatedAt: t0}}, NextCursor: "c2"}, nil
+}
+
+func (f *fakeCore) Diff(_ context.Context, _ core.Caller, req core.DiffRequest) (core.DiffResult, error) {
+	f.record("Diff", nil)
+	ob := hashOf(1)
+	return core.DiffResult{From: core.ResolvedVersion{Ref: "main", Seq: 1230}, To: core.ResolvedVersion{DraftID: "d_x", DraftRev: 2},
+		Entries: []core.DiffEntry{{Path: "/hum/a", Op: core.OpDelete, OldBlob: &ob, OldMode: core.ModeFile}}}, nil
+}
+
+func (f *fakeCore) ActiveChanges(_ context.Context, _ core.Caller, paths []string, exclude string) ([]core.ActiveChange, error) {
+	f.record("ActiveChanges", nil)
+	if len(paths) != 2 || exclude != "d_me" {
+		return nil, &core.Error{Code: apierr.InvalidArgument, Message: "unexpected args"}
+	}
+	return nil, nil
+}
+
+func (f *fakeCore) IssueKey(_ context.Context, c core.Caller, req core.IssueKeyRequest) (core.IssuedKey, error) {
+	f.record("IssueKey", req.Idem)
+	exp := t0.Add(req.ExpiresIn)
+	return core.IssuedKey{Secret: "hum_" + strings.Repeat("Z", 42) + "A", Info: core.KeyInfo{KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B9Z", Kind: req.Kind,
+		Principal: c.Principal, Paths: req.Paths, Ops: req.Ops, ParentKeyID: c.KeyID, AgentSession: req.AgentSession, ExpiresAt: &exp, CreatedAt: t0}}, nil
+}
+
+func (f *fakeCore) RevokeKey(_ context.Context, c core.Caller, id, reason string, idem *core.Idempotency) (core.KeyInfo, error) {
+	f.record("RevokeKey", idem)
+	return core.KeyInfo{KeyID: id, Kind: core.KeySession, Principal: c.Principal, RevokedAt: &t0, RevokedReason: reason, CreatedAt: t0}, nil
+}
+
+func (f *fakeCore) ListKeys(_ context.Context, _ core.Caller, req core.ListKeysRequest) (core.KeyPage, error) {
+	f.record("ListKeys", nil)
+	return core.KeyPage{}, nil
+}

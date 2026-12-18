@@ -1,0 +1,417 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/auth"
+	"github.com/airingursb/hum/internal/core"
+)
+
+// wireError is the 9.7 error object. code, message, next and details are
+// always present; request_id and retryable are the two optional extras (D5).
+type wireError struct {
+	Code      apierr.Code `json:"code"`
+	Message   string      `json:"message"`
+	Next      []string    `json:"next"`
+	Details   any         `json:"details"`
+	RequestID string      `json:"request_id,omitempty"`
+	Retryable bool        `json:"retryable"`
+}
+
+type wireErrorEnvelope struct {
+	Error wireError `json:"error"`
+}
+
+// errorContext fills <placeholders> in default "next" commands with values
+// the HTTP layer knows (draft id from the URL, path from the details).
+type errorContext struct {
+	requestID string
+	draftID   string
+}
+
+// toCoreError turns any error into a *core.Error. Non-core errors become
+// INTERNAL with a generic message; their text is never sent (13.1).
+func toCoreError(err error) *core.Error {
+	var ce *core.Error
+	if errors.As(err, &ce) && ce != nil {
+		if _, ok := apierr.Specs[ce.Code]; ok {
+			return ce
+		}
+	}
+	var d *auth.Denied
+	if errors.As(err, &d) && d != nil {
+		return deniedError(d)
+	}
+	return &core.Error{Code: apierr.Internal, Message: "internal error", Cause: err}
+}
+
+// deniedError converts an auth check failure into the core error the API
+// renders (PATH_FORBIDDEN / OP_FORBIDDEN / MERGE_NOT_ALLOWED details).
+func deniedError(d *auth.Denied) *core.Error {
+	if d.Code == apierr.InvalidArgument {
+		return &core.Error{Code: d.Code, Message: d.Message}
+	}
+	ops := make([]core.Op, len(d.KeyOps))
+	for i, o := range d.KeyOps {
+		ops[i] = core.Op(o)
+	}
+	return &core.Error{
+		Code:    d.Code,
+		Message: d.Message,
+		Details: &core.PathForbiddenDetails{
+			Path:     d.Path,
+			Need:     core.Op(d.Need),
+			KeyID:    d.KeyID,
+			KeyPaths: d.KeyPaths,
+			KeyOps:   ops,
+		},
+	}
+}
+
+// renderError builds the status and envelope for err.
+func renderError(err error, ec errorContext) (int, wireErrorEnvelope) {
+	ce := toCoreError(err)
+	spec := apierr.Specs[ce.Code]
+	next := ce.Next
+	if len(next) == 0 {
+		next = fillNext(spec.Next, ce, ec)
+	}
+	return apierr.HTTPStatus(ce.Code), wireErrorEnvelope{Error: wireError{
+		Code:      ce.Code,
+		Message:   ce.Message,
+		Next:      nonNil(next),
+		Details:   renderDetails(ce.Details),
+		RequestID: ec.requestID,
+		Retryable: spec.Retryable,
+	}}
+}
+
+// encodeError renders err as (status, JSON body).
+func encodeError(err error, ec errorContext) (int, []byte, error) {
+	status, env := renderError(err, ec)
+	b, mErr := json.Marshal(env)
+	return status, b, mErr
+}
+
+func fillNext(defaults []string, ce *core.Error, ec errorContext) []string {
+	if len(defaults) == 0 {
+		return nil
+	}
+	repl := []string{}
+	draft := ec.draftID
+	path := ""
+	switch d := ce.Details.(type) {
+	case *core.PathForbiddenDetails:
+		path = d.Path
+	case *core.InvalidPathDetails:
+		path = d.Path
+	case *core.DraftClosedDetails:
+		if draft == "" {
+			draft = d.DraftID
+		}
+	case *core.RevMismatchDetails:
+		if draft == "" {
+			draft = d.DraftID
+		}
+	case *core.ConflictDetails:
+		if draft == "" {
+			draft = d.DraftID
+		}
+	case *core.VersionPrunedDetails:
+		path = d.Path
+		if d.OldestKept != "" {
+			repl = append(repl, "<oldest_kept>", d.OldestKept)
+		}
+	case *core.CollisionDetails:
+		path = d.Path
+	}
+	if draft != "" {
+		repl = append(repl, "<draft>", draft)
+	}
+	if path != "" {
+		repl = append(repl, "<path>", path)
+	}
+	if len(repl) == 0 {
+		return defaults
+	}
+	r := strings.NewReplacer(repl...)
+	out := make([]string, len(defaults))
+	for i, s := range defaults {
+		out[i] = r.Replace(s)
+	}
+	return out
+}
+
+// ---------- details ----------
+
+type wirePathForbiddenDet struct {
+	Path     string   `json:"path,omitempty"`
+	Need     string   `json:"need,omitempty"`
+	KeyID    string   `json:"key_id,omitempty"`
+	KeyPaths []string `json:"key_paths"`
+	KeyOps   []string `json:"key_ops"`
+}
+
+type wireInvalidPathDet struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+type wireBaseMismatch struct {
+	Path     string  `json:"path"`
+	Expected *string `json:"expected"`
+	Actual   *string `json:"actual"`
+}
+
+type wireBaseMismatchDet struct {
+	Paths []wireBaseMismatch `json:"paths"`
+}
+
+type wireRevMismatchDet struct {
+	DraftID  string `json:"draft_id"`
+	Expected int    `json:"expected"`
+	Current  int    `json:"current"`
+}
+
+type wireUploadProbe struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+type wireBlobMissingDet struct {
+	Missing []wireUploadProbe `json:"missing"`
+}
+
+type wireHashMismatchDet struct {
+	Expected string `json:"expected"`
+	Actual   string `json:"actual"`
+	Size     int64  `json:"size"`
+}
+
+type wireScopeDet struct {
+	DraftID string   `json:"draft_id"`
+	Paths   []string `json:"paths"`
+	Scope   []string `json:"scope"`
+}
+
+type wireCollisionDet struct {
+	Path      string `json:"path"`
+	OtherPath string `json:"other_path"`
+}
+
+type wireDraftClosedDet struct {
+	DraftID      string  `json:"draft_id"`
+	State        string  `json:"state"`
+	MergedSeq    *int64  `json:"merged_seq"`
+	Unchanged    bool    `json:"unchanged"`
+	RestoreUntil *string `json:"restore_until"`
+}
+
+type wireStackDet struct {
+	DraftID   string `json:"draft_id"`
+	StackedOn string `json:"stacked_on"`
+	Below     string `json:"below"`
+}
+
+type wireRefMovedDet struct {
+	Ref      string `json:"ref"`
+	Attempts int    `json:"attempts"`
+	HeadSeq  int64  `json:"head_seq"`
+}
+
+type wireRetentionRuleRef struct {
+	Repo         string `json:"repo"`
+	Pattern      string `json:"pattern"`
+	KeepVersions *int   `json:"keep_versions"`
+	KeepDays     *int   `json:"keep_days"`
+}
+
+type wireVersionPrunedDet struct {
+	Path       string                `json:"path"`
+	Version    string                `json:"version"`
+	Pruned     wirePrunedRange       `json:"pruned"`
+	OldestKept string                `json:"oldest_kept"`
+	Rule       *wireRetentionRuleRef `json:"rule,omitempty"`
+}
+
+type wireConfigInvalidDet struct {
+	File   string `json:"file"`
+	Line   int    `json:"line"`
+	Field  string `json:"field,omitempty"`
+	Reason string `json:"reason"`
+}
+
+type wireHunk struct {
+	BaseLines   wireLineRange `json:"base_lines"`
+	TargetLines wireLineRange `json:"target_lines"`
+	DraftLines  wireLineRange `json:"draft_lines"`
+	Base        string        `json:"base,omitempty"`
+	Target      string        `json:"target,omitempty"`
+	Draft       string        `json:"draft,omitempty"`
+	Truncated   bool          `json:"truncated"`
+}
+
+type wireTargetChange struct {
+	Seq          int64   `json:"seq"`
+	Author       string  `json:"author"`
+	AgentSession *string `json:"agent_session"`
+	DraftID      *string `json:"draft_id"`
+	Ticket       *string `json:"ticket"`
+}
+
+type wireConflict struct {
+	Path          string             `json:"path"`
+	Kind          string             `json:"kind"`
+	Strategy      string             `json:"strategy,omitempty"`
+	Base          *string            `json:"base"`
+	Target        *string            `json:"target"`
+	Draft         *string            `json:"draft"`
+	TargetChanges []wireTargetChange `json:"target_changes"`
+	Hunks         []wireHunk         `json:"hunks,omitempty"`
+	OtherPath     string             `json:"other_path,omitempty"`
+	Command       string             `json:"command,omitempty"`
+	Resolve       []string           `json:"resolve"`
+}
+
+type wireConflictDet struct {
+	DraftID   string         `json:"draft_id"`
+	Rev       int            `json:"rev"`
+	BaseSeq   int64          `json:"base_seq"`
+	Against   string         `json:"against"`
+	Conflicts []wireConflict `json:"conflicts"`
+}
+
+func toPrunedRange(p core.PrunedRange) wirePrunedRange {
+	return wirePrunedRange{From: p.From, To: p.To, Changes: p.Changes, FirstAt: timeOmit(p.FirstAt), LastAt: timeOmit(p.LastAt)}
+}
+
+func toVersionPruned(d core.VersionPrunedDetails) wireVersionPrunedDet {
+	w := wireVersionPrunedDet{Path: d.Path, Version: d.Version, Pruned: toPrunedRange(d.Pruned), OldestKept: d.OldestKept}
+	if d.Rule != (core.RetentionRuleRef{}) {
+		w.Rule = &wireRetentionRuleRef{Repo: d.Rule.Repo, Pattern: d.Rule.Pattern, KeepVersions: intPtr(d.Rule.KeepVersions), KeepDays: intPtr(d.Rule.KeepDays)}
+	}
+	return w
+}
+
+func toConflictDetails(d core.ConflictDetails) wireConflictDet {
+	w := wireConflictDet{DraftID: d.DraftID, Rev: d.Rev, BaseSeq: d.BaseSeq, Against: d.Against, Conflicts: make([]wireConflict, 0, len(d.Conflicts))}
+	for _, c := range d.Conflicts {
+		wc := wireConflict{
+			Path:          c.Path,
+			Kind:          conflictKindStr(c.Kind),
+			Strategy:      strategyStr(c.Strategy),
+			Base:          hashPtr(c.Base),
+			Target:        hashPtr(c.Target),
+			Draft:         hashPtr(c.Draft),
+			TargetChanges: make([]wireTargetChange, 0, len(c.TargetChanges)),
+			OtherPath:     c.OtherPath,
+			Command:       c.Command,
+			Resolve:       make([]string, 0, len(c.Resolve)),
+		}
+		for _, tc := range c.TargetChanges {
+			wc.TargetChanges = append(wc.TargetChanges, wireTargetChange{
+				Seq: tc.Seq, Author: tc.Author, AgentSession: strPtr(tc.AgentSession), DraftID: strPtr(tc.DraftID), Ticket: strPtr(tc.Ticket),
+			})
+		}
+		for _, h := range c.Hunks {
+			wc.Hunks = append(wc.Hunks, wireHunk{
+				BaseLines:   wireLineRange(h.BaseLines),
+				TargetLines: wireLineRange(h.TargetLines),
+				DraftLines:  wireLineRange(h.DraftLines),
+				Base:        h.Base, Target: h.Target, Draft: h.Draft, Truncated: h.Truncated,
+			})
+		}
+		for _, t := range c.Resolve {
+			wc.Resolve = append(wc.Resolve, string(t))
+		}
+		w.Conflicts = append(w.Conflicts, wc)
+	}
+	return w
+}
+
+// renderDetails maps core's *Details values to their snake_case JSON shapes
+// (openapi components/schemas/*Details). nil becomes {} (9.7: details is
+// always present). A value of an unknown type is not sent: it could carry
+// internal field names or data.
+func renderDetails(d any) any {
+	switch v := d.(type) {
+	case nil:
+		return struct{}{}
+	case *core.PathForbiddenDetails:
+		return wirePathForbiddenDet{Path: v.Path, Need: string(v.Need), KeyID: v.KeyID, KeyPaths: nonNil(v.KeyPaths), KeyOps: opsStr(v.KeyOps)}
+	case *core.InvalidPathDetails:
+		return wireInvalidPathDet{Path: v.Path, Reason: v.Reason}
+	case *core.BaseMismatchDetails:
+		w := wireBaseMismatchDet{Paths: make([]wireBaseMismatch, 0, len(v.Paths))}
+		for _, p := range v.Paths {
+			w.Paths = append(w.Paths, wireBaseMismatch{Path: p.Path, Expected: hashPtr(p.Expected), Actual: hashPtr(p.Actual)})
+		}
+		return w
+	case *core.RevMismatchDetails:
+		return wireRevMismatchDet{DraftID: v.DraftID, Expected: v.Expected, Current: v.Current}
+	case *core.BlobMissingDetails:
+		w := wireBlobMissingDet{Missing: make([]wireUploadProbe, 0, len(v.Missing))}
+		for _, m := range v.Missing {
+			w.Missing = append(w.Missing, wireUploadProbe{Path: m.Path, SHA256: hashStr(m.SHA256), Size: m.Size})
+		}
+		return w
+	case *core.HashMismatchDetails:
+		return wireHashMismatchDet{Expected: hashStr(v.Declared), Actual: hashStr(v.Actual), Size: v.Size}
+	case *core.ScopeDetails:
+		return wireScopeDet{DraftID: v.DraftID, Paths: nonNil(v.Paths), Scope: nonNil(v.Scope)}
+	case *core.CollisionDetails:
+		return wireCollisionDet{Path: v.Path, OtherPath: v.OtherPath}
+	case *core.DraftClosedDetails:
+		return wireDraftClosedDet{DraftID: v.DraftID, State: draftStateStr(v.State), MergedSeq: int64Ptr(v.MergedSeq), Unchanged: v.Unchanged, RestoreUntil: v.RestoreUntil}
+	case *core.StackDetails:
+		return wireStackDet{DraftID: v.DraftID, StackedOn: v.StackedOn, Below: draftStateStr(v.Below)}
+	case *core.RefMovedDetails:
+		return wireRefMovedDet{Ref: v.Ref, Attempts: v.Attempts, HeadSeq: v.HeadSeq}
+	case *core.VersionPrunedDetails:
+		return toVersionPruned(*v)
+	case *core.ConfigInvalidDetails:
+		return wireConfigInvalidDet{File: v.File, Line: v.Line, Field: v.Field, Reason: v.Reason}
+	case *core.ConflictDetails:
+		return toConflictDetails(*v)
+	case map[string]any:
+		return v // HTTP-layer details built here (e.g. TOO_LARGE limit/actual)
+	}
+	return struct{}{}
+}
+
+// writeError writes err as the 9.7 envelope.
+func writeError(w http.ResponseWriter, err error, ec errorContext) {
+	status, body, mErr := encodeError(err, ec)
+	if mErr != nil {
+		status, body, _ = encodeError(&core.Error{Code: apierr.Internal, Message: "internal error"}, ec)
+	}
+	if ce := toCoreError(err); ce.Code == apierr.IdemInProgress || ce.Code == apierr.RateLimited || ce.Code == apierr.Unavailable {
+		if w.Header().Get("Retry-After") == "" {
+			w.Header().Set("Retry-After", "1")
+		}
+	}
+	writeJSONBytes(w, status, body)
+}
+
+func writeJSONBytes(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any, ec errorContext) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		writeError(w, err, ec)
+		return
+	}
+	writeJSONBytes(w, status, b)
+}
+
+// badArg is a shortcut for INVALID_ARGUMENT.
+func badArg(msg string) error { return &core.Error{Code: apierr.InvalidArgument, Message: msg} }
