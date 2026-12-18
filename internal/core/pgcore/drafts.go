@@ -570,6 +570,20 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 		return res, withDetails(cerr(apierr.HashMismatch, "uploaded content does not match its sha256 or size"),
 			&core.HashMismatchDetails{Declared: sum, Actual: actual, Size: int64(len(buf))})
 	}
+	// 9.2: the same content already verified in this draft's staging area
+	// (state 3) or already attached to a write (4) is not stored again; the
+	// existing upload answers, and the API says 200 instead of 201.
+	var prev string
+	var prevText bool
+	var prevState int16
+	err = s.pool.QueryRow(ctx, `SELECT upload_id, is_text, state FROM uploads WHERE draft_id = $1 AND sha256 = $2 AND state IN (3, 4)
+	  ORDER BY created_at DESC LIMIT 1`, d.id, sum[:]).Scan(&prev, &prevText, &prevState)
+	switch {
+	case err == nil:
+		return core.UploadResult{UploadID: prev, SHA256: sum, Size: size, IsText: prevText, State: prevState, AlreadyStaged: true}, nil
+	case !isNoRows(err):
+		return res, internal(err, "find staged upload")
+	}
 	id := s.ids.New("u")
 	key := stagingKey(d.id, id)
 	if s.objects == nil {
