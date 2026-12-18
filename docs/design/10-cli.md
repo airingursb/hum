@@ -1,0 +1,231 @@
+# 十、客户端 hum
+
+`hum` 是一个 Go 写的单文件命令行，放在仓里的 `cmd/hum/`。它只走第九节的 HTTP 接口，不碰数据库和对象存储。主要用户是 agent，所以默认输出 JSON、从不弹交互（9.10）；人加 `-H` 看表格。同一个程序里还有 `hum mcp`（本机 MCP 服务，10.9）。
+
+它有两种用法，同一套命令：
+
+### 不落盘：直接读写服务端
+
+不检出任何东西。`hum cat` 读、`hum draft new` 开草稿、`hum write 路径 --from 文件` 或从标准输入写、`hum submit` 合入。agent 只改三五个文件时最省事，也是 `hum mcp` 的做法。
+
+### 工作区：检出一部分目录到本机
+
+`hum checkout` 只把要的目录摆到本机，照常用编辑器改、跑测试；`hum status` 看改了什么，`hum write`（不带路径）把改了的文件都写进草稿，`hum sync` 跟到最新。要编译、跑测试时用这种。
+
+两个动词别弄混：`hum write` 是**写进草稿**（生成一个新修订，别人还看不到），`hum submit` 是**合入主线**。接入方如果想在自己的命令行里再包一层、替它填上自己系统里的身份，见第十五节。
+
+## 10.1 全部命令
+
+「v0.1」一列：「有」是这个周末做，「后面」是 v0.1 之后。所有命令都认 `-H`、`--server`、`--key-file`、`-v`；收版本的地方都认 9.1 的版本写法，参数一律叫 `--ref`（见 `docs/DECISIONS.md` 的 D35）。路径既可以写绝对路径（`/hum/docs/`），也可以写相对当前仓的写法（`docs/`），命令行自己补成绝对路径（见 D23）。
+
+| 类 | 命令 | 做什么 | 例子 | v0.1 |
+|---|---|---|---|---|
+| 登录 | `hum auth set` | 记下服务端地址和钥匙文件位置（钥匙本身不写进配置，只记文件路径）；不弹交互 | `hum auth set --server https://hum.example.com --key-file ~/.hum/keys/main` | 有 |
+| 登录 | `hum auth status` | 当前用的是哪把钥匙、背后是谁、能读写哪些路径、什么时候过期 | `hum auth status -H` | 有 |
+| 读 | `hum ls` | 列目录 | `hum ls /hum/internal/ --depth 2` | 有 |
+| 读 | `hum cat` | 读一个文件，不落盘；可以只读几行（可以多段）；`--ref` 读历史版本或草稿里的版本 | `hum cat /hum/internal/merge/diff3.go --lines 10-40`<br>`hum cat /hum/go.mod --ref main@1200` | 有 |
+| 读 | `hum log` | 一个路径的改动历史，跨过导入点接上旧历史线。被保留策略回收的版本默认并成一条，加 `--expand` 逐条列 | `hum log /hum/internal/merge/diff3.go --limit 20` | 有 |
+| 读 | `hum retention show` | 看一个路径配没配「只保留最近几版」、保留多少、最早还能读哪一版（第 6.13 节） | `hum retention show /kb/topics/x/state/owners.json` | 有 |
+| 读 | `hum show` | 看一个变更集：说明、来源、改了哪些文件 | `hum show main@1237 --patch` | 有 |
+| 读 | `hum diff` | 不带参数：工作区相对基线改了什么；带两个版本：服务端两个版本之间的差异；带草稿号：草稿的改动 | `hum diff`<br>`hum diff main@1230 main@1237 /hum/internal/`<br>`hum diff d_01JFR2` | 有 |
+| 读 | `hum refs` | 列出各条线和头版本、冻结没有 | `hum refs -H` | 有 |
+| 读 | `hum resolve-git` | 旧 git 提交号换成变更集 | `hum resolve-git hum 3f9a2c1` | 有 |
+| 读 | `hum blame` | 逐行来源 | `hum blame /hum/internal/merge/diff3.go` | 后面 |
+| 工作区 | `hum checkout` | 稀疏检出：只把这些目录的文件摆到本机。`--profile` 按 `.hum/workspace.yaml` 把依赖一起检出（10.6）；本机缓存里有的不下载 | `hum checkout /hum/ --dir ~/work/hum`<br>`hum checkout --profile api` | 有 |
+| 工作区 | `hum status` | 本机改了什么（和基线比）、当前草稿和修订号、有没有冲突 | `hum status` | 有 |
+| 工作区 | `hum sync` | 把草稿基线和工作区跟到最新：只下载变了的文件，本机改动保留，合不上的写冲突标记 | `hum sync`<br>`hum sync d_01JFR2 --to main@1240` | 有 |
+| 工作区 | `hum follow` | 跟随器：订阅合入事件，一直把一个本地目录更新到最新主线。给还要读本地文件的服务用，目录只读 | `hum follow /kb/ /srv/kb` | 后面 |
+| 草稿 | `hum draft new` | 开草稿，先声明路径范围；返回里带活跃改动提示。`--on` 叠在别的草稿上 | `hum draft new "diff3: keep trailing newline" --paths /hum/internal/merge/`<br>`hum draft new "api for B" --paths /hum/api/ --on d_01JFQ8` | 有（`--on` 周日） |
+| 草稿 | `hum draft list` / `show` | 列我的草稿；看一个草稿的状态、修订、改动、冲突 | `hum draft list --state open` | 有 |
+| 草稿 | `hum draft scope` | 扩大或缩小草稿的路径范围，会重新查权限、重新给提示 | `hum draft scope d_01JFR2 --add /hum/docs/merge.md` | 有 |
+| 草稿 | `hum draft abandon` / `restore` | 放弃；关闭后 30 天内恢复 | `hum draft abandon d_01JFR2` | 有 |
+| 草稿 | `hum draft fork` | 从某个修订派生一个平行草稿 | `hum draft fork d_01JFR2@r2 "try plan B"` | 后面 |
+| 草稿 | `hum draft child` | 开子草稿：`hum submit` 子草稿时合进父草稿，不进主线 | `hum draft child d_01JFR2 "frontend part" --paths /app/web/` | 后面 |
+| 草稿 | `hum write` | 写进草稿，生成新修订。带路径：写这几个文件（内容来自工作区的同名文件、`--from` 文件或标准输入）；不带路径：把工作区里改了的文件都写进去。没上传的内容先传进这个草稿的暂存区 | `hum write /hum/internal/merge/diff3.go --from ./diff3.go`<br>`cat x \| hum write /hum/a.md --draft d_01JFR2`<br>`hum write -m "fix eol"` | 有 |
+| 草稿 | `hum rm` / `hum mv` | 在草稿里删除、改名（改名 = 删旧 + 从旧路径拷一份加新） | `hum mv d_01JFR2 /hum/Foo.ts /hum/foo2.ts` | 有 |
+| 草稿 | `hum conflicts` | 看草稿里还没解决的冲突：哪个文件、哪几行、两边内容、对面是谁改的 | `hum conflicts d_01JFR2` | 有 |
+| 草稿 | `hum resolve` | 按一种方式解决一个冲突：`--take draft`（用草稿自己的）/ `target`（用要合进去的那一边的）/ `file`（用本地这个文件的内容，配 `--from`）；在工作区里删掉冲突标记后不带参数跑也行 | `hum resolve d_01JFR2 /hum/x.go --take target` | 有 |
+| 合入 | `hum submit` | 合入主线（子草稿合进父草稿）。在工作区里会先把还没写进草稿的改动写进去。合不上返回结构化冲突和下一步命令 | `hum submit`<br>`hum submit d_01JFR2 --rev 3` | 有 |
+| 合入 | `hum revert` | 给一个变更集生成回滚草稿 | `hum revert main@1237` | 后面 |
+| 评审 | `hum review status` | 还差谁批、哪些文件规则自动放行、缺什么验证证据 | `hum review status d_01JFR2` | 后面 |
+| 评审 | `hum review approve` / `request-changes` | 批准或要求修改，绑定当前修订 | `hum review approve d_01JFR2 --rev 3` | 后面 |
+| 钥匙和仓 | `hum key create` | 签一把钥匙：路径范围、能做的操作（`--ops read,write,merge,…`）、过期时间。`--can-merge=false` 是简写，等于 `--ops read,write`（见 D6）。钥匙明文只打印这一次 | `hum key create --paths /hum/docs/ --can-merge=false --ttl 12h --out ~/.hum/keys/docs` | 有 |
+| 钥匙和仓 | `hum key list` / `show` / `revoke` | 列出、查看、吊销（连同它签出的钥匙）。`hum key show` 不带钥匙号时看当前这把 | `hum key show`<br>`hum key revoke k_01JF…` | 有 |
+| 钥匙和仓 | `hum key resume` | 恢复被限流暂停的会话钥匙 | `hum key resume k_01JF…` | 后面 |
+| 钥匙和仓 | `hum repo create` / `list` | 建仓（命名空间里的一个顶层目录）、列仓 | `hum repo create hum` | 有 |
+| git 桥 | `hum import-git` | 把一个 git 仓连全部历史导进来（第十二节）。v0.1 由服务端自己去拉，只收服务端访问得到的地址（https 或服务器上的路径），拉取凭据放服务端的部署配置（见 D22）；加 `--as-draft` 时把一个分支相对主线的累计改动变成一个草稿 | `hum import-git https://github.com/airingursb/hum.git --to /hum/`<br>`hum import-git ./repo --branch feat/x --as-draft` | 有（从本地目录导、`--as-draft` 后面） |
+| git 桥 | `hum export-git` | 把一个仓的主线确定性地导出成 git 提交，推到指定远端；`--bundle` 打成一个 git bundle 文件 | `hum export-git /hum/ --push git@github.com:airingursb/hum.git` | 有（`--bundle` 后面） |
+| git 桥 | `hum git-shell` | 在工作区里建或重建本地 git 外壳（10.7） | `hum git-shell init` | 后面 |
+| 其他 | `hum events` | 按编号拉事件，调试 webhook 用；`--follow` 一直等 | `hum events --types changeset.merged --prefix /hum/ --follow` | 有 |
+| 其他 | `hum webhook add` / `list` / `rm` | 注册、列出、删除推送地址 | `hum webhook add https://ci.example/hook --types changeset.merged` | 有 |
+| 其他 | `hum audit verify` | 从头重算操作记录的哈希链，报出第一条被改过的 | `hum audit verify -H` | 有 |
+| 其他 | `hum help paths` | 打出路径规则（10.4），`INVALID_PATH` 的下一步命令就是它 | `hum help paths` | 有 |
+| MCP | `hum mcp` | 本机起 MCP 服务（标准输入输出），工具清单见 9.9 | `hum mcp` | 有 |
+
+命令故意控制在二十来个（加上子命令）。Lit 号称 65 条以上命令，它自己文档里都对不上数；hum 先把核心做扎实。
+
+## 10.2 工作区元数据：.hum/ 目录放什么
+
+工作区根目录下有一个 `.hum/` 目录。它有两种东西，要分清：
+
+| 位置 | 放什么 | 进不进版本库 |
+|---|---|---|
+| `.hum/local/state.db` | 客户端的「索引」（SQLite），等于 git 的 `.git/index`：服务端地址；工作区根对应命名空间的哪个前缀；线和基线版本；当前草稿号和修订号；检出了哪些前缀（或用了哪个 profile）；每个文件一行（路径、内容 sha256、权限位、大小、修改时间）；未解决的冲突清单；上次拉事件的编号 | 不进。丢了可以按基线版本重建（`hum checkout --repair`） |
+| `.hum/local/lock` | 同一个工作区同一时刻只许一个 `hum` 进程写，防两个 agent 在同一个目录里同时 `hum write` | 不进 |
+| `.hum/local/conflicts/` | `hum sync` 遇到二进制冲突时，两边的内容各存一份在这里 | 不进 |
+| `.hum/workspace.yaml` | 这个目录要一起检出哪些依赖（10.6） | 进，跟着版本走 |
+| `.hum/merge.yaml`、`.hum/review.yaml`、`.hum/policy.yaml` | 按路径配的合并方式和保留策略、评审规则、权限规则（第六、七、十三、十四节） | 进，改它们要更高的权限（比如改保留策略那一段要 `admin`，见 9.4） |
+
+为什么本机状态放 `.hum/local/` 而不是另起一个目录：工作区根就是命名空间里某个目录，那个目录本来就可能有一份进版本库的 `.hum/`（放上面那几个配置文件）。把本机状态固定放进 `.hum/local/`，客户端永远不上传它，服务端也把任何路径里的 `.hum/local/` 当保留路径拒掉（400 `INVALID_PATH`，`reason: reserved`），两者就不会混。
+
+## 10.3 怎么找出本机改了什么
+
+1. 遍历检出的目录，跳过忽略的文件：树里的 `.gitignore`（和 git 一样的规则）加 `.humignore`（同样写法，给不想写进 `.gitignore` 的规则），以及永远忽略的 `.git/`、`.hum/local/`。`node_modules`、构建产物这样就不会被写上去。
+2. 每个文件先比大小和修改时间，和索引里记的一样就当没改。
+3. 变了的再算 sha256，和索引里的哈希比；一样就只更新索引里的修改时间（比如 `touch` 过）。
+4. 索引里有、磁盘上没有的算删除；磁盘上有、索引里没有、又没被忽略的算新增。
+5. 权限位只看可执行位；软链读链接目标，不跟进去。
+
+第一版不做常驻进程盯文件变化。按估算，二十万文件以内这样扫一遍够快；超过二十万文件、检出和扫改动明显变慢时，再做常驻进程（macOS 用 FSEvents，Linux 用 inotify），再往后考虑虚拟文件夹（打开哪个文件才下载哪个，第二十节）。
+
+修改时间有个坑：同一秒内改了两次、大小没变，第 2 步会漏。和 git 一样处理：文件的修改时间和写索引的时间在同一秒内的，下次一律重算哈希。
+
+## 10.4 路径规则
+
+客户端在写入前先查一遍（早报错），服务端再查一遍（以服务端为准）。`hum help paths` 打出这张表。
+
+| 规则 | 为什么 |
+|---|---|
+| 统一成 Unicode NFC | macOS 文件名是 NFD，不统一会出现「看着一样的两个文件」 |
+| 同一目录下不能有只差大小写的两个名字 | macOS、Windows 默认不分大小写，会互相覆盖。用 Unicode 大小写折叠判，不只管 ASCII。写入、合入时在事务里再判一次（9.7 `CASE_COLLISION`） |
+| 同一个名字不能既是文件又是目录 | 一个草稿加了 `bar`、另一个加了 `bar/baz.ts`，各自都合法，合到一起就坏了。合入时判（9.7 `FILE_DIR_CONFLICT`） |
+| 不能有 `..`、`.` 段、空段、控制字符、`\` | 防跳出目录；`\` 在 Windows 上是分隔符 |
+| 整条不超过 4,096 字节，每段不超过 255 字节 | 常见文件系统的上限 |
+| 保留路径：任何一层的 `.git/`、`.hum/local/` | 本机状态，不能进版本库 |
+| 必须落在某个登记过的仓下面（`/<仓>/…`） | 仓是 git 导入导出和 `.hum/merge.yaml` 的边界（见 D2） |
+| 软链：内容是指向的目标；客户端不摆指向工作区外面的软链（除非 `--allow-outside-symlinks`） | 防止一个提交把软链指到 `~/.ssh` 之类的地方 |
+| 权限位只有普通、可执行两种（和 git 一样），外加软链、外部子模块两种类型 | 和 git 一一对应，导出时树哈希才能一致 |
+| 换行符按字节原样存，不转换 | 保证和 git 的树哈希一致（第十二节） |
+| 大文件：100 MB 以上分片上传；单文件上限 2 GB | v0.1 没有分片，单次上传 100 MB 以内 |
+
+## 10.5 本机缓存放哪
+
+| 什么 | 默认位置 | 说明 |
+|---|---|---|
+| 内容缓存 | `~/.hum/cache/`，环境变量 `HUM_CACHE_DIR` 可改 | 按 sha256 存，同一份内容在多个工作区之间共用，换版本不重下。默认上限 10 GB，最久没用的先删。内容按哈希存，永不失效 |
+| 目录清单缓存 | 同上，`manifests/` 下 | 按「前缀 + 确定版本」存，确定版本的清单不会变，也不失效 |
+| 配置 | `~/.hum/config.yaml`，`HUM_CONFIG` 可改 | 服务端地址、钥匙文件路径、默认输出格式 |
+| 钥匙 | 不规定位置；建议 `~/.hum/keys/`，文件权限 600 | 也可以只用环境变量 `HUM_KEY`；配置文件里只记路径，不记钥匙 |
+
+**大家共用一个系统账号的机器**：比如几个人共用一台开发机、共用同一个 macOS 或 Linux 账号，`~/.hum` 谁都读得到。在各自的个人目录下用时，把 `HUM_CACHE_DIR`、`HUM_CONFIG` 指到自己目录里（可以由接入方按人设置的启动脚本来设）。受限目录的内容只会被有权限的人拉到本机，但落盘以后就只受这台机器的文件权限保护了，这是本机缓存绕不开的限制；对这类目录可以配「不进共享缓存、只放工作区」（以后做）。
+
+## 10.6 .hum/workspace.yaml：按依赖一起检出
+
+按需检出的毛病是：只拿了要改的目录，编译时缺这缺那。每个顶层目录放一份 `.hum/workspace.yaml`，写几个常用的「配置」（profile），`hum checkout --profile <名字>` 一次把要改的目录和它依赖的目录都检出来。它跟着版本走，改它和改代码一样要合入。
+
+下面是一个虚构的例子：某个团队的 TypeScript 单仓（monorepo，一个仓里放多个包）放在 `/app/` 下，有一个接口服务和一个后台任务程序，都依赖一个共用的类型包。
+
+```
+# /app/.hum/workspace.yaml  (example: a team's TypeScript monorepo)
+root: /app/                      # workspace root maps to this prefix
+always:                          # checked out with every profile
+  - package.json
+  - pnpm-workspace.yaml
+  - pnpm-lock.yaml
+  - tsconfig*.json
+  - .hum/
+profiles:
+  api:
+    edit:                        # what you plan to change (becomes draft paths)
+      - services/api/
+    deps:                        # read-only deps needed to build and test
+      - packages/shared-types/
+  worker:
+    edit: [services/worker/]
+    deps: [packages/shared-types/, packages/queue-client/]
+    includes: [api]              # profiles can include other profiles
+exclude:
+  - "**/node_modules/"
+  - "**/dist/"
+```
+
+- `edit` 里的目录会自动变成开草稿时声明的路径范围（9.4），`deps` 只检出、不进范围。
+- 检出时先列目录拿到每个文件的哈希，本机缓存里有的不下载，只下缺的。
+- 上面的依赖关系只是示意，每个仓的真实依赖清单由仓的维护者自己写。
+- 以后从 pnpm workspace、`go.mod` 这类文件自动推出依赖，不用手写（第二十节）。
+
+## 10.7 本地 git 外壳（给认 .git 的工具用）
+
+很多工具认 `.git`：`git diff`、`git rev-parse`、`vitest --changed`、IDE 的改动标记、各仓脚本里调 git 的地方（比如发版时写 `gitHead`）。没有 `.git` 它们会报错。本地 git 外壳就是在工作区里建一个只在本机的 `.git`，让这些工具照常工作。v0.1 不做。
+
+| 事 | 做法 |
+|---|---|
+| HEAD 是什么 | 基线版本按「这次检出的前缀」做的确定性导出（规则见第十二节）。同一个基线、同一组前缀，在任何机器上得到同一个提交号；提交说明尾注里有 `Hum-Changeset: main@1234`。注意：只检出了一部分目录时，这个提交号和服务端整仓导出的提交号不一样（树不一样），它只在本机有意义 |
+| 远端 | 没有。不配任何 remote，`git push` 无处可推；`hum` 发现有人加了 remote 会提示 |
+| 本地提交 | 可以照常 `git commit`、建本地分支，当作本机的草稿记录。`hum write` 不看提交，只看工作区相对基线的累计改动 |
+| `hum sync` 之后 | 先确认本地改动都已写进草稿；再在旧 HEAD 后面接一个新提交（新基线的导出），把草稿的改动作为未提交的改动留在工作区。本地分支不跟着挪，可以删 |
+| 历史 | 只放基线导出的那一串提交（每次 `sync` 一个），不放主线全部历史；要看历史用 `hum log` |
+| 不能做的 | 不能经它把改动交给 hum（必须 `hum write`）；`git pull`、`git fetch` 没有用 |
+| 以后要盘点的 | 使用方各仓脚本里调 git 的地方：只读的（`rev-parse`、`diff`）靠外壳就够；要写或要远端的（推送、打标签）要改成调 hum |
+
+## 10.8 习惯 git 的人怎么用
+
+没有 clone、push、合并请求了，其余习惯尽量不变：本地照常改、照常（在本地 git 外壳里）提交，只是「推分支、开合并请求」换成「写进草稿、合入」。
+
+| git 里 | hum 里 | 差别 |
+|---|---|---|
+| `git clone` | `hum checkout <前缀>` 或 `--profile` | 只拿要的目录，不拿历史 |
+| `git status` / `git diff` | `hum status` / `hum diff` | 有了本地 git 外壳以后 `git status`、`git diff` 也照常能用 |
+| `git checkout -b feat` | `hum draft new "…" --paths …` | 草稿会过期，不用删；开的时候就知道别人在不在改这些文件 |
+| `git add` + `git commit` | `hum write -m "…"` | 每次写生成一个修订，评审按修订看 |
+| `git push` + 开合并请求 | `hum write` 已经在服务端了；要人看的走评审（第十四节） | 没有「推之前先拉」 |
+| `git pull --rebase` | `hum sync` | 只下载变了的文件，冲突按文件给 |
+| 点「合并」按钮 | `hum submit` | 不排队、不锁仓；合入后主线一条直线 |
+| 解冲突后 `git add` | `hum resolve` | 也可以 `--take draft` / `--take target` 一步解；三方叫 `base`、`target`、`draft`，不用 git 里意思会反过来的 ours / theirs |
+| `git log` / `git blame` / `git show` | `hum log` / `hum blame` / `hum show` | 每条带会话号、工单号 |
+| `git revert` | `hum revert main@N` | 生成回滚草稿，照常合入 |
+| `git stash` | 开一个草稿写进去，过后 `hum draft abandon` | 草稿在服务端，换电脑也在 |
+| `git cherry-pick` | （后面）合进发布线时「拣选」某个变更集 | 第十四节 |
+| `git tag` | （后面）平台记标签，导出时打同名 git 标签 | 第十四节 |
+| 本地已有一串 git 提交 | `hum import-git . --branch <分支> --as-draft` | 把分支相对主线的累计改动交成一个草稿；有本地 git 外壳以后就是纯本机操作 |
+
+## 10.9 hum mcp 怎么挂到 Claude Code、Codex
+
+`hum mcp` 用标准输入输出跟 agent 说话，钥匙从环境变量 `HUM_KEY` 或 `HUM_KEY_FILE` 读、服务端地址从 `HUM_SERVER` 读（也可以用 `~/.hum/config.yaml`）。给 agent 的钥匙只给到够用：比如只给它要改的目录、`--can-merge=false`（学 Lit 的「每个 agent 一张角色卡」）。
+
+**Claude Code**：
+
+```
+claude mcp add hum \
+  -e HUM_SERVER=https://hum.example.com \
+  -e HUM_KEY_FILE=$HOME/.hum/keys/agent-docs \
+  -- hum mcp
+```
+
+或者在项目根放 `.mcp.json`，跟着仓走：
+
+```
+{
+  "mcpServers": {
+    "hum": {
+      "command": "hum",
+      "args": ["mcp"],
+      "env": { "HUM_SERVER": "https://hum.example.com" }
+    }
+  }
+}
+```
+
+**Codex**：写进 `~/.codex/config.toml`（共用机器上写进自己那份 Codex 配置，别改共用的）：
+
+```
+[mcp_servers.hum]
+command = "hum"
+args = ["mcp"]
+env = { HUM_SERVER = "https://hum.example.com", HUM_KEY_FILE = "/home/me/.hum/keys/agent" }
+```
+
+- 挂上以后 agent 就有 9.9 那些 `hum_*` 工具。验收清单第 15 条：Claude Code 挂上 `hum mcp`，自己完成一次「读文件 → 开草稿 → 提交」。
+- 一个 `hum mcp` 进程对应一个 agent 会话：它在进程里记住「当前草稿」和「每个文件上次读到的哈希」，所以 `hum_write` 可以不带 `base_blob`。进程重启就忘了，agent 要重新读。
+- 幂等键按「进程号 + 第几次调用」生成；agent 自己重试同一个工具调用时 MCP 客户端会重发，同一次调用的重发用同一个键。
+- 会话来源（哪个人、哪个会话、哪个模型）不由 `hum mcp` 自报，而是从钥匙里来：要记到会话级，就用对接件替这个会话签的短期会话钥匙（第十三、十五节）。
