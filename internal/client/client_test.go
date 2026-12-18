@@ -265,3 +265,58 @@ func TestULID(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHistoryDiffChangesetActive(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "one\n"})
+	defer srv.Close()
+	c, _ := newClient(t, srv)
+	ctx := context.Background()
+
+	d, err := c.OpenDraft(ctx, client.OpenDraftRequest{Title: "edit a", Paths: []string{"/hum/"}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := clienttest.Blob("one\n")
+	if _, err := c.WriteChanges(ctx, d.DraftID, client.ChangesRequest{ExpectedRev: 0, Changes: []client.Change{
+		{Path: "/hum/a.md", Op: "modify", BaseBlob: &base, ContentB64: client.InlineContent([]byte("two\n"))}}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	act, err := c.ActiveChanges(ctx, []string{"/hum/a.md", "/hum/b.md"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(act.Items) != 2 || act.Items[0].How != "modified" || act.Items[1].How != "declared" {
+		t.Fatalf("unexpected hints: %+v", act.Items)
+	}
+	if q := srv.Requests()[len(srv.Requests())-1].Query; !strings.Contains(q, "paths=%2Fhum%2Fa.md%2C%2Fhum%2Fb.md") {
+		t.Fatalf("paths not sent comma separated: %s", q)
+	}
+	if _, err := c.Merge(ctx, d.DraftID, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := c.History(ctx, client.HistoryRequest{Path: "/hum/a.md", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.Entries) != 2 || h.Entries[0].Seq != 2 || h.Entries[0].Op != "modify" || h.Entries[1].Op != "add" {
+		t.Fatalf("unexpected history: %+v", h.Entries)
+	}
+	df, err := c.Diff(ctx, client.DiffRequest{From: "main@1", To: "main@2", Prefix: "/hum/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(df.Entries) != 1 || df.Entries[0].Op != "modify" || *df.Entries[0].NewBlob != clienttest.Blob("two\n") {
+		t.Fatalf("unexpected diff: %+v", df)
+	}
+	cs, err := c.Changeset(ctx, 2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cs.Seq != 2 || cs.FileCount != 1 || cs.Files[0].Path != "/hum/a.md" || cs.By.Author == "" {
+		t.Fatalf("unexpected changeset: %+v", cs)
+	}
+	if _, err := c.Changeset(ctx, 9, "main"); err == nil {
+		t.Fatal("missing changeset gave no error")
+	}
+}

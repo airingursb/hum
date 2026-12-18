@@ -59,6 +59,14 @@ type changedFile struct {
 	rev               int
 }
 
+// changeset is one version of main: what changed against the one before.
+type changeset struct {
+	seq     int64
+	draftID string
+	message string
+	files   []map[string]any
+}
+
 type idemRecord struct {
 	bodyHash string
 	status   int
@@ -75,6 +83,8 @@ type Server struct {
 	mu       sync.Mutex
 	seq      int64
 	main     map[string]string
+	versions map[int64]map[string]string // seq -> main at that seq
+	csets    map[int64]changeset
 	drafts   map[string]*draft
 	nextID   int
 	failures map[string][]Failure // "METHOD /path" -> queue
@@ -88,6 +98,8 @@ func New(files map[string]string) *Server {
 		CanMerge: true,
 		seq:      1,
 		main:     map[string]string{},
+		versions: map[int64]map[string]string{},
+		csets:    map[int64]changeset{},
 		drafts:   map[string]*draft{},
 		failures: map[string][]Failure{},
 		idem:     map[string]idemRecord{},
@@ -95,6 +107,7 @@ func New(files map[string]string) *Server {
 	for p, c := range files {
 		s.main[p] = c
 	}
+	s.snapshot("", "import", map[string]string{})
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	return s
 }
@@ -133,6 +146,60 @@ func (s *Server) Seq() int64 {
 func Blob(content string) string {
 	h := sha256.Sum256([]byte(content))
 	return "sha256:" + hex.EncodeToString(h[:])
+}
+
+// snapshot records main as version s.seq, with the files that differ from
+// prev as its changeset.
+func (s *Server) snapshot(draftID, message string, prev map[string]string) {
+	v := copyFiles(s.main)
+	s.versions[s.seq] = v
+	s.csets[s.seq] = changeset{seq: s.seq, draftID: draftID, message: message, files: diffViews(prev, v, "/")}
+}
+
+func copyFiles(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// diffViews returns the DiffEntry objects for paths under prefix that
+// differ between from and to, sorted by path.
+func diffViews(from, to map[string]string, prefix string) []map[string]any {
+	paths := map[string]bool{}
+	for p := range from {
+		paths[p] = true
+	}
+	for p := range to {
+		paths[p] = true
+	}
+	sorted := make([]string, 0, len(paths))
+	for p := range paths {
+		if strings.HasPrefix(p, prefix) || p == prefix {
+			sorted = append(sorted, p)
+		}
+	}
+	sort.Strings(sorted)
+	out := []map[string]any{}
+	for _, p := range sorted {
+		a, inA := from[p]
+		b, inB := to[p]
+		var op string
+		switch {
+		case inA && inB && a != b:
+			op = "modify"
+		case !inA && inB:
+			op = "add"
+		case inA && !inB:
+			op = "delete"
+		default:
+			continue
+		}
+		out = append(out, map[string]any{"path": p, "op": op,
+			"old_blob": nullable(blobOf(from, p)), "new_blob": nullable(blobOf(to, p))})
+	}
+	return out
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
@@ -219,6 +286,14 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.batchGet(w, body)
 	case r.Method == "GET" && path == "/tree":
 		s.tree(w, r)
+	case r.Method == "GET" && path == "/history":
+		s.history(w, r)
+	case r.Method == "GET" && path == "/diff":
+		s.diff(w, r)
+	case r.Method == "GET" && strings.HasPrefix(path, "/changesets/"):
+		s.changesetJSON(w, strings.TrimPrefix(path, "/changesets/"))
+	case r.Method == "GET" && path == "/active-changes":
+		s.activeChanges(w, r)
 	case r.Method == "GET" && path == "/whoami":
 		writeJSON(w, 200, map[string]any{"key_id": "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B1C", "kind": "person",
 			"principal": "user:tester", "paths": []string{"/hum/"}, "ops": s.ops(), "can_merge": s.CanMerge,
@@ -264,8 +339,16 @@ func (s *Server) ops() []string {
 
 // view returns the files visible at ref ("", "main", "main@N", "draft/d_...").
 func (s *Server) view(ref string) (map[string]string, *draft, error) {
-	if ref == "" || ref == "main" || strings.HasPrefix(ref, "main@") {
+	if ref == "" || ref == "main" {
 		return s.main, nil, nil
+	}
+	if n, ok := strings.CutPrefix(ref, "main@"); ok {
+		seq, err := strconv.ParseInt(n, 10, 64)
+		v, found := s.versions[seq]
+		if err != nil || !found {
+			return nil, nil, fmt.Errorf("no version %s", ref)
+		}
+		return v, nil, nil
 	}
 	if id, ok := strings.CutPrefix(ref, "draft/"); ok {
 		id, _, _ = strings.Cut(id, "@")
@@ -536,6 +619,7 @@ func (s *Server) merge(w http.ResponseWriter, d *draft, body []byte) {
 			[]string{"hum draft show " + d.id}, map[string]any{"expected": req.Rev, "current": d.rev})
 		return
 	}
+	prev := copyFiles(s.main)
 	unchanged := true
 	for p := range d.deleted {
 		if _, ok := s.main[p]; ok {
@@ -554,6 +638,7 @@ func (s *Server) merge(w http.ResponseWriter, d *draft, body []byte) {
 	if !unchanged {
 		s.seq++
 		hash = Blob(fmt.Sprintf("changeset %d", s.seq))
+		s.snapshot(d.id, d.title, prev)
 	}
 	writeJSON(w, 200, map[string]any{"merged": true, "unchanged": unchanged, "ref": "main", "seq": s.seq,
 		"changeset_hash": hash, "auto_merged": []any{}, "dropped": []any{}, "attempts": 1})
@@ -590,6 +675,16 @@ func inScope(path string, scope []string) bool {
 	return false
 }
 
+// scopeOf returns the declared path or prefix of scope that covers path.
+func scopeOf(path string, scope []string) string {
+	for _, p := range scope {
+		if path == p || (strings.HasSuffix(p, "/") && strings.HasPrefix(path, p)) {
+			return p
+		}
+	}
+	return ""
+}
+
 func refName(ref string) string {
 	if ref == "" {
 		return "main"
@@ -622,4 +717,98 @@ func deref(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+func (s *Server) history(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Query().Get("path")
+	entries := []any{}
+	for seq := s.seq; seq >= 1; seq-- {
+		cs := s.csets[seq]
+		for _, f := range cs.files {
+			if f["path"] != path {
+				continue
+			}
+			e := map[string]any{"kind": "change", "ref": "main", "seq": seq, "op": f["op"],
+				"old_blob": f["old_blob"], "new_blob": f["new_blob"], "message": cs.message,
+				"draft_id": nullable(cs.draftID), "by": map[string]any{"author": "user:tester"},
+				"created_at": "2026-12-18T00:00:00Z"}
+			entries = append(entries, e)
+		}
+	}
+	if len(entries) == 0 {
+		s.writeError(w, 404, apierr.NotFound, path+" has no history", []string{"hum ls " + parent(path)})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"path": path, "entries": entries, "next_cursor": nil})
+}
+
+func (s *Server) diff(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	from, _, err := s.view(q.Get("from"))
+	if err == nil {
+		var to map[string]string
+		if to, _, err = s.view(q.Get("to")); err == nil {
+			writeJSON(w, 200, map[string]any{"from": s.resolved(q.Get("from")), "to": s.resolved(q.Get("to")),
+				"entries": diffViews(from, to, q.Get("prefix"))})
+			return
+		}
+	}
+	s.writeError(w, 404, apierr.NotFound, err.Error(), nil)
+}
+
+// resolved names a version the way responses do: main becomes main@<seq>.
+func (s *Server) resolved(ref string) string {
+	if ref == "" || ref == "main" {
+		return fmt.Sprintf("main@%d", s.seq)
+	}
+	return ref
+}
+
+func (s *Server) changesetJSON(w http.ResponseWriter, seqText string) {
+	seq, err := strconv.ParseInt(seqText, 10, 64)
+	cs, ok := s.csets[seq]
+	if err != nil || !ok {
+		s.writeError(w, 404, apierr.NotFound, "no changeset "+seqText, nil)
+		return
+	}
+	kind := "normal"
+	if cs.draftID == "" {
+		kind = "import"
+	}
+	writeJSON(w, 200, map[string]any{"ref": "main", "seq": seq, "hash": Blob(fmt.Sprintf("changeset %d", seq)),
+		"parent_hash": Blob(fmt.Sprintf("changeset %d", seq-1)), "kind": kind, "message": cs.message,
+		"by": map[string]any{"author": "user:tester"}, "draft_id": nullable(cs.draftID),
+		"file_count": len(cs.files), "files": cs.files, "created_at": "2026-12-18T00:00:00Z"})
+}
+
+// activeChanges reports open drafts that changed or declared the paths.
+func (s *Server) activeChanges(w http.ResponseWriter, r *http.Request) {
+	paths := strings.Split(r.URL.Query().Get("paths"), ",")
+	exclude := r.URL.Query().Get("exclude_draft")
+	ids := make([]string, 0, len(s.drafts))
+	for id := range s.drafts {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	items := []any{}
+	for _, p := range paths {
+		for _, id := range ids {
+			d := s.drafts[id]
+			if d.state != "open" || id == exclude {
+				continue
+			}
+			item := map[string]any{"path": p, "draft_id": id, "title": d.title, "owner": "user:tester",
+				"rev": d.rev, "state": d.state, "last_active_at": "2026-12-18T00:00:00Z",
+				"expires_at": "2027-01-01T00:00:00Z"}
+			if _, ok := d.changed[p]; ok {
+				item["how"] = "modified"
+			} else if scope := scopeOf(p, d.paths); scope != "" {
+				item["how"], item["scope"] = "declared", scope
+			} else {
+				continue
+			}
+			items = append(items, item)
+		}
+	}
+	writeJSON(w, 200, map[string]any{"items": items})
 }

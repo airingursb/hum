@@ -278,3 +278,120 @@ type Key struct {
 
 	Raw json.RawMessage `json:"-"`
 }
+
+// Provenance says who made a change; it always comes from the key (13.1).
+type Provenance struct {
+	Author       string            `json:"author"`
+	AuthorName   string            `json:"author_name,omitempty"`
+	AuthorEmail  string            `json:"author_email,omitempty"`
+	OnBehalfOf   *string           `json:"on_behalf_of,omitempty"`
+	ActorKind    string            `json:"actor_kind,omitempty"`
+	KeyID        *string           `json:"key_id,omitempty"`
+	AgentSession *string           `json:"agent_session,omitempty"`
+	AgentRuntime *string           `json:"agent_runtime,omitempty"`
+	AgentModel   *string           `json:"agent_model,omitempty"`
+	Ticket       *string           `json:"ticket,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+}
+
+// HistoryRequest holds the query of GET /history.
+type HistoryRequest struct {
+	Path   string
+	Ref    string
+	Expand bool
+	Cursor string
+	Limit  int // 0: server default (100)
+}
+
+// HistoryEntry is one entry of a file's history. Kind "change" carries seq,
+// op, blobs, message, by and created_at; kind "pruned" (v0.2) only Pruned.
+type HistoryEntry struct {
+	Kind      string          `json:"kind"`
+	Pruned    json.RawMessage `json:"pruned,omitempty"`
+	Ref       string          `json:"ref"`
+	Seq       int64           `json:"seq,omitempty"`
+	Op        string          `json:"op,omitempty"`
+	OldBlob   *string         `json:"old_blob,omitempty"`
+	NewBlob   *string         `json:"new_blob,omitempty"`
+	Message   string          `json:"message,omitempty"`
+	DraftID   *string         `json:"draft_id,omitempty"`
+	DraftRev  *int            `json:"draft_rev,omitempty"`
+	By        *Provenance     `json:"by,omitempty"`
+	CreatedAt string          `json:"created_at,omitempty"`
+}
+
+// HistoryResponse is the body of GET /history.
+type HistoryResponse struct {
+	Path       string         `json:"path"`
+	Entries    []HistoryEntry `json:"entries"`
+	NextCursor *string        `json:"next_cursor"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// DiffRequest holds the query of GET /diff.
+type DiffRequest struct {
+	From   string
+	To     string
+	Prefix string
+	Format string // "files" (server default) or "unified"
+}
+
+// DiffEntry is the net change of one path (schema DiffEntry).
+type DiffEntry struct {
+	Path    string  `json:"path"`
+	Op      string  `json:"op"`
+	OldBlob *string `json:"old_blob,omitempty"`
+	NewBlob *string `json:"new_blob,omitempty"`
+	OldMode *string `json:"old_mode,omitempty"`
+	NewMode *string `json:"new_mode,omitempty"`
+	Unified string  `json:"unified,omitempty"`
+	Pruned  bool    `json:"pruned,omitempty"`
+}
+
+// DiffResponse is the body of GET /diff and GET /drafts/{id}/diff.
+type DiffResponse struct {
+	From    string      `json:"from"`
+	To      string      `json:"to"`
+	Entries []DiffEntry `json:"entries"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// ChangesetFile is one file of a changeset.
+type ChangesetFile struct {
+	Path      string  `json:"path"`
+	Op        string  `json:"op"`
+	OldBlob   *string `json:"old_blob,omitempty"`
+	NewBlob   *string `json:"new_blob,omitempty"`
+	OldMode   *string `json:"old_mode,omitempty"`
+	NewMode   *string `json:"new_mode,omitempty"`
+	MergeKind string  `json:"merge_kind,omitempty"`
+}
+
+// Changeset is the body of GET /changesets/{seq}.
+type Changeset struct {
+	Ref             string          `json:"ref"`
+	Seq             int64           `json:"seq"`
+	Hash            string          `json:"hash"`
+	ParentHash      string          `json:"parent_hash"`
+	Kind            string          `json:"kind"`
+	Message         string          `json:"message"`
+	By              Provenance      `json:"by"`
+	DraftID         *string         `json:"draft_id,omitempty"`
+	DraftRev        *int            `json:"draft_rev,omitempty"`
+	AutoMergedFiles int             `json:"auto_merged_files,omitempty"`
+	FileCount       int             `json:"file_count"`
+	Files           []ChangesetFile `json:"files"`
+	GitCommits      []string        `json:"git_commits,omitempty"`
+	CreatedAt       string          `json:"created_at"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// ActiveChangesResponse is the body of GET /active-changes.
+type ActiveChangesResponse struct {
+	Items []ActiveChange `json:"items"`
+
+	Raw json.RawMessage `json:"-"`
+}

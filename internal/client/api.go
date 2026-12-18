@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 // The methods below are one per endpoint. Write methods take an
@@ -145,4 +146,65 @@ func setIf(q url.Values, k, v string) {
 	if v != "" {
 		q.Set(k, v)
 	}
+}
+
+// History lists the change history of a file, newest first: GET /history.
+func (c *Client) History(ctx context.Context, r HistoryRequest) (*HistoryResponse, error) {
+	q := url.Values{"path": {r.Path}}
+	setIf(q, "ref", r.Ref)
+	setIf(q, "cursor", r.Cursor)
+	if r.Expand {
+		q.Set("expand", "true")
+	}
+	if r.Limit > 0 {
+		q.Set("limit", strconv.Itoa(r.Limit))
+	}
+	var out HistoryResponse
+	res, err := c.do(ctx, call{method: http.MethodGet, path: "/history", query: q}, &out)
+	if err != nil {
+		return nil, err
+	}
+	out.Raw = res.body
+	return &out, nil
+}
+
+// Diff compares two versions under a prefix: GET /diff.
+func (c *Client) Diff(ctx context.Context, r DiffRequest) (*DiffResponse, error) {
+	q := url.Values{"from": {r.From}, "to": {r.To}, "prefix": {r.Prefix}}
+	setIf(q, "format", r.Format)
+	var out DiffResponse
+	res, err := c.do(ctx, call{method: http.MethodGet, path: "/diff", query: q}, &out)
+	if err != nil {
+		return nil, err
+	}
+	out.Raw = res.body
+	return &out, nil
+}
+
+// Changeset reads one changeset of a line: GET /changesets/{seq}. ref is
+// the line name; "" means the server default (main).
+func (c *Client) Changeset(ctx context.Context, seq int64, ref string) (*Changeset, error) {
+	q := url.Values{}
+	setIf(q, "ref", ref)
+	var out Changeset
+	res, err := c.do(ctx, call{method: http.MethodGet, path: "/changesets/" + strconv.FormatInt(seq, 10), query: q}, &out)
+	if err != nil {
+		return nil, err
+	}
+	out.Raw = res.body
+	return &out, nil
+}
+
+// ActiveChanges lists live drafts that also touch paths: GET /active-changes.
+// excludeDraft may be empty.
+func (c *Client) ActiveChanges(ctx context.Context, paths []string, excludeDraft string) (*ActiveChangesResponse, error) {
+	q := url.Values{"paths": {strings.Join(paths, ",")}}
+	setIf(q, "exclude_draft", excludeDraft)
+	var out ActiveChangesResponse
+	res, err := c.do(ctx, call{method: http.MethodGet, path: "/active-changes", query: q}, &out)
+	if err != nil {
+		return nil, err
+	}
+	out.Raw = res.body
+	return &out, nil
 }
