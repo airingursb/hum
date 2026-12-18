@@ -118,10 +118,11 @@ func (j *Job) Done() bool { return j.State == "succeeded" || j.State == "failed"
 
 // JobError is the error object of a failed job.
 type JobError struct {
-	Code    string          `json:"code"`
-	Message string          `json:"message"`
-	Next    []string        `json:"next"`
-	Details json.RawMessage `json:"details,omitempty"`
+	Code      string          `json:"code"`
+	Message   string          `json:"message"`
+	Next      []string        `json:"next"`
+	Retryable bool            `json:"retryable"`
+	Details   json.RawMessage `json:"details,omitempty"`
 }
 
 // ListEvents pulls events after q.After, oldest first: GET /events. With
