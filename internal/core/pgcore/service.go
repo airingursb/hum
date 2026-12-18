@@ -96,6 +96,9 @@ func New(cfg Config) (*Service, error) {
 	if s.ids == nil {
 		s.ids = ulidIDs{s}
 	}
+	if s.parser == nil {
+		s.parser = ConfigParser{}
+	}
 	return s, nil
 }
 

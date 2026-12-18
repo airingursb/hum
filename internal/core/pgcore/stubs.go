@@ -82,33 +82,3 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 func (s *Service) Merge(ctx context.Context, c core.Caller, req core.MergeRequest) (core.MergeResult, error) {
 	return core.MergeResult{}, notImplemented("Merge")
 }
-func (s *Service) ResolveVersion(ctx context.Context, c core.Caller, spec string) (core.ResolvedVersion, error) {
-	return core.ResolvedVersion{}, notImplemented("ResolveVersion")
-}
-func (s *Service) Refs(ctx context.Context, c core.Caller) ([]core.RefInfo, error) {
-	return nil, notImplemented("Refs")
-}
-func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFilesRequest) (core.ReadFilesResult, error) {
-	return core.ReadFilesResult{}, notImplemented("ReadFiles")
-}
-func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
-	return core.TreePage{}, notImplemented("ListTree")
-}
-func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRequest) (core.HistoryPage, error) {
-	return core.HistoryPage{}, notImplemented("History")
-}
-func (s *Service) Changeset(ctx context.Context, c core.Caller, ref string, seq int64) (core.Changeset, error) {
-	return core.Changeset{}, notImplemented("Changeset")
-}
-func (s *Service) Diff(ctx context.Context, c core.Caller, req core.DiffRequest) (core.DiffResult, error) {
-	return core.DiffResult{}, notImplemented("Diff")
-}
-func (s *Service) ResolveGit(ctx context.Context, c core.Caller, repo string, gitSHA string) (core.GitResolution, error) {
-	return core.GitResolution{}, notImplemented("ResolveGit")
-}
-func (s *Service) ActiveChanges(ctx context.Context, c core.Caller, paths []string, excludeDraft string) ([]core.ActiveChange, error) {
-	return nil, notImplemented("ActiveChanges")
-}
-func (s *Service) Retention(ctx context.Context, c core.Caller, path string, version string) (core.RetentionInfo, error) {
-	return core.RetentionInfo{}, notImplemented("Retention")
-}
