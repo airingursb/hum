@@ -26,6 +26,8 @@ Usage:
   hum write <path> [--from <file>|-] [--draft <draft>] [--base-blob sha256:...] [--rev N] [-m msg] [--mode file|exec]
   hum submit [<draft>] [--rev N]
   hum whoami
+  hum audit list [--after ID] [--principal P] [--action A] [--limit N] [--jsonl]
+  hum audit verify [--audit-only] [--from-id ID]   (exit 1 when a chain is broken)
   hum mcp [--fake]                             (MCP server on stdin/stdout)
 
 Flags every command takes:
@@ -83,6 +85,13 @@ type command struct {
 	run  func(a *app, ctx context.Context, cmd string, args []string) error
 }
 
+// groups are the commands that take a subcommand, with the list of them
+// for the usage error.
+var groups = map[string]string{
+	"draft": "new, show or abandon",
+	"audit": "list or verify",
+}
+
 var commands = map[string]command{
 	"cat":           {"cat", (*app).cat},
 	"ls":            {"ls", (*app).ls},
@@ -93,6 +102,8 @@ var commands = map[string]command{
 	"write":         {"write", (*app).write},
 	"submit":        {"submit", (*app).submit},
 	"whoami":        {"whoami", (*app).whoami},
+	"audit list":    {"audit list", (*app).auditList},
+	"audit verify":  {"audit verify", (*app).auditVerify},
 }
 
 // writeCommands send exactly one write and take --idempotency-key.
@@ -113,11 +124,11 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return a.mcp(ctx, args[1:])
 	}
 	name, rest := args[0], args[1:]
-	if name == "draft" {
+	if subs, ok := groups[name]; ok {
 		if len(rest) == 0 {
-			return a.fail(false, usagef("draft", "hum draft needs a subcommand: new, show or abandon"))
+			return a.fail(false, usagef(name, "hum %s needs a subcommand: %s", name, subs))
 		}
-		name, rest = "draft "+rest[0], rest[1:]
+		name, rest = name+" "+rest[0], rest[1:]
 	}
 	cmd, ok := commands[name]
 	if !ok {
@@ -128,6 +139,10 @@ func (a *app) run(ctx context.Context, args []string) int {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(a.stdout, usage)
 			return apierr.ExitOK
+		}
+		if errors.As(err, new(chainBrokenError)) {
+			// the report is already on stdout
+			return apierr.ExitOther
 		}
 		return a.fail(human, err)
 	}
