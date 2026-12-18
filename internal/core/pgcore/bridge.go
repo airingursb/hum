@@ -14,8 +14,8 @@ import (
 
 // Bridge methods for the git importer and exporter (12). EnsureLegacyRef,
 // PutBlob, BlobInfo, ChangesetsSince and RetentionRulesAt are here;
-// AppendImported is in import.go; SnapshotToMain and RecordExport are still
-// stubs.
+// AppendImported and SnapshotToMain are in import.go; RecordExport is still a
+// stub.
 
 // PutBlob stores content at level 1 and registers it in blobs.
 func (s *Service) PutBlob(ctx context.Context, size int64, body io.Reader) (core.BlobInfo, error) {

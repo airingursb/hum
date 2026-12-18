@@ -187,3 +187,96 @@ func TestImportLegacyChain(t *testing.T) {
 		t.Fatalf("verify %+v", rep.FirstFailure)
 	}
 }
+
+func TestImportSnapshotToMain(t *testing.T) {
+	e := newEnv(t)
+	e.importChain()
+	cfg := "retention:\n  - paths: [\"state/**\"]\n    keep_versions: 3\n"
+	_, err := e.svc.AppendImported(e.ctx, e.admin, e.imported("c4", []string{"c3"}, addFile("/kb/.hum/merge.yaml", e.blob(cfg), core.ModeFile)))
+	must(t, err)
+	// someone wrote under /kb/ on main before the snapshot
+	a := e.agent("/kb/")
+	e.commit(a, put("/kb/a.md", "other\n"), put("/kb/old.md", "old\n"))
+
+	_, err = e.svc.SnapshotToMain(e.ctx, a, "kb", fakeSHA("c4"))
+	wantCode(t, err, apierr.OpForbidden)
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"))
+	wantCode(t, err, apierr.InvalidArgument)
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"))
+	must(t, err)
+	if snap.Ref != "main" || snap.Seq != 2 {
+		t.Fatalf("snapshot %+v", snap)
+	}
+	if f := e.read(a, "main", "/kb/a.md"); string(f.Content) != "a2\n" {
+		t.Fatalf("a.md %+v", f)
+	}
+	if f := e.read(a, "main", "/kb/old.md"); f.Exists {
+		t.Fatal("old.md should be gone: main now equals the legacy head")
+	}
+	if f := e.read(a, "main", "/kb/link"); f.Mode != core.ModeSymlink {
+		t.Fatalf("link %+v", f)
+	}
+	tree, err := e.svc.ListTree(e.ctx, a, core.ListTreeRequest{Version: "main", Path: "/kb/"})
+	must(t, err)
+	var names []string
+	for _, en := range tree.Entries {
+		names = append(names, en.Name)
+	}
+	sort.Strings(names)
+	if strings.Join(names, ",") != ".hum,a.md,d.md,link" {
+		t.Fatalf("main tree %v", names)
+	}
+	cs, err := e.svc.ChangesetsSince(e.ctx, "main", 1, "", 1)
+	must(t, err)
+	if cs[0].Kind != core.ChangesetImport || cs[0].By.ActorKind != core.ActorImport || cs[0].By.Author != "user:root" || len(cs[0].Files) != 5 {
+		t.Fatalf("snapshot changeset %+v", cs[0])
+	}
+	// the snapshot's .hum/merge.yaml is compiled like a merge
+	set, err := e.svc.RetentionRulesAt(e.ctx, "kb", 2)
+	must(t, err)
+	if set.SourceSeq != 2 || len(set.Rules) != 1 {
+		t.Fatalf("rules %+v", set)
+	}
+	// cutover and export anchor (12.12 item 1)
+	repos, err := e.svc.ListRepos(e.ctx, e.admin)
+	must(t, err)
+	r := repos[0]
+	if r.CutoverSeq != 2 || r.LastExportedSeq != 2 || r.LastExportedSHA == nil || *r.LastExportedSHA != fakeSHA("c4") {
+		t.Fatalf("repo %+v", r)
+	}
+	if next, err := e.svc.ChangesetsSince(e.ctx, "main", r.LastExportedSeq, "/kb/", 0); err != nil || len(next) != 0 {
+		t.Fatalf("nothing to export yet: %v %v", next, err)
+	}
+	// the legacy line is unfrozen; the source head still resolves to it (12.12 item 2)
+	refs, err := e.svc.Refs(e.ctx, e.admin)
+	must(t, err)
+	for _, ref := range refs {
+		if ref.Name == "legacy/kb" && (ref.Frozen || ref.HeadSeq != 4) {
+			t.Fatalf("legacy %+v", ref)
+		}
+	}
+	got, err := e.svc.ResolveGit(e.ctx, e.admin, "kb", shaHex(fakeSHA("c4")))
+	must(t, err)
+	if got.Ref != "legacy/kb" || got.Seq != 4 {
+		t.Fatalf("resolve head %+v", got)
+	}
+	// idempotent for the same head; a different head is refused
+	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"))
+	must(t, err)
+	if again != snap {
+		t.Fatalf("again %+v", again)
+	}
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	wantCode(t, err, apierr.AlreadyExists)
+	// EnsureLegacyRef after the cutover does not freeze again
+	ref, err := e.svc.EnsureLegacyRef(e.ctx, e.admin, "kb")
+	must(t, err)
+	if ref.Frozen {
+		t.Fatal("legacy line frozen again after cutover")
+	}
+	rep, err := e.svc.VerifyAudit(e.ctx, e.admin, core.VerifyOptions{})
+	must(t, err)
+	if !rep.OK {
+		t.Fatalf("verify %+v", rep.FirstFailure)
+	}
+}
