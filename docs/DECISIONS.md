@@ -316,7 +316,7 @@
 - **建议：改成 `bytea`，存接口层发出的原样字节。** 0001 已经在 main 上，不改它，加 `migrations/0002_idempotency_response_bytes.sql`（Up 把列转成 `bytea`，Down 转回 `jsonb`）。
 - 影响：核心层在业务事务里写最终结果时（D21）写的是 `Idempotency.Encode` 给的字节，不要先转成 JSON 值再存；`internal/store` 的 PG 实现按字节读写。
 
-### D38. docker compose 里的对象存储用 SeaweedFS，不用 MinIO
+### D39. docker compose 里的对象存储用 SeaweedFS，不用 MinIO
 
 - 原定：第 16 节、第 19 节和验收第 1 条写的是「humd + PG + MinIO」。
 - 变化：MinIO 社区版 2025 年 10 月起不再发安装包和镜像，2026 年仓库归档，安全修复只给商业版。官方下载地址现在回 `410 Gone`（12-19 实测）。

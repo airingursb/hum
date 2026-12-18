@@ -8,7 +8,7 @@
 | `postgres` | PostgreSQL 16，放元数据：版本、草稿、钥匙、操作记录 | 卷 `pgdata` |
 | `s3` | SeaweedFS，兼容 S3 接口的对象存储，放文件内容 | 卷 `s3data` |
 
-为什么不是 MinIO：MinIO 社区版已经归档、不再发镜像（见 `docs/DECISIONS.md` 的 D38）。humd 只用标准 S3 接口，想换别的对象存储，改 `humd` 的 `HUM_S3_*` 变量、去掉 `s3` 容器就行。
+为什么不是 MinIO：MinIO 社区版已经归档、不再发镜像（见 `docs/DECISIONS.md` 的 D39）。humd 只用标准 S3 接口，想换别的对象存储，改 `humd` 的 `HUM_S3_*` 变量、去掉 `s3` 容器就行。
 
 ## 起来
 
