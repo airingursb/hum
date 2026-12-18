@@ -1327,6 +1327,20 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 		if err := rows.Err(); err != nil {
 			return internal(err, "expire drafts")
 		}
+		// Lock order (see followStack): every draft stacked on an expired one
+		// is locked here, before the first audit row takes audit_chain_head.
+		// A write or follow on a stacked draft holds its row and then waits
+		// for the chain head; taking the head first and the stacked rows
+		// later (in unstackChildren) deadlocked against it.
+		ids := make([]string, len(done))
+		for i, e := range done {
+			ids[i] = e.id
+		}
+		if len(ids) > 0 {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM drafts WHERE stacked_on = ANY($1) AND state IN (1, 4) ORDER BY draft_id FOR UPDATE`, ids); err != nil {
+				return internal(err, "lock stacked drafts")
+			}
+		}
 		for _, e := range done {
 			if err := s.emit(ctx, tx, st, systemCaller, now, outboxEvent{typ: core.EventDraftStateChanged, refID: e.refID, draftID: e.id,
 				payload: draftStatePayload(e.id, e.from, core.DraftExpired, 0, false)}); err != nil {
