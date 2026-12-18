@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/client"
@@ -25,6 +26,8 @@ Usage:
   hum show <line>@<seq>                        (hum show main@1237)
   hum diff <from> <to> <prefix> [--patch]
   hum diff <draft> [--rev N] [--against base|rN]
+  hum retention show <path> [--ref R]
+  hum resolve-git [<repo>] <git sha> [--repo R]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
   hum draft list [--state S,...] [--owner P] [--prefix P] [--limit N] [--cursor C] [--jsonl]
   hum draft show [<draft>]
@@ -44,6 +47,15 @@ Usage:
   hum key list [--principal P] [--include-revoked] [--limit N] [--cursor C]
   hum key show [<key>]
   hum key revoke <key> [--reason R]
+  hum repo create <name> [--export-remote R]
+  hum repo list
+  hum import-git <git url> --to /<repo>/ [--branch B] [--wait]
+  hum export-git /<repo>/ [--push <remote>|--no-push] [--wait]
+  hum import-git|export-git --job <job> [--wait] [--poll 2s] [--timeout 1h]
+  hum events [--after N] [--types T,...] [--prefix P] [--limit N] [--follow] [--wait S] [--jsonl]
+  hum webhook add <url> [--types T,...] [--prefix P,...]   (also: create)
+  hum webhook list
+  hum webhook rm <hook>                        (also: delete)
   hum audit list [--after ID] [--principal P] [--action A] [--limit N] [--jsonl]
   hum audit verify [--audit-only] [--from-id ID]   (exit 1 when a chain is broken)
   hum mcp [--fake]                             (MCP server on stdin/stdout)
@@ -67,6 +79,31 @@ type app struct {
 	getenv func(string) string
 	// tune, if set, adjusts each new client (tests shorten retry waits).
 	tune func(*client.Client)
+	// sleepFn and nowFn, if set, replace the clock for polling (tests).
+	sleepFn func(context.Context, time.Duration) error
+	nowFn   func() time.Time
+}
+
+func (a *app) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
+	}
+	return time.Now()
+}
+
+// sleep waits d or until ctx is done.
+func (a *app) sleep(ctx context.Context, d time.Duration) error {
+	if a.sleepFn != nil {
+		return a.sleepFn(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
 
 // globals are the flags every command takes (10.1).
@@ -106,10 +143,13 @@ type command struct {
 // groups are the commands that take a subcommand, with the list of them
 // for the usage error.
 var groups = map[string]string{
-	"draft": "new, list, show, scope, abandon or restore",
-	"audit": "list or verify",
-	"key":   "create, list, show or revoke",
-	"auth":  "status",
+	"draft":     "new, list, show, scope, abandon or restore",
+	"audit":     "list or verify",
+	"key":       "create, list, show or revoke",
+	"auth":      "status",
+	"repo":      "create or list",
+	"retention": "show",
+	"webhook":   "add, list or rm",
 }
 
 var commands = map[string]command{
@@ -136,19 +176,32 @@ var commands = map[string]command{
 	"audit list":    {"audit list", (*app).auditList},
 	"audit verify":  {"audit verify", (*app).auditVerify},
 
-	"draft list":    {"draft list", (*app).draftList},
-	"draft scope":   {"draft scope", (*app).draftScope},
-	"draft restore": {"draft restore", (*app).draftRestore},
-	"conflicts":     {"conflicts", (*app).conflicts},
-	"show":          {"show", (*app).show},
-	"mv":            {"mv", (*app).mv},
+	"draft list":     {"draft list", (*app).draftList},
+	"draft scope":    {"draft scope", (*app).draftScope},
+	"draft restore":  {"draft restore", (*app).draftRestore},
+	"conflicts":      {"conflicts", (*app).conflicts},
+	"show":           {"show", (*app).show},
+	"mv":             {"mv", (*app).mv},
+	"repo create":    {"repo create", (*app).repoCreate},
+	"repo list":      {"repo list", (*app).repoList},
+	"retention show": {"retention show", (*app).retentionShow},
+	"resolve-git":    {"resolve-git", (*app).resolveGit},
+	"import-git":     {"import-git", (*app).importGit},
+	"export-git":     {"export-git", (*app).exportGit},
+	"events":         {"events", (*app).events},
+	"webhook add":    {"webhook add", (*app).webhookAdd},
+	"webhook create": {"webhook add", (*app).webhookAdd},
+	"webhook list":   {"webhook list", (*app).webhookList},
+	"webhook rm":     {"webhook rm", (*app).webhookRm},
+	"webhook delete": {"webhook rm", (*app).webhookRm},
 }
 
 // writeCommands send exactly one write and take --idempotency-key.
 var writeCommands = map[string]bool{
 	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true,
 	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,
-	"draft scope": true, "draft restore": true, "mv": true,
+	"draft scope": true, "draft restore": true, "mv": true, "repo create": true,
+	"import-git": true, "export-git": true, "webhook add": true, "webhook rm": true,
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
