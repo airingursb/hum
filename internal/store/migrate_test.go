@@ -9,7 +9,7 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-const wantVersion = 1
+const wantVersion = 2
 
 func TestMigrateUpDown(t *testing.T) {
 	ctx := context.Background()
@@ -57,6 +57,31 @@ func TestMigrateUpDown(t *testing.T) {
 	}
 	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != wantVersion {
 		t.Fatalf("Migrate after down = %d, %v", v, err)
+	}
+}
+
+// TestResponseColumnKeepsBytes pins why 0002 exists: jsonb would rewrite the
+// stored body, bytea keeps it.
+func TestResponseColumnKeepsBytes(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	body := []byte(`{"seq": 7,  "draft_id":"d_1"}` + "\n")
+
+	var asJSONB string
+	if err := db.Pool.QueryRow(ctx, `SELECT $1::text::jsonb::text`, string(body)).Scan(&asJSONB); err != nil {
+		t.Fatal(err)
+	}
+	if asJSONB == string(body) {
+		t.Fatal("jsonb kept the bytes; 0002 would not be needed")
+	}
+
+	var typ string
+	if err := db.Pool.QueryRow(ctx, `SELECT data_type FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'idempotency_keys' AND column_name = 'response'`).Scan(&typ); err != nil {
+		t.Fatal(err)
+	}
+	if typ != "bytea" {
+		t.Fatalf("response column type = %s", typ)
 	}
 }
 
