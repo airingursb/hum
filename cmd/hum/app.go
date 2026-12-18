@@ -22,12 +22,19 @@ Usage:
   hum ls [<dir>] [--ref R] [--depth N] [--limit N] [--cursor C] [--jsonl]
   hum refs
   hum log <path> [--ref LINE] [--limit N] [--cursor C] [--expand] [--jsonl]
+  hum show <line>@<seq>                        (hum show main@1237)
   hum diff <from> <to> <prefix> [--patch]
+  hum diff <draft> [--rev N] [--against base|rN]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
+  hum draft list [--state S,...] [--owner P] [--prefix P] [--limit N] [--cursor C] [--jsonl]
   hum draft show [<draft>]
+  hum draft scope [<draft>] [--add <p>,...] [--remove <p>,...] [--rev N]
   hum draft abandon [<draft>] [--reason R]     (also: hum abandon)
+  hum draft restore [<draft>]
   hum write <path> [--from <file>|-] [--draft <draft>] [--base-blob sha256:...] [--rev N] [-m msg] [--mode file|exec]
   hum rm [<draft>] <path>... [--rev N] [-m msg]
+  hum mv [<draft>] <from> <to> [--rev N] [-m msg]
+  hum conflicts [<draft>]
   hum sync [<draft>] [--to main@N] [--rev N]   (no workspace: moves the draft's base)
   hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
   hum submit [<draft>] [--rev N]
@@ -99,7 +106,7 @@ type command struct {
 // groups are the commands that take a subcommand, with the list of them
 // for the usage error.
 var groups = map[string]string{
-	"draft": "new, show or abandon",
+	"draft": "new, list, show, scope, abandon or restore",
 	"audit": "list or verify",
 	"key":   "create, list, show or revoke",
 	"auth":  "status",
@@ -128,12 +135,20 @@ var commands = map[string]command{
 	"diff":          {"diff", (*app).diff},
 	"audit list":    {"audit list", (*app).auditList},
 	"audit verify":  {"audit verify", (*app).auditVerify},
+
+	"draft list":    {"draft list", (*app).draftList},
+	"draft scope":   {"draft scope", (*app).draftScope},
+	"draft restore": {"draft restore", (*app).draftRestore},
+	"conflicts":     {"conflicts", (*app).conflicts},
+	"show":          {"show", (*app).show},
+	"mv":            {"mv", (*app).mv},
 }
 
 // writeCommands send exactly one write and take --idempotency-key.
 var writeCommands = map[string]bool{
 	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true,
 	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,
+	"draft scope": true, "draft restore": true, "mv": true,
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
