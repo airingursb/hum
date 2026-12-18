@@ -315,3 +315,10 @@
 - 分歧：`migrations/0001_init.sql` 和第 6.7 节把 `idempotency_keys.response` 定成 `jsonb`；接口层重放时要回「和第一次逐字节相同」的响应体（`Idempotent-Replayed: true`，`internal/api` 的测试按字节比）。`jsonb` 存进去会重排键（先按长度再按名字）、去掉空白、去掉重复键，读出来的字节和当时发出的不一样。
 - **建议：改成 `bytea`，存接口层发出的原样字节。** 0001 已经在 main 上，不改它，加 `migrations/0002_idempotency_response_bytes.sql`（Up 把列转成 `bytea`，Down 转回 `jsonb`）。
 - 影响：核心层在业务事务里写最终结果时（D21）写的是 `Idempotency.Encode` 给的字节，不要先转成 JSON 值再存；`internal/store` 的 PG 实现按字节读写。
+
+### D38. 事件按钥匙的路径过滤到什么程度
+
+- 分歧：第 9 节说 `GET /events`「只给有权限路径上的事件」；第 15.3 节说「一个变更集全是订阅方看不到的路径，这条事件对它只剩线和版本号」。
+- **建议：拉取和推送同一个规则（`internal/store` 的 `visibleTo`）：** 钥匙盖住 `/` 的原样给；事件碰到的路径（`outbox.paths`，没有就用 `outbox.prefixes`）一个都读不到的，整条不给（按第 9 节，不发只剩线和版本号的空壳）；读得到一部分的，`paths`、`prefixes` 和 `data` 里凡是绝对路径、或者带 `path` 字段的数组元素，读不到的删掉；不碰任何路径的事件（比如草稿过期）只给盖住 `/` 的钥匙。推送时每条事件都按订阅钥匙**现在**的路径算，钥匙撤了、过期了订阅改「暂停」（第 15.4 节第 3 步）。
+- 推送签名密钥：注册时生成 32 字节随机数，返回它的 base64url（不补 `=`，43 个字符）；HMAC 的密钥就是这串字符本身的字节，接收方照原样用返回的字符串。库里存的是 `HUM_MASTER_KEY` 加密后的字节。
+- webhook 地址默认只许 https；部署可以打开 http（本地测试用）。禁止内网地址的配置还没做。
