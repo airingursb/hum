@@ -23,7 +23,7 @@ Usage:
   hum ls [<dir>] [--ref R] [--depth N] [--limit N] [--cursor C] [--jsonl]
   hum refs
   hum log <path> [--ref LINE] [--limit N] [--cursor C] [--expand] [--jsonl]
-  hum show <line>@<seq>                        (hum show main@1237)
+  hum show <line>@<seq> [--patch]              (hum show main@1237)
   hum diff <from> <to> <prefix> [--patch]
   hum diff <draft> [--rev N] [--against base|rN] [--patch]
   hum retention show <path> [--ref R]
@@ -346,6 +346,28 @@ func (a *app) emit(raw json.RawMessage) error {
 	}
 	_, err := fmt.Fprintf(a.stdout, "{\"ok\":true%s%s\n", sep, b[1:])
 	return err
+}
+
+// emitWith is emit with one more member, name: extra, added to the object.
+func (a *app) emitWith(raw json.RawMessage, name string, extra json.RawMessage) error {
+	b, err := compact(raw)
+	if err != nil {
+		return err
+	}
+	x, err := compact(extra)
+	if err != nil {
+		return err
+	}
+	if len(b) < 2 || b[0] != '{' {
+		return localError(apierr.Internal, "server sent a body that is not a JSON object")
+	}
+	key, _ := json.Marshal(name)
+	out := append([]byte(nil), b[:len(b)-1]...)
+	if len(out) > 1 {
+		out = append(out, ',')
+	}
+	out = append(append(append(append(out, key...), ':'), x...), '}')
+	return a.emit(out)
 }
 
 // compact returns raw without insignificant whitespace.
