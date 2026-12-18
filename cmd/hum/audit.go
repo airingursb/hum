@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -42,18 +41,8 @@ func (a *app) auditList(ctx context.Context, cmd string, args []string) error {
 			if err != nil {
 				return err
 			}
-			var raw struct {
-				Entries []json.RawMessage `json:"entries"`
-			}
-			if err := json.Unmarshal(page.Raw, &raw); err != nil {
-				return localError(apierr.Internal, "cannot decode audit page: "+err.Error())
-			}
-			for _, e := range raw.Entries {
-				var buf bytes.Buffer
-				if err := json.Compact(&buf, e); err != nil {
-					return localError(apierr.Internal, "cannot decode audit entry: "+err.Error())
-				}
-				fmt.Fprintf(a.stdout, "%s\n", buf.Bytes())
+			if err := a.printEntries(page.Raw); err != nil {
+				return err
 			}
 			if page.NextAfter == nil || *page.NextAfter <= q.After {
 				return nil
@@ -187,11 +176,10 @@ func verifyNext(f *client.VerifyFailure) []string {
 // emitVerify prints the report body as received, adding next and record
 // when they are set.
 func (a *app) emitVerify(raw json.RawMessage, next []string, record json.RawMessage) error {
-	var buf bytes.Buffer
-	if err := json.Compact(&buf, raw); err != nil || buf.Len() < 2 || buf.Bytes()[0] != '{' {
+	b, err := compact(raw)
+	if err != nil || len(b) < 2 || b[0] != '{' {
 		return localError(apierr.Internal, "server sent an invalid verify report")
 	}
-	b := buf.Bytes()
 	out := append([]byte(nil), b[:len(b)-1]...)
 	add := func(name string, v []byte) {
 		if len(out) > 1 {
@@ -210,13 +198,12 @@ func (a *app) emitVerify(raw json.RawMessage, next []string, record json.RawMess
 		add("next", nb)
 	}
 	if record != nil {
-		var rb bytes.Buffer
-		if json.Compact(&rb, record) == nil {
-			add("record", rb.Bytes())
+		if rb, err := compact(record); err == nil {
+			add("record", rb)
 		}
 	}
 	out = append(out, '}', '\n')
-	_, err := a.stdout.Write(out)
+	_, err = a.stdout.Write(out)
 	return err
 }
 

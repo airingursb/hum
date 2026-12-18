@@ -20,6 +20,9 @@ const usage = `hum: versioned file store for agents (CLI for humd)
 Usage:
   hum cat <path>... [--ref R] [--lines 10-40,80-] [--no-hints]
   hum ls [<dir>] [--ref R] [--depth N] [--limit N] [--cursor C] [--jsonl]
+  hum refs
+  hum log <path> [--ref LINE] [--limit N] [--cursor C] [--expand] [--jsonl]
+  hum diff <from> <to> <prefix> [--patch]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
   hum draft show [<draft>]
   hum draft abandon [<draft>] [--reason R]     (also: hum abandon)
@@ -102,6 +105,9 @@ var commands = map[string]command{
 	"write":         {"write", (*app).write},
 	"submit":        {"submit", (*app).submit},
 	"whoami":        {"whoami", (*app).whoami},
+	"refs":          {"refs", (*app).refs},
+	"log":           {"log", (*app).log},
+	"diff":          {"diff", (*app).diff},
 	"audit list":    {"audit list", (*app).auditList},
 	"audit verify":  {"audit verify", (*app).auditVerify},
 }
@@ -247,6 +253,15 @@ func (a *app) emit(raw json.RawMessage) error {
 	}
 	_, err := fmt.Fprintf(a.stdout, "{\"ok\":true%s%s\n", sep, b[1:])
 	return err
+}
+
+// compact returns raw without insignificant whitespace.
+func compact(raw json.RawMessage) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return nil, localError(apierr.Internal, "server sent invalid JSON: "+err.Error())
+	}
+	return buf.Bytes(), nil
 }
 
 // fail prints err and returns its exit code.
