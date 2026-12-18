@@ -14,7 +14,8 @@ import (
 
 // Bridge methods for the git importer and exporter (12). EnsureLegacyRef,
 // PutBlob, BlobInfo, ChangesetsSince and RetentionRulesAt are here;
-// AppendImported, SnapshotToMain and RecordExport are still stubs.
+// AppendImported is in import.go; SnapshotToMain and RecordExport are still
+// stubs.
 
 // PutBlob stores content at level 1 and registers it in blobs.
 func (s *Service) PutBlob(ctx context.Context, size int64, body io.Reader) (core.BlobInfo, error) {
@@ -65,7 +66,9 @@ func blobInfoOf(h core.Hash, m blobMeta) core.BlobInfo {
 }
 
 // EnsureLegacyRef creates legacy/<repo> (kind 3, empty) if the repo has no
-// legacy line yet and links it in repos.legacy_ref_id. Admin only.
+// legacy line yet and links it in repos.legacy_ref_id. Admin only. Until the
+// import snapshot is written (repos.cutover_seq set) the line is frozen
+// (12.2: writes answer 423 FROZEN); AppendImported writes through the freeze.
 func (s *Service) EnsureLegacyRef(ctx context.Context, c core.Caller, repo string) (core.RefInfo, error) {
 	info, err := s.ensureLegacyRef(ctx, c, repo)
 	if err != nil {
@@ -84,8 +87,9 @@ func (s *Service) ensureLegacyRef(ctx context.Context, c core.Caller, repo strin
 		var repoID int16
 		var name string
 		var legacy *int16
-		err := tx.QueryRow(ctx, `SELECT repo_id, name, legacy_ref_id FROM repos WHERE name = $1 OR prefix = $2 FOR UPDATE`,
-			strings.Trim(repo, "/"), "/"+strings.Trim(repo, "/")+"/").Scan(&repoID, &name, &legacy)
+		var cutover *int64
+		err := tx.QueryRow(ctx, `SELECT repo_id, name, legacy_ref_id, cutover_seq FROM repos WHERE name = $1 OR prefix = $2 FOR UPDATE`,
+			strings.Trim(repo, "/"), "/"+strings.Trim(repo, "/")+"/").Scan(&repoID, &name, &legacy, &cutover)
 		if isNoRows(err) {
 			return cerrf(apierr.NotFound, "repo %s not found", repo)
 		}
@@ -94,6 +98,12 @@ func (s *Service) ensureLegacyRef(ctx context.Context, c core.Caller, repo strin
 		}
 		refName := "legacy/" + name
 		if legacy != nil {
+			if cutover == nil {
+				if _, err := tx.Exec(ctx, `UPDATE refs SET frozen = true, frozen_reason = $2, version = version + 1 WHERE ref_id = $1 AND NOT frozen`,
+					*legacy, importFrozenReason); err != nil {
+					return internal(err, "freeze legacy line")
+				}
+			}
 			_, info, err := s.refByID(ctx, tx, *legacy)
 			out = info
 			return err
@@ -103,9 +113,9 @@ func (s *Service) ensureLegacyRef(ctx context.Context, c core.Caller, repo strin
 			return internal(err, "lock refs")
 		}
 		var refID int16
-		err = tx.QueryRow(ctx, `INSERT INTO refs (ref_id, name, kind, head_seq, head_hash, created_at)
-		  SELECT COALESCE(max(ref_id), 0) + 1, $1, 3, 0, $2, $3 FROM refs RETURNING ref_id`,
-			refName, make([]byte, 32), now).Scan(&refID)
+		err = tx.QueryRow(ctx, `INSERT INTO refs (ref_id, name, kind, head_seq, head_hash, frozen, frozen_reason, created_at)
+		  SELECT COALESCE(max(ref_id), 0) + 1, $1, 3, 0, $2, $4, $5, $3 FROM refs RETURNING ref_id`,
+			refName, make([]byte, 32), now, cutover == nil, importFrozenReasonOrNil(cutover == nil)).Scan(&refID)
 		if isUniqueViolation(err) {
 			return cerrf(apierr.AlreadyExists, "line %s exists but is not linked to repo %s", refName, name)
 		}
@@ -126,6 +136,18 @@ func (s *Service) ensureLegacyRef(ctx context.Context, c core.Caller, repo strin
 		return err
 	})
 	return out, err
+}
+
+// importFrozenReason is refs.frozen_reason of a legacy line while its import
+// runs (12.2).
+const importFrozenReason = "git import in progress"
+
+func importFrozenReasonOrNil(frozen bool) *string {
+	if !frozen {
+		return nil
+	}
+	r := importFrozenReason
+	return &r
 }
 
 func (s *Service) refByID(ctx context.Context, tx q, id int16) (int16, core.RefInfo, error) {

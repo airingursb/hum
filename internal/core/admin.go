@@ -226,6 +226,11 @@ type ImportedChangeset struct {
 	TreeSHA     SHA1
 	Parents     []SHA1
 	SideCommits []SHA1 // commits brought in by this merge commit (relation 2)
+	// SideCommitMeta optionally carries the raw metadata of SideCommits so
+	// they get git_commits rows too (12.2 step 3). Entries whose GitSHA is not
+	// in SideCommits are rejected; side commits without an entry get only
+	// their git_map row.
+	SideCommitMeta []GitCommitMeta
 
 	AuthorName     string
 	AuthorEmail    string
@@ -239,6 +244,24 @@ type ImportedChangeset struct {
 	ExtraHeaders   []byte
 
 	Files []ImportedFile
+}
+
+// GitCommitMeta is the raw metadata of one git commit, stored byte-exact in
+// git_commits so the commit can be rebuilt with the same sha (12.2).
+type GitCommitMeta struct {
+	GitSHA         SHA1
+	TreeSHA        SHA1
+	Parents        []SHA1
+	AuthorName     string
+	AuthorEmail    string
+	AuthorTime     time.Time
+	AuthorTZ       int16 // minutes
+	CommitterName  string
+	CommitterEmail string
+	CommitterTime  time.Time
+	CommitterTZ    int16
+	RawMessage     []byte
+	ExtraHeaders   []byte
 }
 
 type ImportedFile struct {
