@@ -122,6 +122,10 @@ func encoder(op writeOp, ec errorContext) func(any, error) (int, []byte, error) 
 		if err != nil {
 			return encodeError(err, ec)
 		}
+		if op.status == http.StatusNoContent {
+			// 204 has no body; the idempotency row stores a NULL response.
+			return op.status, nil, nil
+		}
 		v, werr := op.wire(result)
 		if werr != nil {
 			return 0, nil, werr

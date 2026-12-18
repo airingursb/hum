@@ -419,6 +419,10 @@ func writeError(w http.ResponseWriter, err error, ec errorContext) {
 }
 
 func writeJSONBytes(w http.ResponseWriter, status int, body []byte) {
+	if status == http.StatusNoContent {
+		w.WriteHeader(status)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)

@@ -46,8 +46,13 @@ type Config struct {
 	// MaxBodyBytes caps request bodies; larger ones get 413 TOO_LARGE.
 	// 0 means DefaultMaxBodyBytes.
 	MaxBodyBytes int64
-	Now          func() time.Time
-	Rand         io.Reader
+	// Events and Webhooks are optional features served outside core
+	// (internal/events). nil means the server was built without them: their
+	// routes answer 503 UNAVAILABLE.
+	Events   Events
+	Webhooks Webhooks
+	Now      func() time.Time
+	Rand     io.Reader
 	// Logger receives every 5xx with its request_id and internal cause, and
 	// panics. nil means slog.Default().
 	Logger *slog.Logger
@@ -69,6 +74,9 @@ type Server struct {
 	rand    io.Reader
 	log     *slog.Logger
 	handler http.Handler
+
+	events   Events
+	webhooks Webhooks
 }
 
 // New builds a Server.
@@ -83,6 +91,9 @@ func New(cfg Config) *Server {
 		now:     cfg.Now,
 		rand:    cfg.Rand,
 		log:     cfg.Logger,
+
+		events:   cfg.Events,
+		webhooks: cfg.Webhooks,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -195,6 +206,11 @@ func (s *Server) table() []route {
 
 		{method: "GET", path: "/audit", ops: A, read: (*reqCtx).listAudit},
 		{method: "POST", path: "/audit:verify", ops: A, read: (*reqCtx).verifyAudit, body: true},
+
+		{method: "GET", path: "/events", ops: R, read: (*reqCtx).listEvents},
+		{method: "POST", path: "/webhooks", ops: A, write: (*reqCtx).createWebhook},
+		{method: "GET", path: "/webhooks", ops: A, read: (*reqCtx).listWebhooks},
+		{method: "DELETE", path: "/webhooks/{hook_id}", ops: A, write: (*reqCtx).deleteWebhook},
 
 		{method: "GET", path: "/whoami", read: (*reqCtx).whoami},
 		{method: "POST", path: "/keys", ops: I, write: (*reqCtx).issueKey},
