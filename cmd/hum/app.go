@@ -31,7 +31,12 @@ Usage:
   hum sync [<draft>] [--to main@N] [--rev N]   (no workspace: moves the draft's base)
   hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
   hum submit [<draft>] [--rev N]
-  hum whoami
+  hum whoami                                   (also: hum auth status)
+  hum key create --paths <p>[,<p>...] [--ops read,write,...|--can-merge=false] [--ttl 12h]
+                 [--kind K] [--session S] [--name N] [--out <new file>]
+  hum key list [--principal P] [--include-revoked] [--limit N] [--cursor C]
+  hum key show [<key>]
+  hum key revoke <key> [--reason R]
   hum audit list [--after ID] [--principal P] [--action A] [--limit N] [--jsonl]
   hum audit verify [--audit-only] [--from-id ID]   (exit 1 when a chain is broken)
   hum mcp [--fake]                             (MCP server on stdin/stdout)
@@ -96,6 +101,8 @@ type command struct {
 var groups = map[string]string{
 	"draft": "new, show or abandon",
 	"audit": "list or verify",
+	"key":   "create, list, show or revoke",
+	"auth":  "status",
 }
 
 var commands = map[string]command{
@@ -111,6 +118,11 @@ var commands = map[string]command{
 	"resolve":       {"resolve", (*app).resolve},
 	"rm":            {"rm", (*app).rm},
 	"whoami":        {"whoami", (*app).whoami},
+	"auth status":   {"auth status", (*app).whoami},
+	"key create":    {"key create", (*app).keyCreate},
+	"key list":      {"key list", (*app).keyList},
+	"key show":      {"key show", (*app).keyShow},
+	"key revoke":    {"key revoke", (*app).keyRevoke},
 	"refs":          {"refs", (*app).refs},
 	"log":           {"log", (*app).log},
 	"diff":          {"diff", (*app).diff},
@@ -121,7 +133,7 @@ var commands = map[string]command{
 // writeCommands send exactly one write and take --idempotency-key.
 var writeCommands = map[string]bool{
 	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true,
-	"sync": true, "resolve": true, "rm": true,
+	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,
 }
 
 func (a *app) run(ctx context.Context, args []string) int {

@@ -505,7 +505,7 @@ func (a *app) whoami(ctx context.Context, cmd string, args []string) error {
 		return err
 	}
 	if len(pos) != 0 {
-		return usagef(cmd, "hum whoami takes no arguments")
+		return usagef(cmd, "hum %s takes no arguments", cmd)
 	}
 	c, err := a.client(g)
 	if err != nil {
