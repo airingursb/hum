@@ -35,7 +35,7 @@ hum/
 ├── deploy/                   docker compose：humd + PostgreSQL + MinIO
 ├── testdata/golden/        ✓ 三方合并标准用例（保留原许可声明）
 ├── tests/e2e/                验收清单的自动化脚本
-├── tools/genrepo/            造数脚本：造一份大知识库仓那样的假数据，模拟多个写入方同时写
+├── tools/genrepo/          ✓ 造数和压测脚本：验收第 19、20 条（平铺大目录、多个写入方同时写）
 └── docs/
     ├── design/               设计稿，一节一个文件
     ├── DECISIONS.md        ✓ 已定和待定的取舍
@@ -99,6 +99,25 @@ export HUM_DRAFT=$(bin/hum draft new "first" --paths /demo/ | jq -r .draft_id)
 echo hello | bin/hum write /demo/hello.txt --from -
 bin/hum submit
 ```
+
+## 造数和压测：tools/genrepo
+
+给验收第 19、20 条用。连一台已经起好的 `humd`，全程走 HTTP 接口；仓要先用 `humd repo create` 建好，钥匙要管理员的。规模数字都从命令行传，仓里只放小的默认值。
+
+```sh
+export HUM_SERVER=http://127.0.0.1:8080 HUM_KEY_FILE=./admin.key
+
+# 第 19 条：一个目录下先放 300 个子目录，量「写一个文件并合入」和「列这个目录第一页」各 300 次，
+# 再加到 3000 个子目录量一遍，比两次的 p99（默认不超过 1.5 倍算过）
+go run ./tools/genrepo flat --repo demo --small 300 --large 3000 --samples 300
+
+# 第 20 条：几类写入方同时写 30 分钟，写完逐条核对
+go run ./tools/genrepo soak --repo demo --duration 30m --pg-dsn "$HUM_PG_DSN"
+```
+
+- 两个命令都在屏幕上打一份 Markdown 小结，另把完整结果写成 JSON（`--out`，默认放临时目录）；`soak` 还把每次写入的结果逐行记进 `.outcomes.jsonl`。全部检查通过才退出 0。
+- `soak` 的写入方：高频改写配了「只保留最近几版」的小 JSON、往「只追加」文件末尾加行、偶尔整篇改文档、少量故意冲突、写回和当前内容一样的内容。个数和速率见 `genrepo soak -h`。它会改写仓里的 `.hum/merge.yaml`，所以要用专门测试的仓。
+- 有几项检查要用的接口还没做（`POST /audit:verify`、`GET /drafts?state=`、`GET /changesets/{seq}`）：先试接口，接口没有就用 `--pg-dsn` 直接查库（只读）；两样都没有的检查标成 SKIPPED 并写原因，不算通过。
 
 ## 参与开发
 
