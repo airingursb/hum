@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -527,26 +528,51 @@ func (a *app) whoami(ctx context.Context, cmd string, args []string) error {
 	return nil
 }
 
-// mcp keeps the spike: "hum mcp --fake" serves the MCP tools over stdio on
-// an in-memory backend. The humd-backed server comes in a later change.
+// mcp serves the hum_* MCP tools over stdin and stdout (10.9). It finds
+// humd and the key like every other command; --fake serves an in-memory
+// humd instead. stdout carries the protocol, so errors go to stderr as the
+// 9.7 object.
 func (a *app) mcp(ctx context.Context, args []string) int {
-	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	fs.SetOutput(a.stderr)
-	fake := fs.Bool("fake", false, "serve an in-memory backend instead of humd")
-	if err := fs.Parse(args); err != nil {
-		return apierr.ExitUsage
+	fs, g := a.flags("mcp")
+	fake := fs.Bool("fake", false, "serve an in-memory humd instead of a real one")
+	if _, err := parse(fs, "mcp", args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(a.stdout, usage)
+			return apierr.ExitOK
+		}
+		return a.mcpFail(err)
 	}
-	if !*fake {
-		fmt.Fprintln(a.stderr, "hum mcp: the humd backend is not wired yet; run with --fake")
-		return apierr.ExitUsage
+	var backend mcpserver.Backend
+	if *fake {
+		f := mcpserver.NewFake(map[string]string{
+			"/hum/README.md": "# hum\n\nin-memory backend of hum mcp --fake\n",
+		})
+		defer f.Close()
+		backend = f
+	} else {
+		c, err := a.client(g)
+		if err != nil {
+			return a.mcpFail(err)
+		}
+		backend = mcpserver.NewHTTP(c)
 	}
-	backend := mcpserver.NewFake(map[string]string{
-		"/hum/README.md": "# hum\n\nfake backend for the hum mcp spike\n",
-	})
-	defer backend.Close()
-	if err := mcpserver.New(backend, nil).Run(ctx, &mcp.StdioTransport{}); err != nil {
+	tr := &mcp.IOTransport{Reader: io.NopCloser(a.stdin), Writer: nopWriteCloser{a.stdout}}
+	// The agent closing stdin is the normal end of a session.
+	if err := mcpserver.New(backend, nil).Run(ctx, tr); err != nil && !errors.Is(err, io.EOF) {
 		fmt.Fprintln(a.stderr, "hum mcp:", err)
 		return apierr.ExitOther
 	}
 	return apierr.ExitOK
 }
+
+// mcpFail prints err to stderr the way fail prints it to stdout.
+func (a *app) mcpFail(err error) int {
+	out := a.stdout
+	a.stdout = a.stderr
+	defer func() { a.stdout = out }()
+	return a.fail(false, err)
+}
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }
