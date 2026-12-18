@@ -306,7 +306,12 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 			&core.RevMismatchDetails{DraftID: d.id, Expected: req.Rev, Current: d.rev})
 	}
 	if d.stackedOn != "" {
-		return res, notImplemented("merging stacked drafts")
+		// 7.6: the draft below merges first; its merge moves this draft onto main.
+		below, err := s.loadDraft(ctx, s.pool, d.stackedOn, false)
+		if err != nil {
+			return res, err
+		}
+		return res, stackNotReady(d, below)
 	}
 	if d.conflictsCnt > 0 {
 		return res, cerrf(apierr.ConflictUnresolved, "draft %s has %d unresolved conflicts", d.id, d.conflictsCnt)
@@ -570,12 +575,15 @@ func (s *Service) closeUnchanged(ctx context.Context, c core.Caller, req core.Me
 	now := s.now()
 	return s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
 		tag, err := tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, merged_unchanged = true, closed_at = $4, updated_at = $4
-		  WHERE draft_id = $1 AND rev = $2 AND state = 1`, in.d.id, in.d.rev, h, now)
+		  WHERE draft_id = $1 AND rev = $2 AND state = 1 AND stacked_on IS NULL`, in.d.id, in.d.rev, h, now)
 		if err != nil {
 			return internal(err, "close draft")
 		}
 		if tag.RowsAffected() == 0 {
 			return cerrf(apierr.RevMismatch, "draft %s changed during the merge", in.d.id)
+		}
+		if err := unstackMerged(ctx, tx, in.d.id, h, now); err != nil {
+			return err
 		}
 		if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftStateChanged, refID: mainRefID, seq: h, draftID: in.d.id, paths: res.Dropped,
 			payload: draftStatePayload(in.d.id, in.d.state, core.DraftMerged, h, true)}); err != nil {
@@ -647,13 +655,17 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 		if err := s.writeLineFiles(ctx, tx, mainRefID, h, seq, in.entries, out); err != nil {
 			return err
 		}
-		tag, err = tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, closed_at = $4, updated_at = $4 WHERE draft_id = $1 AND rev = $2 AND state = 1`,
-			in.d.id, in.d.rev, seq, now)
+		tag, err = tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, closed_at = $4, updated_at = $4
+		  WHERE draft_id = $1 AND rev = $2 AND state = 1 AND stacked_on IS NULL`, in.d.id, in.d.rev, seq, now)
 		if err != nil {
 			return internal(err, "close draft")
 		}
 		if tag.RowsAffected() == 0 {
 			return cerrf(apierr.RevMismatch, "draft %s changed during the merge", in.d.id)
+		}
+		// 7.6: drafts stacked on this one are now based on main@seq.
+		if err := unstackMerged(ctx, tx, in.d.id, seq, now); err != nil {
+			return err
 		}
 		if err := s.recompileConfigs(ctx, tx, in, seq, now); err != nil {
 			return err
@@ -891,12 +903,27 @@ func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequ
 	if !live(d.state) {
 		return res, closedErr(d)
 	}
-	if d.stackedOn != "" {
-		return res, notImplemented("rebasing stacked drafts")
-	}
 	if req.ExpectedRev != d.rev {
 		return res, withDetails(cerrf(apierr.RevMismatch, "draft %s is at rev %d, not %d", d.id, d.rev, req.ExpectedRev),
 			&core.RevMismatchDetails{DraftID: d.id, Expected: req.ExpectedRev, Current: d.rev})
+	}
+	if d.stackedOn != "" {
+		// 7.6: a stacked draft "rebases" by following the draft below.
+		if req.To != "" && req.To != "draft/"+d.stackedOn {
+			return res, cerrf(apierr.InvalidArgument, "draft %s is stacked on %s; it follows that draft and takes no other rebase target", d.id, d.stackedOn)
+		}
+		fr, err := s.followStack(ctx, c, d.id, req.Idem, req.ExpectedRev)
+		if err != nil {
+			return res, err
+		}
+		res = fr.result(d.id).(core.WriteChangesResult)
+		if res.Active, err = s.activeChanges(ctx, s.pool, c, fr.paths, d.id); err != nil {
+			return res, err
+		}
+		if ce := fr.conflictErr(d.id); ce != nil {
+			return res, ce
+		}
+		return res, nil
 	}
 	_, head, err := s.refByName(ctx, s.pool, "main")
 	if err != nil {
@@ -1117,7 +1144,7 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 					ids = append(ids, cr.pathID)
 				}
 			}
-			return lineStates(ctx, tx, d.refID, d.baseSeq, ids)
+			return s.belowStates(ctx, tx, v, d, ids)
 		}()
 		if err != nil {
 			return err

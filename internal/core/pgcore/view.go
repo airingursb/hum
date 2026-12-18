@@ -407,8 +407,10 @@ func likePrefix(p string) string {
 type view struct {
 	rv      core.ResolvedVersion
 	draft   *draftRow
-	overlay map[int64]overlayRow // draft versions only
+	overlay map[int64]overlayRow // draft versions only; a stacked draft's includes the drafts below
 	byPath  map[string]overlayRow
+	own     map[string]overlayRow // the draft's own rows (draft versions only)
+	below   *view                 // stacked drafts: the current view of the draft below
 }
 
 func (s *Service) openView(ctx context.Context, tx q, c core.Caller, spec string) (*view, error) {
@@ -416,24 +418,14 @@ func (s *Service) openView(ctx context.Context, tx q, c core.Caller, spec string
 	if err != nil {
 		return nil, err
 	}
-	v := &view{rv: rv, draft: d}
-	if d != nil {
-		rev := 0
-		if rv.Kind == core.VersionDraftRev {
-			rev = rv.DraftRev
-		}
-		ov, err := s.draftOverlay(ctx, tx, *d, rev, "")
-		if err != nil {
-			return nil, err
-		}
-		v.overlay = make(map[int64]overlayRow, len(ov))
-		v.byPath = make(map[string]overlayRow, len(ov))
-		for _, o := range ov {
-			v.overlay[o.pathID] = o
-			v.byPath[o.path] = o
-		}
+	if d == nil {
+		return &view{rv: rv}, nil
 	}
-	return v, nil
+	rev := 0
+	if rv.Kind == core.VersionDraftRev {
+		rev = rv.DraftRev
+	}
+	return s.draftView(ctx, tx, rv, *d, rev)
 }
 
 // states returns file states for path ids in the view.
