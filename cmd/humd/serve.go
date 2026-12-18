@@ -19,7 +19,6 @@ import (
 	"github.com/airingursb/hum/internal/api"
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/core/pgcore"
-	"github.com/airingursb/hum/internal/events"
 	"github.com/airingursb/hum/internal/merge"
 	"github.com/airingursb/hum/internal/store"
 )
@@ -94,49 +93,41 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 		}
 	}
 
-	var disp *events.Dispatcher
-	if cfg.MasterKey != nil {
-		box, err := NewSecretBox(cfg.MasterKey)
-		if err != nil {
-			return err
-		}
-		disp, err = events.New(events.Config{
-			Store: store.NewEventStore(pool), OpenSecret: box.Open,
-			UserAgent: "humd/" + version, Logger: log,
-		})
-		if err != nil {
-			return err
-		}
-	} else {
-		log.Warn("HUM_MASTER_KEY not set: webhooks are not delivered")
-	}
-
-	coreCfg := pgcore.Config{
-		Pool: pool, Objects: objects, IDs: store.NewULIDs(nil, nil),
-		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
-	}
-	if disp != nil {
-		coreCfg.Notifier = disp
-	}
-	svc, err := pgcore.New(coreCfg)
+	ids := store.NewULIDs(nil, nil)
+	feat, err := newEvents(cfg, pool, ids, log)
 	if err != nil {
 		return err
 	}
+	svc, err := pgcore.New(pgcore.Config{
+		Pool: pool, Objects: objects, IDs: ids,
+		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
+		Notifier: feat.notify,
+	})
+	if err != nil {
+		return err
+	}
+	feat.addGit(cfg, pool, svc, ids)
 
-	srv := api.New(api.Config{
+	apiCfg := api.Config{
 		Core: svc, Idem: store.NewIdemStore(pool), Version: version, Logger: log,
 		PingDB: func(ctx context.Context) error { return store.Ready(ctx, pool) },
 		PingObjectStore: func(ctx context.Context) error {
 			_, err := objects.Exists(ctx, "readyz/probe")
 			return err
 		},
-	})
-	return runServer(ctx, cfg, log, srv.Handler(), objHandler, svc, pool, disp)
+		Events: feat.eventsAPI,
+		Jobs:   feat.jobsAPI,
+	}
+	if feat.webhooks {
+		apiCfg.Webhooks = feat.eventsAPI
+	}
+	srv := api.New(apiCfg)
+	return runServer(ctx, cfg, log, srv.Handler(), objHandler, svc, pool, feat)
 }
 
 // runServer serves HTTP and runs the background jobs until ctx ends, then drains.
 func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, objHandler http.Handler,
-	svc core.Drafts, pool *pgxpool.Pool, disp *events.Dispatcher) error {
+	svc core.Drafts, pool *pgxpool.Pool, feat *features) error {
 	mux := http.NewServeMux()
 	mux.Handle("/", apiHandler)
 	if objHandler != nil {
@@ -152,7 +143,7 @@ func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, ob
 	if err != nil {
 		return err
 	}
-	log.Info("humd listening", "addr", ln.Addr().String(), "version", version, "webhooks", disp != nil)
+	log.Info("humd listening", "addr", ln.Addr().String(), "version", version, "features", feat.String())
 
 	bg, stopBG := context.WithCancel(context.WithoutCancel(ctx))
 	var wg sync.WaitGroup
@@ -165,10 +156,7 @@ func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, ob
 			}
 		}()
 	}
-	if disp != nil {
-		goJob("webhooks", disp.Run)
-		goJob("hum_events listener", store.NewListener(pool, disp, store.WithListenerLogger(log)).Run)
-	}
+	feat.run(pool, log, goJob)
 	goJob("expire drafts", func(ctx context.Context) error { return expireLoop(ctx, svc, log) })
 
 	serveErr := make(chan error, 1)

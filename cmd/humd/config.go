@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +38,26 @@ import (
 //	                     secrets and keys the local-object URL signatures.
 //	                     Without it webhooks are not delivered.
 //
+// Git bridge (POST /imports, POST /exports):
+//
+//	HUM_GIT_WORKDIR      scratch space for clones during a job, default the
+//	                     system temp directory; nothing in it outlives a job
+//	HUM_GIT_COMMITTER_NAME, HUM_GIT_COMMITTER_EMAIL
+//	                     the fixed committer of exported commits, default
+//	                     "hum" / "hum@localhost"
+//	HUM_GIT_HOST         the one https host credentials are sent to, e.g.
+//	                     github.com; required with HUM_GIT_USERNAME
+//	HUM_GIT_USERNAME, HUM_GIT_PASSWORD or HUM_GIT_PASSWORD_FILE
+//	                     https credentials for HUM_GIT_HOST (D22), e.g. a
+//	                     fine-grained token with contents read/write
+//	HUM_GIT_SSH_COMMAND  for ssh remotes, e.g.
+//	                     "ssh -i /etc/hum/deploy_key -o IdentitiesOnly=yes"
+//
+// Events:
+//
+//	HUM_WEBHOOK_ALLOW_HTTP=true accepts http:// webhook URLs (local testing);
+//	                     default https only
+//
 // Other:
 //
 //	HUM_LOG_LEVEL        debug | info (default) | warn | error
@@ -53,6 +74,10 @@ type Config struct {
 
 	MasterKey []byte
 
+	Git GitEnv
+
+	WebhookAllowHTTP bool
+
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
 }
@@ -62,6 +87,14 @@ type S3Env struct {
 	Endpoint, PublicEndpoint, Region, Bucket, AccessKey, SecretKey string
 	VirtualHost                                                    bool
 	CreateBucket                                                   bool // create the bucket on start if missing
+}
+
+// GitEnv is the git bridge part of Config.
+type GitEnv struct {
+	WorkDir                       string
+	CommitterName, CommitterEmail string
+	Host, Username, Password      string
+	SSHCommand                    string
 }
 
 // LoadConfig reads Config from getenv. Every problem is reported at once.
@@ -128,6 +161,36 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		}
 		c.MasterKey = k
 	}
+	c.Git = GitEnv{
+		WorkDir:        getenv("HUM_GIT_WORKDIR"),
+		CommitterName:  or(getenv("HUM_GIT_COMMITTER_NAME"), "hum"),
+		CommitterEmail: or(getenv("HUM_GIT_COMMITTER_EMAIL"), "hum@localhost"),
+		Host:           strings.ToLower(getenv("HUM_GIT_HOST")),
+		Username:       getenv("HUM_GIT_USERNAME"),
+		Password:       getenv("HUM_GIT_PASSWORD"),
+		SSHCommand:     getenv("HUM_GIT_SSH_COMMAND"),
+	}
+	if f := getenv("HUM_GIT_PASSWORD_FILE"); f != "" {
+		if c.Git.Password != "" {
+			bad("HUM_GIT_PASSWORD_FILE", "set HUM_GIT_PASSWORD or HUM_GIT_PASSWORD_FILE, not both")
+		} else if b, err := readFile(f); err != nil {
+			bad("HUM_GIT_PASSWORD_FILE", err.Error())
+		} else {
+			c.Git.Password = strings.TrimSpace(string(b))
+		}
+	}
+	switch {
+	case c.Git.Username != "" && c.Git.Host == "":
+		bad("HUM_GIT_HOST", "required with HUM_GIT_USERNAME: credentials go to that host only")
+	case c.Git.Username != "" && c.Git.Password == "":
+		bad("HUM_GIT_PASSWORD", "required with HUM_GIT_USERNAME (or HUM_GIT_PASSWORD_FILE)")
+	case c.Git.Username == "" && c.Git.Password != "":
+		bad("HUM_GIT_USERNAME", "required with HUM_GIT_PASSWORD")
+	case c.Git.Host != "" && strings.ContainsAny(c.Git.Host, "/:@ "):
+		bad("HUM_GIT_HOST", "a bare host name like github.com")
+	}
+	c.WebhookAllowHTTP = getenv("HUM_WEBHOOK_ALLOW_HTTP") == "true"
+
 	if v := getenv("HUM_LOG_LEVEL"); v != "" {
 		if err := c.LogLevel.UnmarshalText([]byte(v)); err != nil {
 			bad("HUM_LOG_LEVEL", "must be debug, info, warn or error")
@@ -142,6 +205,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	return c, errors.Join(errs...)
 }
+
+// readFile is os.ReadFile; a variable so tests need no files.
+var readFile = os.ReadFile
 
 func or(v, def string) string {
 	if v == "" {

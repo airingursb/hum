@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -162,5 +163,68 @@ func TestCreateBucketFlag(t *testing.T) {
 	m["HUM_S3_CREATE_BUCKET"] = "true"
 	if c, _ = LoadConfig(env(m)); !c.S3.CreateBucket {
 		t.Fatal("HUM_S3_CREATE_BUCKET=true ignored")
+	}
+}
+
+func TestGitConfigAndCredentials(t *testing.T) {
+	base := map[string]string{"HUM_PG_DSN": "postgres://x", "HUM_FS_DIR": "/tmp/x"}
+	with := func(kv ...string) func(string) string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for i := 0; i+1 < len(kv); i += 2 {
+			m[kv[i]] = kv[i+1]
+		}
+		return func(k string) string { return m[k] }
+	}
+	c, err := LoadConfig(with())
+	if err != nil || c.Git.CommitterName != "hum" || c.Git.CommitterEmail != "hum@localhost" || gitCredentials(c.Git) != nil {
+		t.Fatalf("defaults: %+v %v", c.Git, err)
+	}
+	for _, bad := range [][]string{
+		{"HUM_GIT_USERNAME", "u", "HUM_GIT_PASSWORD", "p"},                                       // no host
+		{"HUM_GIT_HOST", "github.com", "HUM_GIT_USERNAME", "u"},                                  // no password
+		{"HUM_GIT_HOST", "github.com", "HUM_GIT_PASSWORD", "p"},                                  // no user
+		{"HUM_GIT_HOST", "https://github.com", "HUM_GIT_USERNAME", "u", "HUM_GIT_PASSWORD", "p"}, // not a bare host
+	} {
+		if _, err := LoadConfig(with(bad...)); err == nil {
+			t.Errorf("%v: want an error", bad)
+		}
+	}
+	c, err = LoadConfig(with("HUM_GIT_HOST", "GitHub.com", "HUM_GIT_USERNAME", "u", "HUM_GIT_PASSWORD", "p",
+		"HUM_GIT_SSH_COMMAND", "ssh -i /k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds := gitCredentials(c.Git)
+	for remote, want := range map[string]string{
+		"https://github.com/o/r.git":     "u:p",
+		"https://GITHUB.com/o/r":         "u:p",
+		"https://github.com:8443/o/r":    "",
+		"https://github.com.evil.io/o/r": "",
+		"https://evil.io/github.com/o/r": "",
+		"git@github.com:o/r.git":         "ssh -i /k",
+		"ssh://git@github.com/o/r.git":   "ssh -i /k",
+		"/srv/git/r.git":                 "",
+		"file:///srv/git/r.git":          "",
+	} {
+		cr, ok, err := creds(remote)
+		got := ""
+		if ok {
+			got = cr.SSHCommand
+			if cr.Username != "" {
+				got = cr.Username + ":" + cr.Password
+			}
+		}
+		if err != nil || got != want {
+			t.Errorf("%s: got %q %v, want %q", remote, got, err, want)
+		}
+	}
+	readFile = func(string) ([]byte, error) { return []byte("from-file\n"), nil }
+	defer func() { readFile = os.ReadFile }()
+	c, err = LoadConfig(with("HUM_GIT_HOST", "github.com", "HUM_GIT_USERNAME", "u", "HUM_GIT_PASSWORD_FILE", "/run/secrets/t"))
+	if err != nil || c.Git.Password != "from-file" {
+		t.Fatalf("password file: %q %v", c.Git.Password, err)
 	}
 }

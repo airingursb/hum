@@ -68,6 +68,14 @@ services:
       # Empty = webhooks off. Generate one with: openssl rand -hex 32
       HUM_MASTER_KEY: ${HUM_MASTER_KEY:-}
       HUM_LOG_LEVEL: ${HUM_LOG_LEVEL:-info}
+      # Git bridge: the committer of exported commits, and https credentials
+      # for the one host exports push to (e.g. github.com with a fine-grained
+      # token). Leave empty for import from public repos or local paths only.
+      HUM_GIT_COMMITTER_NAME: ${HUM_GIT_COMMITTER_NAME:-hum}
+      HUM_GIT_COMMITTER_EMAIL: ${HUM_GIT_COMMITTER_EMAIL:-hum@localhost}
+      HUM_GIT_HOST: ${HUM_GIT_HOST:-}
+      HUM_GIT_USERNAME: ${HUM_GIT_USERNAME:-}
+      HUM_GIT_PASSWORD: ${HUM_GIT_PASSWORD:-}
     ports:
       - "${HUM_PORT:-8080}:8080"
     healthcheck:

@@ -54,12 +54,14 @@ hum cat /demo/hello.txt
 | `HUM_PUBLIC_URL` | `http://localhost:8080` | 外面怎么访问 humd |
 | `HUM_S3_PUBLIC_ENDPOINT` | `http://localhost:8333` | 大文件的下载链接指向这里，要让客户端能连到 |
 | `HUM_PORT` / `HUM_S3_PORT` | `8080` / `8333` | 映射到本机的端口 |
+| `HUM_GIT_COMMITTER_NAME` / `HUM_GIT_COMMITTER_EMAIL` | `hum` / `hum@localhost` | 导出到 git 的提交用的提交者 |
+| `HUM_GIT_HOST` / `HUM_GIT_USERNAME` / `HUM_GIT_PASSWORD` | 空 | 导出推到 GitHub 用的 https 凭据，只发给 `HUM_GIT_HOST` 这一个主机。建议用只勾镜像仓、内容读写的细粒度令牌。从公开仓或服务器上的目录导入不用填 |
 
 humd 的全部配置见 `cmd/humd/config.go` 开头。
 
 ## 自检
 
-`deploy/smoke.sh` 从零起整套服务，发钥匙、建仓、写入、合入、重启 humd 后再读回来，最后全部删掉（`KEEP=1` 留着不删）。GitHub Actions 的 `compose smoke` 每次改到相关代码都跑它。
+`deploy/smoke.sh` 从零起整套服务，发钥匙、建仓、写入、合入、重启 humd 后再读回来；再在容器里建一个小 git 仓导进 hum、改一笔、导出回去，核对导出是接在原来历史后面的快进；最后全部删掉（`KEEP=1` 留着不删）。GitHub Actions 的 `compose smoke` 每次改到相关代码都跑它。
 
 ## 备份
 
