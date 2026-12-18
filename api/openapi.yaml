@@ -1,0 +1,2866 @@
+openapi: 3.1.0
+info:
+  title: hum API
+  version: 0.1.0-draft
+  summary: Hosted Unified Mainline - server-side code hosting for agents and people.
+  description: |
+    HTTP + JSON API of humd (plan section 9). The CLI `hum`, `hum mcp`, the
+    future web UI and every integration use only this API.
+
+    Draft for the v0.1 weekend (2026-12-19/20). Reconciliation choices are in
+    docs/DECISIONS.md; error codes in docs/errors.md and internal/apierr.
+
+    Conventions (9.1):
+    - All endpoints live under /api/v1; /healthz and /readyz have no prefix and no auth.
+    - Auth: `Authorization: Bearer hum_...` (access key, 13.1). Provenance
+      (principal, agent session, model, ticket) comes only from the key.
+    - Content hashes are `sha256:<64 hex>`; git ids are 40 hex; times are RFC 3339 UTC.
+    - Paths are absolute (`/hum/a.go`); directory prefixes end with `/`. The
+      server NFC-normalises paths and returns the normalised form.
+    - Versions (`ref`, `from`, `to`, `base`): `main`, `main@123`,
+      `legacy/<repo>@N`, `draft/d_...`, `draft/d_...@r3`, `git:<sha>`.
+      Reads of moving names (`main`, `draft/d_...`) return `X-Hum-Seq` /
+      `X-Hum-Draft-Rev`; clients pin later reads to `main@<seq>`.
+    - Every write needs an `Idempotency-Key` header (7.7). Same key + same body
+      replays the stored result with `Idempotent-Replayed: true`; same key +
+      different body is 422 IDEM_KEY_REUSED. Records are kept 14 days.
+    - Every error is `{"error":{"code","message","next","details",...}}`.
+      `next` holds copyable commands.
+    - `x-hum-ops` on each operation lists the key operations required; in
+      addition every path touched must be covered by the key's `paths`.
+      `x-hum-errors` lists the error codes the operation can return.
+    - v1 only adds: clients must ignore unknown fields and accept unknown enum
+      values and error codes (handle unknown codes by HTTP status).
+    - Lists use opaque cursors (`cursor` / `next_cursor`), `limit` default 100, max 1000.
+    - A merge whose files all equal the line head produces no new version: 200
+      with `unchanged: true` and the current `seq` (7.14).
+    - Retention ("keep only the latest versions", 6.13): v0.1 compiles the
+      `retention:` section of `/<repo>/.hum/merge.yaml`, serves GET /retention
+      and skips those paths in git export. The prune job, 410 VERSION_PRUNED
+      and the `pruned` marks on reads arrive in v0.2; their shapes are fixed here.
+
+    Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
+    GET /snapshots, POST /blobs/{sha256}:uploadUrl (multipart > 100 MB),
+    POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
+    POST /drafts/{id}/attestations, POST /commit, POST /revert,
+    POST /drafts/{id}/approvals, GET /drafts/{id}/review-status, GET /mounts,
+    POST /refs/{name}:freeze and :unfreeze, POST /admin/purge, OIDC login,
+    server-side MCP (/mcp), the event `retention.pruned` (with the v0.2 prune
+    job), and the version names `main-green`, `tag/*`, `release/*`.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+servers:
+  - url: 'http://{host}'
+    description: humd; locally the one from deploy/docker-compose.yaml
+    variables:
+      host:
+        default: 'localhost:8080'
+security:
+  - bearerAuth: []
+tags:
+  - name: health
+    description: Liveness and readiness, no key needed.
+  - name: read
+    description: Files, trees, history, diffs, changesets (section 8).
+  - name: drafts
+    description: Drafts, uploads, revisions, conflicts and merge (section 7).
+  - name: admin
+    description: Repos, keys, git import/export, audit (sections 6.8, 12, 13).
+  - name: events
+    description: Event pull and webhooks (section 15).
+
+paths:
+  /healthz:
+    get:
+      tags: [health]
+      operationId: healthz
+      summary: Process is alive
+      security: []
+      x-hum-ops: []
+      x-hum-errors: []
+      responses:
+        '200':
+          description: Alive.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+
+  /readyz:
+    get:
+      tags: [health]
+      operationId: readyz
+      summary: PG and object storage reachable
+      security: []
+      x-hum-ops: []
+      x-hum-errors: [UNAVAILABLE]
+      responses:
+        '200':
+          description: Ready.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Health' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/refs:
+    get:
+      tags: [read]
+      operationId: listRefs
+      summary: List lines and their heads
+      description: v0.1 returns `main` and `legacy/<repo>` lines.
+      x-hum-ops: [read]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
+      responses:
+        '200':
+          description: Lines.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RefList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/tree:
+    get:
+      tags: [read]
+      operationId: listTree
+      summary: List a directory
+      description: |
+        Files and subdirectories sorted by UTF-8 bytes of the name. Directories
+        the key cannot read are omitted, not reported (8.3). `depth` > 1 nests
+        `children`. The cursor pins the version.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - $ref: '#/components/parameters/Ref'
+        - name: path
+          in: query
+          required: true
+          description: Directory, ending with `/`. `/` lists repos.
+          schema: { $ref: '#/components/schemas/DirPath' }
+        - name: depth
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 8, default: 1 }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Directory listing.
+          headers:
+            X-Hum-Seq: { $ref: '#/components/headers/XHumSeq' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TreeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/files:
+    get:
+      tags: [read]
+      operationId: readFile
+      summary: Read one file, optionally by line ranges
+      description: |
+        Whole file: text in `content`, binary in `content_b64`, files over
+        1 MB as `download_url` (5 minutes). With `lines`, returns `ranges`
+        (text files only). `blob` is always the whole-file hash, usable as
+        `base_blob` for a later write. Active-change hints are included by default.
+        A version reclaimed by retention answers 410 VERSION_PRUNED with the
+        oldest version still readable (8.6; from v0.2).
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, VERSION_PRUNED, NOT_TEXT, RATE_LIMITED, INTERNAL]
+      parameters:
+        - $ref: '#/components/parameters/Ref'
+        - name: path
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/Path' }
+        - name: lines
+          in: query
+          description: 1-based inclusive ranges, comma separated; `10-` means to end of file.
+          schema: { $ref: '#/components/schemas/LineSpec' }
+        - $ref: '#/components/parameters/Hints'
+      responses:
+        '200':
+          description: File content.
+          headers:
+            X-Hum-Seq: { $ref: '#/components/headers/XHumSeq' }
+            X-Hum-Draft-Rev: { $ref: '#/components/headers/XHumDraftRev' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/files:batchGet:
+    post:
+      tags: [read]
+      operationId: batchGetFiles
+      summary: Read many files in one call
+      description: |
+        Read-only POST, no Idempotency-Key needed. Missing files come back with
+        `exists: false`; any path outside the key fails the whole call with
+        PATH_FORBIDDEN. Files whose requested version was reclaimed by retention
+        keep the call at 200 and carry `error: VERSION_PRUNED` plus `pruned`
+        on that item (8.6). At most 100 files per call (initial value).
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, NOT_TEXT, TOO_LARGE, RATE_LIMITED, INTERNAL]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BatchGetRequest' }
+      responses:
+        '200':
+          description: Files.
+          headers:
+            X-Hum-Seq: { $ref: '#/components/headers/XHumSeq' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchGetResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/diff:
+    get:
+      tags: [read]
+      operationId: diffVersions
+      summary: Differences between two versions under a prefix
+      description: |
+        Net change per path between `from` (exclusive) and `to` (inclusive).
+        `format=unified` adds a unified text diff for text files.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/Version' }
+        - name: to
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/Version' }
+        - name: prefix
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/PathOrPrefix' }
+        - $ref: '#/components/parameters/DiffFormat'
+      responses:
+        '200':
+          description: Diff.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiffResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/changesets/{seq}:
+    get:
+      tags: [read]
+      operationId: getChangeset
+      summary: One changeset
+      description: Files the key cannot read are omitted. `ref` defaults to `main`.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - name: seq
+          in: path
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: ref
+          in: query
+          description: Line name, e.g. `main` or `legacy/hum`.
+          schema: { type: string, default: main }
+      responses:
+        '200':
+          description: Changeset.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Changeset' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/history:
+    get:
+      tags: [read]
+      operationId: fileHistory
+      summary: Change history of a file
+      description: |
+        Newest first. v0.1: single files on `main`, continuing into
+        `legacy/<repo>` before the import snapshot. Each entry carries session
+        and ticket from the key that wrote it. Consecutive versions reclaimed
+        by retention are folded into one entry of `kind: pruned` unless
+        `expand=true` (8.6; from v0.2).
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/Path' }
+        - $ref: '#/components/parameters/Ref'
+        - name: expand
+          in: query
+          description: List pruned changes one by one (provenance only, no content).
+          schema: { type: boolean, default: false }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: History page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HistoryResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/resolve:
+    get:
+      tags: [read]
+      operationId: resolveGitCommit
+      summary: Map a git commit id to a changeset
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - name: repo
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/RepoName' }
+        - name: git
+          in: query
+          required: true
+          description: At least 7 hex characters; must be unique in the repo.
+          schema: { type: string, pattern: '^[0-9a-f]{7,40}$' }
+      responses:
+        '200':
+          description: Resolution.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitResolution' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/active-changes:
+    get:
+      tags: [read]
+      operationId: activeChanges
+      summary: Which live drafts also touch these paths
+      description: |
+        Hints only, never blocks (7.9). Counts drafts that are open, in review,
+        mergeable or conflicted and were active within the hint lifetime
+        (2 hours, initial value). Only paths the key can read are reported.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
+      parameters:
+        - name: paths
+          in: query
+          required: true
+          style: form
+          explode: false
+          description: Files or directory prefixes, comma separated.
+          schema:
+            type: array
+            minItems: 1
+            maxItems: 100
+            items: { $ref: '#/components/schemas/PathOrPrefix' }
+        - name: exclude_draft
+          in: query
+          schema: { $ref: '#/components/schemas/DraftId' }
+      responses:
+        '200':
+          description: Hints.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActiveChangesResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/retention:
+    get:
+      tags: [read]
+      operationId: getRetention
+      summary: Which retention rule applies to a path (hum retention show)
+      description: |
+        Matches the path against the rule set in force at `ref` (6.13). No
+        match returns `{"keep":"all"}`. Before any prune (always in v0.1)
+        `oldest_kept` is the path's first version. Keys that cannot read the
+        path get 404, as for reads (13.11).
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/Path' }
+        - $ref: '#/components/parameters/Ref'
+      responses:
+        '200':
+          description: Retention of the path.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionInfo' }
+              examples:
+                limited:
+                  value:
+                    path: /kb/topics/x/state/owners.json
+                    keep: limited
+                    repo: /kb/
+                    rule: { pattern: 'topics/*/state/**', keep_versions: 20, keep_days: 7, export: skip }
+                    rule_set_seq: 1001
+                    oldest_kept: main@1003
+                    pruned_ranges: 0
+                    pruned_changes: 0
+                all:
+                  value: { path: /kb/docs/guide.md, keep: all }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/drafts:
+    post:
+      tags: [drafts]
+      operationId: openDraft
+      summary: Open a draft
+      description: |
+        Declares the paths the draft will change (checked against the key
+        right away) and pins the base. Without `base` the draft starts from the
+        main head (v0.1 has no green line). `stacked_on` stacks the draft on
+        another draft (7.6, at most 4 layers). Returns active-change hints.
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OpenDraftRequest' }
+      responses:
+        '201':
+          description: Draft opened.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DraftOpened' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [drafts]
+      operationId: listDrafts
+      summary: List drafts
+      description: Newest activity first. Without `owner`, the caller's own drafts.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
+      parameters:
+        - name: owner
+          in: query
+          description: Principal, e.g. `user:alice`.
+          schema: { type: string }
+        - name: state
+          in: query
+          style: form
+          explode: false
+          description: Defaults to non-terminal states.
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/DraftState' }
+        - name: prefix
+          in: query
+          schema: { $ref: '#/components/schemas/PathOrPrefix' }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Drafts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DraftList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/drafts/{draft_id}:
+    get:
+      tags: [drafts]
+      operationId: getDraft
+      summary: Draft details
+      description: |
+        State, revision, base, declared paths, changed files and the number of
+        unresolved conflicts. Readable by the owner and by keys holding `merge`
+        on all of the draft's paths.
+      x-hum-ops: [read]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+      responses:
+        '200':
+          description: Draft.
+          headers:
+            X-Hum-Draft-Rev: { $ref: '#/components/headers/XHumDraftRev' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Draft' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/drafts/{draft_id}/diff:
+    get:
+      tags: [drafts]
+      operationId: draftDiff
+      summary: What a draft revision changed
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - name: rev
+          in: query
+          description: Revision to show; default the current one.
+          schema: { type: integer, minimum: 1 }
+        - name: against
+          in: query
+          description: '`base` (default) or `rN` for an earlier revision.'
+          schema: { type: string, pattern: '^(base|r[0-9]+)$', default: base }
+        - $ref: '#/components/parameters/DiffFormat'
+      responses:
+        '200':
+          description: Diff.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiffResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/drafts/{draft_id}/conflicts:
+    get:
+      tags: [drafts]
+      operationId: draftConflicts
+      summary: Unresolved conflicts of a draft
+      description: Same object as `error.details` of MERGE_CONFLICT (7.5). Empty list when none.
+      x-hum-ops: [read]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+      responses:
+        '200':
+          description: Conflicts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConflictDetails' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/drafts/{draft_id}/uploads:check:
+    post:
+      tags: [drafts]
+      operationId: checkUploads
+      summary: Which contents still need uploading
+      description: |
+        Read-only, no Idempotency-Key. The key needs write on every path. v0.1
+        has one confidentiality level, so the answer is truthful; restricted
+        levels (later) always answer `need: true` (7.3, 13.5).
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, RATE_LIMITED, INTERNAL]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UploadCheckRequest' }
+      responses:
+        '200':
+          description: Per item, whether to upload.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadCheckResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/drafts/{draft_id}/uploads/{sha256}:
+    put:
+      tags: [drafts]
+      operationId: uploadContent
+      summary: Upload one content object into the draft's staging area
+      description: |
+        Streams up to 100 MB (v0.1 has no multipart). `Content-Length` is
+        required. The server hashes while receiving; a mismatch is
+        HASH_MISMATCH and nothing is kept. Content-addressed, so no
+        Idempotency-Key; re-uploading the same content returns 200.
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, HASH_MISMATCH, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - name: sha256
+          in: path
+          required: true
+          description: '`sha256:<hex>` or bare 64 hex characters.'
+          schema: { type: string, pattern: '^(sha256:)?[0-9a-f]{64}$' }
+        - name: Content-Length
+          in: header
+          required: true
+          schema: { type: integer, minimum: 0, maximum: 104857600 }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentMediaType: application/octet-stream
+      responses:
+        '200':
+          description: Already staged in this draft.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Upload' }
+        '201':
+          description: Staged and verified.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Upload' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/changes:
+    post:
+      tags: [drafts]
+      operationId: writeChanges
+      summary: Write a batch of changes as one new revision
+      description: |
+        All-or-nothing. Checked in order (7.3): key paths, draft owner and
+        state, declared scope, path rules, stacked parent caught up,
+        `expected_rev`, each `base_blob` against the draft view, unresolved
+        conflicts, content available. `base_blob` guarantees an agent never
+        overwrites content it has not seen.
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangesRequest' }
+      responses:
+        '200':
+          description: New revision written.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RevisionResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MergeConflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/scope:
+    post:
+      tags: [drafts]
+      operationId: changeDraftScope
+      summary: Add or remove declared paths
+      description: |
+        Backs `hum draft scope`. Re-checks the key, returns fresh active-change
+        hints. Removing a prefix that still covers changed files is
+        INVALID_ARGUMENT. Does not create a revision but CAS-es on `expected_rev`.
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScopeRequest' }
+      responses:
+        '200':
+          description: Scope updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScopeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/rebase:
+    post:
+      tags: [drafts]
+      operationId: rebaseDraft
+      summary: Move the draft's base to a newer version (hum sync)
+      description: |
+        Files that merge cleanly get the new base and merged content; the rest
+        are recorded as conflicts. On conflicts the new revision is still
+        committed, the draft becomes `conflicted`, and the response is 409
+        MERGE_CONFLICT with structured conflicts.
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, MERGE_CONFLICT, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RebaseRequest' }
+      responses:
+        '200':
+          description: Rebased without conflicts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RevisionResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MergeConflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/resolve:
+    post:
+      tags: [drafts]
+      operationId: resolveConflicts
+      summary: Resolve conflicts explicitly
+      description: |
+        For each path: `base_blob` becomes the conflict's `target` ("I have
+        seen the other side"); new content follows `take`: `draft` keeps the
+        draft's content, `target` takes the other side (drops the draft's
+        change on that path), `content` uses the supplied content. One new
+        revision; when no conflicts remain the draft returns to `open`.
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, IDEM_KEY_REUSED, BLOB_MISSING, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResolveRequest' }
+      responses:
+        '200':
+          description: Resolved.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RevisionResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/merge:
+    post:
+      tags: [drafts]
+      operationId: mergeDraft
+      summary: Merge the draft into its line (hum submit)
+      description: |
+        Algorithm 7.4: decide every file outside the transaction (three-way
+        merge by path strategy), then one compare-and-swap on the line head.
+        Lost races are retried up to 5 times re-deciding only paths touched
+        since; then 409 REF_MOVED (retry with the same Idempotency-Key). Keys
+        without `merge` get 403 MERGE_NOT_ALLOWED (the draft is unchanged;
+        someone with merge runs the same call).
+
+        Content unchanged (7.4 step 7a, 7.14): when every file of the draft
+        already equals the line head, no changeset is created and the line
+        does not move. The draft is closed as merged (`merged_unchanged:
+        true`) and the response is 200 with `unchanged: true`, `seq` = the
+        current head and `changeset_hash: null`. It is stored as the
+        idempotent result like any other. No `changeset.merged` event is sent
+        (only `draft.state_changed`); the audit entry has `result: unchanged`.
+
+        `.hum/merge.yaml`: a broken file is 400 INVALID_ARGUMENT with
+        ConfigInvalidDetails. A draft that changes its `retention:` section
+        needs a key with `admin` in v0.1 (OP_FORBIDDEN otherwise), standing in
+        for human-only review (6.13).
+      x-hum-ops: [merge]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED, NOT_FOUND, BASE_TOO_OLD, MERGE_CONFLICT, CONFLICT_UNRESOLVED, REF_MOVED, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MergeRequest' }
+      responses:
+        '200':
+          description: Merged. The line advanced by exactly one version, or by none when `unchanged` is true.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MergeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MergeConflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/abandon:
+    post:
+      tags: [drafts]
+      operationId: abandonDraft
+      summary: Abandon a draft (restorable for 30 days)
+      description: Owner only; admins may abandon anyone's draft.
+      x-hum-ops: [write]
+      x-hum-errors: [IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReasonRequest' }
+      responses:
+        '200':
+          description: Abandoned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Draft' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/restore:
+    post:
+      tags: [drafts]
+      operationId: restoreDraft
+      summary: Restore an abandoned or expired draft
+      description: Within 30 days of closing. The base is unchanged; conflicts surface at merge or sync.
+      x-hum-ops: [write]
+      x-hum-errors: [IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Restored to open.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Draft' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/repos:
+    post:
+      tags: [admin]
+      operationId: createRepo
+      summary: Create a repo (a top-level prefix /<name>/)
+      description: |
+        A repo is a top-level directory of the namespace (DECISIONS D2). Every
+        written path must fall under a repo. No directory is created until the
+        first file is merged.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, ALREADY_EXISTS, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateRepoRequest' }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Repo' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [admin]
+      operationId: listRepos
+      summary: List repos the key can read
+      x-hum-ops: [read]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
+      responses:
+        '200':
+          description: Repos.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepoList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/whoami:
+    get:
+      tags: [admin]
+      operationId: whoami
+      summary: The calling key (backs `hum key show` without an id)
+      x-hum-ops: []
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, RATE_LIMITED, INTERNAL]
+      responses:
+        '200':
+          description: The key, without its secret.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Key' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/keys:
+    post:
+      tags: [admin]
+      operationId: issueKey
+      summary: Issue a key narrower than the caller's
+      description: |
+        Paths must be covered by the caller's paths, ops a subset of the
+        caller's ops, expiry no later than the caller's. The plaintext `secret`
+        is returned exactly once. Session keys need `agent_session` and
+        `expires_in` (at most 43200 s suggested). The first admin key is
+        created on the server with `humd bootstrap`, not via this endpoint.
+      x-hum-ops: [issue]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/IssueKeyRequest' }
+      responses:
+        '201':
+          description: Issued. Store `secret` now; it is never shown again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KeyIssued' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [admin]
+      operationId: listKeys
+      summary: List keys issued by the caller (all keys for admins)
+      x-hum-ops: [issue]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
+      parameters:
+        - name: principal
+          in: query
+          schema: { type: string }
+        - name: include_revoked
+          in: query
+          schema: { type: boolean, default: false }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Keys, never secrets.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KeyList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/keys/{key_id}:
+    get:
+      tags: [admin]
+      operationId: getKey
+      summary: One key, without its secret
+      description: Visible to the key itself, its issuer chain and admins.
+      x-hum-ops: []
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - $ref: '#/components/parameters/KeyIdPath'
+      responses:
+        '200':
+          description: Key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Key' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+    delete:
+      tags: [admin]
+      operationId: revokeKey
+      summary: Revoke a key and every key it issued
+      description: Effective on the next request (no key cache). Allowed for the issuer chain and admins.
+      x-hum-ops: [issue]
+      x-hum-errors: [IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/KeyIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - name: reason
+          in: query
+          schema: { type: string, maxLength: 500 }
+      responses:
+        '200':
+          description: Revoked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Key' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/imports:
+    post:
+      tags: [admin]
+      operationId: startImport
+      summary: Import a git repo with its full history (background job)
+      description: |
+        The server fetches `remote_url` itself (https URL or a path on the
+        server; credentials come from deployment config, never from the
+        request). First-parent history goes to `legacy/<repo>`, every commit's
+        tree hash is verified, then an import snapshot changeset is written on
+        `main` (12.2). The repo must exist and have no content on main.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, ALREADY_EXISTS, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StartImportRequest' }
+      responses:
+        '202':
+          description: Job queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/imports/{job_id}:
+    get:
+      tags: [admin]
+      operationId: getImport
+      summary: Import job progress and verification result
+      x-hum-ops: [admin]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - $ref: '#/components/parameters/JobIdPath'
+      responses:
+        '200':
+          description: Job.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/exports:
+    post:
+      tags: [admin]
+      operationId: startExport
+      summary: Deterministically export a repo's main history to git (background job)
+      description: |
+        Exports changesets after the last export as git commits with the frozen
+        rules of 12.4 (same history -> same commit ids), verifies every tree
+        against the interval table, optionally pushes to `export_remote` with
+        an expected old head. Push credentials come from deployment config.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/StartExportRequest' }
+      responses:
+        '202':
+          description: Job queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/exports/{job_id}:
+    get:
+      tags: [admin]
+      operationId: getExport
+      summary: Export job progress and result
+      x-hum-ops: [admin]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      parameters:
+        - $ref: '#/components/parameters/JobIdPath'
+      responses:
+        '200':
+          description: Job.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/audit:
+    get:
+      tags: [admin]
+      operationId: listAudit
+      summary: Page through the operation log
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
+      parameters:
+        - name: after
+          in: query
+          description: Return entries with id greater than this.
+          schema: { type: integer, format: int64, minimum: 0, default: 0 }
+        - name: principal
+          in: query
+          schema: { type: string }
+        - name: action
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Entries in id order.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/audit:verify:
+    post:
+      tags: [admin]
+      operationId: verifyAudit
+      summary: Recompute the audit chain and changeset chains
+      description: |
+        Read-only, no Idempotency-Key. Stops at the first mismatch and says
+        which entry and what kind of mismatch (acceptance item 17).
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerifyRequest' }
+      responses:
+        '200':
+          description: Report; `ok` is false when a mismatch was found.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VerifyReport' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/events:
+    get:
+      tags: [events]
+      operationId: listEvents
+      summary: Pull events after a cursor (long poll)
+      description: |
+        Events with id greater than `after`, oldest first, filtered by the
+        key's paths. `wait` > 0 holds the request until an event arrives or
+        the wait expires.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
+      parameters:
+        - name: after
+          in: query
+          schema: { type: integer, format: int64, minimum: 0, default: 0 }
+        - name: types
+          in: query
+          style: form
+          explode: false
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/EventType' }
+        - name: prefix
+          in: query
+          schema: { $ref: '#/components/schemas/PathOrPrefix' }
+        - name: wait
+          in: query
+          description: Seconds to long-poll.
+          schema: { type: integer, minimum: 0, maximum: 60, default: 0 }
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Events.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EventList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/webhooks:
+    post:
+      tags: [events]
+      operationId: createWebhook
+      summary: Register a push URL
+      description: |
+        Deliveries start after the current newest event (no backfill), in event
+        order, at least once, signed with `Hum-Signature`. Failures back off
+        exponentially (capped at 10 minutes, configurable) and later events
+        wait. The signing secret is returned once.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateWebhookRequest' }
+      responses:
+        '201':
+          description: Registered.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebhookCreated' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [events]
+      operationId: listWebhooks
+      summary: List push URLs and their delivery state
+      x-hum-ops: [admin]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
+      responses:
+        '200':
+          description: Webhooks, never secrets.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WebhookList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/webhooks/{hook_id}:
+    delete:
+      tags: [events]
+      operationId: deleteWebhook
+      summary: Delete a push URL
+      x-hum-ops: [admin]
+      x-hum-errors: [IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: hook_id
+          in: path
+          required: true
+          schema: { type: string, pattern: '^wh_[0-9A-HJKMNP-TV-Z]{26}$' }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204':
+          description: Deleted.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+webhooks:
+  humEvent:
+    post:
+      operationId: deliverEvent
+      summary: Event pushed by humd to a registered URL
+      description: |
+        Receivers verify `Hum-Signature` over the raw body before parsing,
+        reject timestamps older than 5 minutes, de-duplicate by
+        `Hum-Event-Id`, and answer 2xx quickly. Anything else is retried.
+      security: []
+      parameters:
+        - name: Hum-Event-Id
+          in: header
+          required: true
+          schema: { type: integer, format: int64 }
+        - name: Hum-Event-Type
+          in: header
+          required: true
+          schema: { $ref: '#/components/schemas/EventType' }
+        - name: Hum-Delivery-Attempt
+          in: header
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - name: Hum-Signature
+          in: header
+          required: true
+          description: '`t=<unix seconds>,v1=<hex HMAC-SHA256(secret, t + "." + raw body)>`'
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Event' }
+      responses:
+        '200':
+          description: Accepted; the cursor moves past this event.
+        '204':
+          description: Accepted.
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: hum_<43 base64url chars>
+      description: Access key (13.1). Only its sha256 is stored server-side.
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Required on every write (7.7). The CLI uses `<session>:<turn>:<n>` in
+        agent sessions, a ULID otherwise; retries reuse the same key.
+      schema: { type: string, minLength: 1, maxLength: 200 }
+    Ref:
+      name: ref
+      in: query
+      description: Version to read; default `main` (resolved to the head and echoed in X-Hum-Seq).
+      schema: { $ref: '#/components/schemas/Version' }
+    Hints:
+      name: hints
+      in: query
+      description: Include active-change hints for the paths read.
+      schema: { type: boolean, default: true }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from `next_cursor`.
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+    DiffFormat:
+      name: format
+      in: query
+      schema: { type: string, enum: [files, unified], default: files }
+    DraftIdPath:
+      name: draft_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/DraftId' }
+    KeyIdPath:
+      name: key_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/KeyId' }
+    JobIdPath:
+      name: job_id
+      in: path
+      required: true
+      schema: { type: string, pattern: '^j_[0-9A-HJKMNP-TV-Z]{26}$' }
+
+  headers:
+    XHumSeq:
+      description: The line version actually read when a moving name was requested.
+      schema: { type: integer, format: int64 }
+    XHumDraftRev:
+      description: Draft revision actually read for `draft/d_...`.
+      schema: { type: integer }
+    IdempotentReplayed:
+      description: '`true` when the response is a stored replay.'
+      schema: { type: boolean }
+    RetryAfter:
+      description: Seconds to wait before retrying with the same Idempotency-Key.
+      schema: { type: integer }
+    RateLimitLimit:
+      schema: { type: integer }
+    RateLimitRemaining:
+      schema: { type: integer }
+    RateLimitReset:
+      schema: { type: integer }
+
+  responses:
+    BadRequest:
+      description: 'INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Unauthorized:
+      description: 'UNAUTHENTICATED, KEY_EXPIRED.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Forbidden:
+      description: 'PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED. details: PathForbiddenDetails.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+          example:
+            error:
+              code: PATH_FORBIDDEN
+              message: key k_01JFR3ZB8W1V2Q6X7Y8Z9A0B1C cannot write /hum/src/main.go
+              next: [hum key show]
+              details:
+                path: /hum/src/main.go
+                need: write
+                key_id: k_01JFR3ZB8W1V2Q6X7Y8Z9A0B1C
+                key_paths: [/hum/docs/]
+              request_id: req_01JFR3ZC0D1E2F3G4H5J6K7M8N
+              retryable: false
+    NotFound:
+      description: NOT_FOUND (path, version, draft, changeset, key, job, repo).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Conflict:
+      description: 'BASE_MISMATCH, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, STACK_NOT_READY, ALREADY_EXISTS, IDEM_IN_PROGRESS (with Retry-After).'
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    MergeConflict:
+      description: |
+        MERGE_CONFLICT (details: ConflictDetails) and the other 409 codes of
+        this operation (BASE_MISMATCH, CONFLICT_UNRESOLVED, CASE_COLLISION,
+        FILE_DIR_CONFLICT, REF_MOVED, DRAFT_CLOSED, STACK_NOT_READY,
+        BASE_TOO_OLD, IDEM_IN_PROGRESS).
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: '#/components/schemas/MergeConflictEnvelope'
+              - $ref: '#/components/schemas/ErrorEnvelope'
+          example:
+            error:
+              code: MERGE_CONFLICT
+              message: 1 path could not be merged into main@1042
+              next:
+                - hum conflicts d_01JFR2K9Q8AB3CD4EF5GH6JK7M
+                - hum sync d_01JFR2K9Q8AB3CD4EF5GH6JK7M
+                - hum resolve d_01JFR2K9Q8AB3CD4EF5GH6JK7M /hum/internal/merge/diff3.go --take draft|target|file
+              request_id: req_01JFR3ZC0D1E2F3G4H5J6K7M8N
+              retryable: false
+              details:
+                draft_id: d_01JFR2K9Q8AB3CD4EF5GH6JK7M
+                rev: 3
+                base_seq: 1030
+                against: main@1042
+                conflicts:
+                  - path: /hum/internal/merge/diff3.go
+                    kind: both_modified
+                    strategy: text
+                    base: sha256:1a2b000000000000000000000000000000000000000000000000000000000000
+                    target: sha256:3c4d000000000000000000000000000000000000000000000000000000000000
+                    draft: sha256:5e6f000000000000000000000000000000000000000000000000000000000000
+                    target_changes:
+                      - seq: 1037
+                        author: user:bob
+                        agent_session: s_91c2
+                        draft_id: d_01JFQ8AAAAAAAAAAAAAAAAAAAA
+                        ticket: HUM-9
+                    hunks:
+                      - base_lines: { from: 40, to: 42 }
+                        target_lines: { from: 40, to: 43 }
+                        draft_lines: { from: 40, to: 41 }
+                        base: "if len(a) == 0 {\n\treturn b\n}\n"
+                        target: "if len(a) == 0 {\n\treturn b, nil\n}\n\n"
+                        draft: "if a == nil { return b }\n"
+                        truncated: false
+                    resolve: [draft, target, content]
+    PreconditionFailed:
+      description: 'REV_MISMATCH: another process wrote to the draft first. details: RevMismatchDetails.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    PayloadTooLarge:
+      description: TOO_LARGE.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Gone:
+      description: 'VERSION_PRUNED (from v0.2): the version was reclaimed by retention. details: VersionPrunedDetails.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+          example:
+            error:
+              code: VERSION_PRUNED
+              message: /kb/topics/x/state/owners.json at main@1200 was pruned by retention
+              next:
+                - hum cat /kb/topics/x/state/owners.json --ref main@1388
+                - hum log /kb/topics/x/state/owners.json
+              request_id: req_01JFR3ZC0D1E2F3G4H5J6K7M8N
+              retryable: false
+              details:
+                path: /kb/topics/x/state/owners.json
+                version: main@1200
+                pruned: { from: main@1003, to: main@1388, changes: 214 }
+                oldest_kept: main@1388
+                rule: { repo: /kb/, pattern: 'topics/*/state/**', keep_versions: 20, keep_days: 7 }
+    Unprocessable:
+      description: 'IDEM_KEY_REUSED, BLOB_MISSING, HASH_MISMATCH, NOT_TEXT, OUT_OF_DRAFT_SCOPE.'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Locked:
+      description: FROZEN.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    TooManyRequests:
+      description: RATE_LIMITED.
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+        RateLimit-Limit: { $ref: '#/components/headers/RateLimitLimit' }
+        RateLimit-Remaining: { $ref: '#/components/headers/RateLimitRemaining' }
+        RateLimit-Reset: { $ref: '#/components/headers/RateLimitReset' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Internal:
+      description: INTERNAL.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Unavailable:
+      description: UNAVAILABLE (PG failover, object storage error).
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  schemas:
+    # ---------- scalars ----------
+    Sha256:
+      type: string
+      pattern: '^sha256:[0-9a-f]{64}$'
+      examples: ['sha256:9f2c3b1f0a1d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b']
+    GitSha:
+      type: string
+      pattern: '^[0-9a-f]{40}$'
+    Path:
+      type: string
+      description: Absolute file path, NFC, no trailing slash, no `..`, at most 4096 bytes (255 per segment).
+      pattern: '^/.*[^/]$'
+      maxLength: 4096
+      examples: ['/hum/internal/merge/diff3.go']
+    DirPath:
+      type: string
+      description: Directory path ending with `/`; `/` is the root.
+      pattern: '^/(.*/)?$'
+      maxLength: 4096
+      examples: ['/hum/internal/']
+    PathOrPrefix:
+      type: string
+      description: A file path, or a directory prefix ending with `/`.
+      pattern: '^/'
+      maxLength: 4096
+    Version:
+      type: string
+      description: |
+        `main`, `main@N`, `legacy/<repo>`, `legacy/<repo>@N`, `draft/d_...`,
+        `draft/d_...@rN`, `git:<7-40 hex>`. `main-green`, tags and release
+        lines are rejected in v0.1 (INVALID_ARGUMENT).
+      examples: [main, 'main@1236', 'draft/d_01JFR2K9Q8AB3CD4EF5GH6JK7M@r3', 'git:4b1d2c3']
+    LineSpec:
+      type: string
+      pattern: '^[0-9]+-([0-9]+)?(,[0-9]+-([0-9]+)?)*$'
+      examples: ['10-40', '10-40,80-', '1-']
+    Timestamp:
+      type: string
+      format: date-time
+    DraftId:
+      type: string
+      pattern: '^d_[0-9A-HJKMNP-TV-Z]{26}$'
+    KeyId:
+      type: string
+      pattern: '^k_[0-9A-HJKMNP-TV-Z]{26}$'
+    RepoName:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9._-]{0,62}$'
+    Principal:
+      type: string
+      pattern: '^(user|app):[A-Za-z0-9._@-]+$'
+      examples: ['user:alice', 'app:indexer']
+    Labels:
+      type: object
+      additionalProperties: { type: string }
+    Cursor:
+      type: [string, 'null']
+      description: Opaque; null when there is no next page.
+
+    # ---------- enums (open: clients must accept unknown values) ----------
+    Mode:
+      type: string
+      enum: [file, exec, symlink, gitlink]
+    EntryType:
+      type: string
+      enum: [file, dir, symlink, gitlink]
+    FileOp:
+      type: string
+      enum: [add, modify, delete, chmod]
+    DraftState:
+      type: string
+      enum: [open, in_review, mergeable, conflicted, merged, abandoned, expired, folded]
+      description: v0.1 produces open, conflicted, merged, abandoned, expired.
+    ConflictKind:
+      type: string
+      enum: [both_modified, modify_delete, add_add, binary, mode, regenerate, case_collision, file_dir, stack_parent_gone]
+    Strategy:
+      type: string
+      enum: [text, append, none, regenerate, json, ast]
+      description: v0.1 implements text (diff3), append and none.
+    Take:
+      type: string
+      enum: [draft, target, content]
+      description: Conflict sides are named base / target / draft, never ours / theirs.
+    Op:
+      type: string
+      enum: [read, write, merge, admin, issue, review, attest, act_for]
+      description: v0.1 enforces read, write, merge, admin, issue; the rest are reserved.
+    KeyKind:
+      type: string
+      enum: [person, service, session, build]
+    ActorKind:
+      type: string
+      enum: [human, agent, service, import]
+    RefKind:
+      type: string
+      enum: [main, release, legacy]
+    EventType:
+      type: string
+      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed]
+    JobState:
+      type: string
+      enum: [queued, running, succeeded, failed]
+    ErrorCode:
+      type: string
+      pattern: '^[A-Z][A-Z0-9_]*$'
+      description: |
+        Stable error code; full table in docs/errors.md. v0.1: INVALID_ARGUMENT,
+        INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED,
+        PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED, NOT_FOUND,
+        ALREADY_EXISTS, BASE_MISMATCH, BASE_TOO_OLD, MERGE_CONFLICT,
+        CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, REF_MOVED,
+        DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH,
+        TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, HASH_MISMATCH, NOT_TEXT,
+        OUT_OF_DRAFT_SCOPE, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE.
+        Defined now, first sent in v0.2: VERSION_PRUNED (410).
+        Reserved: REVIEW_REQUIRED, CHECKS_REQUIRED, SECRET_BLOCKED, PURGED,
+        MOUNT_READ_ONLY, SESSION_PAUSED, CHILD_DRAFTS_OPEN, USE_FOLD.
+
+    # ---------- errors ----------
+    Error:
+      type: object
+      required: [code, message, next, details]
+      properties:
+        code: { $ref: '#/components/schemas/ErrorCode' }
+        message:
+          type: string
+          description: Human-readable, English, may change; never parse it.
+        next:
+          type: array
+          description: Copyable next commands; placeholders already filled.
+          items: { type: string }
+        details:
+          description: |
+            Code-specific object; `{}` when there is nothing to add. Shapes by code:
+            PATH_FORBIDDEN / OP_FORBIDDEN / MERGE_NOT_ALLOWED -> PathForbiddenDetails;
+            INVALID_PATH -> InvalidPathDetails; BASE_MISMATCH -> BaseMismatchDetails;
+            REV_MISMATCH -> RevMismatchDetails; BLOB_MISSING -> BlobMissingDetails;
+            OUT_OF_DRAFT_SCOPE -> ScopeDetails; DRAFT_CLOSED -> DraftClosedDetails;
+            REF_MOVED -> RefMovedDetails; MERGE_CONFLICT -> ConflictDetails;
+            VERSION_PRUNED -> VersionPrunedDetails; INVALID_ARGUMENT on a
+            broken .hum/merge.yaml -> ConfigInvalidDetails.
+          anyOf:
+            - $ref: '#/components/schemas/PathForbiddenDetails'
+            - $ref: '#/components/schemas/InvalidPathDetails'
+            - $ref: '#/components/schemas/BaseMismatchDetails'
+            - $ref: '#/components/schemas/RevMismatchDetails'
+            - $ref: '#/components/schemas/BlobMissingDetails'
+            - $ref: '#/components/schemas/ScopeDetails'
+            - $ref: '#/components/schemas/DraftClosedDetails'
+            - $ref: '#/components/schemas/RefMovedDetails'
+            - $ref: '#/components/schemas/ConflictDetails'
+            - $ref: '#/components/schemas/VersionPrunedDetails'
+            - $ref: '#/components/schemas/ConfigInvalidDetails'
+            - type: object
+              additionalProperties: true
+        request_id:
+          type: string
+          description: Same as the X-Request-Id response header.
+        retryable:
+          type: boolean
+          description: Safe to retry as-is with the same Idempotency-Key.
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error: { $ref: '#/components/schemas/Error' }
+    MergeConflictEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          allOf:
+            - $ref: '#/components/schemas/Error'
+            - type: object
+              properties:
+                code: { const: MERGE_CONFLICT }
+                details: { $ref: '#/components/schemas/ConflictDetails' }
+    PathForbiddenDetails:
+      type: object
+      properties:
+        path: { $ref: '#/components/schemas/PathOrPrefix' }
+        need: { $ref: '#/components/schemas/Op' }
+        key_id: { $ref: '#/components/schemas/KeyId' }
+        key_paths: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        key_ops: { type: array, items: { $ref: '#/components/schemas/Op' } }
+    InvalidPathDetails:
+      type: object
+      properties:
+        path: { type: string }
+        reason:
+          type: string
+          enum: [dotdot, dot_segment, empty_segment, control_char, backslash, too_long, segment_too_long, reserved, outside_repo, not_absolute]
+    BaseMismatchDetails:
+      type: object
+      properties:
+        paths:
+          type: array
+          items:
+            type: object
+            required: [path]
+            properties:
+              path: { $ref: '#/components/schemas/Path' }
+              expected: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+              actual: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+    RevMismatchDetails:
+      type: object
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        expected: { type: integer }
+        current: { type: integer }
+    BlobMissingDetails:
+      type: object
+      properties:
+        missing:
+          type: array
+          items: { $ref: '#/components/schemas/UploadProbe' }
+    ScopeDetails:
+      type: object
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        paths: { type: array, items: { $ref: '#/components/schemas/Path' } }
+        scope: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+    DraftClosedDetails:
+      type: object
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        state: { $ref: '#/components/schemas/DraftState' }
+        merged_seq: { type: [integer, 'null'] }
+        unchanged: { type: boolean, description: 'Merged without a new version (7.14).' }
+        restore_until: { type: [string, 'null'], format: date-time }
+    RefMovedDetails:
+      type: object
+      properties:
+        ref: { type: string }
+        attempts: { type: integer }
+        head_seq: { type: integer, format: int64 }
+
+    PrunedRange:
+      type: object
+      required: [from, to, changes]
+      properties:
+        from: { type: string, examples: ['main@1003'] }
+        to: { type: string, description: 'Exclusive.', examples: ['main@1388'] }
+        changes: { type: integer, description: 'Versions dropped in this range.' }
+        first_at: { $ref: '#/components/schemas/Timestamp' }
+        last_at: { $ref: '#/components/schemas/Timestamp' }
+    RetentionRuleRef:
+      type: object
+      required: [repo, pattern]
+      properties:
+        repo: { $ref: '#/components/schemas/DirPath' }
+        pattern: { type: string }
+        keep_versions: { type: [integer, 'null'] }
+        keep_days: { type: [integer, 'null'] }
+    VersionPrunedDetails:
+      type: object
+      required: [path, version, pruned, oldest_kept]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        version: { type: string }
+        pruned: { $ref: '#/components/schemas/PrunedRange' }
+        oldest_kept: { type: string, description: 'Oldest version still readable for this path.' }
+        rule: { $ref: '#/components/schemas/RetentionRuleRef' }
+    ConfigInvalidDetails:
+      type: object
+      required: [file, line, reason]
+      properties:
+        file: { type: string, examples: ['/kb/.hum/merge.yaml'] }
+        line: { type: integer }
+        field: { type: string, examples: ['retention[1].keep_versions'] }
+        reason:
+          type: string
+          enum: [missing_keep, below_minimum, bad_pattern, unknown_field, bad_value, syntax]
+
+    # ---------- shared objects ----------
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        version: { type: string, description: 'humd version, same as Hum-Server-Version' }
+        pg: { type: string, enum: [ok, down] }
+        object_store: { type: string, enum: [ok, down] }
+    Provenance:
+      type: object
+      description: Who made a change; always taken from the key (13.1).
+      required: [author]
+      properties:
+        author: { $ref: '#/components/schemas/Principal' }
+        author_name: { type: string }
+        author_email: { type: string }
+        on_behalf_of: { type: [string, 'null'] }
+        actor_kind: { $ref: '#/components/schemas/ActorKind' }
+        key_id: { type: [string, 'null'] }
+        agent_session: { type: [string, 'null'] }
+        agent_runtime: { type: [string, 'null'] }
+        agent_model: { type: [string, 'null'] }
+        ticket: { type: [string, 'null'] }
+        labels: { $ref: '#/components/schemas/Labels' }
+    ActiveChange:
+      type: object
+      required: [path, draft_id, owner, how, last_active_at, expires_at]
+      properties:
+        path: { $ref: '#/components/schemas/PathOrPrefix' }
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        title: { type: [string, 'null'] }
+        owner: { $ref: '#/components/schemas/Principal' }
+        agent_session: { type: [string, 'null'] }
+        ticket: { type: [string, 'null'] }
+        rev: { type: integer }
+        state: { $ref: '#/components/schemas/DraftState' }
+        how:
+          type: string
+          enum: [modified, declared]
+          description: '`modified`: the other draft already changed this file; `declared`: it only declared the path.'
+        scope: { type: [string, 'null'], description: 'Declared prefix when how = declared.' }
+        last_active_at: { $ref: '#/components/schemas/Timestamp' }
+        expires_at: { $ref: '#/components/schemas/Timestamp' }
+    LineRange:
+      type: object
+      required: [from, to]
+      properties:
+        from: { type: integer, minimum: 1 }
+        to: { type: integer, minimum: 0 }
+    LineSlice:
+      type: object
+      required: [from, to, text]
+      properties:
+        from: { type: integer, minimum: 1 }
+        to: { type: integer, description: 'Actual last line returned.' }
+        text: { type: string }
+
+    # ---------- reads ----------
+    Ref:
+      type: object
+      required: [name, kind, head_seq, head_hash, frozen]
+      properties:
+        name: { type: string, examples: [main, legacy/hum] }
+        kind: { $ref: '#/components/schemas/RefKind' }
+        head_seq: { type: integer, format: int64 }
+        head_hash: { $ref: '#/components/schemas/Sha256' }
+        frozen: { type: boolean }
+        frozen_reason: { type: [string, 'null'] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    RefList:
+      type: object
+      required: [refs]
+      properties:
+        refs: { type: array, items: { $ref: '#/components/schemas/Ref' } }
+    TreeEntry:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string }
+        type: { $ref: '#/components/schemas/EntryType' }
+        mode: { $ref: '#/components/schemas/Mode' }
+        blob: { $ref: '#/components/schemas/Sha256' }
+        size: { type: integer, format: int64 }
+        children:
+          type: array
+          items: { $ref: '#/components/schemas/TreeEntry' }
+        pruned:
+          type: boolean
+          description: The file existed at this version but its content was reclaimed; no blob or size (from v0.2).
+    TreeResponse:
+      type: object
+      required: [ref, seq, path, entries, next_cursor]
+      properties:
+        ref: { type: string }
+        seq: { type: integer, format: int64 }
+        draft_rev: { type: [integer, 'null'] }
+        path: { $ref: '#/components/schemas/DirPath' }
+        entries: { type: array, items: { $ref: '#/components/schemas/TreeEntry' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
+    FileResult:
+      type: object
+      required: [path, exists]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        exists: { type: boolean }
+        blob: { $ref: '#/components/schemas/Sha256' }
+        mode: { $ref: '#/components/schemas/Mode' }
+        size: { type: integer, format: int64 }
+        is_text: { type: boolean }
+        total_lines: { type: [integer, 'null'], description: 'Text files only.' }
+        content: { type: string, description: 'Whole text file when no `lines` and size <= 1 MB.' }
+        content_b64: { type: string, contentEncoding: base64, description: 'Whole binary file when size <= 1 MB.' }
+        ranges:
+          type: array
+          description: Present when `lines` was requested.
+          items: { $ref: '#/components/schemas/LineSlice' }
+        download_url: { type: string, format: uri, description: 'Files over 1 MB; valid 5 minutes.' }
+        truncated: { type: boolean, description: 'A requested range ran past the end of the file.' }
+        error:
+          type: string
+          description: 'Batch reads only: `VERSION_PRUNED` when this version was reclaimed (from v0.2). `exists` stays true.'
+        pruned: { $ref: '#/components/schemas/VersionPrunedDetails' }
+    FileResponse:
+      allOf:
+        - $ref: '#/components/schemas/FileResult'
+        - type: object
+          required: [ref, seq]
+          properties:
+            ref: { type: string }
+            seq: { type: integer, format: int64 }
+            draft_rev: { type: [integer, 'null'] }
+            active_changes:
+              type: array
+              items: { $ref: '#/components/schemas/ActiveChange' }
+    BatchGetRequest:
+      type: object
+      required: [files]
+      properties:
+        ref: { $ref: '#/components/schemas/Version' }
+        files:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            required: [path]
+            properties:
+              path: { $ref: '#/components/schemas/Path' }
+              lines: { $ref: '#/components/schemas/LineSpec' }
+        hints: { type: boolean, default: true }
+    BatchGetResponse:
+      type: object
+      required: [ref, seq, files]
+      properties:
+        ref: { type: string }
+        seq: { type: integer, format: int64 }
+        draft_rev: { type: [integer, 'null'] }
+        files: { type: array, items: { $ref: '#/components/schemas/FileResult' } }
+        active_changes: { type: array, items: { $ref: '#/components/schemas/ActiveChange' } }
+    DiffEntry:
+      type: object
+      required: [path, op]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        op: { $ref: '#/components/schemas/FileOp' }
+        old_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        new_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        old_mode: { oneOf: [{ $ref: '#/components/schemas/Mode' }, { type: 'null' }] }
+        new_mode: { oneOf: [{ $ref: '#/components/schemas/Mode' }, { type: 'null' }] }
+        unified: { type: string, description: 'format=unified, text files only.' }
+        pruned: { type: boolean, description: 'One side''s content was reclaimed; no line diff (from v0.2).' }
+    DiffResponse:
+      type: object
+      required: [from, to, entries]
+      properties:
+        from: { type: string, description: 'Resolved, e.g. main@1230 or draft/d_...@r2.' }
+        to: { type: string }
+        entries: { type: array, items: { $ref: '#/components/schemas/DiffEntry' } }
+    ChangesetFile:
+      type: object
+      required: [path, op]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        op: { $ref: '#/components/schemas/FileOp' }
+        old_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        new_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        old_mode: { oneOf: [{ $ref: '#/components/schemas/Mode' }, { type: 'null' }] }
+        new_mode: { oneOf: [{ $ref: '#/components/schemas/Mode' }, { type: 'null' }] }
+        merge_kind: { type: string, enum: [as_is, diff3, append] }
+    Changeset:
+      type: object
+      required: [ref, seq, hash, parent_hash, kind, message, by, file_count, files, created_at]
+      properties:
+        ref: { type: string }
+        seq: { type: integer, format: int64 }
+        hash: { $ref: '#/components/schemas/Sha256' }
+        parent_hash: { $ref: '#/components/schemas/Sha256' }
+        kind: { type: string, enum: [normal, revert, import, cherry_pick, purge] }
+        message: { type: string }
+        by: { $ref: '#/components/schemas/Provenance' }
+        draft_id: { type: [string, 'null'] }
+        draft_rev: { type: [integer, 'null'] }
+        auto_merged_files: { type: integer }
+        file_count: { type: integer }
+        files: { type: array, items: { $ref: '#/components/schemas/ChangesetFile' } }
+        git_commits:
+          type: array
+          description: git commit ids mapped to this changeset (import or export).
+          items: { $ref: '#/components/schemas/GitSha' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    HistoryEntry:
+      type: object
+      required: [kind, ref]
+      description: |
+        `kind: change` entries carry seq, op, blobs, message, by, created_at.
+        `kind: pruned` (from v0.2) folds consecutive reclaimed versions and
+        carries `pruned` only; pass `expand=true` to list them one by one.
+      properties:
+        kind: { type: string, enum: [change, pruned] }
+        pruned: { $ref: '#/components/schemas/PrunedRange' }
+        ref: { type: string }
+        seq: { type: integer, format: int64 }
+        op: { $ref: '#/components/schemas/FileOp' }
+        old_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        new_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        message: { type: string }
+        draft_id: { type: [string, 'null'] }
+        draft_rev: { type: [integer, 'null'] }
+        by: { $ref: '#/components/schemas/Provenance' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    HistoryResponse:
+      type: object
+      required: [path, entries, next_cursor]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        entries: { type: array, items: { $ref: '#/components/schemas/HistoryEntry' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
+    GitResolution:
+      type: object
+      required: [repo, git, ref, seq, relation]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
+        git: { $ref: '#/components/schemas/GitSha' }
+        ref: { type: string }
+        seq: { type: integer, format: int64 }
+        relation: { type: string, enum: [one_to_one, side_merge, exported] }
+    ActiveChangesResponse:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/ActiveChange' } }
+
+    # ---------- drafts ----------
+    OpenDraftRequest:
+      type: object
+      required: [title, paths]
+      properties:
+        title: { type: string, maxLength: 200 }
+        paths:
+          type: array
+          minItems: 1
+          maxItems: 200
+          description: Declared scope; files or directory prefixes ending with `/`. No wildcards.
+          items: { $ref: '#/components/schemas/PathOrPrefix' }
+        base:
+          type: string
+          description: '`main` (default) or `main@N`. Ignored when `stacked_on` is set.'
+          examples: [main, 'main@1230']
+        stacked_on: { oneOf: [{ $ref: '#/components/schemas/DraftId' }, { type: 'null' }] }
+        ticket: { type: string, description: 'Used only when the key carries no ticket.' }
+    DraftBase:
+      type: object
+      required: [ref, seq, requested]
+      properties:
+        ref: { type: string }
+        seq: { type: integer, format: int64 }
+        requested: { type: string, description: 'What the client asked for (`main` when omitted).' }
+        stacked_on: { type: [string, 'null'] }
+        stacked_on_rev: { type: [integer, 'null'] }
+    DraftOpened:
+      type: object
+      required: [draft_id, state, rev, base, paths, expires_at, active_changes]
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        state: { $ref: '#/components/schemas/DraftState' }
+        rev: { type: integer, const: 0 }
+        base: { $ref: '#/components/schemas/DraftBase' }
+        paths: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        expires_at: { $ref: '#/components/schemas/Timestamp' }
+        active_changes: { type: array, items: { $ref: '#/components/schemas/ActiveChange' } }
+    DraftFile:
+      type: object
+      required: [path, op, rev]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        op: { $ref: '#/components/schemas/FileOp' }
+        base_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        new_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        mode: { $ref: '#/components/schemas/Mode' }
+        rev: { type: integer }
+    Draft:
+      type: object
+      required: [draft_id, ref, state, rev, base, title, owner, paths, conflicts, expires_at, created_at, updated_at]
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        ref: { type: string }
+        state: { $ref: '#/components/schemas/DraftState' }
+        rev: { type: integer }
+        base: { $ref: '#/components/schemas/DraftBase' }
+        title: { type: [string, 'null'] }
+        ticket: { type: [string, 'null'] }
+        owner: { $ref: '#/components/schemas/Principal' }
+        by: { $ref: '#/components/schemas/Provenance' }
+        paths: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        files:
+          type: array
+          description: Omitted in lists.
+          items: { $ref: '#/components/schemas/DraftFile' }
+        conflicts: { type: integer, description: 'Number of unresolved conflicts.' }
+        merged_seq: { type: [integer, 'null'] }
+        merged_unchanged:
+          type: boolean
+          description: Closed as merged without a new version because every file already equalled main@merged_seq (7.14).
+        last_active_at: { $ref: '#/components/schemas/Timestamp' }
+        expires_at: { $ref: '#/components/schemas/Timestamp' }
+        closed_at: { type: [string, 'null'], format: date-time }
+        restore_until: { type: [string, 'null'], format: date-time }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        updated_at: { $ref: '#/components/schemas/Timestamp' }
+    DraftList:
+      type: object
+      required: [drafts, next_cursor]
+      properties:
+        drafts: { type: array, items: { $ref: '#/components/schemas/Draft' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
+    UploadProbe:
+      type: object
+      required: [path, sha256, size]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        sha256: { $ref: '#/components/schemas/Sha256' }
+        size: { type: integer, format: int64, minimum: 0 }
+    UploadCheckRequest:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items: { $ref: '#/components/schemas/UploadProbe' }
+    UploadCheckResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [path, sha256, need]
+            properties:
+              path: { $ref: '#/components/schemas/Path' }
+              sha256: { $ref: '#/components/schemas/Sha256' }
+              need: { type: boolean, description: 'true = upload it.' }
+    Upload:
+      type: object
+      required: [upload_id, sha256, size, state]
+      properties:
+        upload_id: { type: string, pattern: '^u_[0-9A-HJKMNP-TV-Z]{26}$' }
+        sha256: { $ref: '#/components/schemas/Sha256' }
+        size: { type: integer, format: int64 }
+        is_text: { type: boolean }
+        state: { type: string, enum: [receiving, received, verified, attached, void] }
+    CopyFrom:
+      type: object
+      required: [path, version]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        version: { $ref: '#/components/schemas/Version' }
+    Change:
+      type: object
+      description: |
+        One path. For add/modify give exactly one of `content_b64`
+        (<= 1 MB decoded), `new_blob` (uploaded to this draft) or `copy_from`.
+        `base_blob` is required for modify/delete/chmod and must equal the
+        path's content in the draft view. Rename = delete + add with `copy_from`.
+      required: [path, op]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        op: { $ref: '#/components/schemas/FileOp' }
+        base_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        mode: { $ref: '#/components/schemas/Mode' }
+        content_b64: { type: string, contentEncoding: base64 }
+        new_blob: { $ref: '#/components/schemas/Sha256' }
+        copy_from: { $ref: '#/components/schemas/CopyFrom' }
+        resolve:
+          type: boolean
+          default: false
+          description: This write settles an unresolved conflict on the path (= take content).
+    ChangesRequest:
+      type: object
+      required: [expected_rev, changes]
+      properties:
+        expected_rev: { type: integer, minimum: 0 }
+        message: { type: string, maxLength: 10000 }
+        changes:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          items: { $ref: '#/components/schemas/Change' }
+    AutoMerged:
+      type: object
+      required: [path, with, strategy]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        with: { type: string, description: 'Side merged with: main@1235 or draft/d_...@r5.' }
+        with_seq: { type: [integer, 'null'] }
+        strategy: { $ref: '#/components/schemas/Strategy' }
+    RevisionResult:
+      type: object
+      required: [draft_id, rev, state, changed]
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        rev: { type: integer }
+        state: { $ref: '#/components/schemas/DraftState' }
+        base_seq: { type: integer, format: int64 }
+        changed:
+          type: array
+          description: Normalised (NFC) paths as stored.
+          items: { $ref: '#/components/schemas/DraftFile' }
+        auto_merged: { type: array, items: { $ref: '#/components/schemas/AutoMerged' } }
+        active_changes: { type: array, items: { $ref: '#/components/schemas/ActiveChange' } }
+    ScopeRequest:
+      type: object
+      required: [expected_rev]
+      properties:
+        expected_rev: { type: integer, minimum: 0 }
+        add: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        remove: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+    ScopeResponse:
+      type: object
+      required: [draft_id, rev, paths]
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        rev: { type: integer }
+        paths: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        active_changes: { type: array, items: { $ref: '#/components/schemas/ActiveChange' } }
+    RebaseRequest:
+      type: object
+      required: [expected_rev]
+      properties:
+        expected_rev: { type: integer, minimum: 0 }
+        to:
+          type: string
+          description: '`main` (default) or `main@N`.'
+    Resolution:
+      type: object
+      required: [path, take]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        take: { $ref: '#/components/schemas/Take' }
+        content_b64: { type: string, contentEncoding: base64, description: 'take = content.' }
+        new_blob: { $ref: '#/components/schemas/Sha256' }
+        copy_from: { $ref: '#/components/schemas/CopyFrom' }
+    ResolveRequest:
+      type: object
+      required: [expected_rev, resolutions]
+      properties:
+        expected_rev: { type: integer, minimum: 0 }
+        resolutions:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/Resolution' }
+    MergeRequest:
+      type: object
+      required: [rev]
+      properties:
+        rev: { type: integer, minimum: 1, description: 'Must equal the draft''s current revision.' }
+    MergeResponse:
+      type: object
+      required: [merged, unchanged, ref, seq, changeset_hash, auto_merged, attempts]
+      properties:
+        merged: { type: boolean, const: true }
+        unchanged:
+          type: boolean
+          description: |
+            true = every file already equalled the line head: no new version,
+            `seq` is the current head, `changeset_hash` is null (7.14). Always
+            present so clients need not test for the field.
+        ref: { type: string }
+        seq: { type: integer, format: int64 }
+        changeset_hash: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        auto_merged: { type: array, items: { $ref: '#/components/schemas/AutoMerged' } }
+        dropped:
+          type: array
+          description: Paths removed from the change because both sides already had the same content.
+          items: { $ref: '#/components/schemas/Path' }
+        attempts: { type: integer, minimum: 1, maximum: 5 }
+    Hunk:
+      type: object
+      required: [base_lines, target_lines, draft_lines]
+      properties:
+        base_lines: { $ref: '#/components/schemas/LineRange' }
+        target_lines: { $ref: '#/components/schemas/LineRange' }
+        draft_lines: { $ref: '#/components/schemas/LineRange' }
+        base: { type: string }
+        target: { type: string }
+        draft: { type: string }
+        truncated: { type: boolean, description: 'Text omitted because it is long; read by line range.' }
+    TargetChange:
+      type: object
+      required: [seq, author]
+      properties:
+        seq: { type: integer, format: int64 }
+        author: { $ref: '#/components/schemas/Principal' }
+        agent_session: { type: [string, 'null'] }
+        draft_id: { type: [string, 'null'] }
+        ticket: { type: [string, 'null'] }
+    Conflict:
+      type: object
+      description: base = common ancestor, target = side merged into, draft = the draft itself (7.5).
+      required: [path, kind, resolve]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        kind: { $ref: '#/components/schemas/ConflictKind' }
+        strategy: { $ref: '#/components/schemas/Strategy' }
+        base: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        target: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        draft: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
+        target_changes: { type: array, items: { $ref: '#/components/schemas/TargetChange' } }
+        hunks: { type: array, items: { $ref: '#/components/schemas/Hunk' } }
+        other_path: { type: string, description: 'case_collision / file_dir.' }
+        command: { type: string, description: 'regenerate (reserved).' }
+        resolve:
+          type: array
+          description: Allowed `take` values for this conflict.
+          items: { $ref: '#/components/schemas/Take' }
+    ConflictDetails:
+      type: object
+      required: [draft_id, rev, against, conflicts]
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        rev: { type: integer }
+        base_seq: { type: integer, format: int64 }
+        against: { type: string, examples: ['main@1042', 'draft/d_01JFQ8AAAAAAAAAAAAAAAAAAAA@r5'] }
+        conflicts: { type: array, items: { $ref: '#/components/schemas/Conflict' } }
+    ReasonRequest:
+      type: object
+      properties:
+        reason: { type: string, maxLength: 500 }
+
+    # ---------- admin ----------
+    CreateRepoRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { $ref: '#/components/schemas/RepoName' }
+        export_remote: { type: string, description: 'git remote for exports, e.g. git@github.com:airingursb/hum.git' }
+    Repo:
+      type: object
+      required: [name, prefix, mode, created_at]
+      properties:
+        name: { $ref: '#/components/schemas/RepoName' }
+        prefix: { $ref: '#/components/schemas/DirPath' }
+        mode: { type: string, enum: [normal, follow, frozen] }
+        remote_url: { type: [string, 'null'] }
+        default_branch: { type: [string, 'null'] }
+        export_remote: { type: [string, 'null'] }
+        legacy_ref: { type: [string, 'null'] }
+        cutover_seq: { type: [integer, 'null'] }
+        last_exported_seq: { type: [integer, 'null'] }
+        last_exported_sha: { oneOf: [{ $ref: '#/components/schemas/GitSha' }, { type: 'null' }] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    RepoList:
+      type: object
+      required: [repos]
+      properties:
+        repos: { type: array, items: { $ref: '#/components/schemas/Repo' } }
+    IssueKeyRequest:
+      type: object
+      required: [kind, paths, ops]
+      properties:
+        name: { type: string, maxLength: 200 }
+        kind: { $ref: '#/components/schemas/KeyKind' }
+        principal: { $ref: '#/components/schemas/Principal' }
+        author_name: { type: string }
+        author_email: { type: string, format: email }
+        paths:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/PathOrPrefix' }
+        ops:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/Op' }
+        expires_in: { type: integer, minimum: 60, description: 'Seconds; required for session keys.' }
+        agent_session: { type: string }
+        agent_runtime: { type: string }
+        agent_model: { type: string }
+        ticket: { type: string }
+        labels: { $ref: '#/components/schemas/Labels' }
+    Key:
+      type: object
+      required: [key_id, kind, principal, paths, ops, created_at]
+      properties:
+        key_id: { $ref: '#/components/schemas/KeyId' }
+        name: { type: [string, 'null'] }
+        kind: { $ref: '#/components/schemas/KeyKind' }
+        principal: { $ref: '#/components/schemas/Principal' }
+        author_name: { type: string }
+        author_email: { type: string }
+        paths: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        ops: { type: array, items: { $ref: '#/components/schemas/Op' } }
+        can_merge: { type: boolean, description: 'Convenience, equals `merge` in ops.' }
+        parent_key_id: { type: [string, 'null'] }
+        issued_by: { $ref: '#/components/schemas/Principal' }
+        agent_session: { type: [string, 'null'] }
+        agent_runtime: { type: [string, 'null'] }
+        agent_model: { type: [string, 'null'] }
+        ticket: { type: [string, 'null'] }
+        labels: { $ref: '#/components/schemas/Labels' }
+        expires_at: { type: [string, 'null'], format: date-time }
+        revoked_at: { type: [string, 'null'], format: date-time }
+        revoked_reason: { type: [string, 'null'] }
+        last_used_at: { type: [string, 'null'], format: date-time }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    KeyIssued:
+      type: object
+      required: [key, secret]
+      properties:
+        key: { $ref: '#/components/schemas/Key' }
+        secret:
+          type: string
+          pattern: '^hum_[A-Za-z0-9_-]{43}$'
+          description: Plaintext key, shown only in this response.
+    KeyList:
+      type: object
+      required: [keys, next_cursor]
+      properties:
+        keys: { type: array, items: { $ref: '#/components/schemas/Key' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
+    StartImportRequest:
+      type: object
+      required: [repo, remote_url]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
+        remote_url: { type: string, description: 'https URL or a path readable by humd.' }
+        branch: { type: string, description: 'Default branch of the source when omitted.' }
+    StartExportRequest:
+      type: object
+      required: [repo]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
+        push: { type: boolean, default: true }
+        remote: { type: string, description: 'Overrides the repo''s export_remote for this run.' }
+    ImportResult:
+      type: object
+      properties:
+        commits_imported: { type: integer }
+        side_commits_mapped: { type: integer }
+        files_verified: { type: integer }
+        tree_mismatches: { type: integer, description: 'Must be 0; the first mismatch stops the job.' }
+        legacy_ref: { type: string }
+        legacy_head_seq: { type: integer, format: int64 }
+        snapshot_seq: { type: integer, format: int64, description: 'main seq of the import snapshot.' }
+        source_head: { $ref: '#/components/schemas/GitSha' }
+    ExportResult:
+      type: object
+      properties:
+        commits_written: { type: integer }
+        from_seq: { type: integer, format: int64 }
+        to_seq: { type: integer, format: int64 }
+        head: { $ref: '#/components/schemas/GitSha' }
+        pushed: { type: boolean }
+        remote: { type: [string, 'null'] }
+    Job:
+      type: object
+      required: [job_id, kind, repo, state, created_at]
+      properties:
+        job_id: { type: string }
+        kind: { type: string, enum: [import, export] }
+        repo: { $ref: '#/components/schemas/RepoName' }
+        state: { $ref: '#/components/schemas/JobState' }
+        progress:
+          type: object
+          properties:
+            done: { type: integer }
+            total: { type: [integer, 'null'] }
+            last_git_sha: { type: [string, 'null'] }
+        result:
+          oneOf:
+            - $ref: '#/components/schemas/ImportResult'
+            - $ref: '#/components/schemas/ExportResult'
+            - type: 'null'
+        error: { oneOf: [{ $ref: '#/components/schemas/Error' }, { type: 'null' }] }
+        created_by: { $ref: '#/components/schemas/Principal' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        started_at: { type: [string, 'null'], format: date-time }
+        finished_at: { type: [string, 'null'], format: date-time }
+    AuditEntry:
+      type: object
+      required: [id, at, principal, action, target, result, prev_hash, hash]
+      properties:
+        id: { type: integer, format: int64 }
+        at: { $ref: '#/components/schemas/Timestamp' }
+        principal: { $ref: '#/components/schemas/Principal' }
+        key_id: { type: [string, 'null'] }
+        on_behalf_of: { type: [string, 'null'] }
+        agent_session: { type: [string, 'null'] }
+        action: { type: string, examples: [draft.merge, key.issue] }
+        target: { type: string, examples: ['draft/d_01JFR2K9Q8AB3CD4EF5GH6JK7M', 'main@1043'] }
+        result: { type: string, enum: [ok, denied, unchanged] }
+        error_code: { type: [string, 'null'] }
+        idem_key: { type: [string, 'null'] }
+        detail: { type: [object, 'null'] }
+        prev_hash: { $ref: '#/components/schemas/Sha256' }
+        hash: { $ref: '#/components/schemas/Sha256' }
+    AuditList:
+      type: object
+      required: [entries, next_after]
+      properties:
+        entries: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } }
+        next_after: { type: [integer, 'null'], description: 'Pass as `after`; null at the end.' }
+    VerifyRequest:
+      type: object
+      properties:
+        audit_only: { type: boolean, default: false }
+        from_id: { type: integer, format: int64, minimum: 0, default: 0 }
+    VerifyReport:
+      type: object
+      required: [ok, audit_checked]
+      properties:
+        ok: { type: boolean }
+        audit_checked: { type: integer, format: int64 }
+        lines:
+          type: array
+          items:
+            type: object
+            required: [ref, checked, ok]
+            properties:
+              ref: { type: string }
+              checked: { type: integer, format: int64 }
+              ok: { type: boolean }
+        first_failure:
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [chain, id, problem]
+              properties:
+                chain: { type: string, description: '`audit` or a line name.' }
+                id: { type: integer, format: int64, description: 'Audit id or changeset seq.' }
+                at: { $ref: '#/components/schemas/Timestamp' }
+                action: { type: string }
+                problem: { type: string, enum: [content_changed, chain_broken, gap, head_mismatch] }
+
+    # ---------- events ----------
+    EventActor:
+      type: object
+      required: [principal]
+      properties:
+        principal: { $ref: '#/components/schemas/Principal' }
+        on_behalf: { type: [string, 'null'] }
+        key_id: { type: [string, 'null'] }
+        session: { type: [string, 'null'] }
+        runtime: { type: [string, 'null'] }
+        model: { type: [string, 'null'] }
+        ticket: { type: [string, 'null'] }
+        labels: { $ref: '#/components/schemas/Labels' }
+    ChangesetMergedData:
+      type: object
+      required: [ref, seq, hash, kind, prefixes, files, files_truncated]
+      properties:
+        ref: { type: string }
+        seq: { type: integer, format: int64 }
+        hash: { $ref: '#/components/schemas/Sha256' }
+        kind: { type: string, enum: [normal, revert, import, cherry_pick, purge] }
+        draft: { type: [object, 'null'], properties: { id: { type: string }, rev: { type: integer } } }
+        prefixes: { type: array, items: { $ref: '#/components/schemas/DirPath' } }
+        files: { type: array, items: { $ref: '#/components/schemas/ChangesetFile' } }
+        files_truncated: { type: boolean, description: 'More than 200 files; fetch GET /changesets/{seq}.' }
+        auto_merged: { type: array, items: { $ref: '#/components/schemas/AutoMerged' } }
+    DraftConflictData:
+      type: object
+      required: [conflict, next]
+      properties:
+        conflict: { $ref: '#/components/schemas/ConflictDetails' }
+        next: { type: array, items: { type: string } }
+    DraftCreatedData:
+      type: object
+      required: [draft_id, base_seq, paths]
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        base_seq: { type: integer, format: int64 }
+        paths: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        active_changes: { type: array, items: { $ref: '#/components/schemas/ActiveChange' } }
+    DraftRevisedData:
+      type: object
+      required: [draft_id, rev, kind, paths]
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        rev: { type: integer }
+        kind: { type: string, enum: [changes, rebase, resolve, follow_stack] }
+        paths: { type: array, items: { $ref: '#/components/schemas/Path' } }
+    DraftStateChangedData:
+      type: object
+      required: [draft_id, from, to]
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        from: { $ref: '#/components/schemas/DraftState' }
+        to: { $ref: '#/components/schemas/DraftState' }
+        merged_seq: { type: [integer, 'null'] }
+        unchanged: { type: boolean, description: 'Merged without a new version (7.14).' }
+    Event:
+      type: object
+      description: Same envelope for webhooks and GET /events (15.3). No file contents, no secrets.
+      required: [id, type, schema, at, actor, data]
+      properties:
+        id: { type: integer, format: int64, description: 'Global cursor.' }
+        type: { $ref: '#/components/schemas/EventType' }
+        schema: { type: integer, const: 1 }
+        at: { $ref: '#/components/schemas/Timestamp' }
+        actor: { $ref: '#/components/schemas/EventActor' }
+        data:
+          anyOf:
+            - $ref: '#/components/schemas/ChangesetMergedData'
+            - $ref: '#/components/schemas/DraftConflictData'
+            - $ref: '#/components/schemas/DraftCreatedData'
+            - $ref: '#/components/schemas/DraftRevisedData'
+            - $ref: '#/components/schemas/DraftStateChangedData'
+    EventList:
+      type: object
+      required: [events, next_after]
+      properties:
+        events: { type: array, items: { $ref: '#/components/schemas/Event' } }
+        next_after: { type: integer, format: int64, description: 'Pass as `after` next time.' }
+    CreateWebhookRequest:
+      type: object
+      required: [url]
+      properties:
+        url: { type: string, format: uri, description: 'https by default; deployments may allow http for local tests.' }
+        types: { type: array, items: { $ref: '#/components/schemas/EventType' }, description: 'Empty = all.' }
+        prefixes: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' }, description: 'Empty = everything the key can read.' }
+    Webhook:
+      type: object
+      required: [hook_id, url, types, prefixes, state, cursor, created_at]
+      properties:
+        hook_id: { type: string, pattern: '^wh_[0-9A-HJKMNP-TV-Z]{26}$' }
+        url: { type: string, format: uri }
+        types: { type: array, items: { $ref: '#/components/schemas/EventType' } }
+        prefixes: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        key_id: { $ref: '#/components/schemas/KeyId' }
+        owner: { $ref: '#/components/schemas/Principal' }
+        state: { type: string, enum: [active, retrying, paused] }
+        cursor: { type: integer, format: int64, description: 'Last event id delivered with 2xx.' }
+        attempts: { type: integer }
+        next_attempt_at: { type: [string, 'null'], format: date-time }
+        last_status: { type: [integer, 'null'] }
+        last_error: { type: [string, 'null'] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    WebhookCreated:
+      type: object
+      required: [webhook, secret]
+      properties:
+        webhook: { $ref: '#/components/schemas/Webhook' }
+        secret: { type: string, description: 'HMAC signing secret, shown only in this response.' }
+    WebhookList:
+      type: object
+      required: [webhooks]
+      properties:
+        webhooks: { type: array, items: { $ref: '#/components/schemas/Webhook' } }
+
+    # ---------- retention (6.13) ----------
+    RetentionRule:
+      type: object
+      required: [pattern, export]
+      properties:
+        pattern: { type: string, description: 'Relative to the repo root; * and **.' }
+        keep_versions: { type: [integer, 'null'], minimum: 1 }
+        keep_days: { type: [integer, 'null'], minimum: 1 }
+        export: { type: string, enum: [skip], description: 'Only value for now (12.11).' }
+    RetentionInfo:
+      type: object
+      required: [path, keep]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        keep:
+          type: string
+          enum: [all, limited]
+          description: '`all` = no rule matches, every version is kept; the other fields are then omitted.'
+        repo: { $ref: '#/components/schemas/DirPath' }
+        rule: { $ref: '#/components/schemas/RetentionRule' }
+        rule_set_seq: { type: integer, format: int64, description: 'main seq from which this rule set applies.' }
+        oldest_kept: { type: string, description: 'Oldest version still readable.' }
+        pruned_ranges: { type: integer, description: 'Always 0 in v0.1.' }
+        pruned_changes: { type: integer, format: int64, description: 'Always 0 in v0.1.' }
