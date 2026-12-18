@@ -186,9 +186,19 @@ func TestRow05WriteAndMerge(t *testing.T) {
 	if str(w.obj, "rev") != "1" {
 		r.Fatalf("hum write: rev %s, want 1", str(w.obj, "rev"))
 	}
+	patch := "--- /dev/null\n+++ b/" + repo + "/hello.txt\n"
+	if p := E.humOK(r, key, nil, "diff", id, "--patch"); !strings.HasPrefix(unifiedOf(p.obj), patch) ||
+		!strings.Contains(unifiedOf(p.obj), "+hello hum\n") {
+		r.Fatalf("hum diff %s --patch: %s, want a unified diff adding hello.txt", id, p)
+	} else {
+		patch = unifiedOf(p.obj)
+	}
 	s := E.humOK(r, key, nil, "submit", id)
 	if str(s.obj, "merged") != "true" || str(s.obj, "seq") != fmt.Sprint(before+1) {
 		r.Fatalf("hum submit: %s, want merged at main@%d", s, before+1)
+	}
+	if sh := E.humOK(r, key, nil, "show", fmt.Sprintf("main@%d", before+1), "--patch"); unifiedOf(asMap(sh.obj["diff"])) != patch {
+		r.Fatalf("hum show main@%d --patch: %s, want the draft's patch %q", before+1, sh, patch)
 	}
 	if after := E.mainSeq(r); after != before+1 {
 		r.Fatalf("main went from %d to %d, want +1", before, after)
@@ -202,7 +212,24 @@ func TestRow05WriteAndMerge(t *testing.T) {
 		r.Fatalf("hum draft show after merge: state %s", str(show.obj, "state"))
 	}
 	r.ok("hum draft new, write, submit: main %d -> %d, file readable, draft merged", before, before+1)
+	r.ok("hum diff <draft> --patch and hum show main@%d --patch print the same unified diff", before+1)
 	r.finish()
+}
+
+// unifiedOf is the "unified" text of a diff body's only entry, "" when the
+// body has not exactly one entry.
+func unifiedOf(body map[string]any) string {
+	es, _ := body["entries"].([]any)
+	if len(es) != 1 {
+		return ""
+	}
+	u, _ := asMap(es[0])["unified"].(string)
+	return u
+}
+
+func asMap(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
 }
 
 // Row 6: non-conflicting edits auto-merge. 19.7: two drafts change
