@@ -25,7 +25,7 @@ Usage:
   hum log <path> [--ref LINE] [--limit N] [--cursor C] [--expand] [--jsonl]
   hum show <line>@<seq>                        (hum show main@1237)
   hum diff <from> <to> <prefix> [--patch]
-  hum diff <draft> [--rev N] [--against base|rN]
+  hum diff <draft> [--rev N] [--against base|rN] [--patch]
   hum retention show <path> [--ref R]
   hum resolve-git [<repo>] <git sha> [--repo R]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]

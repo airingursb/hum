@@ -157,13 +157,10 @@ func (a *app) diff(ctx context.Context, cmd string, args []string) error {
 		if !strings.HasPrefix(id, "d_") || strings.Contains(id, "@") {
 			return usagef(cmd, "hum diff with one argument takes a draft id, like hum diff d_01JFR2")
 		}
-		if *unified {
-			return usagef(cmd, "--patch is not supported for drafts yet; read a file with hum cat <path> --ref draft/%s", id)
-		}
 		if *rev < 0 {
 			return usagef(cmd, "--rev is 1 or more")
 		}
-		return a.draftDiff(ctx, cmd, id, *rev, *against, g)
+		return a.draftDiff(ctx, cmd, id, *rev, *against, *unified, g)
 	}
 	if *rev != 0 || *against != "" {
 		return usagef(cmd, "--rev and --against go with hum diff <draft>")

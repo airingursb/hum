@@ -261,20 +261,25 @@ func printSide(a *app, name, text string) {
 	}
 }
 
-// draftDiff: hum diff <draft>, GET /drafts/{id}/diff.
-func (a *app) draftDiff(ctx context.Context, cmd string, id string, rev int, against string, g *globals) error {
+// draftDiff: hum diff <draft>, GET /drafts/{id}/diff; with patch,
+// format=unified.
+func (a *app) draftDiff(ctx context.Context, cmd string, id string, rev int, against string, patch bool, g *globals) error {
 	c, err := a.client(g)
 	if err != nil {
 		return err
 	}
-	d, err := c.DraftDiff(ctx, id, client.DraftDiffRequest{Rev: rev, Against: against})
+	req := client.DraftDiffRequest{Rev: rev, Against: against}
+	if patch {
+		req.Format = "unified"
+	}
+	d, err := c.DraftDiff(ctx, id, req)
 	if err != nil {
 		return err
 	}
 	if !g.human {
 		return a.emit(d.Raw)
 	}
-	a.printDiff(d, "", false)
+	a.printDiff(d, "", patch)
 	return nil
 }
 

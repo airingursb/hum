@@ -156,7 +156,22 @@ func TestDiffDraft(t *testing.T) {
 	if q := srv.Requests()[len(srv.Requests())-1].Query; q != "against=base&rev=1" {
 		t.Fatalf("query %q", q)
 	}
-	for _, args := range [][]string{{"diff", id, "--patch"}, {"diff", "main@1"}, {"diff", "main@1", "main@1", "/hum/", "--rev", "1"}} {
+	r = run(t, srv, nil, "", "diff", id, "--patch")
+	es = r.out(t)["entries"].([]any)
+	if want := "--- /dev/null\n+++ b/hum/b.md\n@@ -0,0 +1,1 @@\n+b\n"; r.code != 0 || len(es) != 1 || es[0].(map[string]any)["unified"] != want {
+		t.Fatalf("--patch: exit %d: %s", r.code, r.stdout)
+	}
+	if q := srv.Requests()[len(srv.Requests())-1].Query; q != "format=unified" {
+		t.Fatalf("--patch query %q", q)
+	}
+	r = run(t, srv, nil, "", "diff", id, "--patch", "--rev", "1", "-H")
+	if want := "add    /hum/b.md\n--- /dev/null\n+++ b/hum/b.md\n@@ -0,0 +1,1 @@\n+b\n"; r.code != 0 || !strings.HasSuffix(r.stdout, want) {
+		t.Fatalf("--patch -H: exit %d: %q", r.code, r.stdout)
+	}
+	if q := srv.Requests()[len(srv.Requests())-1].Query; q != "format=unified&rev=1" {
+		t.Fatalf("--patch --rev query %q", q)
+	}
+	for _, args := range [][]string{{"diff", "main@1"}, {"diff", "main@1", "main@1", "/hum/", "--rev", "1"}} {
 		if r = run(t, srv, nil, "", args...); r.code != apierr.ExitUsage {
 			t.Errorf("%v: exit %d: %s", args, r.code, r.stdout)
 		}
