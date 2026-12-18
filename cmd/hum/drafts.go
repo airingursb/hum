@@ -350,9 +350,13 @@ func parseLineSeq(cmd, v string) (string, int64, error) {
 	return line, seq, nil
 }
 
-// show: GET /changesets/{seq}?ref=<line>.
+// show: GET /changesets/{seq}?ref=<line>. With --patch it also reads
+// GET /diff?from=<line>@<seq-1>&to=<line>@<seq>&format=unified under the
+// changeset's files and adds it to the output: JSON gets the body as is
+// under "diff", -H prints the patch after the file table.
 func (a *app) show(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
+	patch := fs.Bool("patch", false, "add the changeset's unified text diff (GET /diff with format=unified)")
 	pos, err := parse(fs, cmd, args)
 	if err != nil {
 		return err
@@ -376,8 +380,25 @@ func (a *app) show(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	var d *client.DiffResponse
+	prefix := ""
+	if *patch {
+		paths := make([]string, len(cs.Files))
+		for i, f := range cs.Files {
+			paths[i] = f.Path
+		}
+		prefix = commonDir(paths)
+		d, err = c.Diff(ctx, client.DiffRequest{From: fmt.Sprintf("%s@%d", line, seq-1), To: fmt.Sprintf("%s@%d", line, seq),
+			Prefix: prefix, Format: "unified"})
+		if err != nil {
+			return err
+		}
+	}
 	if !g.human {
-		return a.emit(cs.Raw)
+		if d == nil {
+			return a.emit(cs.Raw)
+		}
+		return a.emitWith(cs.Raw, "diff", d.Raw)
 	}
 	fmt.Fprintf(a.stdout, "changeset %s@%d  %s\n", cs.Ref, cs.Seq, cs.Hash)
 	fmt.Fprintf(a.stdout, "kind:    %s\n", cs.Kind)
@@ -407,7 +428,30 @@ func (a *app) show(ctx context.Context, cmd string, args []string) error {
 	if cs.FileCount > len(cs.Files) {
 		fmt.Fprintf(a.stdout, "(%d of %d files shown; your key cannot read the rest)\n", len(cs.Files), cs.FileCount)
 	}
+	if d != nil {
+		fmt.Fprintln(a.stdout)
+		a.printDiff(d, prefix, true)
+	}
 	return nil
+}
+
+// commonDir is the deepest directory ("/hum/internal/") that holds every
+// path; "/" when there are none.
+func commonDir(paths []string) string {
+	if len(paths) == 0 {
+		return "/"
+	}
+	dir := func(p string) string { return p[:strings.LastIndexByte(p, '/')+1] }
+	out := dir(paths[0])
+	for _, p := range paths[1:] {
+		for !strings.HasPrefix(p, out) {
+			out = dir(strings.TrimSuffix(out, "/"))
+		}
+	}
+	if out == "" {
+		return "/"
+	}
+	return out
 }
 
 // mv renames a file in a draft as one revision: delete the old path and
