@@ -298,7 +298,7 @@ v0.1 就做第 1～3 条（导出时跳过）：导出规则一旦用过就冻�
 | 事 | 做法 | 为什么 |
 |---|---|---|
 | 不引 go-git | blob、目录树、提交的编码和哈希用标准库写（`crypto/sha1`、`compress/zlib`），测试里和 `git hash-object`、`git mktree`、`git write-tree`、`git commit-tree` 逐个比；拉取源仓、读源仓对象（`git rev-list --first-parent`、`git cat-file --batch`）、推送（`git push --force-with-lease`）调本机 `git`，部署镜像要装 `git` | 第 4.5 节要 go-git 做的就是"算哈希、读写对象"这两件，标准库够；推送走 git 自己的协议实现最不容易错。要换 go-git 只换 `git.go` 里拉取、读对象、推送这几处，编码和导出规则不动 |
-| 调 `git` 的环境 | 和本机配置隔离：`GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_TERMINAL_PROMPT=0`；`GIT_ALLOW_PROTOCOL` 导入只许 `https:file`，导出多一个 `ssh`；地址里带用户名密码的直接拒（D22） | 凭据只从部署配置来：https 的用户名密码经子进程的环境变量交给 credential helper，ssh 用 `GIT_SSH_COMMAND`，都不进命令行、不进地址、不落盘 |
+| 调 `git` 的环境 | 和本机配置隔离：`GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_TERMINAL_PROMPT=0`；`GIT_ALLOW_PROTOCOL` 导入只许 `https:file`，导出多一个 `ssh`；地址收 https（不带用户名密码）和服务器上的绝对路径，导出另收 `ssh://…` 和 `user@host:path`；绝对路径也可以写成 `file:///绝对路径`（或 `file://localhost/…`），服务端先换成路径本身再检查、再交给 git，路径里不许有 `..`；别的主机名、带查询或片段的 `file://` 拒掉；地址里带用户名密码的直接拒（D22） | 凭据只从部署配置来：https 的用户名密码经子进程的环境变量交给 credential helper，ssh 用 `GIT_SSH_COMMAND`，都不进命令行、不进地址、不落盘 |
 | 导入时怎么算差异 | 自己比两棵树（同哈希的子树直接跳过），结果等于 `git diff-tree -r --no-renames`（测试逐个提交比过）；先删后加，文件变目录、目录变文件都对；`100664` 这类 git 早就不写的权限位 hum 存不下，直接报出是哪个提交 | 不用每个提交起一个 `git diff-tree` 进程；读对象只用一个常驻的 `git cat-file --batch`，内容按流交给 `PutBlob`，不整份放内存 |
 | 导入校验 | 每个提交两道：本地按差异更新的树哈希 = 源提交的树哈希；再从核心按 `legacy/<仓>@N` 用 `ListTree` + `BlobInfo` 重算一遍，也要相等（每 N 个提交一次可配，默认每个）。最后主线导入快照再比一次 | 第 12.2 节第 5 步、验收第 3 条 |
 | 导出器的起点 | 每次导出开始时，从核心按区间表重算一次起点版本的树（`ListTree` + `BlobInfo`，按那一版的保留规则去掉"不导出"的路径），之后逐个变更集只重算改到的目录；`export_trees` 只写不读 | `core.Bridge` 没有读 `export_trees` 的方法；重算一次起点的代价是一个仓的文件数，换来不依赖本机盘、换实例也一样 |
