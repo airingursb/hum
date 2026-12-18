@@ -102,8 +102,8 @@ func TestDiff(t *testing.T) {
 		t.Fatalf("query %q", q)
 	}
 
-	r = run(t, srv, nil, "", "diff", "d_01JFR2")
-	if r.code != apierr.ExitUsage || !strings.Contains(r.stdout, "not supported yet") {
-		t.Fatalf("draft form: exit %d: %s", r.code, r.stdout)
+	r = run(t, srv, nil, "", "diff", "main@1", "main@2")
+	if r.code != apierr.ExitUsage {
+		t.Fatalf("two versions without a prefix: exit %d: %s", r.code, r.stdout)
 	}
 }

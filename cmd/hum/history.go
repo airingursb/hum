@@ -140,19 +140,37 @@ func firstLine(s string) string {
 	return s
 }
 
-// diff: GET /diff between two versions under a prefix. The workspace form
-// (no arguments) needs hum checkout and the draft form needs
-// GET /drafts/{id}/diff on the server; neither is here yet.
+// diff: GET /diff between two versions under a prefix, or, with one draft
+// argument, GET /drafts/{id}/diff. The workspace form (no arguments) needs
+// hum checkout, which is not here yet.
 func (a *app) diff(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
 	unified := fs.Bool("patch", false, "include a unified text diff for text files (format=unified)")
+	rev := fs.Int("rev", 0, "with a draft: the revision to show; default the current one")
+	against := fs.String("against", "", "with a draft: base (default) or rN, an earlier revision")
 	pos, err := parse(fs, cmd, args)
 	if err != nil {
 		return err
 	}
+	if len(pos) == 1 {
+		id := strings.TrimPrefix(pos[0], "draft/")
+		if !strings.HasPrefix(id, "d_") || strings.Contains(id, "@") {
+			return usagef(cmd, "hum diff with one argument takes a draft id, like hum diff d_01JFR2")
+		}
+		if *unified {
+			return usagef(cmd, "--patch is not supported for drafts yet; read a file with hum cat <path> --ref draft/%s", id)
+		}
+		if *rev < 0 {
+			return usagef(cmd, "--rev is 1 or more")
+		}
+		return a.draftDiff(ctx, cmd, id, *rev, *against, g)
+	}
+	if *rev != 0 || *against != "" {
+		return usagef(cmd, "--rev and --against go with hum diff <draft>")
+	}
 	if len(pos) != 3 {
-		return usagef(cmd, "hum diff takes <from> <to> <prefix>, like hum diff main@1230 main@1237 /hum/internal/ "+
-			"(diffing a workspace or a draft is not supported yet)")
+		return usagef(cmd, "hum diff takes <from> <to> <prefix>, like hum diff main@1230 main@1237 /hum/internal/, "+
+			"or a draft, like hum diff d_01JFR2 (diffing a workspace is not supported yet)")
 	}
 	prefix, err := absPath(cmd, pos[2])
 	if err != nil {
@@ -173,15 +191,6 @@ func (a *app) diff(ctx context.Context, cmd string, args []string) error {
 	if !g.human {
 		return a.emit(d.Raw)
 	}
-	fmt.Fprintf(a.stdout, "%s..%s under %s: %d paths\n", d.From, d.To, prefix, len(d.Entries))
-	for _, e := range d.Entries {
-		fmt.Fprintf(a.stdout, "%-6s %s\n", e.Op, e.Path)
-		if e.Unified != "" {
-			fmt.Fprint(a.stdout, e.Unified)
-			if !strings.HasSuffix(e.Unified, "\n") {
-				fmt.Fprintln(a.stdout)
-			}
-		}
-	}
+	a.printDiff(d, prefix)
 	return nil
 }

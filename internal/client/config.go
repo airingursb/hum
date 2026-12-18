@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -201,4 +202,100 @@ func first(vs ...string) string {
 		}
 	}
 	return ""
+}
+
+// ConfigFilePath is the config file LoadConfig reads: $HUM_CONFIG, else
+// ~/.hum/config.yaml.
+func ConfigFilePath(getenv func(string) string) (string, error) {
+	p, err := configPath(getenv)
+	if err == nil && p == "" {
+		err = errors.New("no home directory for ~/.hum/config.yaml; set HUM_CONFIG")
+	}
+	return p, err
+}
+
+// SetConfigValues writes values (key -> value; "" removes the key) into
+// the config file at path, keeping its other lines and comments. The file
+// and a missing ~/.hum get mode 600 and 700; the file is replaced
+// atomically. Never pass the key itself: the file only names key_file.
+func SetConfigValues(path string, values map[string]string) error {
+	var lines []string
+	if data, err := os.ReadFile(path); err == nil {
+		if _, err := parseFlatYAML(strings.NewReader(string(data)), path); err != nil {
+			return err
+		}
+		lines = strings.Split(strings.TrimRight(string(data), "\n"), "\n")
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("read config: %w", err)
+	}
+	done := map[string]bool{}
+	var out []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		k, _, ok := strings.Cut(trimmed, ":")
+		k = strings.TrimSpace(k)
+		v, set := values[k]
+		if !ok || strings.HasPrefix(trimmed, "#") || !set {
+			out = append(out, line)
+			continue
+		}
+		if !done[k] && v != "" {
+			s, err := configLine(k, v)
+			if err != nil {
+				return err
+			}
+			out = append(out, s)
+		}
+		done[k] = true
+	}
+	keys := make([]string, 0, len(values))
+	for k := range values {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if done[k] || values[k] == "" {
+			continue
+		}
+		s, err := configLine(k, values[k])
+		if err != nil {
+			return err
+		}
+		out = append(out, s)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.yaml")
+	if err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(strings.Join(out, "\n") + "\n"); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write config: %w", err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return fmt.Errorf("write config: %w", err)
+	}
+	return nil
+}
+
+// configLine renders "key: value", double-quoting values the flat parser
+// would otherwise misread.
+func configLine(k, v string) (string, error) {
+	if strings.ContainsAny(v, "\"\n\r") {
+		return "", fmt.Errorf("config value for %s cannot contain quotes or newlines", k)
+	}
+	if strings.Contains(v, " #") || strings.ContainsAny(v[:1], "'[{|>&*#") || strings.TrimSpace(v) != v {
+		return fmt.Sprintf("%s: %q", k, v), nil
+	}
+	return k + ": " + v, nil
 }
