@@ -1,0 +1,271 @@
+// Package testserver starts a complete humd inside the calling process, for
+// end-to-end tests (tests/e2e) and local experiments.
+//
+// It is NOT cmd/humd (issue #23, Airing's). It only wires the packages that
+// exist into the same shape humd will have, so the wiring below can be lifted
+// into humd:
+//
+//	store.Open + store.Migrate  -> a fresh PostgreSQL database
+//	store.FSStore               -> core.ObjectStore (temp dir, signed GETs on /_objects/)
+//	store.ULIDs                 -> core.IDs
+//	merge.Merger                -> core.FileMerger
+//	events.Dispatcher           -> webhook delivery, woken by core and by store.Listener
+//	pgcore.Service              -> core.Service
+//	api.Server                  -> /healthz, /readyz, /api/v1/* on an httptest.Server
+//	pgcore.Bootstrap            -> the first admin key (humd bootstrap)
+//
+// Test-only shortcuts, which humd must not copy: webhook secrets are stored
+// in plaintext (OpenSecret is the identity function; humd decrypts with
+// HUM_MASTER_KEY), and every Server gets its own database that Close drops.
+package testserver
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/airingursb/hum/internal/api"
+	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/core/pgcore"
+	"github.com/airingursb/hum/internal/events"
+	"github.com/airingursb/hum/internal/merge"
+	"github.com/airingursb/hum/internal/store"
+)
+
+// Options configures Start.
+type Options struct {
+	// DSN points at a PostgreSQL server where the role may CREATE DATABASE.
+	// Start creates hum_e2e_<random> there and Close drops it.
+	DSN string
+	// Logger receives humd's logs; nil discards them.
+	Logger *slog.Logger
+	// WebhookBackoff is the first retry delay of webhook delivery; 0 means
+	// 200 ms (events.DefaultBackoffBase is 5 s, too slow for tests).
+	WebhookBackoff time.Duration
+	// WebhookPoll is the dispatcher's safety poll; 0 means 500 ms.
+	WebhookPoll time.Duration
+	// Version is reported by /healthz; "" means "testserver".
+	Version string
+}
+
+// Server is one running in-process humd.
+type Server struct {
+	// URL is the base address (no /api/v1), for HUM_SERVER.
+	URL string
+	// AdminKey is the plaintext of the bootstrap admin key (paths "/", all
+	// ops), and Admin the same key authenticated.
+	AdminKey string
+	Admin    core.Caller
+
+	Pool       *pgxpool.Pool
+	Core       *pgcore.Service
+	Objects    *store.FSStore
+	Events     *store.EventStore
+	Dispatcher *events.Dispatcher
+	// Database is the name of the database Start created.
+	Database string
+
+	http      *httptest.Server
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	adminDSN  string
+	objectDir string
+	closeOnce sync.Once
+}
+
+// Start builds and starts a Server. Call Close when done.
+func Start(ctx context.Context, opt Options) (srv *Server, err error) {
+	if opt.DSN == "" {
+		return nil, errors.New("testserver: Options.DSN is required")
+	}
+	log := opt.Logger
+	if log == nil {
+		log = slog.New(slog.NewTextHandler(discard{}, nil))
+	}
+	s := &Server{adminDSN: opt.DSN}
+	defer func() {
+		if err != nil {
+			s.Close()
+		}
+	}()
+
+	// A fresh database, so every run starts from migration 0001.
+	var rb [6]byte
+	_, _ = rand.Read(rb[:])
+	s.Database = "hum_e2e_" + hex.EncodeToString(rb[:])
+	if err := adminExec(ctx, opt.DSN, "CREATE DATABASE "+s.Database); err != nil {
+		s.Database = ""
+		return nil, fmt.Errorf("testserver: create database: %w", err)
+	}
+	dsn, err := withDatabase(opt.DSN, s.Database)
+	if err != nil {
+		return nil, err
+	}
+	// store.Open checks readiness, which needs the schema: migrate first on
+	// a short-lived pool (humd runs `humd migrate` the same way).
+	mp, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("testserver: open pool: %w", err)
+	}
+	_, err = store.Migrate(ctx, mp, log)
+	mp.Close()
+	if err != nil {
+		return nil, fmt.Errorf("testserver: migrate: %w", err)
+	}
+	if s.Pool, err = store.Open(ctx, store.DBConfig{DSN: dsn, MaxConns: 40}); err != nil {
+		return nil, err
+	}
+
+	// The HTTP listener comes first: the object store's signed URLs need
+	// its address.
+	mux := http.NewServeMux()
+	s.http = httptest.NewUnstartedServer(mux)
+	s.URL = "http://" + s.http.Listener.Addr().String()
+
+	if s.objectDir, err = os.MkdirTemp("", "hum-e2e-objects-"); err != nil {
+		return nil, err
+	}
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret)
+	s.Objects, err = store.NewFSStore(s.objectDir, store.WithSigning(store.SignConfig{BaseURL: s.URL + "/_objects", Secret: secret}))
+	if err != nil {
+		return nil, err
+	}
+
+	s.Events = store.NewEventStore(s.Pool)
+	backoff := opt.WebhookBackoff
+	if backoff <= 0 {
+		backoff = 200 * time.Millisecond
+	}
+	poll := opt.WebhookPoll
+	if poll <= 0 {
+		poll = 500 * time.Millisecond
+	}
+	s.Dispatcher, err = events.New(events.Config{
+		Store:        s.Events,
+		OpenSecret:   func(enc []byte) ([]byte, error) { return enc, nil }, // test only: plaintext secrets
+		Timeout:      2 * time.Second,
+		BackoffBase:  backoff,
+		BackoffMax:   2 * time.Second,
+		PollInterval: poll,
+		Logger:       log,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	s.Core, err = pgcore.New(pgcore.Config{
+		Pool:     s.Pool,
+		Objects:  s.Objects,
+		IDs:      store.NewULIDs(time.Now, rand.Reader),
+		Merger:   merge.Merger{},
+		Notifier: s.Dispatcher,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	issued, err := s.Core.Bootstrap(ctx, core.BootstrapRequest{Principal: "user:e2e-admin",
+		AuthorName: "E2E Admin", AuthorEmail: "e2e-admin@example.com", Name: "e2e bootstrap"})
+	if err != nil {
+		return nil, fmt.Errorf("testserver: bootstrap: %w", err)
+	}
+	s.AdminKey = issued.Secret
+	if s.Admin, err = s.Core.Authenticate(ctx, issued.Secret); err != nil {
+		return nil, fmt.Errorf("testserver: authenticate admin: %w", err)
+	}
+
+	apiSrv := api.New(api.Config{
+		Core:    s.Core,
+		Idem:    store.NewIdemStore(s.Pool),
+		Version: orDefault(opt.Version, "testserver"),
+		PingDB:  func(ctx context.Context) error { return store.Ready(ctx, s.Pool) },
+		PingObjectStore: func(ctx context.Context) error {
+			_, err := s.Objects.Exists(ctx, "blobs/ping")
+			return err
+		},
+		Logger: log,
+	})
+	mux.Handle("/_objects/", http.StripPrefix("/_objects", s.Objects.Handler()))
+	mux.Handle("/", apiSrv.Handler())
+	s.http.Start()
+
+	runCtx, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	listener := store.NewListener(s.Pool, s.Dispatcher, store.WithListenerLogger(log))
+	s.wg.Add(2)
+	go func() { defer s.wg.Done(); _ = listener.Run(runCtx) }()
+	go func() { defer s.wg.Done(); _ = s.Dispatcher.Run(runCtx) }()
+	return s, nil
+}
+
+// Close stops the server and drops its database and object directory.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		if s.http != nil {
+			s.http.Close()
+		}
+		if s.cancel != nil {
+			s.cancel()
+		}
+		s.wg.Wait()
+		if s.Pool != nil {
+			s.Pool.Close()
+		}
+		if s.Database != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_ = adminExec(ctx, s.adminDSN, "DROP DATABASE IF EXISTS "+s.Database+" WITH (FORCE)")
+			cancel()
+		}
+		if s.objectDir != "" {
+			_ = os.RemoveAll(s.objectDir)
+		}
+	})
+}
+
+func adminExec(ctx context.Context, dsn, sql string) error {
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return err
+	}
+	defer conn.Close(context.WithoutCancel(ctx))
+	_, err = conn.Exec(ctx, sql)
+	return err
+}
+
+// withDatabase returns dsn pointing at database db (URL or key=value form).
+func withDatabase(dsn, db string) (string, error) {
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return "", fmt.Errorf("testserver: parse dsn: %w", err)
+		}
+		u.Path = "/" + db
+		return u.String(), nil
+	}
+	return dsn + " dbname=" + db, nil
+}
+
+func orDefault(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
+}
+
+type discard struct{}
+
+func (discard) Write(p []byte) (int, error) { return len(p), nil }
