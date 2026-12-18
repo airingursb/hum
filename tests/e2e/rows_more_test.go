@@ -34,8 +34,11 @@ import (
 //
 // The source is a small repo built here (adds, edits, a delete, a nested
 // directory, an executable bit), or HUM_E2E_IMPORT_REPO (a local clone with
-// full history, e.g. of hum itself). The import runs on the server through
-// POST /imports, so the source path must be readable by the server.
+// full history, e.g. of hum itself). HUM_E2E_IMPORT_BRANCH picks the branch
+// to import; without it the server imports the source's default branch, which
+// a clone with a detached HEAD (a CI checkout) does not have. The import runs
+// on the server through POST /imports, so the source path must be readable by
+// the server.
 func TestRow03Import(t *testing.T) {
 	r := row(t, 3, "import git history: commit count and every file match")
 	src := os.Getenv("HUM_E2E_IMPORT_REPO")
@@ -47,10 +50,19 @@ func TestRow03Import(t *testing.T) {
 	if E.srv == nil {
 		r.note("external server: it must be able to read %s", src)
 	}
+	head := "HEAD"
+	branch := os.Getenv("HUM_E2E_IMPORT_BRANCH")
+	if branch != "" {
+		head = "refs/heads/" + branch
+		r.note("branch %s from HUM_E2E_IMPORT_BRANCH", branch)
+	}
 	repo := repoName(3)
 	E.createRepo(r, repo)
 	E.cliNote(r, "import-git", "POST /imports")
 	body := map[string]any{"repo": repo, "remote_url": src}
+	if branch != "" {
+		body["branch"] = branch
+	}
 	job := E.startJob(r, "imports", body, "imp-"+repo)
 	if again := E.startJob(r, "imports", body, "imp-"+repo); again.JobID != job.JobID || !again.replayed {
 		r.Fatalf("POST /imports replayed with the same Idempotency-Key gave job %s (replayed %v), want %s", again.JobID, again.replayed, job.JobID)
@@ -65,7 +77,7 @@ func TestRow03Import(t *testing.T) {
 		SourceHead      string `json:"source_head"`
 	}
 	decode(r, job.Result, &res)
-	shas := gitLines(r, src, "rev-list", "--first-parent", "--reverse", "HEAD")
+	shas := gitLines(r, src, "rev-list", "--first-parent", "--reverse", head)
 	if res.CommitsImported != len(shas) || res.TreeMismatches != 0 || res.SourceHead != shas[len(shas)-1] {
 		r.Fatalf("import result %s: git has %d commits on the first-parent chain, head %s", job.Result, len(shas), shas[len(shas)-1])
 	}
@@ -85,12 +97,12 @@ func TestRow03Import(t *testing.T) {
 			checked++
 		}
 	}
-	for _, f := range gitLines(r, src, "ls-tree", "-r", "--name-only", "HEAD") {
-		if readMain(r, c, "/"+repo+"/"+f, "main") != gitOut(r, src, "show", "HEAD:"+f) {
-			r.Fatalf("%s on main differs from git HEAD", f)
+	for _, f := range gitLines(r, src, "ls-tree", "-r", "--name-only", head) {
+		if readMain(r, c, "/"+repo+"/"+f, "main") != gitOut(r, src, "show", head+":"+f) {
+			r.Fatalf("%s on main differs from git %s", f, head)
 		}
 	}
-	r.ok("every file of every imported commit reads back identical by git sha (%d reads), and main equals HEAD", checked)
+	r.ok("every file of every imported commit reads back identical by git sha (%d reads), and main equals %s", checked, head)
 	r.finish()
 }
 
