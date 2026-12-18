@@ -433,8 +433,8 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 - **路径撞名分两处报**：路径本身不合法，写入时就回 400 `INVALID_PATH`；和线上已有的名字只差大小写，要到写入或合入时才知道，回 409 `CASE_COLLISION`。
 - **为什么 `VERSION_PRUNED` 是 410 不是 404**：404 的意思是「这里没有」，agent 会以为路径写错了去别处找；410 的意思是「有过、但没了」，下一步命令直接让它去读最早还在的那一版。它和预留的 `PURGED`（也是 410）的区别：`PURGED` 是管理员手动彻底删除，`VERSION_PRUNED` 是规则自动回收；同一份内容两样都碰上时报 `PURGED`。两种都不该重试。
 - **合入时内容和主线完全一样不是错误**，回 200 带 `unchanged: true`（9.4）。
-- **部署没开的功能回 503 `UNAVAILABLE`**：事件（`GET /events`）、推送地址（`/webhooks`）不在核心里，由 humd 按部署配置接上（`internal/api` 里的 `Events`、`Webhooks` 接口）。没接上时这些接口在验完钥匙和权限后回 503 `UNAVAILABLE`，`message` 写「<功能> is not enabled on this server」，`details` 为空，不占用幂等键。没有单独设「未实现」的码，免得多一个码；客户端照 503 退避，管理员从报错和服务端日志看出是配置没开。
-- **路径里的编号格式不对当作找不到**：`DELETE /webhooks/{hook_id}` 的编号不符合格式时直接回 404 `NOT_FOUND`，不调后端、不占用幂等键。
+- **部署没开的功能回 503 `UNAVAILABLE`**：事件（`GET /events`）、推送地址（`/webhooks`）、git 导入导出（`/imports`、`/exports`）不在核心里，由 humd 按部署配置接上（`internal/api` 里的 `Events`、`Webhooks`、`Jobs` 接口）。没接上时这些接口在验完钥匙和权限后回 503 `UNAVAILABLE`，`message` 写「<功能> is not enabled on this server」，`details` 为空，不占用幂等键。没有单独设「未实现」的码，免得多一个码；客户端照 503 退避，管理员从报错和服务端日志看出是配置没开。
+- **路径里的编号格式不对当作找不到**：`/imports/{job_id}`、`/exports/{job_id}`、`DELETE /webhooks/{hook_id}` 的编号不符合格式时直接回 404 `NOT_FOUND`，不调后端、不占用幂等键；`GET /imports/{job_id}` 查到的是导出任务（或反过来）也回 404。
 - **`DELETE /webhooks/{hook_id}` 回 204、没有返回体**；同一个幂等键重放也是 204 空体，幂等记录里的返回体存空。
 - **客户端对没见过的错误码按 HTTP 状态处理**：429 和 503 退避后用同一个幂等键重试；其它 4xx 不重试；5xx 当内部错误。所以 v1 里加新错误码不算破坏兼容。
 

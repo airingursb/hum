@@ -143,7 +143,7 @@ func TestDeleteWebhook(t *testing.T) {
 	}
 }
 
-// TestFeaturesOff: a server built without events or webhooks says so
+// TestFeaturesOff: a server built without events, webhooks or jobs says so
 // with 503 UNAVAILABLE after auth and ops, and consumes no Idempotency-Key.
 func TestFeaturesOff(t *testing.T) {
 	h := newHarness(t)
@@ -155,6 +155,10 @@ func TestFeaturesOff(t *testing.T) {
 		{"POST", "/api/v1/webhooks", secretAdmin, map[string]any{"url": "https://ci.example.com/"}},
 		{"GET", "/api/v1/webhooks", secretAdmin, nil},
 		{"DELETE", "/api/v1/webhooks/" + hookID, secretAdmin, nil},
+		{"POST", "/api/v1/imports", secretAdmin, map[string]any{"repo": "hum", "remote_url": "https://git.example.com/hum.git"}},
+		{"POST", "/api/v1/exports", secretAdmin, map[string]any{"repo": "hum"}},
+		{"GET", "/api/v1/imports/" + jobID, secretAdmin, nil},
+		{"GET", "/api/v1/exports/" + jobID, secretAdmin, nil},
 	} {
 		r := h.do(c.method, c.target, c.secret, "off-1", c.body)
 		e := r.errObj(t, 503, apierr.Unavailable)
@@ -163,7 +167,7 @@ func TestFeaturesOff(t *testing.T) {
 		}
 		h.do(c.method, c.target, secretNoRead, "off-1", c.body).errObj(t, 403, apierr.OpForbidden)
 	}
-	for _, rt := range [][2]string{{"POST", "/api/v1/webhooks"}, {"DELETE", "/api/v1/webhooks/{hook_id}"}} {
+	for _, rt := range [][2]string{{"POST", "/api/v1/webhooks"}, {"DELETE", "/api/v1/webhooks/{hook_id}"}, {"POST", "/api/v1/imports"}, {"POST", "/api/v1/exports"}} {
 		if _, ok := h.idem.Get(ScopeHash("user:alice", rt[0], rt[1], "off-1")); ok {
 			t.Fatalf("%s %s consumed the Idempotency-Key", rt[0], rt[1])
 		}

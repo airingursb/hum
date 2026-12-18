@@ -46,11 +46,12 @@ type Config struct {
 	// MaxBodyBytes caps request bodies; larger ones get 413 TOO_LARGE.
 	// 0 means DefaultMaxBodyBytes.
 	MaxBodyBytes int64
-	// Events and Webhooks are optional features served outside core
-	// (internal/events). nil means the server was built without them: their
-	// routes answer 503 UNAVAILABLE.
+	// Events, Webhooks and Jobs are optional features served outside core
+	// (internal/events, internal/gitbridge). nil means the server was built
+	// without them: their routes answer 503 UNAVAILABLE.
 	Events   Events
 	Webhooks Webhooks
+	Jobs     Jobs
 	Now      func() time.Time
 	Rand     io.Reader
 	// Logger receives every 5xx with its request_id and internal cause, and
@@ -77,6 +78,7 @@ type Server struct {
 
 	events   Events
 	webhooks Webhooks
+	jobs     Jobs
 }
 
 // New builds a Server.
@@ -94,6 +96,7 @@ func New(cfg Config) *Server {
 
 		events:   cfg.Events,
 		webhooks: cfg.Webhooks,
+		jobs:     cfg.Jobs,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -203,6 +206,11 @@ func (s *Server) table() []route {
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
+
+		{method: "POST", path: "/imports", ops: A, write: (*reqCtx).startImport},
+		{method: "GET", path: "/imports/{job_id}", ops: A, read: (*reqCtx).getImport},
+		{method: "POST", path: "/exports", ops: A, write: (*reqCtx).startExport},
+		{method: "GET", path: "/exports/{job_id}", ops: A, read: (*reqCtx).getExport},
 
 		{method: "GET", path: "/audit", ops: A, read: (*reqCtx).listAudit},
 		{method: "POST", path: "/audit:verify", ops: A, read: (*reqCtx).verifyAudit, body: true},
