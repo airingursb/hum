@@ -36,12 +36,3 @@ func (s *Service) RecordExport(ctx context.Context, req core.ExportRecord) error
 func (s *Service) RetentionRulesAt(ctx context.Context, repo string, seq int64) (core.RetentionRuleSet, error) {
 	return core.RetentionRuleSet{}, notImplemented("RetentionRulesAt")
 }
-func (s *Service) Merge(ctx context.Context, c core.Caller, req core.MergeRequest) (core.MergeResult, error) {
-	return core.MergeResult{}, notImplemented("Merge")
-}
-func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequest) (core.WriteChangesResult, error) {
-	return core.WriteChangesResult{}, notImplemented("Rebase")
-}
-func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRequest) (core.WriteChangesResult, error) {
-	return core.WriteChangesResult{}, notImplemented("Resolve")
-}
