@@ -139,3 +139,25 @@ func TestPickSampleCoversEachResult(t *testing.T) {
 		t.Fatal("bounds")
 	}
 }
+
+// A rerun on the same repo finds the drafts an earlier run left conflicted;
+// only this run's drafts decide the verdict.
+func TestConflictedVerdictIgnoresEarlierRuns(t *testing.T) {
+	intentional := map[string]bool{"d_a": true}
+	ours := map[string]bool{"d_a": true, "d_b": true}
+	c := conflictedVerdict(Check{Status: Pass}, []string{"d_old1", "d_a", "d_old2"}, intentional, ours)
+	if c.Status != Pass {
+		t.Fatalf("earlier runs' drafts failed the check: %+v", c)
+	}
+	if want := "1 conflicted drafts, 1 intentional; 2 more left by earlier runs on this repo, not counted"; c.Detail != want {
+		t.Fatalf("detail %q, want %q", c.Detail, want)
+	}
+	c = conflictedVerdict(Check{Status: Pass}, []string{"d_a", "d_b"}, intentional, ours)
+	if c.Status != Fail || len(c.Evidence) != 1 || !strings.HasPrefix(c.Evidence[0], "d_b:") {
+		t.Fatalf("this run's unintended conflict passed: %+v", c)
+	}
+	c = conflictedVerdict(Check{Status: Pass}, []string{"d_x"}, intentional, nil)
+	if c.Status != Fail {
+		t.Fatalf("with ours=nil every found draft counts: %+v", c)
+	}
+}

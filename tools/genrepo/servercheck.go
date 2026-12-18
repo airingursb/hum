@@ -214,6 +214,17 @@ func mergedDrafts(outs []Outcome) map[string]int64 {
 	return m
 }
 
+// opened is the set of drafts this run opened, from its outcomes.
+func opened(outs []Outcome) map[string]bool {
+	m := map[string]bool{}
+	for _, o := range outs {
+		if o.Draft != "" {
+			m[o.Draft] = true
+		}
+	}
+	return m
+}
+
 // checkConflicted: no draft is left conflicted except the intentional ones.
 func (s *soakRun) checkConflicted(ctx context.Context, pg *pgChecks, outs []Outcome, d *soakData) Check {
 	c := Check{ID: "20.c", Name: "no draft left conflicted except the intentional ones", Status: Pass}
@@ -258,7 +269,7 @@ func (s *soakRun) checkConflicted(ctx context.Context, pg *pgChecks, outs []Outc
 				return c
 			}
 		}
-		return conflictedVerdict(c, found, intentional)
+		return conflictedVerdict(c, found, intentional, opened(outs))
 	}
 	if pg.pool != nil {
 		c.Via = "pg"
@@ -267,7 +278,7 @@ func (s *soakRun) checkConflicted(ctx context.Context, pg *pgChecks, outs []Outc
 			c.Status, c.Detail = Fail, err.Error()
 			return c
 		}
-		return conflictedVerdict(c, ids, intentional)
+		return conflictedVerdict(c, ids, intentional, opened(outs))
 	}
 	// Neither the route nor PG: ask about each draft this run opened.
 	c.Via = "http"
@@ -299,7 +310,7 @@ func (s *soakRun) checkConflicted(ctx context.Context, pg *pgChecks, outs []Outc
 	}
 	close(drafts)
 	wg.Wait()
-	c = conflictedVerdict(c, found, intentional)
+	c = conflictedVerdict(c, found, intentional, nil)
 	c.Detail += " (GET /drafts?state= is not served and no --pg-dsn: only drafts this run opened were checked, one by one)"
 	if len(errs) > 0 {
 		c.Status, c.Evidence = Fail, evidence(append(c.Evidence, errs...), 20)
@@ -307,10 +318,19 @@ func (s *soakRun) checkConflicted(ctx context.Context, pg *pgChecks, outs []Outc
 	return c
 }
 
-func conflictedVerdict(c Check, found []string, intentional map[string]bool) Check {
+// conflictedVerdict judges the conflicted drafts found. ours is the set of
+// drafts this run opened; nil means all of found are ours. A draft some
+// earlier run left on the same repo is counted in the detail, not failed:
+// that run already reported it.
+func conflictedVerdict(c Check, found []string, intentional, ours map[string]bool) Check {
 	var bad []string
 	seen := map[string]bool{}
+	earlier := 0
 	for _, id := range found {
+		if ours != nil && !ours[id] {
+			earlier++
+			continue
+		}
 		seen[id] = true
 		if !intentional[id] {
 			bad = append(bad, id+": conflicted, not an intentional conflict")
@@ -322,7 +342,10 @@ func conflictedVerdict(c Check, found []string, intentional map[string]bool) Che
 			missing++
 		}
 	}
-	c.Detail = fmt.Sprintf("%d conflicted drafts, %d intentional", len(found), len(intentional))
+	c.Detail = fmt.Sprintf("%d conflicted drafts, %d intentional", len(seen), len(intentional))
+	if earlier > 0 {
+		c.Detail += fmt.Sprintf("; %d more left by earlier runs on this repo, not counted", earlier)
+	}
 	if missing > 0 {
 		c.Detail += fmt.Sprintf(" (%d intentional ones are no longer conflicted: expired or resolved)", missing)
 	}
