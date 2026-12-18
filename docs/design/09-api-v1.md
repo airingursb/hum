@@ -484,6 +484,8 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | hum_abandon | `draft` | 放弃草稿 | `POST /drafts/{id}/abandon` | 有 |
 | hum_review_status | `draft` | 还差谁批、缺什么证据 | `GET /drafts/{id}/review-status` | 后面 |
 
+表里没列的几个可选参数：`hum_list`、`hum_log` 收 `cursor`（翻页），`hum_delete` 收 `base_blob`，`hum_abandon` 收 `reason`。成功时每个工具返回对应接口的返回体，原样不改；`hum_draft_status` 返回 `{"draft": …, "diff": …, "conflicts": …}`，三个值分别是三个接口的原样返回体。`hum_write`、`hum_resolve` 的 `content` 是文本，超过 1 MB 在本机就报 413 `TOO_LARGE`，不发到服务端。
+
 工具故意保持十来个：只放 agent 改代码、改文档要用的，管理类（发钥匙、建仓、导入导出、操作记录）不进 MCP，只能用命令行。原因：MCP 里的工具会被 agent 自己决定调用，管理操作不该让它自己去点。工具出错时返回的就是 9.7 那个错误对象，`next` 里的命令 agent 可以照着做。
 
 ## 9.10 命令行输出约定
