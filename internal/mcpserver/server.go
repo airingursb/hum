@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -52,10 +53,24 @@ func New(b Backend, opts *Options) *mcp.Server {
 			"and hints about other drafts touching it (active_changes).",
 	}, s.read)
 	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "hum_read_many",
+		Description: "Read several files at one version in one call. Missing files come back with exists: false.",
+	}, s.readMany)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "hum_list",
+		Description: "List a directory (path ends in /; one is added if missing). depth > 1 nests children. " +
+			"Pass next_cursor back as cursor for the next page.",
+	}, s.list)
+	mcp.AddTool(srv, &mcp.Tool{
 		Name: "hum_draft_open",
 		Description: "Open a draft declaring the paths (files or prefixes ending in /) it may change. " +
 			"Returns draft_id for the other tools, and active_changes: other drafts on the same paths.",
 	}, s.draftOpen)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "hum_draft_status",
+		Description: "Show a draft: {draft: state, rev, base, files}, {diff: what it changed against its base}, " +
+			"{conflicts: unresolved conflicts}.",
+	}, s.draftStatus)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "hum_write",
 		Description: "Write one text file into a draft as a new revision. Without base_blob it uses the " +
@@ -63,10 +78,19 @@ func New(b Backend, opts *Options) *mcp.Server {
 			"Content over 1 MB is refused: use the hum CLI.",
 	}, s.write)
 	mcp.AddTool(srv, &mcp.Tool{
+		Name: "hum_delete",
+		Description: "Delete one file in a draft. Without base_blob it uses the blob this session last " +
+			"read or wrote for the path.",
+	}, s.delete)
+	mcp.AddTool(srv, &mcp.Tool{
 		Name: "hum_submit",
 		Description: "Merge a draft into main. rev defaults to the draft's current revision. " +
 			"On conflict the error's details list each conflict and next says what to run.",
 	}, s.submit)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "hum_abandon",
+		Description: "Abandon a draft. It can be restored with the hum CLI for 30 days.",
+	}, s.abandon)
 	return srv
 }
 
@@ -141,6 +165,47 @@ func (s *session) read(ctx context.Context, _ *mcp.CallToolRequest, in readIn) (
 	return nil, f.Raw, nil
 }
 
+type readManyIn struct {
+	Paths []string `json:"paths" jsonschema:"file paths to read"`
+	Ref   string   `json:"ref,omitempty" jsonschema:"one version for all files; default main"`
+}
+
+func (s *session) readMany(ctx context.Context, _ *mcp.CallToolRequest, in readManyIn) (*mcp.CallToolResult, any, error) {
+	req := client.BatchGetRequest{Ref: in.Ref, Files: make([]client.BatchFile, len(in.Paths))}
+	for i, p := range in.Paths {
+		req.Files[i] = client.BatchFile{Path: p}
+	}
+	r, err := s.backend.BatchGetFiles(ctx, req)
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	for _, f := range r.Files {
+		if f.Exists {
+			s.remember(f.Path, f.Blob)
+		}
+	}
+	return nil, r.Raw, nil
+}
+
+type listIn struct {
+	Path   string `json:"path" jsonschema:"directory, e.g. /hum/docs/"`
+	Ref    string `json:"ref,omitempty" jsonschema:"version to list; default main"`
+	Depth  int    `json:"depth,omitempty" jsonschema:"levels to list; default 1"`
+	Cursor string `json:"cursor,omitempty" jsonschema:"next_cursor of the previous page"`
+}
+
+func (s *session) list(ctx context.Context, _ *mcp.CallToolRequest, in listIn) (*mcp.CallToolResult, any, error) {
+	dir := in.Path
+	if !strings.HasSuffix(dir, "/") {
+		dir += "/"
+	}
+	r, err := s.backend.Tree(ctx, client.TreeRequest{Path: dir, Ref: in.Ref, Depth: in.Depth, Cursor: in.Cursor})
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	return nil, r.Raw, nil
+}
+
 type draftOpenIn struct {
 	Title     string   `json:"title" jsonschema:"what this change is for"`
 	Paths     []string `json:"paths" jsonschema:"files or directory prefixes (ending in /) the draft may touch"`
@@ -161,6 +226,27 @@ func (s *session) draftOpen(ctx context.Context, _ *mcp.CallToolRequest, in draf
 	return nil, d.Raw, nil
 }
 
+type draftIn struct {
+	Draft string `json:"draft" jsonschema:"draft id"`
+}
+
+// draftStatus is GET /drafts/{id}, /diff and /conflicts in one object.
+func (s *session) draftStatus(ctx context.Context, _ *mcp.CallToolRequest, in draftIn) (*mcp.CallToolResult, any, error) {
+	d, err := s.backend.GetDraft(ctx, in.Draft)
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	diff, err := s.backend.DraftDiff(ctx, in.Draft, client.DraftDiffRequest{})
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	conflicts, err := s.backend.DraftConflicts(ctx, in.Draft)
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	return nil, map[string]json.RawMessage{"draft": d.Raw, "diff": diff.Raw, "conflicts": conflicts.Raw}, nil
+}
+
 type writeIn struct {
 	Draft    string `json:"draft" jsonschema:"draft id from hum_draft_open"`
 	Path     string `json:"path" jsonschema:"file path inside the draft's paths"`
@@ -179,6 +265,24 @@ func (s *session) write(ctx context.Context, _ *mcp.CallToolRequest, in writeIn)
 	change := client.Change{Path: in.Path, Op: "add", ContentB64: client.InlineContent([]byte(in.Content))}
 	if base != "" {
 		change.Op, change.BaseBlob = "modify", &base
+	}
+	return s.change(ctx, in.Draft, change)
+}
+
+type deleteIn struct {
+	Draft    string `json:"draft" jsonschema:"draft id"`
+	Path     string `json:"path" jsonschema:"file to delete"`
+	BaseBlob string `json:"base_blob,omitempty" jsonschema:"blob being deleted; default the one this session last read or wrote"`
+}
+
+func (s *session) delete(ctx context.Context, _ *mcp.CallToolRequest, in deleteIn) (*mcp.CallToolResult, any, error) {
+	base := in.BaseBlob
+	if base == "" {
+		base = s.seen(in.Path)
+	}
+	change := client.Change{Path: in.Path, Op: "delete"}
+	if base != "" {
+		change.BaseBlob = &base
 	}
 	return s.change(ctx, in.Draft, change)
 }
@@ -224,6 +328,19 @@ func (s *session) submit(ctx context.Context, _ *mcp.CallToolRequest, in submitI
 		return toolError(err), nil, nil
 	}
 	return nil, r.Raw, nil
+}
+
+type abandonIn struct {
+	Draft  string `json:"draft" jsonschema:"draft id"`
+	Reason string `json:"reason,omitempty" jsonschema:"why, for the record"`
+}
+
+func (s *session) abandon(ctx context.Context, _ *mcp.CallToolRequest, in abandonIn) (*mcp.CallToolResult, any, error) {
+	d, err := s.backend.Abandon(ctx, in.Draft, in.Reason, s.idemKey())
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	return nil, d.Raw, nil
 }
 
 // toolError turns a backend error into a tool result with IsError set, so the

@@ -45,6 +45,31 @@ func (h *HTTP) Merge(ctx context.Context, draftID string, rev int, idemKey strin
 	return v, toError(err)
 }
 
+func (h *HTTP) BatchGetFiles(ctx context.Context, r client.BatchGetRequest) (*client.BatchGetResponse, error) {
+	v, err := h.C.BatchGetFiles(ctx, r)
+	return v, toError(err)
+}
+
+func (h *HTTP) Tree(ctx context.Context, r client.TreeRequest) (*client.TreeResponse, error) {
+	v, err := h.C.Tree(ctx, r)
+	return v, toError(err)
+}
+
+func (h *HTTP) DraftDiff(ctx context.Context, draftID string, r client.DraftDiffRequest) (*client.DiffResponse, error) {
+	v, err := h.C.DraftDiff(ctx, draftID, r)
+	return v, toError(err)
+}
+
+func (h *HTTP) DraftConflicts(ctx context.Context, draftID string) (*client.ConflictDetails, error) {
+	v, err := h.C.DraftConflicts(ctx, draftID)
+	return v, toError(err)
+}
+
+func (h *HTTP) Abandon(ctx context.Context, draftID, reason, idemKey string) (*client.Draft, error) {
+	v, err := h.C.Abandon(ctx, draftID, reason, idemKey)
+	return v, toError(err)
+}
+
 // toError maps a *client.Error to *Error, keeping humd's object byte for
 // byte in Raw. Other errors (a cancelled context, say) are returned as is;
 // tools report them as INTERNAL.

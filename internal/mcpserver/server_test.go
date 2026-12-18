@@ -119,7 +119,8 @@ func TestListTools(t *testing.T) {
 			t.Errorf("%s has no input schema", tool.Name)
 		}
 	}
-	for _, want := range []string{"hum_read", "hum_draft_open", "hum_write", "hum_submit"} {
+	for _, want := range []string{"hum_read", "hum_read_many", "hum_list", "hum_draft_open", "hum_draft_status",
+		"hum_write", "hum_delete", "hum_submit", "hum_abandon"} {
 		if !got[want] {
 			t.Errorf("missing tool %s", want)
 		}
@@ -335,5 +336,73 @@ func TestFake(t *testing.T) {
 	call(t, cs, "hum_submit", map[string]any{"draft": d.DraftID}, &m)
 	if got, _ := fake.Main("/hum/README.md"); got != "hi hum\n" {
 		t.Errorf("main = %q", got)
+	}
+}
+
+// TestReadManyListDeleteStatus: hum_read_many remembers blobs like hum_read,
+// so hum_delete needs no base_blob; hum_list adds the trailing slash;
+// hum_draft_status shows the draft, its diff and its conflicts.
+func TestReadManyListDeleteStatus(t *testing.T) {
+	srv, b := humd(t, map[string]string{"/hum/a.md": "a", "/hum/docs/b.md": "b"})
+	cs := connect(t, b)
+
+	var many client.BatchGetResponse
+	call(t, cs, "hum_read_many", map[string]any{"paths": []string{"/hum/a.md", "/hum/docs/b.md", "/hum/none.md"}}, &many)
+	if len(many.Files) != 3 || !many.Files[1].Exists || many.Files[2].Exists {
+		t.Fatalf("read_many = %+v", many.Files)
+	}
+
+	var tree client.TreeResponse
+	call(t, cs, "hum_list", map[string]any{"path": "/hum"}, &tree)
+	if tree.Path != "/hum/" || len(tree.Entries) != 2 || tree.Entries[0].Name != "a.md" || tree.Entries[1].Type != "dir" {
+		t.Fatalf("list = %+v", tree)
+	}
+
+	var d client.DraftOpened
+	call(t, cs, "hum_draft_open", map[string]any{"title": "tidy", "paths": []string{"/hum/"}}, &d)
+	var w client.RevisionResult
+	call(t, cs, "hum_delete", map[string]any{"draft": d.DraftID, "path": "/hum/docs/b.md"}, &w)
+	if w.Rev != 1 || w.Changed[0].Op != "delete" {
+		t.Fatalf("delete = %+v", w)
+	}
+	if body := writes(srv)[1].Body; !strings.Contains(body, `"base_blob":"`+clienttest.Blob("b")+`"`) {
+		t.Errorf("delete did not use the blob read by hum_read_many: %s", body)
+	}
+
+	var st struct {
+		Draft     client.Draft           `json:"draft"`
+		Diff      client.DiffResponse    `json:"diff"`
+		Conflicts client.ConflictDetails `json:"conflicts"`
+	}
+	call(t, cs, "hum_draft_status", map[string]any{"draft": d.DraftID}, &st)
+	if st.Draft.DraftID != d.DraftID || st.Draft.Rev != 1 || len(st.Diff.Entries) != 1 ||
+		st.Diff.Entries[0].Op != "delete" || st.Conflicts.Conflicts == nil || len(st.Conflicts.Conflicts) != 0 {
+		t.Fatalf("status = %+v", st)
+	}
+
+	var ab client.Draft
+	call(t, cs, "hum_abandon", map[string]any{"draft": d.DraftID, "reason": "not needed"}, &ab)
+	if ab.State != "abandoned" {
+		t.Fatalf("abandon = %+v", ab)
+	}
+	e, _ := toolErr(t, cs, "hum_submit", map[string]any{"draft": d.DraftID})
+	if e.Code != "DRAFT_CLOSED" {
+		t.Errorf("submit after abandon = %+v", e)
+	}
+	if last := writes(srv); last[2].IdempotencyKey != "test:3" || !strings.Contains(last[2].Body, "not needed") {
+		t.Errorf("abandon request = %+v", last[2])
+	}
+}
+
+// TestDeleteUnseen: deleting a file the session never saw sends no
+// base_blob, and humd's refusal comes back with its next commands.
+func TestDeleteUnseen(t *testing.T) {
+	_, b := humd(t, map[string]string{"/hum/a.md": "a"})
+	cs := connect(t, b)
+	var d client.DraftOpened
+	call(t, cs, "hum_draft_open", map[string]any{"title": "rm", "paths": []string{"/hum/"}}, &d)
+	e, _ := toolErr(t, cs, "hum_delete", map[string]any{"draft": d.DraftID, "path": "/hum/a.md"})
+	if e.Code != "BASE_MISMATCH" || len(e.Next) == 0 || !strings.Contains(e.Next[0], "hum cat /hum/a.md") {
+		t.Errorf("error = %+v", e)
 	}
 }

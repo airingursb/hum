@@ -24,11 +24,19 @@ import (
 // a Backend must send exactly that key, on every retry too (9.6). Failures
 // are returned as *Error.
 type Backend interface {
+	// Reads.
 	ReadFile(ctx context.Context, r client.ReadFileRequest) (*client.FileResponse, error)
+	BatchGetFiles(ctx context.Context, r client.BatchGetRequest) (*client.BatchGetResponse, error)
+	Tree(ctx context.Context, r client.TreeRequest) (*client.TreeResponse, error)
+
+	// Drafts.
 	OpenDraft(ctx context.Context, r client.OpenDraftRequest, idemKey string) (*client.DraftOpened, error)
 	GetDraft(ctx context.Context, draftID string) (*client.Draft, error)
+	DraftDiff(ctx context.Context, draftID string, r client.DraftDiffRequest) (*client.DiffResponse, error)
+	DraftConflicts(ctx context.Context, draftID string) (*client.ConflictDetails, error)
 	WriteChanges(ctx context.Context, draftID string, r client.ChangesRequest, idemKey string) (*client.RevisionResult, error)
 	Merge(ctx context.Context, draftID string, rev int, idemKey string) (*client.MergeResponse, error)
+	Abandon(ctx context.Context, draftID, reason, idemKey string) (*client.Draft, error)
 }
 
 // Error is the 9.7 error object. Backends return it so tools can hand the
