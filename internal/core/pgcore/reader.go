@@ -627,21 +627,47 @@ func (s *Service) ResolveGit(ctx context.Context, c core.Caller, repo string, gi
 		return res, err
 	}
 	name := strings.Trim(repo, "/")
-	raw, err := hex.DecodeString(gitSHA)
-	if err != nil || len(raw) != 20 {
-		return res, cerr(apierr.InvalidArgument, "git sha must be 40 hex characters")
+	lo, hi, ok := shaRange(gitSHA)
+	if !ok {
+		return res, cerr(apierr.InvalidArgument, "git sha must be 7 to 40 hex characters")
 	}
-	var repoID, refID, rel int16
-	var prefix string
-	var seq int64
-	err = s.pool.QueryRow(ctx, `SELECT r.repo_id, r.prefix, g.ref_id, g.seq, g.relation FROM repos r JOIN git_map g ON g.repo_id = r.repo_id
-	 WHERE r.name = $1 AND g.git_sha = $2`, name, raw).Scan(&repoID, &prefix, &refID, &seq, &rel)
-	if isNoRows(err) || (err == nil && !hasOp(c, core.OpAdmin) && !canSeePrefix(c, prefix)) {
-		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
-	}
+	// A prefix is the byte range [prefix 00…, prefix ff…] on the primary key
+	// (repo_id, git_sha); two rows mean it is ambiguous.
+	rows, err := s.pool.Query(ctx, `SELECT r.prefix, g.git_sha, g.ref_id, g.seq, g.relation FROM repos r JOIN git_map g ON g.repo_id = r.repo_id
+	 WHERE r.name = $1 AND g.git_sha BETWEEN $2 AND $3 ORDER BY g.git_sha LIMIT 2`, name, lo, hi)
 	if err != nil {
 		return res, internal(err, "resolve git")
 	}
+	type hit struct {
+		prefix   string
+		sha      []byte
+		refID    int16
+		seq      int64
+		relation int16
+	}
+	var hits []hit
+	for rows.Next() {
+		var h hit
+		if err := rows.Scan(&h.prefix, &h.sha, &h.refID, &h.seq, &h.relation); err != nil {
+			rows.Close()
+			return res, internal(err, "resolve git")
+		}
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		return res, internal(err, "resolve git")
+	}
+	// The repo's prefix is the same on every row, so one visibility check
+	// covers both: a caller who cannot see the repo learns nothing, not even
+	// that a prefix is ambiguous.
+	if len(hits) == 0 || (!hasOp(c, core.OpAdmin) && !canSeePrefix(c, hits[0].prefix)) {
+		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
+	}
+	if len(hits) > 1 {
+		return res, cerrf(apierr.InvalidArgument, "git sha %s matches more than one commit in repo %s; give more characters", gitSHA, name)
+	}
+	h := hits[0]
+	raw, refID, seq, rel := h.sha, h.refID, h.seq, h.relation
 	ref, err := s.refName(ctx, s.pool, refID)
 	if err != nil {
 		return res, err
@@ -832,4 +858,22 @@ func (s *Service) ruleSetAt(ctx context.Context, tx q, r repoRow, seq int64) (co
 	}
 	set.CreatedAt = set.CreatedAt.UTC()
 	return set, internal(rows.Err(), "read retention rules")
+}
+
+// shaRange turns a 7 to 40 character hex prefix of a git sha1 into the
+// lowest and highest 20-byte ids that start with it.
+func shaRange(prefix string) (lo, hi []byte, ok bool) {
+	if len(prefix) < 7 || len(prefix) > 40 {
+		return nil, nil, false
+	}
+	p := strings.ToLower(prefix)
+	l, err := hex.DecodeString(p + strings.Repeat("0", 40-len(p)))
+	if err != nil {
+		return nil, nil, false
+	}
+	h, err := hex.DecodeString(p + strings.Repeat("f", 40-len(p)))
+	if err != nil {
+		return nil, nil, false
+	}
+	return l, h, true
 }
