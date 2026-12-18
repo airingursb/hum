@@ -20,12 +20,25 @@ const usage = `hum: versioned file store for agents (CLI for humd)
 Usage:
   hum cat <path>... [--ref R] [--lines 10-40,80-] [--no-hints]
   hum ls [<dir>] [--ref R] [--depth N] [--limit N] [--cursor C] [--jsonl]
+  hum refs
+  hum log <path> [--ref LINE] [--limit N] [--cursor C] [--expand] [--jsonl]
+  hum diff <from> <to> <prefix> [--patch]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
   hum draft show [<draft>]
   hum draft abandon [<draft>] [--reason R]     (also: hum abandon)
   hum write <path> [--from <file>|-] [--draft <draft>] [--base-blob sha256:...] [--rev N] [-m msg] [--mode file|exec]
+  hum rm [<draft>] <path>... [--rev N] [-m msg]
+  hum sync [<draft>] [--to main@N] [--rev N]   (no workspace: moves the draft's base)
+  hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
   hum submit [<draft>] [--rev N]
-  hum whoami
+  hum whoami                                   (also: hum auth status)
+  hum key create --paths <p>[,<p>...] [--ops read,write,...|--can-merge=false] [--ttl 12h]
+                 [--kind K] [--session S] [--name N] [--out <new file>]
+  hum key list [--principal P] [--include-revoked] [--limit N] [--cursor C]
+  hum key show [<key>]
+  hum key revoke <key> [--reason R]
+  hum audit list [--after ID] [--principal P] [--action A] [--limit N] [--jsonl]
+  hum audit verify [--audit-only] [--from-id ID]   (exit 1 when a chain is broken)
   hum mcp [--fake]                             (MCP server on stdin/stdout)
 
 Flags every command takes:
@@ -83,6 +96,15 @@ type command struct {
 	run  func(a *app, ctx context.Context, cmd string, args []string) error
 }
 
+// groups are the commands that take a subcommand, with the list of them
+// for the usage error.
+var groups = map[string]string{
+	"draft": "new, show or abandon",
+	"audit": "list or verify",
+	"key":   "create, list, show or revoke",
+	"auth":  "status",
+}
+
 var commands = map[string]command{
 	"cat":           {"cat", (*app).cat},
 	"ls":            {"ls", (*app).ls},
@@ -92,12 +114,26 @@ var commands = map[string]command{
 	"abandon":       {"abandon", (*app).abandon},
 	"write":         {"write", (*app).write},
 	"submit":        {"submit", (*app).submit},
+	"sync":          {"sync", (*app).sync},
+	"resolve":       {"resolve", (*app).resolve},
+	"rm":            {"rm", (*app).rm},
 	"whoami":        {"whoami", (*app).whoami},
+	"auth status":   {"auth status", (*app).whoami},
+	"key create":    {"key create", (*app).keyCreate},
+	"key list":      {"key list", (*app).keyList},
+	"key show":      {"key show", (*app).keyShow},
+	"key revoke":    {"key revoke", (*app).keyRevoke},
+	"refs":          {"refs", (*app).refs},
+	"log":           {"log", (*app).log},
+	"diff":          {"diff", (*app).diff},
+	"audit list":    {"audit list", (*app).auditList},
+	"audit verify":  {"audit verify", (*app).auditVerify},
 }
 
 // writeCommands send exactly one write and take --idempotency-key.
 var writeCommands = map[string]bool{
 	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true,
+	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
@@ -113,11 +149,11 @@ func (a *app) run(ctx context.Context, args []string) int {
 		return a.mcp(ctx, args[1:])
 	}
 	name, rest := args[0], args[1:]
-	if name == "draft" {
+	if subs, ok := groups[name]; ok {
 		if len(rest) == 0 {
-			return a.fail(false, usagef("draft", "hum draft needs a subcommand: new, show or abandon"))
+			return a.fail(false, usagef(name, "hum %s needs a subcommand: %s", name, subs))
 		}
-		name, rest = "draft "+rest[0], rest[1:]
+		name, rest = name+" "+rest[0], rest[1:]
 	}
 	cmd, ok := commands[name]
 	if !ok {
@@ -128,6 +164,10 @@ func (a *app) run(ctx context.Context, args []string) int {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(a.stdout, usage)
 			return apierr.ExitOK
+		}
+		if errors.As(err, new(chainBrokenError)) {
+			// the report is already on stdout
+			return apierr.ExitOther
 		}
 		return a.fail(human, err)
 	}
@@ -232,6 +272,15 @@ func (a *app) emit(raw json.RawMessage) error {
 	}
 	_, err := fmt.Fprintf(a.stdout, "{\"ok\":true%s%s\n", sep, b[1:])
 	return err
+}
+
+// compact returns raw without insignificant whitespace.
+func compact(raw json.RawMessage) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return nil, localError(apierr.Internal, "server sent invalid JSON: "+err.Error())
+	}
+	return buf.Bytes(), nil
 }
 
 // fail prints err and returns its exit code.

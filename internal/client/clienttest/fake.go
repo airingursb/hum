@@ -110,6 +110,11 @@ type Server struct {
 	failures map[string][]Failure // "METHOD /path" -> queue
 	idem     map[string]idemRecord
 	requests []Request
+
+	audit     []auditRecord
+	auditHead string // audit_chain_head.hash
+	keys      map[string]*issuedKey
+	keyOrder  []string
 }
 
 // New starts a fake humd with the given files on main at seq 1.
@@ -123,6 +128,7 @@ func New(files map[string]string) *Server {
 		drafts:   map[string]*draft{},
 		failures: map[string][]Failure{},
 		idem:     map[string]idemRecord{},
+		keys:     map[string]*issuedKey{},
 	}
 	for p, c := range files {
 		s.main[p] = c
@@ -252,7 +258,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	write := r.Method == http.MethodPost && path != "/files:batchGet"
+	// Read-only POSTs take no Idempotency-Key (9.6).
+	write := (r.Method == http.MethodPost && path != "/files:batchGet" && path != "/audit:verify") ||
+		r.Method == http.MethodDelete
 	var idemID string
 	if write {
 		k := r.Header.Get("Idempotency-Key")
@@ -275,6 +283,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		rw := &recorder{ResponseWriter: w}
 		s.route(rw, r, path, body)
+		s.recordAudit(r.Method, path, k, rw.status, rw.body)
 		if rw.status < 500 {
 			s.idem[idemID] = idemRecord{bodyHash: string(h[:]), status: rw.status, body: rw.body}
 		}
@@ -315,9 +324,17 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 	case r.Method == "GET" && path == "/active-changes":
 		s.activeChanges(w, r)
 	case r.Method == "GET" && path == "/whoami":
-		writeJSON(w, 200, map[string]any{"key_id": "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B1C", "kind": "person",
-			"principal": "user:tester", "paths": []string{"/hum/"}, "ops": s.ops(), "can_merge": s.CanMerge,
-			"created_at": "2026-12-18T00:00:00Z"})
+		writeJSON(w, 200, s.callerKey())
+	case r.Method == "GET" && path == "/refs":
+		s.refs(w)
+	case r.Method == "GET" && path == "/audit":
+		s.listAudit(w, r)
+	case r.Method == "POST" && path == "/audit:verify":
+		s.verifyAudit(w, body)
+	case r.Method == "POST" && path == "/keys":
+		s.issueKey(w, body)
+	case (r.Method == "GET" || r.Method == "DELETE") && (path == "/keys" || strings.HasPrefix(path, "/keys/")):
+		s.keysRoute(w, r, path)
 	case r.Method == "POST" && path == "/drafts":
 		s.openDraft(w, body)
 	case strings.HasPrefix(path, "/drafts/"):
