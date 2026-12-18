@@ -53,6 +53,11 @@ type fakeCore struct {
 	getDraft     func(core.Caller, string) (core.Draft, error)
 	createRepo   func(core.Caller, core.CreateRepoRequest) (core.Repo, error)
 	listRepos    func(core.Caller) ([]core.Repo, error)
+	listDrafts   func(core.Caller, core.ListDraftsRequest) (core.DraftPage, error)
+	draftDiff    func(core.Caller, core.DraftDiffRequest) (core.DiffResult, error)
+	conflicts    func(core.Caller, string) (*core.ConflictDetails, error)
+	restore      func(core.Caller, string) (core.Draft, error)
+	setScope     func(core.Caller, core.ScopeRequest) (core.ScopeResult, error)
 }
 
 func newFakeCore() *fakeCore {
@@ -184,4 +189,29 @@ func (f *fakeCore) CreateRepo(_ context.Context, c core.Caller, req core.CreateR
 func (f *fakeCore) ListRepos(_ context.Context, c core.Caller) ([]core.Repo, error) {
 	f.record("ListRepos", nil)
 	return f.listRepos(c)
+}
+
+func (f *fakeCore) ListDrafts(_ context.Context, c core.Caller, req core.ListDraftsRequest) (core.DraftPage, error) {
+	f.record("ListDrafts", nil)
+	return f.listDrafts(c, req)
+}
+
+func (f *fakeCore) DraftDiff(_ context.Context, c core.Caller, req core.DraftDiffRequest) (core.DiffResult, error) {
+	f.record("DraftDiff", nil)
+	return f.draftDiff(c, req)
+}
+
+func (f *fakeCore) Conflicts(_ context.Context, c core.Caller, id string) (*core.ConflictDetails, error) {
+	f.record("Conflicts", nil)
+	return f.conflicts(c, id)
+}
+
+func (f *fakeCore) Restore(_ context.Context, c core.Caller, id string, idem *core.Idempotency) (core.Draft, error) {
+	f.record("Restore", idem)
+	return f.restore(c, id)
+}
+
+func (f *fakeCore) SetScope(_ context.Context, c core.Caller, req core.ScopeRequest) (core.ScopeResult, error) {
+	f.record("SetScope", req.Idem)
+	return f.setScope(c, req)
 }

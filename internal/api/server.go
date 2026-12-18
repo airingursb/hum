@@ -172,12 +172,17 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/active-changes", ops: R, read: (*reqCtx).activeChanges},
 
 		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
+		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},
 		{method: "GET", path: "/drafts/{draft_id}", ops: R, read: (*reqCtx).getDraft},
+		{method: "GET", path: "/drafts/{draft_id}/diff", ops: R, read: (*reqCtx).draftDiff},
+		{method: "GET", path: "/drafts/{draft_id}/conflicts", ops: R, read: (*reqCtx).draftConflicts},
 		{method: "POST", path: "/drafts/{draft_id}/changes", ops: W, write: (*reqCtx).writeChanges},
+		{method: "POST", path: "/drafts/{draft_id}/scope", ops: W, write: (*reqCtx).changeDraftScope},
 		{method: "POST", path: "/drafts/{draft_id}/rebase", ops: W, write: (*reqCtx).rebaseDraft},
 		{method: "POST", path: "/drafts/{draft_id}/resolve", ops: W, write: (*reqCtx).resolveConflicts},
 		{method: "POST", path: "/drafts/{draft_id}/merge", ops: M, write: (*reqCtx).mergeDraft},
 		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
+		{method: "POST", path: "/drafts/{draft_id}/restore", ops: W, write: (*reqCtx).restoreDraft},
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
