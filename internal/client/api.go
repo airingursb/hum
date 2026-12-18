@@ -208,3 +208,57 @@ func (c *Client) ActiveChanges(ctx context.Context, paths []string, excludeDraft
 	out.Raw = res.body
 	return &out, nil
 }
+
+// DraftDiff shows what a draft revision changed: GET /drafts/{id}/diff.
+func (c *Client) DraftDiff(ctx context.Context, draftID string, r DraftDiffRequest) (*DiffResponse, error) {
+	q := url.Values{}
+	if r.Rev > 0 {
+		q.Set("rev", strconv.Itoa(r.Rev))
+	}
+	setIf(q, "against", r.Against)
+	setIf(q, "format", r.Format)
+	var out DiffResponse
+	res, err := c.do(ctx, call{method: http.MethodGet, path: "/drafts/" + url.PathEscape(draftID) + "/diff", query: q}, &out)
+	if err != nil {
+		return nil, err
+	}
+	out.Raw = res.body
+	return &out, nil
+}
+
+// DraftConflicts lists a draft's unresolved conflicts: GET /drafts/{id}/conflicts.
+func (c *Client) DraftConflicts(ctx context.Context, draftID string) (*ConflictDetails, error) {
+	var out ConflictDetails
+	res, err := c.do(ctx, call{method: http.MethodGet, path: "/drafts/" + url.PathEscape(draftID) + "/conflicts"}, &out)
+	if err != nil {
+		return nil, err
+	}
+	out.Raw = res.body
+	return &out, nil
+}
+
+// Rebase moves a draft's base to a newer version: POST /drafts/{id}/rebase.
+// Conflicts come back as a MERGE_CONFLICT *Error; the new revision is
+// committed all the same.
+func (c *Client) Rebase(ctx context.Context, draftID string, r RebaseRequest, idemKey string) (*RevisionResult, error) {
+	var out RevisionResult
+	res, err := c.do(ctx, call{method: http.MethodPost, path: "/drafts/" + url.PathEscape(draftID) + "/rebase",
+		body: r, idemKey: c.idemKey(idemKey)}, &out)
+	if err != nil {
+		return nil, err
+	}
+	out.Raw = res.body
+	return &out, nil
+}
+
+// Resolve settles conflicts as one new revision: POST /drafts/{id}/resolve.
+func (c *Client) Resolve(ctx context.Context, draftID string, r ResolveRequest, idemKey string) (*RevisionResult, error) {
+	var out RevisionResult
+	res, err := c.do(ctx, call{method: http.MethodPost, path: "/drafts/" + url.PathEscape(draftID) + "/resolve",
+		body: r, idemKey: c.idemKey(idemKey)}, &out)
+	if err != nil {
+		return nil, err
+	}
+	out.Raw = res.body
+	return &out, nil
+}

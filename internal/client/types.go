@@ -395,3 +395,85 @@ type ActiveChangesResponse struct {
 
 	Raw json.RawMessage `json:"-"`
 }
+
+// DraftDiffRequest holds the query of GET /drafts/{id}/diff.
+type DraftDiffRequest struct {
+	Rev     int    // 0: the current revision
+	Against string // "base" (server default) or "rN"
+	Format  string // "files" (server default) or "unified"
+}
+
+// LineRange is an inclusive range of lines.
+type LineRange struct {
+	From int `json:"from"`
+	To   int `json:"to"`
+}
+
+// Hunk is one conflicting region of a text file.
+type Hunk struct {
+	BaseLines   LineRange `json:"base_lines"`
+	TargetLines LineRange `json:"target_lines"`
+	DraftLines  LineRange `json:"draft_lines"`
+	Base        string    `json:"base,omitempty"`
+	Target      string    `json:"target,omitempty"`
+	Draft       string    `json:"draft,omitempty"`
+	Truncated   bool      `json:"truncated,omitempty"`
+}
+
+// TargetChange is a change on the target side that a conflict ran into.
+type TargetChange struct {
+	Seq          int64   `json:"seq"`
+	Author       string  `json:"author"`
+	AgentSession *string `json:"agent_session,omitempty"`
+	DraftID      *string `json:"draft_id,omitempty"`
+	Ticket       *string `json:"ticket,omitempty"`
+}
+
+// Conflict is one unresolved path (7.5). Sides are base, target and draft.
+type Conflict struct {
+	Path          string         `json:"path"`
+	Kind          string         `json:"kind"`
+	Strategy      string         `json:"strategy,omitempty"`
+	Base          *string        `json:"base,omitempty"`
+	Target        *string        `json:"target,omitempty"`
+	Draft         *string        `json:"draft,omitempty"`
+	TargetChanges []TargetChange `json:"target_changes,omitempty"`
+	Hunks         []Hunk         `json:"hunks,omitempty"`
+	OtherPath     string         `json:"other_path,omitempty"`
+	Command       string         `json:"command,omitempty"`
+	Resolve       []string       `json:"resolve"`
+}
+
+// ConflictDetails is the body of GET /drafts/{id}/conflicts and the
+// details of MERGE_CONFLICT.
+type ConflictDetails struct {
+	DraftID   string     `json:"draft_id"`
+	Rev       int        `json:"rev"`
+	BaseSeq   int64      `json:"base_seq,omitempty"`
+	Against   string     `json:"against"`
+	Conflicts []Conflict `json:"conflicts"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// RebaseRequest is the body of POST /drafts/{id}/rebase.
+type RebaseRequest struct {
+	ExpectedRev int    `json:"expected_rev"`
+	To          string `json:"to,omitempty"` // "main" (server default) or "main@N"
+}
+
+// Resolution settles one conflicting path; Take is draft, target or
+// content. For content give one of ContentB64, NewBlob or CopyFrom.
+type Resolution struct {
+	Path       string    `json:"path"`
+	Take       string    `json:"take"`
+	ContentB64 *string   `json:"content_b64,omitempty"`
+	NewBlob    string    `json:"new_blob,omitempty"`
+	CopyFrom   *CopyFrom `json:"copy_from,omitempty"`
+}
+
+// ResolveRequest is the body of POST /drafts/{id}/resolve.
+type ResolveRequest struct {
+	ExpectedRev int          `json:"expected_rev"`
+	Resolutions []Resolution `json:"resolutions"`
+}

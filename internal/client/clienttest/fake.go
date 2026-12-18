@@ -52,6 +52,25 @@ type draft struct {
 	files   map[string]string // path -> content in the draft view (changed paths only)
 	deleted map[string]bool
 	changed map[string]changedFile
+	// conflicts are the unresolved paths, in the Conflict shape (7.5),
+	// against main@conflictSeq.
+	conflicts   []map[string]any
+	conflictSeq int64
+	// seen maps a resolved path to the target blob it was resolved
+	// against, so the same target change does not conflict again.
+	seen map[string]string
+}
+
+// live reports whether the draft can still be written to.
+func (d *draft) live() bool { return d.state == "open" || d.state == "conflicted" }
+
+func (d *draft) conflicted(path string) map[string]any {
+	for _, c := range d.conflicts {
+		if c["path"] == path {
+			return c
+		}
+	}
+	return nil
 }
 
 type changedFile struct {
@@ -311,12 +330,20 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		switch {
 		case r.Method == "GET" && action == "":
 			writeJSON(w, 200, s.draftJSON(d))
+		case r.Method == "GET" && action == "diff":
+			s.draftDiff(w, d)
+		case r.Method == "GET" && action == "conflicts":
+			writeJSON(w, 200, s.conflictDetails(d))
+		case r.Method == "POST" && action == "rebase":
+			s.rebase(w, d, body)
+		case r.Method == "POST" && action == "resolve":
+			s.resolve(w, d, body)
 		case r.Method == "POST" && action == "changes":
 			s.changes(w, d, body)
 		case r.Method == "POST" && action == "merge":
 			s.merge(w, d, body)
 		case r.Method == "POST" && action == "abandon":
-			if d.state != "open" {
+			if !d.live() {
 				s.writeError(w, 409, apierr.DraftClosed, "draft is "+d.state, nil)
 				return
 			}
@@ -356,10 +383,7 @@ func (s *Server) view(ref string) (map[string]string, *draft, error) {
 		if !ok {
 			return nil, nil, fmt.Errorf("no draft %s", id)
 		}
-		v := map[string]string{}
-		for p, c := range s.main {
-			v[p] = c
-		}
+		v := copyFiles(s.versions[d.baseSeq])
 		for p := range d.deleted {
 			delete(v, p)
 		}
@@ -486,7 +510,8 @@ func (s *Server) openDraft(w http.ResponseWriter, body []byte) {
 	s.nextID++
 	id := fmt.Sprintf("d_01JFR2K9Q8AB3CD4EF5GH6JK%02d", s.nextID)
 	d := &draft{id: id, title: req.Title, paths: req.Paths, baseSeq: s.seq, state: "open",
-		files: map[string]string{}, deleted: map[string]bool{}, changed: map[string]changedFile{}}
+		files: map[string]string{}, deleted: map[string]bool{}, changed: map[string]changedFile{},
+		seen: map[string]string{}}
 	s.drafts[id] = d
 	requested := req.Base
 	if requested == "" {
@@ -511,7 +536,7 @@ func (s *Server) draftJSON(d *draft) map[string]any {
 	}
 	return map[string]any{"draft_id": d.id, "ref": "main", "state": d.state, "rev": d.rev,
 		"base":  map[string]any{"ref": "main", "seq": d.baseSeq, "requested": "main"},
-		"title": d.title, "owner": "user:tester", "paths": d.paths, "files": files, "conflicts": 0,
+		"title": d.title, "owner": "user:tester", "paths": d.paths, "files": files, "conflicts": len(d.conflicts),
 		"merged_seq": nil, "expires_at": "2027-01-01T00:00:00Z",
 		"created_at": "2026-12-18T00:00:00Z", "updated_at": "2026-12-18T00:00:00Z"}
 }
@@ -524,13 +549,14 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 			Op         string  `json:"op"`
 			BaseBlob   *string `json:"base_blob"`
 			ContentB64 *string `json:"content_b64"`
+			Resolve    bool    `json:"resolve"`
 		} `json:"changes"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil || req.ExpectedRev == nil || len(req.Changes) == 0 {
 		s.writeError(w, 400, apierr.InvalidArgument, "expected_rev and changes are required", nil)
 		return
 	}
-	if d.state != "open" {
+	if !d.live() {
 		s.writeError(w, 409, apierr.DraftClosed, "draft is "+d.state, nil)
 		return
 	}
@@ -549,6 +575,19 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 		return
 	}
 	for _, c := range req.Changes {
+		if cf := d.conflicted(c.Path); cf != nil {
+			if !c.Resolve {
+				s.writeErrorDetails(w, 409, apierr.ConflictUnresolved, c.Path+" has an unresolved conflict",
+					[]string{"hum conflicts " + d.id, "hum resolve " + d.id + " " + c.Path + " --take draft|target|file"},
+					map[string]any{"paths": []string{c.Path}})
+				return
+			}
+			if c.BaseBlob == nil || any(*c.BaseBlob) != cf["target"] {
+				s.writeError(w, 409, apierr.BaseMismatch, "base_blob must be the conflict's target", nil)
+				return
+			}
+			continue
+		}
 		cur, exists := view[c.Path]
 		switch c.Op {
 		case "add":
@@ -589,6 +628,7 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 			nb = Blob(string(data))
 		}
 		d.changed[c.Path] = changedFile{op: c.Op, base: base, newBlob: nb, rev: d.rev}
+		d.dropConflict(c.Path)
 		changed = append(changed, map[string]any{"path": c.Path, "op": c.Op, "rev": d.rev,
 			"base_blob": nullable(base), "new_blob": nullable(nb), "mode": "file"})
 	}
@@ -609,14 +649,25 @@ func (s *Server) merge(w http.ResponseWriter, d *draft, body []byte) {
 			[]string{fmt.Sprintf("hum submit %s --rev %d", d.id, d.rev)})
 		return
 	}
-	if d.state != "open" {
+	if !d.live() {
 		s.writeErrorDetails(w, 409, apierr.DraftClosed, "draft is "+d.state, []string{"hum draft show " + d.id},
 			map[string]any{"state": d.state})
+		return
+	}
+	if len(d.conflicts) > 0 {
+		s.writeErrorDetails(w, 409, apierr.ConflictUnresolved, "draft has unresolved conflicts",
+			[]string{"hum conflicts " + d.id}, map[string]any{"paths": conflictPaths(d.conflicts)})
 		return
 	}
 	if req.Rev != d.rev {
 		s.writeErrorDetails(w, 412, apierr.RevMismatch, "draft is at another revision",
 			[]string{"hum draft show " + d.id}, map[string]any{"expected": req.Rev, "current": d.rev})
+		return
+	}
+	if cs := s.conflictsWith(d, s.main); len(cs) > 0 {
+		d.conflicts, d.conflictSeq = cs, s.seq
+		d.state = "conflicted"
+		s.writeMergeConflict(w, d)
 		return
 	}
 	prev := copyFiles(s.main)
@@ -811,4 +862,181 @@ func (s *Server) activeChanges(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
+}
+
+func (d *draft) dropConflict(path string) {
+	for i, c := range d.conflicts {
+		if c["path"] == path {
+			t, _ := c["target"].(string)
+			d.seen[path] = t
+			d.conflicts = append(d.conflicts[:i], d.conflicts[i+1:]...)
+			break
+		}
+	}
+	if len(d.conflicts) == 0 && d.state == "conflicted" {
+		d.state = "open"
+	}
+}
+
+func conflictPaths(cs []map[string]any) []any {
+	out := []any{}
+	for _, c := range cs {
+		out = append(out, c["path"])
+	}
+	return out
+}
+
+// conflictsWith returns the draft's changed paths that target also changed
+// since the draft's base, to different content. It is not diff3: any such
+// path is a conflict.
+func (s *Server) conflictsWith(d *draft, target map[string]string) []map[string]any {
+	base := s.versions[d.baseSeq]
+	view, _, _ := s.view("draft/" + d.id)
+	paths := make([]string, 0, len(d.changed))
+	for p := range d.changed {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	out := []map[string]any{}
+	for _, p := range paths {
+		b, inBase := base[p]
+		t, inTarget := target[p]
+		v, inDraft := view[p]
+		if inBase == inTarget && b == t {
+			continue // target did not touch it
+		}
+		if inDraft == inTarget && v == t {
+			continue // both sides ended the same
+		}
+		if seen, ok := d.seen[p]; ok && seen == blobOf(target, p) {
+			continue // resolved against this very target
+		}
+		kind := "both_modified"
+		switch {
+		case !inBase:
+			kind = "add_add"
+		case !inTarget || !inDraft:
+			kind = "modify_delete"
+		}
+		out = append(out, map[string]any{"path": p, "kind": kind, "strategy": "text",
+			"base": nullable(blobOf(base, p)), "target": nullable(blobOf(target, p)), "draft": nullable(blobOf(view, p)),
+			"target_changes": []any{map[string]any{"seq": s.seq, "author": "user:other"}},
+			"resolve":        []string{"draft", "target", "content"}})
+	}
+	return out
+}
+
+func (s *Server) conflictDetails(d *draft) map[string]any {
+	conflicts := d.conflicts
+	if conflicts == nil {
+		conflicts = []map[string]any{}
+	}
+	return map[string]any{"draft_id": d.id, "rev": d.rev, "base_seq": d.baseSeq,
+		"against": fmt.Sprintf("main@%d", d.conflictSeq), "conflicts": conflicts}
+}
+
+func (s *Server) writeMergeConflict(w http.ResponseWriter, d *draft) {
+	p := d.conflicts[0]["path"].(string)
+	s.writeErrorDetails(w, 409, apierr.MergeConflict, fmt.Sprintf("%d file(s) conflict with main", len(d.conflicts)),
+		[]string{"hum conflicts " + d.id, "hum sync " + d.id, "hum resolve " + d.id + " " + p + " --take draft|target|file"},
+		s.conflictDetails(d))
+}
+
+func (s *Server) draftDiff(w http.ResponseWriter, d *draft) {
+	view, _, _ := s.view("draft/" + d.id)
+	writeJSON(w, 200, map[string]any{"from": fmt.Sprintf("main@%d", d.baseSeq),
+		"to": fmt.Sprintf("draft/%s@r%d", d.id, d.rev), "entries": diffViews(s.versions[d.baseSeq], view, "/")})
+}
+
+func (s *Server) rebase(w http.ResponseWriter, d *draft, body []byte) {
+	var req struct {
+		ExpectedRev *int   `json:"expected_rev"`
+		To          string `json:"to"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || req.ExpectedRev == nil {
+		s.writeError(w, 400, apierr.InvalidArgument, "expected_rev is required", nil)
+		return
+	}
+	if !d.live() {
+		s.writeError(w, 409, apierr.DraftClosed, "draft is "+d.state, nil)
+		return
+	}
+	if *req.ExpectedRev != d.rev {
+		s.writeErrorDetails(w, 412, apierr.RevMismatch, "draft is at another revision",
+			[]string{"hum draft show " + d.id}, map[string]any{"expected": *req.ExpectedRev, "current": d.rev})
+		return
+	}
+	to := s.seq
+	if n, ok := strings.CutPrefix(req.To, "main@"); ok {
+		v, err := strconv.ParseInt(n, 10, 64)
+		if _, found := s.versions[v]; err != nil || !found {
+			s.writeError(w, 404, apierr.NotFound, "no version "+req.To, nil)
+			return
+		}
+		to = v
+	}
+	conflicts := s.conflictsWith(d, s.versions[to])
+	d.baseSeq = to
+	d.rev++
+	if len(conflicts) > 0 {
+		d.conflicts, d.conflictSeq, d.state = conflicts, to, "conflicted"
+		s.writeMergeConflict(w, d)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"draft_id": d.id, "rev": d.rev, "state": d.state, "base_seq": d.baseSeq,
+		"changed": []any{}, "auto_merged": []any{}, "active_changes": []any{}})
+}
+
+func (s *Server) resolve(w http.ResponseWriter, d *draft, body []byte) {
+	var req struct {
+		ExpectedRev *int `json:"expected_rev"`
+		Resolutions []struct {
+			Path       string  `json:"path"`
+			Take       string  `json:"take"`
+			ContentB64 *string `json:"content_b64"`
+		} `json:"resolutions"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil || req.ExpectedRev == nil || len(req.Resolutions) == 0 {
+		s.writeError(w, 400, apierr.InvalidArgument, "expected_rev and resolutions are required", nil)
+		return
+	}
+	if !d.live() {
+		s.writeError(w, 409, apierr.DraftClosed, "draft is "+d.state, nil)
+		return
+	}
+	if *req.ExpectedRev != d.rev {
+		s.writeErrorDetails(w, 412, apierr.RevMismatch, "draft is at another revision",
+			[]string{"hum draft show " + d.id}, map[string]any{"expected": *req.ExpectedRev, "current": d.rev})
+		return
+	}
+	for _, r := range req.Resolutions {
+		if d.conflicted(r.Path) == nil {
+			s.writeError(w, 400, apierr.InvalidArgument, r.Path+" has no conflict", []string{"hum conflicts " + d.id})
+			return
+		}
+		if r.Take == "content" && r.ContentB64 == nil {
+			s.writeError(w, 400, apierr.InvalidArgument, "take content needs content_b64", nil)
+			return
+		}
+	}
+	d.rev++
+	changed := []any{}
+	target := s.versions[d.conflictSeq]
+	for _, r := range req.Resolutions {
+		switch r.Take {
+		case "target":
+			delete(d.files, r.Path)
+			delete(d.deleted, r.Path)
+			delete(d.changed, r.Path)
+		case "content":
+			data, _ := base64.StdEncoding.DecodeString(*r.ContentB64)
+			d.files[r.Path] = string(data)
+			delete(d.deleted, r.Path)
+			d.changed[r.Path] = changedFile{op: "modify", base: blobOf(target, r.Path), newBlob: Blob(string(data)), rev: d.rev}
+		}
+		d.dropConflict(r.Path)
+		changed = append(changed, map[string]any{"path": r.Path, "op": "modify", "rev": d.rev})
+	}
+	writeJSON(w, 200, map[string]any{"draft_id": d.id, "rev": d.rev, "state": d.state, "base_seq": d.baseSeq,
+		"changed": changed, "auto_merged": []any{}, "active_changes": []any{}})
 }

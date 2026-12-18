@@ -320,3 +320,59 @@ func TestHistoryDiffChangesetActive(t *testing.T) {
 		t.Fatal("missing changeset gave no error")
 	}
 }
+
+func TestRebaseConflictResolve(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "one\n"})
+	defer srv.Close()
+	c, _ := newClient(t, srv)
+	ctx := context.Background()
+	base := clienttest.Blob("one\n")
+	edit := func(id string, rev int, content string) {
+		t.Helper()
+		if _, err := c.WriteChanges(ctx, id, client.ChangesRequest{ExpectedRev: rev, Changes: []client.Change{
+			{Path: "/hum/a.md", Op: "modify", BaseBlob: &base, ContentB64: client.InlineContent([]byte(content))}}}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mine, _ := c.OpenDraft(ctx, client.OpenDraftRequest{Title: "mine", Paths: []string{"/hum/"}}, "")
+	other, _ := c.OpenDraft(ctx, client.OpenDraftRequest{Title: "other", Paths: []string{"/hum/"}}, "")
+	edit(mine.DraftID, 0, "mine\n")
+	edit(other.DraftID, 0, "other\n")
+	if _, err := c.Merge(ctx, other.DraftID, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := c.Rebase(ctx, mine.DraftID, client.RebaseRequest{ExpectedRev: 1}, "")
+	e, ok := client.AsError(err)
+	if !ok || e.Code != apierr.MergeConflict || len(e.Next) == 0 || !strings.Contains(e.Next[0], mine.DraftID) {
+		t.Fatalf("want MERGE_CONFLICT with next, got %v", err)
+	}
+	cd, err := c.DraftConflicts(ctx, mine.DraftID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cd.Rev != 2 || len(cd.Conflicts) != 1 || cd.Conflicts[0].Path != "/hum/a.md" || len(cd.Conflicts[0].Resolve) != 3 {
+		t.Fatalf("unexpected conflicts: %+v", cd)
+	}
+	res, err := c.Resolve(ctx, mine.DraftID, client.ResolveRequest{ExpectedRev: 2, Resolutions: []client.Resolution{
+		{Path: "/hum/a.md", Take: "content", ContentB64: client.InlineContent([]byte("both\n"))}}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Rev != 3 || res.State != "open" {
+		t.Fatalf("unexpected resolve result: %+v", res)
+	}
+	df, err := c.DraftDiff(ctx, mine.DraftID, client.DraftDiffRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if df.From != "main@2" || len(df.Entries) != 1 || *df.Entries[0].NewBlob != clienttest.Blob("both\n") {
+		t.Fatalf("unexpected draft diff: %+v", df)
+	}
+	if _, err := c.Merge(ctx, mine.DraftID, 3, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := srv.MainFile("/hum/a.md"); got != "both\n" {
+		t.Fatalf("main has %q", got)
+	}
+}
