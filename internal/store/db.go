@@ -45,7 +45,9 @@ type DBConfig struct {
 	SearchPath string
 }
 
-// Open opens a pgx pool and checks that the server answers.
+// Open opens a pgx pool and checks that the server answers. It does not
+// check the schema, so callers can run Migrate on the returned pool; call
+// Ready afterwards (and from /readyz) to check that the schema is there.
 func Open(ctx context.Context, cfg DBConfig) (*pgxpool.Pool, error) {
 	pc, err := pgxpool.ParseConfig(cfg.DSN)
 	if err != nil {
@@ -71,9 +73,11 @@ func Open(ctx context.Context, cfg DBConfig) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open pool: %w", err)
 	}
-	if err := Ready(ctx, pool); err != nil {
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := pool.Ping(pctx); err != nil {
 		pool.Close()
-		return nil, err
+		return nil, fmt.Errorf("store: ping: %w", err)
 	}
 	return pool, nil
 }
