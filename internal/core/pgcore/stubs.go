@@ -3,7 +3,6 @@ package pgcore
 import (
 	"context"
 	"io"
-	"time"
 
 	"github.com/airingursb/hum/internal/core"
 )
@@ -37,48 +36,12 @@ func (s *Service) RecordExport(ctx context.Context, req core.ExportRecord) error
 func (s *Service) RetentionRulesAt(ctx context.Context, repo string, seq int64) (core.RetentionRuleSet, error) {
 	return core.RetentionRuleSet{}, notImplemented("RetentionRulesAt")
 }
-func (s *Service) OpenDraft(ctx context.Context, c core.Caller, req core.OpenDraftRequest) (core.OpenDraftResult, error) {
-	return core.OpenDraftResult{}, notImplemented("OpenDraft")
-}
-func (s *Service) GetDraft(ctx context.Context, c core.Caller, draftID string) (core.Draft, error) {
-	return core.Draft{}, notImplemented("GetDraft")
-}
-func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDraftsRequest) (core.DraftPage, error) {
-	return core.DraftPage{}, notImplemented("ListDrafts")
-}
-func (s *Service) DraftDiff(ctx context.Context, c core.Caller, req core.DraftDiffRequest) (core.DiffResult, error) {
-	return core.DiffResult{}, notImplemented("DraftDiff")
-}
-func (s *Service) Conflicts(ctx context.Context, c core.Caller, draftID string) (*core.ConflictDetails, error) {
-	return nil, notImplemented("Conflicts")
-}
-func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID string, probes []core.UploadProbe) ([]core.UploadProbeResult, error) {
-	return nil, notImplemented("CheckUploads")
-}
-func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sha256 core.Hash, size int64, body io.Reader) (core.UploadResult, error) {
-	return core.UploadResult{}, notImplemented("Upload")
-}
-func (s *Service) WriteChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest) (core.WriteChangesResult, error) {
-	return core.WriteChangesResult{}, notImplemented("WriteChanges")
-}
-func (s *Service) SetScope(ctx context.Context, c core.Caller, req core.ScopeRequest) (core.ScopeResult, error) {
-	return core.ScopeResult{}, notImplemented("SetScope")
+func (s *Service) Merge(ctx context.Context, c core.Caller, req core.MergeRequest) (core.MergeResult, error) {
+	return core.MergeResult{}, notImplemented("Merge")
 }
 func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequest) (core.WriteChangesResult, error) {
 	return core.WriteChangesResult{}, notImplemented("Rebase")
 }
 func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRequest) (core.WriteChangesResult, error) {
 	return core.WriteChangesResult{}, notImplemented("Resolve")
-}
-func (s *Service) Abandon(ctx context.Context, c core.Caller, draftID string, idem *core.Idempotency) (core.Draft, error) {
-	return core.Draft{}, notImplemented("Abandon")
-}
-func (s *Service) Restore(ctx context.Context, c core.Caller, draftID string, idem *core.Idempotency) (core.Draft, error) {
-	return core.Draft{}, notImplemented("Restore")
-}
-func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) {
-	return 0, notImplemented("ExpireDrafts")
-}
-func (s *Service) Merge(ctx context.Context, c core.Caller, req core.MergeRequest) (core.MergeResult, error) {
-	return core.MergeResult{}, notImplemented("Merge")
 }
