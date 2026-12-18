@@ -220,6 +220,10 @@ type UploadResult struct {
 	Size     int64
 	IsText   bool
 	State    int16 // uploads.state; 3 = verified
+	// AlreadyStaged is true when the same content was already verified in
+	// this draft's staging area and nothing new was stored (9.2: 200, not
+	// 201).
+	AlreadyStaged bool
 }
 
 // Change is one entry of a write. Exactly one content source is set for

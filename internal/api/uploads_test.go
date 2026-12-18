@@ -70,6 +70,7 @@ func TestCheckUploads(t *testing.T) {
 
 func TestUploadContent(t *testing.T) {
 	h := newHarness(t)
+	staged := map[core.Hash]bool{}
 	h.core.upload = func(c core.Caller, id string, sha core.Hash, size int64, body io.Reader) (core.UploadResult, error) {
 		if id != draftID {
 			return core.UploadResult{}, notFoundDraft(id)
@@ -82,17 +83,26 @@ func TestUploadContent(t *testing.T) {
 		if actual != sha || int64(len(b)) != size {
 			return core.UploadResult{}, &core.Error{Code: apierr.HashMismatch, Message: "mismatch", Details: &core.HashMismatchDetails{Declared: sha, Actual: actual, Size: int64(len(b))}}
 		}
-		return core.UploadResult{UploadID: "u_01JFR2K9Q8AB3CD4EF5GH6JK7M", SHA256: sha, Size: size, IsText: true, State: 3}, nil
+		res := core.UploadResult{UploadID: "u_01JFR2K9Q8AB3CD4EF5GH6JK7M", SHA256: sha, Size: size, IsText: true, State: 3}
+		res.AlreadyStaged = staged[sha]
+		staged[sha] = true
+		return res, nil
 	}
 	content := "hello upload\n"
 	sum := sha256.Sum256([]byte(content))
 	hexSum := hex.EncodeToString(sum[:])
 	base := "/api/v1/drafts/" + draftID + "/uploads/"
 
-	for _, p := range []string{base + "sha256:" + hexSum, base + hexSum} {
+	// The first upload stages the content (201); the same content again is
+	// already staged in this draft (200), with or without the sha256: prefix.
+	for i, p := range []string{base + "sha256:" + hexSum, base + hexSum} {
+		want := 201
+		if i > 0 {
+			want = 200
+		}
 		r := h.do("PUT", p, secretWriter, "", content, "Content-Type", "application/octet-stream")
 		m := r.json(t)
-		if r.status != 201 || m["upload_id"] != "u_01JFR2K9Q8AB3CD4EF5GH6JK7M" || m["sha256"] != "sha256:"+hexSum ||
+		if r.status != want || m["upload_id"] != "u_01JFR2K9Q8AB3CD4EF5GH6JK7M" || m["sha256"] != "sha256:"+hexSum ||
 			m["size"] != float64(len(content)) || m["state"] != "verified" || m["is_text"] != true {
 			t.Fatalf("upload %s: %d %s", p, r.status, r.body)
 		}
