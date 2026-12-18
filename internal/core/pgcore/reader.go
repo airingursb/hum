@@ -503,7 +503,37 @@ func (s *Service) Changeset(ctx context.Context, c core.Caller, ref string, seq 
 		return core.Changeset{}, cerrf(apierr.NotFound, "changeset %s@%d not found", ref, seq)
 	}
 	cs.Files = files
+	if cs.GitCommits, err = changesetGitCommits(ctx, s.pool, refID, seq); err != nil {
+		return core.Changeset{}, err
+	}
 	return cs, nil
+}
+
+// changesetGitCommits lists the git commits git_map ties to ref_id@seq
+// (12.12 item 5): the imported commit (relation 1), side commits its merge
+// brought in (2) and the commit export generated (3), sorted by sha. A
+// changeset export skipped has none (D31); draft previews (4) are not
+// listed.
+func changesetGitCommits(ctx context.Context, tx q, refID int16, seq int64) ([]core.SHA1, error) {
+	rows, err := tx.Query(ctx, `SELECT git_sha FROM git_map WHERE ref_id = $1 AND seq = $2 AND relation IN (1, 2, 3) ORDER BY git_sha`, refID, seq)
+	if err != nil {
+		return nil, internal(err, "read git commits")
+	}
+	defer rows.Close()
+	out := []core.SHA1{}
+	for rows.Next() {
+		var b []byte
+		if err := rows.Scan(&b); err != nil {
+			return nil, internal(err, "scan git commit")
+		}
+		var sha core.SHA1
+		copy(sha[:], b)
+		out = append(out, sha)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, internal(err, "read git commits")
+	}
+	return out, nil
 }
 
 // Diff returns per-path net changes between two versions under a prefix.
