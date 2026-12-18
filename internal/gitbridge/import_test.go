@@ -116,6 +116,22 @@ func TestImportFidelity(t *testing.T) {
 	if sides != 3 || res.SideCommitsMapped != 3 {
 		t.Fatalf("side commits %d / %d", sides, res.SideCommitsMapped)
 	}
+	// Each side commit's metadata went to core and rebuilds the same sha.
+	for sha, g := range fc.gitmap {
+		if g.Relation != core.GitSideMerge {
+			continue
+		}
+		m, ok := fc.sideMeta[sha]
+		if !ok {
+			t.Fatalf("no SideCommitMeta for side commit %s", Hex(sha))
+		}
+		c := Commit{Tree: m.TreeSHA, Parents: m.Parents, ExtraHeaders: m.ExtraHeaders, Message: m.RawMessage,
+			Author:    Signature{Name: m.AuthorName, Email: m.AuthorEmail, When: m.AuthorTime.Unix(), TZ: m.AuthorTZ},
+			Committer: Signature{Name: m.CommitterName, Email: m.CommitterEmail, When: m.CommitterTime.Unix(), TZ: m.CommitterTZ}}
+		if c.ID() != sha {
+			t.Fatalf("side commit %s rebuilds as %s", Hex(sha), Hex(c.ID()))
+		}
+	}
 	// Every legacy version has exactly the files of its commit, with the
 	// same tree hash (acceptance 3), and the diff matches git diff-tree.
 	for i, sha := range chain {
