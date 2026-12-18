@@ -1,0 +1,72 @@
+package store_test
+
+import (
+	"bytes"
+	"context"
+	"testing"
+
+	"github.com/airingursb/hum/internal/store"
+	"github.com/airingursb/hum/internal/store/pgtest"
+)
+
+const wantVersion = 1
+
+func TestMigrateUpDown(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.NewEmpty(t)
+
+	if err := store.Ready(ctx, db.Pool); err == nil {
+		t.Fatal("Ready on an empty schema succeeded")
+	}
+	v, err := store.Migrate(ctx, db.Pool, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != wantVersion {
+		t.Fatalf("version = %d, want %d", v, wantVersion)
+	}
+	if err := store.Ready(ctx, db.Pool); err != nil {
+		t.Fatalf("Ready after migrate: %v", err)
+	}
+	// Running again is a no-op.
+	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != wantVersion {
+		t.Fatalf("second Migrate = %d, %v", v, err)
+	}
+
+	if n := countTables(t, db); n != 31+1 { // 0001's tables + goose_db_version
+		t.Fatalf("tables after up = %d", n)
+	}
+	var head int64
+	var hash []byte
+	if err := db.Pool.QueryRow(ctx, `SELECT head_seq, head_hash FROM refs WHERE name = 'main'`).Scan(&head, &hash); err != nil {
+		t.Fatal(err)
+	}
+	if head != 0 || !bytes.Equal(hash, make([]byte, 32)) {
+		t.Fatalf("main seed = %d %x", head, hash)
+	}
+	var root int
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM paths WHERE path = '/' AND is_dir AND depth = 0`).Scan(&root); err != nil || root != 1 {
+		t.Fatalf("root path rows = %d, %v", root, err)
+	}
+
+	if err := store.MigrateDown(ctx, db.Pool, 0); err != nil {
+		t.Fatal(err)
+	}
+	if n := countTables(t, db); n != 1 { // only goose_db_version is left
+		t.Fatalf("tables after down = %d", n)
+	}
+	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != wantVersion {
+		t.Fatalf("Migrate after down = %d, %v", v, err)
+	}
+}
+
+func countTables(t *testing.T, db *pgtest.DB) int {
+	t.Helper()
+	var n int
+	err := db.Pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM information_schema.tables WHERE table_schema = $1`, db.Schema).Scan(&n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
