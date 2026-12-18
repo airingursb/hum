@@ -274,12 +274,14 @@ func (a *app) draftDiff(ctx context.Context, cmd string, id string, rev int, aga
 	if !g.human {
 		return a.emit(d.Raw)
 	}
-	a.printDiff(d, "")
+	a.printDiff(d, "", false)
 	return nil
 }
 
-// printDiff writes a diff for -H.
-func (a *app) printDiff(d *client.DiffResponse, prefix string) {
+// printDiff writes a diff for -H. With patch (format=unified was asked
+// for), an entry the server sent no unified text for gets a one-line note
+// saying why there is none.
+func (a *app) printDiff(d *client.DiffResponse, prefix string, patch bool) {
 	under := ""
 	if prefix != "" {
 		under = " under " + prefix
@@ -292,8 +294,41 @@ func (a *app) printDiff(d *client.DiffResponse, prefix string) {
 			if !strings.HasSuffix(e.Unified, "\n") {
 				fmt.Fprintln(a.stdout)
 			}
+		} else if patch {
+			fmt.Fprintf(a.stdout, "  (%s)\n", noLineDiff(e, d.From, d.To))
 		}
 	}
+}
+
+func orEmpty(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// emptyBlob is the blob of a zero-byte file.
+const emptyBlob = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// noLineDiff says why a format=unified entry has no unified text. The
+// server leaves it out for pruned sides, mode-only changes, binary files
+// and files over 1 MB (DiffEntry.unified); the last two look the same from
+// here, so they share one note with the command that reads the content.
+func noLineDiff(e client.DiffEntry, from, to string) string {
+	old, cur := orEmpty(e.OldBlob), orEmpty(e.NewBlob)
+	switch {
+	case e.Pruned:
+		return "no line diff: one side's content was reclaimed by the retention policy"
+	case old != "" && old == cur:
+		return fmt.Sprintf("mode only: %s -> %s", orEmpty(e.OldMode), orEmpty(e.NewMode))
+	case (old == "" || old == emptyBlob) && (cur == "" || cur == emptyBlob):
+		return "empty file, no lines to diff"
+	}
+	side := to
+	if cur == "" {
+		side = from
+	}
+	return fmt.Sprintf("no line diff: binary or over 1 MB; read it with hum cat %s --ref %s", e.Path, side)
 }
 
 // parseLineSeq splits "main@1237" or "legacy/hum@88" into line and seq. A
