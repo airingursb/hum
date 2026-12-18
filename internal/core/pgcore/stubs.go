@@ -13,12 +13,6 @@ var _ core.Service = (*Service)(nil)
 // Methods below are not implemented yet; each returns a core.Error with code
 // INTERNAL and a "not implemented" message (see notImplemented).
 
-func (s *Service) CreateRepo(ctx context.Context, c core.Caller, req core.CreateRepoRequest) (core.Repo, error) {
-	return core.Repo{}, notImplemented("CreateRepo")
-}
-func (s *Service) ListRepos(ctx context.Context, c core.Caller) ([]core.Repo, error) {
-	return nil, notImplemented("ListRepos")
-}
 func (s *Service) PutBlob(ctx context.Context, size int64, body io.Reader) (core.BlobInfo, error) {
 	return core.BlobInfo{}, notImplemented("PutBlob")
 }
