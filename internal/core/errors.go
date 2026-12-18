@@ -1,0 +1,127 @@
+package core
+
+import "github.com/airingursb/hum/internal/apierr"
+
+// Error is the only error type core returns for expected failures. The HTTP
+// layer renders it as {"error":{"code","message","next","details",...}} with
+// the status from apierr.HTTPStatus(Code). Any other error is INTERNAL.
+//
+// Next holds copyable commands with placeholders already filled (draft id,
+// path, rev). When Next is empty the HTTP layer falls back to
+// apierr.Specs[Code].Next.
+type Error struct {
+	Code    apierr.Code
+	Message string
+	Next    []string
+	Details any   // one of the *Details types below, or nil
+	Cause   error // internal cause, never sent to clients
+}
+
+func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
+
+func (e *Error) Unwrap() error { return e.Cause }
+
+// Details payloads. The JSON shapes are defined in api/openapi.yaml
+// (components/schemas/*Details); field names there are snake_case.
+
+// PathForbiddenDetails: PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED.
+type PathForbiddenDetails struct {
+	Path     string
+	Need     Op
+	KeyID    string
+	KeyPaths []string
+	KeyOps   []Op
+}
+
+// InvalidPathDetails: INVALID_PATH.
+type InvalidPathDetails struct {
+	Path   string
+	Reason string // dotdot | control_char | too_long | segment_too_long | reserved | not_nfc_safe | outside_repo | empty_segment | backslash
+}
+
+// BaseMismatchDetails: BASE_MISMATCH (one entry per failing path).
+type BaseMismatchDetails struct {
+	Paths []BaseMismatch
+}
+
+type BaseMismatch struct {
+	Path     string
+	Expected *Hash // what the client sent as base_blob
+	Actual   *Hash // current content in the draft view; nil = absent
+}
+
+// RevMismatchDetails: REV_MISMATCH.
+type RevMismatchDetails struct {
+	DraftID  string
+	Expected int
+	Current  int
+}
+
+// BlobMissingDetails: BLOB_MISSING.
+type BlobMissingDetails struct {
+	Missing []UploadProbe
+}
+
+// HashMismatchDetails: HASH_MISMATCH.
+type HashMismatchDetails struct {
+	Declared Hash
+	Actual   Hash
+	Size     int64
+}
+
+// ScopeDetails: OUT_OF_DRAFT_SCOPE.
+type ScopeDetails struct {
+	DraftID string
+	Paths   []string // offending paths
+	Scope   []string // declared scope
+}
+
+// CollisionDetails: CASE_COLLISION and FILE_DIR_CONFLICT raised while writing
+// into a draft (at merge time these come back as Conflicts inside
+// *ConflictDetails instead).
+type CollisionDetails struct {
+	Path      string
+	OtherPath string
+}
+
+// DraftClosedDetails: DRAFT_CLOSED.
+type DraftClosedDetails struct {
+	DraftID      string
+	State        DraftState
+	MergedSeq    int64
+	Unchanged    bool    // merged without a new version (7.14)
+	RestoreUntil *string // RFC 3339; nil when not restorable
+}
+
+// StackDetails: STACK_NOT_READY.
+type StackDetails struct {
+	DraftID   string
+	StackedOn string
+	Below     DraftState
+}
+
+// RefMovedDetails: REF_MOVED.
+type RefMovedDetails struct {
+	Ref      string
+	Attempts int
+	HeadSeq  int64
+}
+
+// VersionPrunedDetails is the details object of VERSION_PRUNED (8.6) and the
+// per-item mark in batch reads. Defined in v0.1; first sent in v0.2.
+type VersionPrunedDetails struct {
+	Path       string
+	Version    string // as requested, resolved: "main@1200"
+	Pruned     PrunedRange
+	OldestKept string // oldest version still readable for this path
+	Rule       RetentionRuleRef
+}
+
+// ConfigInvalidDetails is the details object of INVALID_ARGUMENT when a merge carries
+// a broken .hum/merge.yaml (6.13): which file, line and field.
+type ConfigInvalidDetails struct {
+	File   string // "/kb/.hum/merge.yaml"
+	Line   int
+	Field  string // "retention[1].keep_versions"
+	Reason string // "missing_keep", "below_minimum", "bad_pattern", "unknown_field", ...
+}

@@ -1,0 +1,373 @@
+package core
+
+import (
+	"context"
+	"time"
+)
+
+// Reader serves every read (section 8). All reads take a version string and
+// are authorised per path against the caller's key before any content or hash
+// is returned (8.3). Reads of fixed versions (main@N, draft/d@rN, git:) are
+// immutable and cacheable, except for paths under a retention rule (6.13):
+// once a version is pruned, the same main@N answers VERSION_PRUNED instead of
+// content (8.2, 8.6). Pruning ships in v0.2, so v0.1 never returns it, but the
+// result types below already carry the pruned shapes.
+//
+// VERSION_PRUNED vs NOT_FOUND (8.6): when Q1 finds no interval row, look up
+// pruned_ranges (ref, path, from_seq <= N < to_seq); a hit is VERSION_PRUNED
+// with *VersionPrunedDetails, a miss is NOT_FOUND. If the blob is also purged,
+// PURGED wins (13.11).
+type Reader interface {
+	// ResolveVersion parses and resolves a version string (8.1, 9.1):
+	//   "main"              -> current head (always read from the primary DB)
+	//   "main@1043"         -> fixed
+	//   "legacy/<repo>@N"   -> fixed, imported history
+	//   "draft/d_..."       -> current draft view (owner, or keys with merge on its paths)
+	//   "draft/d_...@r3"    -> fixed draft revision
+	//   "git:<sha>"         -> via git_map (at least 7 hex chars, must be unique)
+	// "main-green", tags and release lines are rejected in v0.1 with
+	// INVALID_ARGUMENT (DECISIONS D3).
+	ResolveVersion(ctx context.Context, c Caller, spec string) (ResolvedVersion, error)
+
+	// Refs lists lines with their head (GET /refs). v0.1: main and legacy/*.
+	Refs(ctx context.Context, c Caller) ([]RefInfo, error)
+
+	// ReadFiles reads one or many files, optionally by line ranges
+	// (GET /files, POST /files:batchGet, MCP hum_read / hum_read_many).
+	// Files over InlineContentLimit return a DownloadURL instead of Content.
+	// Paths outside the key's scope fail the whole call with PATH_FORBIDDEN;
+	// paths inside scope that do not exist come back with Exists = false.
+	// A pruned version comes back with Pruned set and no content; GET /files
+	// turns that into 410 VERSION_PRUNED, batchGet keeps 200 and marks the
+	// item (8.6).
+	ReadFiles(ctx context.Context, c Caller, req ReadFilesRequest) (ReadFilesResult, error)
+
+	// ListTree lists a directory (GET /tree). Files from path_versions and
+	// subdirectories from dir_versions, merged and sorted by UTF-8 bytes.
+	// Subdirectories the caller cannot read are omitted, not reported.
+	// Old versions also list pruned files (pruned_ranges via pr_dir) with
+	// Pruned = true and no hash or size.
+	ListTree(ctx context.Context, c Caller, req ListTreeRequest) (TreePage, error)
+
+	// History lists changes to a file, newest first (GET /history, Q4).
+	// v0.1: single files on main; continues into the legacy line across the
+	// import snapshot. Consecutive pruned versions are folded into one entry
+	// of Kind HistoryPruned unless Expand is set (8.6); provenance of every
+	// change is still there, only content is gone.
+	History(ctx context.Context, c Caller, req HistoryRequest) (HistoryPage, error)
+
+	// Changeset returns one changeset; files the caller cannot read are
+	// omitted (GET /changesets/{seq}?ref=).
+	Changeset(ctx context.Context, c Caller, ref string, seq int64) (Changeset, error)
+
+	// Diff returns per-path first-old/last-new hashes between two versions
+	// under a prefix (GET /diff). Unified text diffs are rendered by the API
+	// layer from the returned hashes; a side whose content was pruned is
+	// marked Pruned on that entry instead of failing the call.
+	Diff(ctx context.Context, c Caller, req DiffRequest) (DiffResult, error)
+
+	// ResolveGit maps an imported or exported git commit to a changeset
+	// (GET /resolve).
+	ResolveGit(ctx context.Context, c Caller, repo string, gitSHA string) (GitResolution, error)
+
+	// ActiveChanges returns other live drafts touching or declaring these paths
+	// (GET /active-changes, 7.9, Q7a/Q7b). Hints only; never blocks.
+	ActiveChanges(ctx context.Context, c Caller, paths []string, excludeDraft string) ([]ActiveChange, error)
+
+	// Retention reports which retention rule applies to a path at a version
+	// (default "main") and what is still readable (GET /retention,
+	// `hum retention show`, 6.13). Read permission on the path is required;
+	// otherwise NOT_FOUND, like a read.
+	Retention(ctx context.Context, c Caller, path string, version string) (RetentionInfo, error)
+}
+
+// RefKind mirrors refs.kind.
+type RefKind int16
+
+const (
+	RefMain    RefKind = 1
+	RefRelease RefKind = 2 // reserved
+	RefLegacy  RefKind = 3
+)
+
+// VersionKind tells what a version string resolved to.
+type VersionKind int
+
+const (
+	VersionRefHead  VersionKind = iota + 1 // "main": moving
+	VersionRefSeq                          // "main@N", "legacy/x@N", "git:..."
+	VersionDraft                           // "draft/d_x": moving with the draft rev
+	VersionDraftRev                        // "draft/d_x@rN"
+)
+
+// ResolvedVersion is a version string pinned to concrete numbers. The API
+// returns Seq in X-Hum-Seq and DraftRev in X-Hum-Draft-Rev.
+type ResolvedVersion struct {
+	Requested string // what the client asked for
+	Kind      VersionKind
+	Ref       string // "main", "legacy/hum"
+	RefID     int16
+	Seq       int64 // for drafts: the draft's base_seq
+	DraftID   string
+	DraftRev  int
+}
+
+type RefInfo struct {
+	Name      string
+	Kind      RefKind
+	HeadSeq   int64
+	HeadHash  Hash
+	Frozen    bool
+	Reason    string
+	CreatedAt time.Time
+}
+
+// Mode mirrors path_versions.mode / API "mode".
+type Mode int16
+
+const (
+	ModeFile    Mode = 1 // 100644
+	ModeExec    Mode = 2 // 100755
+	ModeSymlink Mode = 3 // 120000, content is the link target
+	ModeGitlink Mode = 4 // 160000, content is the external commit id
+)
+
+// LineRange is 1-based and inclusive on both ends; To = 0 means "to end of file".
+type LineRange struct {
+	From int
+	To   int
+}
+
+type ReadFilesRequest struct {
+	Version string // version string, see ResolveVersion
+	Files   []FileReadSpec
+	Hints   bool // also return active-change hints for these paths (7.9)
+}
+
+type FileReadSpec struct {
+	Path  string
+	Lines []LineRange // empty = whole file
+}
+
+type ReadFilesResult struct {
+	Version ResolvedVersion
+	Files   []FileResult
+	Active  []ActiveChange // when Hints was set
+}
+
+// FileResult is one file. Blob is always the hash of the whole file so an
+// agent that read only some lines can still use it as base_blob for a write.
+type FileResult struct {
+	Path        string
+	Exists      bool
+	Blob        Hash
+	Mode        Mode
+	Size        int64
+	IsText      bool
+	TotalLines  int    // text files only
+	Content     []byte // whole file when no Lines and Size <= InlineContentLimit
+	Ranges      []LineSlice
+	DownloadURL string // whole file larger than InlineContentLimit; valid DownloadURLLifetime
+	Truncated   bool   // a requested range ran past the end of the file
+	// Pruned is set when the requested version of this file was reclaimed by
+	// retention (v0.2+). Exists stays true; Content, Ranges and Blob are empty.
+	Pruned *VersionPrunedDetails
+}
+
+type LineSlice struct {
+	From int
+	To   int // actual last line returned
+	Text string
+}
+
+type EntryType string
+
+const (
+	EntryFile    EntryType = "file"
+	EntryDir     EntryType = "dir"
+	EntrySymlink EntryType = "symlink"
+	EntryGitlink EntryType = "gitlink"
+)
+
+type ListTreeRequest struct {
+	Version string
+	Path    string // directory, ends with "/"
+	Depth   int    // default 1, max MaxTreeDepth
+	Page    Page
+}
+
+type TreeEntry struct {
+	Name     string
+	Type     EntryType
+	Mode     Mode // files only
+	Blob     Hash // files only
+	Size     int64
+	Children []TreeEntry // when Depth > 1
+	Pruned   bool        // file existed at this version but its content was reclaimed (v0.2+)
+}
+
+type TreePage struct {
+	Version    ResolvedVersion
+	Path       string
+	Entries    []TreeEntry
+	NextCursor string // pins the version, so page 2 reads the same version
+}
+
+type HistoryRequest struct {
+	Version string // default "main"
+	Path    string
+	Expand  bool // list pruned changes one by one instead of folding them (8.6)
+	Page    Page
+}
+
+// HistoryKind tells a normal change from a folded run of pruned versions.
+type HistoryKind string
+
+const (
+	HistoryChange HistoryKind = "change"
+	HistoryPruned HistoryKind = "pruned" // v0.2+: Pruned is set, per-change fields are empty
+)
+
+// Provenance is who made a change, always taken from the key (13.1).
+type Provenance struct {
+	Author       string // principal
+	AuthorName   string
+	AuthorEmail  string
+	OnBehalfOf   string
+	ActorKind    ActorKind
+	KeyID        string
+	AgentSession string
+	AgentRuntime string
+	AgentModel   string
+	Ticket       string
+	Labels       map[string]string
+}
+
+type HistoryEntry struct {
+	Kind      HistoryKind
+	Pruned    *PrunedRange // Kind == HistoryPruned
+	Ref       string
+	Seq       int64
+	Op        FileOp
+	OldBlob   *Hash
+	NewBlob   *Hash
+	Message   string
+	DraftID   string
+	DraftRev  int
+	By        Provenance
+	CreatedAt time.Time
+}
+
+type HistoryPage struct {
+	Entries    []HistoryEntry
+	NextCursor string
+}
+
+// FileOp mirrors changeset_files.op; the API names are add/modify/delete/chmod.
+type FileOp int16
+
+const (
+	OpAdd    FileOp = 1
+	OpModify FileOp = 2
+	OpDelete FileOp = 3
+	OpChmod  FileOp = 4
+)
+
+// MergeKind mirrors changeset_files.merge_kind.
+type MergeKind int16
+
+const (
+	MergeAsIs   MergeKind = 0
+	MergeDiff3  MergeKind = 1
+	MergeAppend MergeKind = 2
+)
+
+// ChangesetKind mirrors changesets.kind.
+type ChangesetKind int16
+
+const (
+	ChangesetNormal ChangesetKind = 1
+	ChangesetRevert ChangesetKind = 2 // reserved
+	ChangesetImport ChangesetKind = 3
+)
+
+type Changeset struct {
+	Ref             string
+	Seq             int64
+	Hash            Hash
+	ParentHash      Hash
+	Kind            ChangesetKind
+	Message         string
+	By              Provenance
+	DraftID         string
+	DraftRev        int
+	AutoMergedFiles int
+	FileCount       int
+	Files           []ChangesetFile // only paths the caller may read
+	CreatedAt       time.Time
+}
+
+type ChangesetFile struct {
+	Path      string
+	Op        FileOp
+	OldBlob   *Hash
+	NewBlob   *Hash
+	OldMode   Mode
+	NewMode   Mode
+	MergeKind MergeKind
+}
+
+type DiffRequest struct {
+	From   string // version string
+	To     string
+	Prefix string
+}
+
+type DiffEntry struct {
+	Path    string
+	Op      FileOp // net op between From and To
+	OldBlob *Hash
+	NewBlob *Hash
+	OldMode Mode
+	NewMode Mode
+	Pruned  bool // one side's content was reclaimed; no line diff (v0.2+)
+}
+
+type DiffResult struct {
+	From    ResolvedVersion
+	To      ResolvedVersion
+	Entries []DiffEntry
+}
+
+// GitRelation mirrors git_map.relation.
+type GitRelation int16
+
+const (
+	GitOneToOne  GitRelation = 1
+	GitSideMerge GitRelation = 2
+	GitExported  GitRelation = 3
+)
+
+type GitResolution struct {
+	Repo     string
+	GitSHA   SHA1
+	Ref      string
+	Seq      int64
+	Relation GitRelation
+}
+
+// ActiveChange is one hint (7.9): another draft modified or declared a path.
+type ActiveChange struct {
+	Path         string
+	DraftID      string
+	Title        string
+	Owner        string
+	AgentSession string
+	Ticket       string
+	Rev          int
+	State        DraftState
+	How          string // "modified" | "declared"
+	Scope        string // declared prefix when How == "declared"
+	LastActiveAt time.Time
+	ExpiresAt    time.Time // LastActiveAt + ActiveHintTTL
+}
