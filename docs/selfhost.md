@@ -12,7 +12,7 @@
 | humd 能导入、导出（真服务端接上 git 桥） | PR #49 |
 | 一条命令起整套服务 | `deploy/`，PR #45 |
 | GitHub 细粒度令牌：只勾 `airingursb/hum`，Contents 读写，设过期时间 | Airing 在 GitHub 设置里生成，只放进那台机器的 `deploy/.env` |
-| 命令行能导入导出（`hum import-git` / `hum export-git`） | issue #22；还没有的话用下面的 curl，效果一样 |
+| 命令行能建仓、导入、导出（`hum repo create` / `hum import-git` / `hum export-git`） | `siyao/cli-patch`（issue #22） |
 
 ## 1. 起服务
 
@@ -67,12 +67,10 @@ HUM_SERVER=$HUM HUM_KEY=$ADMIN hum key create --paths /hum/ --kind person --name
 导入要求仓里还是空的，所以**切换那一刻再导入**，这样 GitHub 上到那时为止的提交都在里面，不用补同步。导入前在群里说一声「GitHub 停写」。
 
 ```sh
-curl -fsS -X POST $HUM/api/v1/imports -H "Authorization: Bearer $ADMIN" \
-  -H 'Content-Type: application/json' -H "Idempotency-Key: import-hum-$(date +%s)" \
-  -d '{"repo":"hum","remote_url":"https://github.com/airingursb/hum.git"}'
-# 拿到 job_id 以后轮询，state 变成 succeeded
-curl -fsS $HUM/api/v1/imports/<job_id> -H "Authorization: Bearer $ADMIN"
+HUM_SERVER=$HUM HUM_KEY=$ADMIN hum import-git https://github.com/airingursb/hum.git --to /hum/ --wait
 ```
+
+`--wait` 等任务结束再打结果；断了用 `hum import-git --job <job_id> --wait` 接着看，任务本身在服务端继续跑。
 
 核对（第 3 条）：任务结果里的 `commits_imported` = `git rev-list --first-parent --count main`，`tree_mismatches` 是 0；`hum cat /hum/README.md` 和 GitHub 上一样。导入以后，hum 记下 GitHub 当时的头提交，之后的导出都接在它后面，GitHub 那边只会快进，不用强推。
 
@@ -106,10 +104,10 @@ claude mcp add hum -e HUM_SERVER=$HUM -e HUM_KEY_FILE=$HOME/.hum/siyao.key -- hu
 每次合入（或者攒几次）以后导出一次：
 
 ```sh
-curl -fsS -X POST $HUM/api/v1/exports -H "Authorization: Bearer $ADMIN" \
-  -H 'Content-Type: application/json' -H "Idempotency-Key: export-$(date +%s)" \
-  -d '{"repo":"hum","push":true}'
+HUM_SERVER=$HUM HUM_KEY=$ADMIN hum export-git /hum/ --wait
 ```
+
+不给 `--push` 就推到建仓时登记的远端；导出要管理员权限，所以只有拿管理员钥匙的人做。
 
 导出是确定的：同一段历史谁来导、导几次，提交号都一样。有人绕过 hum 直接往 GitHub 推了，导出会拒绝推送并报「远端被 hum 以外的人改过」（`ErrRemoteMoved`），这时先停下来，决定把那个提交导进 hum 还是覆盖掉。
 
@@ -118,7 +116,7 @@ curl -fsS -X POST $HUM/api/v1/exports -H "Authorization: Bearer $ADMIN" \
 周日晚上：
 
 1. GitHub 上切换以后的每个提交，说明末尾都有 `Hum-Changeset: main@N`，提交者是第 1 步配的那个身份。
-2. 随便挑几个，`curl "$HUM/api/v1/resolve?repo=hum&git=<提交号>"` 回的 `main@N` 和尾注一致。
+2. 随便挑几个，`hum resolve-git hum <提交号>` 回的 `main@N` 和尾注一致。
 3. `git ls-remote https://github.com/airingursb/hum.git main` 等于最后一次导出任务结果里的 `head`。
 4. `hum audit verify` 通过。
 
