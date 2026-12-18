@@ -1,0 +1,134 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/airingursb/hum/internal/core"
+)
+
+// Key endpoints (13.1). Which keys a caller may see, issue or revoke (issuer
+// chain, admin, narrower-than-parent) is core's (Keys comments); the HTTP
+// layer checks only x-hum-ops.
+
+func (rc *reqCtx) whoami() (int, any, error) {
+	k, err := rc.s.core.GetKey(rc.r.Context(), rc.caller, rc.caller.KeyID)
+	if err != nil {
+		return 0, nil, err
+	}
+	return http.StatusOK, toKey(k), nil
+}
+
+func (rc *reqCtx) getKey() (int, any, error) {
+	k, err := rc.s.core.GetKey(rc.r.Context(), rc.caller, rc.r.PathValue("key_id"))
+	if err != nil {
+		return 0, nil, err
+	}
+	return http.StatusOK, toKey(k), nil
+}
+
+func (rc *reqCtx) listKeys() (int, any, error) {
+	q := rc.r.URL.Query()
+	inc, err := boolParam(q, "include_revoked", false)
+	if err != nil {
+		return 0, nil, err
+	}
+	page, err := pageParams(q)
+	if err != nil {
+		return 0, nil, err
+	}
+	res, err := rc.s.core.ListKeys(rc.r.Context(), rc.caller, core.ListKeysRequest{Principal: q.Get("principal"), IncludeRevoked: inc, Page: page})
+	if err != nil {
+		return 0, nil, err
+	}
+	return http.StatusOK, toKeyList(res), nil
+}
+
+type issueKeyReq struct {
+	Name         string            `json:"name"`
+	Kind         *string           `json:"kind"`
+	Principal    string            `json:"principal"`
+	AuthorName   string            `json:"author_name"`
+	AuthorEmail  string            `json:"author_email"`
+	Paths        []string          `json:"paths"`
+	Ops          []string          `json:"ops"`
+	ExpiresIn    *int64            `json:"expires_in"`
+	AgentSession string            `json:"agent_session"`
+	AgentRuntime string            `json:"agent_runtime"`
+	AgentModel   string            `json:"agent_model"`
+	Ticket       string            `json:"ticket"`
+	Labels       map[string]string `json:"labels"`
+}
+
+func (rc *reqCtx) issueKey() (writeOp, error) {
+	var req issueKeyReq
+	if err := rc.decodeBody(&req); err != nil {
+		return writeOp{}, err
+	}
+	if req.Kind == nil {
+		return writeOp{}, badArg("kind is required")
+	}
+	kind, err := parseKeyKind(*req.Kind)
+	if err != nil {
+		return writeOp{}, badArg(err.Error())
+	}
+	if len(req.Name) > MaxKeyNameLen {
+		return writeOp{}, badArg("name is longer than 200 characters")
+	}
+	if len(req.Paths) == 0 {
+		return writeOp{}, badArg("paths must list at least one prefix")
+	}
+	if len(req.Ops) == 0 {
+		return writeOp{}, badArg("ops must list at least one operation")
+	}
+	ops := make([]core.Op, 0, len(req.Ops))
+	for _, o := range req.Ops {
+		switch core.Op(o) {
+		case core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin, core.OpIssue,
+			core.OpReview, core.OpAttest, core.OpActFor:
+			ops = append(ops, core.Op(o))
+		default:
+			return writeOp{}, badArg("unknown op " + o)
+		}
+	}
+	in := core.IssueKeyRequest{
+		Name: req.Name, Kind: kind, Principal: req.Principal,
+		AuthorName: req.AuthorName, AuthorEmail: req.AuthorEmail,
+		Paths: req.Paths, Ops: ops,
+		AgentSession: req.AgentSession, AgentRuntime: req.AgentRuntime, AgentModel: req.AgentModel,
+		Ticket: req.Ticket, Labels: req.Labels,
+	}
+	if req.ExpiresIn != nil {
+		if *req.ExpiresIn < MinKeyExpiresIn {
+			return writeOp{}, badArg("expires_in must be at least 60 seconds")
+		}
+		in.ExpiresIn = time.Duration(*req.ExpiresIn) * time.Second
+	}
+	return writeOp{
+		status: http.StatusCreated,
+		run: func(ctx context.Context, idem *core.Idempotency) (any, error) {
+			in.Idem = idem
+			return rc.s.core.IssueKey(ctx, rc.caller, in)
+		},
+		// TODO(design): the stored idempotent response of POST /keys holds
+		// the plaintext secret (idempotency_keys.response, 14 days), which
+		// D4 says the database never stores. Kept byte-exact for now so a
+		// replay still returns the secret; to be decided.
+		wire: wireAs(func(k core.IssuedKey) any { return wireKeyIssued{Key: toKey(k.Info), Secret: k.Secret} }),
+	}, nil
+}
+
+func (rc *reqCtx) revokeKey() (writeOp, error) {
+	reason := rc.r.URL.Query().Get("reason")
+	if len(reason) > MaxReasonLen {
+		return writeOp{}, badArg("reason is longer than 500 characters")
+	}
+	id := rc.r.PathValue("key_id")
+	return writeOp{
+		run: func(ctx context.Context, idem *core.Idempotency) (any, error) {
+			return rc.s.core.RevokeKey(ctx, rc.caller, id, reason, idem)
+		},
+		wire: wireAs(func(k core.KeyInfo) any { return toKey(k) }),
+	}, nil
+}
