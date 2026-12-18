@@ -673,16 +673,23 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	}
 	// Content given inline is archived before the transaction too.
 	inline := map[int]core.Hash{}
+	var idx []int
+	var contents [][]byte
 	for i, ch := range req.Changes {
 		if ch.Content != nil && (ch.Op == core.OpAdd || ch.Op == core.OpModify) {
 			if int64(len(ch.Content)) > core.InlineContentLimit {
 				return res, cerrf(apierr.TooLarge, "inline content for %s is over 1 MB; upload it", paths[i])
 			}
-			h, _, err := s.putBlob(ctx, s.pool, ch.Content)
-			if err != nil {
-				return res, err
-			}
-			inline[i] = h
+			idx, contents = append(idx, i), append(contents, ch.Content)
+		}
+	}
+	if len(contents) > 0 {
+		hs, err := s.putBlobs(ctx, s.pool, contents)
+		if err != nil {
+			return res, err
+		}
+		for k, i := range idx {
+			inline[i] = hs[k]
 		}
 	}
 	// A stacked draft catches up with the draft below first (7.6 step 1).
