@@ -1,0 +1,65 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/airingursb/hum/internal/client"
+)
+
+// HTTP is the Backend for a real humd: internal/client with its errors
+// turned into *Error. It is configured like the CLI (HUM_SERVER, HUM_KEY,
+// HUM_KEY_FILE, ~/.hum/config.yaml; see client.LoadConfig).
+//
+// The client retries what is safe to retry and reuses the idempotency key
+// given here on every retry, so one tool call is one key at humd.
+type HTTP struct {
+	C *client.Client
+}
+
+// NewHTTP returns a Backend that calls humd through c.
+func NewHTTP(c *client.Client) *HTTP { return &HTTP{C: c} }
+
+func (h *HTTP) ReadFile(ctx context.Context, r client.ReadFileRequest) (*client.FileResponse, error) {
+	v, err := h.C.ReadFile(ctx, r)
+	return v, toError(err)
+}
+
+func (h *HTTP) OpenDraft(ctx context.Context, r client.OpenDraftRequest, idemKey string) (*client.DraftOpened, error) {
+	v, err := h.C.OpenDraft(ctx, r, idemKey)
+	return v, toError(err)
+}
+
+func (h *HTTP) GetDraft(ctx context.Context, draftID string) (*client.Draft, error) {
+	v, err := h.C.GetDraft(ctx, draftID)
+	return v, toError(err)
+}
+
+func (h *HTTP) WriteChanges(ctx context.Context, draftID string, r client.ChangesRequest, idemKey string) (*client.RevisionResult, error) {
+	v, err := h.C.WriteChanges(ctx, draftID, r, idemKey)
+	return v, toError(err)
+}
+
+func (h *HTTP) Merge(ctx context.Context, draftID string, rev int, idemKey string) (*client.MergeResponse, error) {
+	v, err := h.C.Merge(ctx, draftID, rev, idemKey)
+	return v, toError(err)
+}
+
+// toError maps a *client.Error to *Error, keeping humd's object byte for
+// byte in Raw. Other errors (a cancelled context, say) are returned as is;
+// tools report them as INTERNAL.
+func toError(err error) error {
+	if err == nil {
+		return nil
+	}
+	ce, ok := client.AsError(err)
+	if !ok {
+		return err
+	}
+	e := &Error{Code: ce.Code, Message: ce.Message, Next: ce.Next, RequestID: ce.RequestID,
+		Retryable: ce.Retryable, Raw: ce.Raw}
+	if len(ce.Details) > 0 {
+		_ = json.Unmarshal(ce.Details, &e.Details)
+	}
+	return e
+}

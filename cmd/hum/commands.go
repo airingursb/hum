@@ -543,6 +543,7 @@ func (a *app) mcp(ctx context.Context, args []string) int {
 	backend := mcpserver.NewFake(map[string]string{
 		"/hum/README.md": "# hum\n\nfake backend for the hum mcp spike\n",
 	})
+	defer backend.Close()
 	if err := mcpserver.New(backend, nil).Run(ctx, &mcp.StdioTransport{}); err != nil {
 		fmt.Fprintln(a.stderr, "hum mcp:", err)
 		return apierr.ExitOther

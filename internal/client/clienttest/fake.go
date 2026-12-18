@@ -1,5 +1,6 @@
 // Package clienttest is a small in-memory stand-in for humd's /api/v1, for
-// tests of the client and the CLI. It serves the response shapes of
+// tests of the client, the CLI and hum mcp, and the backend of
+// "hum mcp --fake". It serves the response shapes of
 // api/openapi.yaml for the endpoints the client calls, enforces the
 // Idempotency-Key rules of 9.6, and can be told to fail the next calls of a
 // route to exercise retries.

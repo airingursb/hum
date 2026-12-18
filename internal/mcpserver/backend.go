@@ -1,96 +1,65 @@
 // Package mcpserver is the local MCP server behind "hum mcp" (design 9.9, 10.9).
 //
-// It does no work of its own: each tool calls humd through Backend, fills in
-// the idempotency key and remembers per-session state (the blob hash of each
-// file it last read). This is a spike for open question 23 row 6: it checks
-// that the official Go SDK can carry the read -> open draft -> write -> submit
-// loop. Request and result shapes are placeholders until api/openapi.yaml is
-// fixed; the HTTP Backend comes after that.
+// It does no work of its own: each tool calls one or a few /api/v1
+// endpoints through Backend, fills in the idempotency key and remembers the
+// per-session state of 10.9 (the blob hash of each file it last saw). Tools
+// return humd's response bodies unchanged, and humd's 9.7 error object
+// unchanged when a call fails.
 package mcpserver
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/client"
 )
 
-// Backend is what "hum mcp" needs from humd. The real implementation will be
-// the HTTP client for /api/v1; tests and "hum mcp --fake" use Fake.
+// Backend is what "hum mcp" needs from humd, one method per endpoint, in the
+// request and response types of internal/client (which follow
+// api/openapi.yaml). HTTP talks to a real humd; Fake to an in-process one.
+//
+// Write methods take the idempotency key the session made for the tool call;
+// a Backend must send exactly that key, on every retry too (9.6). Failures
+// are returned as *Error.
 type Backend interface {
-	ReadFile(ctx context.Context, req ReadRequest) (File, error)
-	OpenDraft(ctx context.Context, req OpenDraftRequest) (Draft, error)
-	WriteFile(ctx context.Context, req WriteRequest) (WriteResult, error)
-	Submit(ctx context.Context, req SubmitRequest) (SubmitResult, error)
-}
-
-// ReadRequest maps to GET /files.
-type ReadRequest struct {
-	Path string
-	Ref  string // empty means main
-}
-
-// File is one file as read at a version.
-type File struct {
-	Path    string `json:"path"`
-	Ref     string `json:"ref"`
-	Blob    string `json:"blob"`
-	Content string `json:"content"`
-}
-
-// OpenDraftRequest maps to POST /drafts.
-type OpenDraftRequest struct {
-	Title          string
-	Paths          []string
-	Base           string
-	IdempotencyKey string
-}
-
-// Draft is an open draft.
-type Draft struct {
-	ID    string   `json:"draft"`
-	Base  string   `json:"base"`
-	Paths []string `json:"paths"`
-	Rev   int64    `json:"rev"`
-}
-
-// WriteRequest maps to POST /drafts/{id}/changes with one change.
-type WriteRequest struct {
-	Draft          string
-	Path           string
-	Content        string
-	BaseBlob       string
-	IdempotencyKey string
-}
-
-// WriteResult is the draft state after a write.
-type WriteResult struct {
-	Draft     string `json:"draft"`
-	Rev       int64  `json:"rev"`
-	Blob      string `json:"blob"`
-	Unchanged bool   `json:"unchanged,omitempty"`
-}
-
-// SubmitRequest maps to POST /drafts/{id}/merge.
-type SubmitRequest struct {
-	Draft          string
-	Rev            int64 // 0 means current
-	IdempotencyKey string
-}
-
-// SubmitResult is a successful merge.
-type SubmitResult struct {
-	Draft     string `json:"draft"`
-	Changeset string `json:"changeset"` // e.g. main@1237
+	ReadFile(ctx context.Context, r client.ReadFileRequest) (*client.FileResponse, error)
+	OpenDraft(ctx context.Context, r client.OpenDraftRequest, idemKey string) (*client.DraftOpened, error)
+	GetDraft(ctx context.Context, draftID string) (*client.Draft, error)
+	WriteChanges(ctx context.Context, draftID string, r client.ChangesRequest, idemKey string) (*client.RevisionResult, error)
+	Merge(ctx context.Context, draftID string, rev int, idemKey string) (*client.MergeResponse, error)
 }
 
 // Error is the 9.7 error object. Backends return it so tools can hand the
-// same shape (code, message, next, details) back to the agent.
+// same object (code, message, next, details) back to the agent.
 type Error struct {
-	Code    apierr.Code    `json:"code"`
-	Message string         `json:"message"`
-	Next    []string       `json:"next"`
-	Details map[string]any `json:"details"`
+	Code      apierr.Code    `json:"code"`
+	Message   string         `json:"message"`
+	Next      []string       `json:"next"`
+	Details   map[string]any `json:"details"`
+	RequestID string         `json:"request_id,omitempty"`
+	Retryable bool           `json:"retryable"`
+
+	// Raw is the object exactly as humd sent it; tools pass it on as is.
+	// Nil for errors made up locally.
+	Raw json.RawMessage `json:"-"`
 }
 
 func (e *Error) Error() string { return fmt.Sprintf("%s: %s", e.Code, e.Message) }
+
+// object is what a tool puts under "error": humd's own bytes when there are
+// any, else the fields.
+func (e *Error) object() any {
+	if len(e.Raw) > 0 {
+		return e.Raw
+	}
+	o := *e
+	if o.Next == nil {
+		o.Next = []string{}
+	}
+	if o.Details == nil {
+		o.Details = map[string]any{}
+	}
+	return o
+}

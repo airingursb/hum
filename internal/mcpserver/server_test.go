@@ -5,10 +5,25 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/airingursb/hum/internal/client"
+	"github.com/airingursb/hum/internal/client/clienttest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// humd starts clienttest's fake humd and an HTTP backend on it whose
+// retries do not sleep.
+func humd(t *testing.T, files map[string]string) (*clienttest.Server, *HTTP) {
+	t.Helper()
+	srv := clienttest.New(files)
+	t.Cleanup(srv.Close)
+	c := client.New(srv.URL, clienttest.Key)
+	c.Sleep = func(context.Context, time.Duration) error { return nil }
+	return srv, NewHTTP(c)
+}
+
+// connect runs the MCP server on b over the SDK's in-memory transport.
 func connect(t *testing.T, b Backend) *mcp.ClientSession {
 	t.Helper()
 	ctx := context.Background()
@@ -50,6 +65,26 @@ func callRaw(t *testing.T, cs *mcp.ClientSession, name string, args map[string]a
 	return res
 }
 
+// toolErr runs a tool that must fail and returns its error object.
+func toolErr(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) (Error, string) {
+	t.Helper()
+	res := callRaw(t, cs, name, args)
+	if !res.IsError {
+		t.Fatalf("%s succeeded, want an error: %s", name, text(res))
+	}
+	var body struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(text(res)), &body); err != nil {
+		t.Fatalf("decode error body %q: %v", text(res), err)
+	}
+	var e Error
+	if err := json.Unmarshal(body.Error, &e); err != nil {
+		t.Fatal(err)
+	}
+	return e, string(body.Error)
+}
+
 func text(res *mcp.CallToolResult) string {
 	var b strings.Builder
 	for _, c := range res.Content {
@@ -60,9 +95,20 @@ func text(res *mcp.CallToolResult) string {
 	return b.String()
 }
 
+// writes returns the write requests humd saw, in order.
+func writes(srv *clienttest.Server) []clienttest.Request {
+	var out []clienttest.Request
+	for _, r := range srv.Requests() {
+		if r.Method == "POST" && r.Path != "/files:batchGet" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func TestListTools(t *testing.T) {
-	cs := connect(t, NewFake(nil))
-	res, err := cs.ListTools(context.Background(), nil)
+	_, b := humd(t, nil)
+	res, err := connect(t, b).ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,113 +126,214 @@ func TestListTools(t *testing.T) {
 	}
 }
 
-// TestReadDraftSubmit is acceptance item 15 against the fake: read a file,
-// open a draft, write without base_blob (the session remembers what it read),
-// submit, and see the change on main.
-func TestReadDraftSubmit(t *testing.T) {
-	fake := NewFake(map[string]string{"/hum/README.md": "hello\n"})
-	cs := connect(t, fake)
+// TestReadDraftWriteSubmit is acceptance item 15 against the fake humd: read
+// a file, open a draft, write without base_blob (the session remembers what
+// it read), write again on top of that, submit, and see the change on main.
+func TestReadDraftWriteSubmit(t *testing.T) {
+	srv, b := humd(t, map[string]string{"/hum/README.md": "hello\n"})
+	cs := connect(t, b)
 
-	var f File
+	var f client.FileResponse
 	call(t, cs, "hum_read", map[string]any{"path": "/hum/README.md"}, &f)
-	if f.Content != "hello\n" {
-		t.Fatalf("read content = %q", f.Content)
+	if f.Content == nil || *f.Content != "hello\n" || f.Blob != clienttest.Blob("hello\n") || f.Seq != 1 {
+		t.Fatalf("read = %+v", f)
 	}
 
-	var d Draft
+	var d client.DraftOpened
 	call(t, cs, "hum_draft_open", map[string]any{"title": "update readme", "paths": []string{"/hum/README.md"}}, &d)
-	if d.ID == "" {
-		t.Fatal("no draft id")
+	if d.DraftID == "" || d.Rev != 0 || d.Base.Seq != 1 {
+		t.Fatalf("draft = %+v", d)
 	}
 
-	var w WriteResult
-	call(t, cs, "hum_write", map[string]any{"draft": d.ID, "path": "/hum/README.md", "content": "hello hum\n"}, &w)
+	var w client.RevisionResult
+	call(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/README.md", "content": "hello hum\n"}, &w)
+	if w.Rev != 1 || len(w.Changed) != 1 || w.Changed[0].Op != "modify" {
+		t.Fatalf("first write = %+v", w)
+	}
+	call(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/README.md", "content": "hello hum!\n"}, &w)
 	if w.Rev != 2 {
-		t.Errorf("rev after write = %d, want 2", w.Rev)
+		t.Fatalf("second write = %+v", w)
+	}
+	ws := writes(srv)
+	if !strings.Contains(ws[1].Body, `"base_blob":"`+clienttest.Blob("hello\n")+`"`) ||
+		!strings.Contains(ws[1].Body, `"expected_rev":0`) {
+		t.Errorf("first write did not build on the read: %s", ws[1].Body)
+	}
+	if !strings.Contains(ws[2].Body, `"base_blob":"`+clienttest.Blob("hello hum\n")+`"`) ||
+		!strings.Contains(ws[2].Body, `"expected_rev":1`) {
+		t.Errorf("second write did not build on the first: %s", ws[2].Body)
 	}
 
-	var s SubmitResult
-	call(t, cs, "hum_submit", map[string]any{"draft": d.ID}, &s)
-	if s.Changeset != "main@2" {
-		t.Errorf("changeset = %q, want main@2", s.Changeset)
+	var m client.MergeResponse
+	call(t, cs, "hum_submit", map[string]any{"draft": d.DraftID}, &m)
+	if !m.Merged || m.Unchanged || m.Seq != 2 || m.Ref != "main" {
+		t.Errorf("merge = %+v", m)
 	}
-	if got, _ := fake.Main("/hum/README.md"); got != "hello hum\n" {
+	if !strings.Contains(writes(srv)[3].Body, `"rev":2`) {
+		t.Errorf("submit did not send the current rev: %s", writes(srv)[3].Body)
+	}
+	if got, _ := srv.MainFile("/hum/README.md"); got != "hello hum!\n" {
 		t.Errorf("main content = %q", got)
 	}
 }
 
-// TestSubmitConflict: main moves after this session read the file, so the
-// submit comes back as a tool error carrying the 9.7 object.
-func TestSubmitConflict(t *testing.T) {
-	fake := NewFake(map[string]string{"/hum/a.md": "v1"})
-	cs := connect(t, fake)
+// TestNewFileAndOutput: a path the session never saw is added, and the tool
+// output is humd's body unchanged (fields the client has no type for too).
+func TestNewFileAndOutput(t *testing.T) {
+	srv, b := humd(t, nil)
+	cs := connect(t, b)
+	var d client.DraftOpened
+	call(t, cs, "hum_draft_open", map[string]any{"title": "new", "paths": []string{"/hum/docs/"}}, &d)
+	res := callRaw(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/docs/a.md", "content": "a\n"})
+	if res.IsError {
+		t.Fatal(text(res))
+	}
+	if !strings.Contains(writes(srv)[1].Body, `"op":"add"`) {
+		t.Errorf("want op add: %s", writes(srv)[1].Body)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(text(res)), &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["auto_merged"]; !ok || got["base_seq"] != float64(1) {
+		t.Errorf("output is not humd's body: %s", text(res))
+	}
+}
 
-	var f File
+// TestSubmitConflictPassedThrough: main moves after this session read the
+// file, so submit fails with humd's 9.7 object, unchanged, next included.
+func TestSubmitConflictPassedThrough(t *testing.T) {
+	_, b := humd(t, map[string]string{"/hum/a.md": "v1"})
+	cs := connect(t, b)
+
+	var f client.FileResponse
 	call(t, cs, "hum_read", map[string]any{"path": "/hum/a.md"}, &f)
-	var d Draft
+	var d client.DraftOpened
 	call(t, cs, "hum_draft_open", map[string]any{"title": "edit a", "paths": []string{"/hum/"}}, &d)
-	var w WriteResult
-	call(t, cs, "hum_write", map[string]any{"draft": d.ID, "path": "/hum/a.md", "content": "mine"}, &w)
+	var w client.RevisionResult
+	call(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/a.md", "content": "mine"}, &w)
 
 	// Someone else merges first.
 	ctx := context.Background()
-	other, _ := fake.OpenDraft(ctx, OpenDraftRequest{Title: "other", Paths: []string{"/hum/a.md"}})
-	if _, err := fake.WriteFile(ctx, WriteRequest{Draft: other.ID, Path: "/hum/a.md", Content: "theirs", BaseBlob: f.Blob}); err != nil {
+	other, err := b.OpenDraft(ctx, client.OpenDraftRequest{Title: "other", Paths: []string{"/hum/a.md"}}, "other:1")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fake.Submit(ctx, SubmitRequest{Draft: other.ID}); err != nil {
+	if _, err := b.WriteChanges(ctx, other.DraftID, client.ChangesRequest{Changes: []client.Change{
+		{Path: "/hum/a.md", Op: "modify", BaseBlob: &f.Blob, ContentB64: client.InlineContent([]byte("theirs"))}}}, "other:2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Merge(ctx, other.DraftID, 1, "other:3"); err != nil {
 		t.Fatal(err)
 	}
 
-	res := callRaw(t, cs, "hum_submit", map[string]any{"draft": d.ID})
-	if !res.IsError {
-		t.Fatal("submit succeeded, want MERGE_CONFLICT")
+	e, raw := toolErr(t, cs, "hum_submit", map[string]any{"draft": d.DraftID})
+	if e.Code != "MERGE_CONFLICT" || len(e.Next) == 0 || !strings.Contains(e.Next[0], d.DraftID) {
+		t.Fatalf("error = %+v, want MERGE_CONFLICT with next naming the draft", e)
 	}
-	var body struct {
-		Error Error `json:"error"`
+	if e.RequestID != "req_test" || e.Details["draft_id"] != d.DraftID {
+		t.Errorf("request_id or details lost: %s", raw)
 	}
-	if err := json.Unmarshal([]byte(text(res)), &body); err != nil {
-		t.Fatalf("decode error body %q: %v", text(res), err)
+	cs2, ok := e.Details["conflicts"].([]any)
+	if !ok || len(cs2) != 1 {
+		t.Errorf("details.conflicts = %v", e.Details["conflicts"])
 	}
-	if body.Error.Code != "MERGE_CONFLICT" || len(body.Error.Next) == 0 {
-		t.Errorf("error = %+v, want MERGE_CONFLICT with next", body.Error)
+	if !strings.Contains(raw, `"retryable":false`) {
+		t.Errorf("object not passed through as sent: %s", raw)
 	}
 }
 
 func TestWriteOutOfScope(t *testing.T) {
-	cs := connect(t, NewFake(nil))
-	var d Draft
+	_, b := humd(t, nil)
+	cs := connect(t, b)
+	var d client.DraftOpened
 	call(t, cs, "hum_draft_open", map[string]any{"title": "docs only", "paths": []string{"/hum/docs/"}}, &d)
-	res := callRaw(t, cs, "hum_write", map[string]any{"draft": d.ID, "path": "/hum/cmd/main.go", "content": "x"})
-	if !res.IsError || !strings.Contains(text(res), "OUT_OF_DRAFT_SCOPE") {
-		t.Errorf("want OUT_OF_DRAFT_SCOPE, got %s", text(res))
+	e, _ := toolErr(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/cmd/main.go", "content": "x"})
+	if e.Code != "OUT_OF_DRAFT_SCOPE" || len(e.Next) != 1 || e.Next[0] != "hum draft scope "+d.DraftID+" --add /hum/cmd/main.go" {
+		t.Errorf("error = %+v", e)
 	}
 }
 
+// TestWriteCap: content over 1 MB never reaches humd; exactly 1 MB does.
+func TestWriteCap(t *testing.T) {
+	srv, b := humd(t, nil)
+	cs := connect(t, b)
+	var d client.DraftOpened
+	call(t, cs, "hum_draft_open", map[string]any{"title": "big", "paths": []string{"/hum/"}}, &d)
+	before := len(srv.Requests())
+
+	big := strings.Repeat("x", client.InlineContentLimit+1)
+	e, _ := toolErr(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/big.txt", "content": big})
+	if e.Code != "TOO_LARGE" || e.Details["limit"] != float64(client.InlineContentLimit) ||
+		e.Details["actual"] != float64(len(big)) || len(e.Next) != 1 || !strings.HasPrefix(e.Next[0], "hum write /hum/big.txt") {
+		t.Errorf("error = %+v", e)
+	}
+	if n := len(srv.Requests()); n != before {
+		t.Errorf("an oversized write reached humd (%d requests)", n-before)
+	}
+
+	var w client.RevisionResult
+	call(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/big.txt", "content": big[1:]}, &w)
+	if w.Rev != 1 {
+		t.Errorf("1 MB write = %+v", w)
+	}
+}
+
+// TestIdempotencyKeys: every write tool call sends "<process>:<n>", reads
+// send none, and a retried request inside one call keeps the call's key.
 func TestIdempotencyKeys(t *testing.T) {
-	rec := &recorder{Backend: NewFake(nil)}
-	cs := connect(t, rec)
-	var d Draft
-	call(t, cs, "hum_draft_open", map[string]any{"title": "a", "paths": []string{"/x"}}, &d)
-	var w WriteResult
-	call(t, cs, "hum_write", map[string]any{"draft": d.ID, "path": "/x", "content": "1"}, &w)
-	want := []string{"test:1", "test:2"}
-	if strings.Join(rec.keys, ",") != strings.Join(want, ",") {
-		t.Errorf("keys = %v, want %v", rec.keys, want)
+	srv, b := humd(t, map[string]string{"/hum/a.md": "a"})
+	cs := connect(t, b)
+	var f client.FileResponse
+	call(t, cs, "hum_read", map[string]any{"path": "/hum/a.md"}, &f)
+	var d client.DraftOpened
+	call(t, cs, "hum_draft_open", map[string]any{"title": "a", "paths": []string{"/hum/a.md"}}, &d)
+	srv.Fail("POST /drafts/"+d.DraftID+"/changes", clienttest.Failure{Status: 503, Code: "UNAVAILABLE"})
+	var w client.RevisionResult
+	call(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/a.md", "content": "b"}, &w)
+	var m client.MergeResponse
+	call(t, cs, "hum_submit", map[string]any{"draft": d.DraftID}, &m)
+
+	var keys []string
+	for _, r := range srv.Requests() {
+		if r.Method == "GET" && r.IdempotencyKey != "" {
+			t.Errorf("read %s sent key %q", r.Path, r.IdempotencyKey)
+		}
+		if r.Method == "POST" {
+			keys = append(keys, r.IdempotencyKey)
+		}
+	}
+	want := []string{"test:1", "test:2", "test:2", "test:3"}
+	if strings.Join(keys, ",") != strings.Join(want, ",") {
+		t.Errorf("keys = %v, want %v", keys, want)
 	}
 }
 
-type recorder struct {
-	Backend
-	keys []string
+// TestUnreachable: a client-side failure still comes back as a 9.7 object.
+func TestUnreachable(t *testing.T) {
+	c := client.New("http://127.0.0.1:1", clienttest.Key)
+	c.MaxRetries = -1
+	cs := connect(t, NewHTTP(c))
+	e, _ := toolErr(t, cs, "hum_read", map[string]any{"path": "/hum/a.md"})
+	if e.Code != "UNAVAILABLE" || len(e.Next) == 0 || e.Details == nil {
+		t.Errorf("error = %+v", e)
+	}
 }
 
-func (r *recorder) OpenDraft(ctx context.Context, req OpenDraftRequest) (Draft, error) {
-	r.keys = append(r.keys, req.IdempotencyKey)
-	return r.Backend.OpenDraft(ctx, req)
-}
-
-func (r *recorder) WriteFile(ctx context.Context, req WriteRequest) (WriteResult, error) {
-	r.keys = append(r.keys, req.IdempotencyKey)
-	return r.Backend.WriteFile(ctx, req)
+// TestFake: the backend of "hum mcp --fake" runs the same loop.
+func TestFake(t *testing.T) {
+	fake := NewFake(map[string]string{"/hum/README.md": "hi\n"})
+	defer fake.Close()
+	cs := connect(t, fake)
+	var f client.FileResponse
+	call(t, cs, "hum_read", map[string]any{"path": "/hum/README.md"}, &f)
+	var d client.DraftOpened
+	call(t, cs, "hum_draft_open", map[string]any{"title": "t", "paths": []string{"/hum/"}}, &d)
+	var w client.RevisionResult
+	call(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/README.md", "content": "hi hum\n"}, &w)
+	var m client.MergeResponse
+	call(t, cs, "hum_submit", map[string]any{"draft": d.DraftID}, &m)
+	if got, _ := fake.Main("/hum/README.md"); got != "hi hum\n" {
+		t.Errorf("main = %q", got)
+	}
 }
