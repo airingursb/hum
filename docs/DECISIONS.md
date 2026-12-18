@@ -322,3 +322,10 @@
 - **建议：拉取和推送同一个规则（`internal/store` 的 `visibleTo`）：** 钥匙盖住 `/` 的原样给；事件碰到的路径（`outbox.paths`，没有就用 `outbox.prefixes`）一个都读不到的，整条不给（按第 9 节，不发只剩线和版本号的空壳）；读得到一部分的，`paths`、`prefixes` 和 `data` 里凡是绝对路径、或者带 `path` 字段的数组元素，读不到的删掉；不碰任何路径的事件（比如草稿过期）只给盖住 `/` 的钥匙。推送时每条事件都按订阅钥匙**现在**的路径算，钥匙撤了、过期了订阅改「暂停」（第 15.4 节第 3 步）。
 - 推送签名密钥：注册时生成 32 字节随机数，返回它的 base64url（不补 `=`，43 个字符）；HMAC 的密钥就是这串字符本身的字节，接收方照原样用返回的字符串。库里存的是 `HUM_MASTER_KEY` 加密后的字节。
 - webhook 地址默认只许 https；部署可以打开 http（本地测试用）。禁止内网地址的配置还没做。
+
+### D39. docker compose 里的对象存储用 SeaweedFS，不用 MinIO
+
+- 原定：第 16 节、第 19 节和验收第 1 条写的是「humd + PG + MinIO」。
+- 变化：MinIO 社区版 2025 年 10 月起不再发安装包和镜像，2026 年仓库归档，安全修复只给商业版。官方下载地址现在回 `410 Gone`（12-19 实测）。
+- **决定：`deploy/docker-compose.yml` 默认用 SeaweedFS**（Apache-2.0，单容器带 S3 接口，项目从 2012 年起一直在维护）。humd 只用标准 S3 接口，换成 Garage、RustFS、Ceph RGW 或云厂商的对象存储只改 `HUM_S3_*` 几个变量。
+- 影响：humd 新增 `HUM_S3_CREATE_BUCKET=true`（启动时桶不存在就建，给 compose 和测试用）和 `humd health`（容器健康检查，运行镜像里没有 curl）。

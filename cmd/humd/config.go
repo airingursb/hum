@@ -27,7 +27,8 @@ import (
 //
 //	HUM_S3_ENDPOINT, HUM_S3_BUCKET, HUM_S3_ACCESS_KEY, HUM_S3_SECRET_KEY
 //	HUM_S3_REGION (default us-east-1), HUM_S3_PUBLIC_ENDPOINT,
-//	HUM_S3_VIRTUAL_HOST=true
+//	HUM_S3_VIRTUAL_HOST=true, HUM_S3_CREATE_BUCKET=true (create the bucket
+//	                     on start when missing; for docker compose and tests)
 //	HUM_FS_DIR           a local directory (single machine, development)
 //
 // Secrets:
@@ -60,6 +61,7 @@ type Config struct {
 type S3Env struct {
 	Endpoint, PublicEndpoint, Region, Bucket, AccessKey, SecretKey string
 	VirtualHost                                                    bool
+	CreateBucket                                                   bool // create the bucket on start if missing
 }
 
 // LoadConfig reads Config from getenv. Every problem is reported at once.
@@ -103,6 +105,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			AccessKey:      getenv("HUM_S3_ACCESS_KEY"),
 			SecretKey:      getenv("HUM_S3_SECRET_KEY"),
 			VirtualHost:    getenv("HUM_S3_VIRTUAL_HOST") == "true",
+			CreateBucket:   getenv("HUM_S3_CREATE_BUCKET") == "true",
 		}
 		for name, v := range map[string]string{"HUM_S3_BUCKET": s3.Bucket, "HUM_S3_ACCESS_KEY": s3.AccessKey, "HUM_S3_SECRET_KEY": s3.SecretKey} {
 			if v == "" {
@@ -115,7 +118,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	case c.S3 != nil && c.FS != "":
 		bad("HUM_FS_DIR", "set either HUM_S3_ENDPOINT or HUM_FS_DIR, not both")
 	case c.S3 == nil && c.FS == "":
-		bad("HUM_S3_ENDPOINT", "object storage is required: set HUM_S3_ENDPOINT (S3, MinIO) or HUM_FS_DIR (local directory)")
+		bad("HUM_S3_ENDPOINT", "object storage is required: set HUM_S3_ENDPOINT (any S3-compatible store) or HUM_FS_DIR (local directory)")
 	}
 
 	if v := getenv("HUM_MASTER_KEY"); v != "" {

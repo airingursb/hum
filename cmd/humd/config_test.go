@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -121,5 +123,44 @@ func TestRunUsage(t *testing.T) {
 	}
 	if code := run([]string{"bootstrap"}, env(cfg), &out, &errb); code != 2 || !strings.Contains(errb.String(), "--principal") {
 		t.Fatalf("bootstrap without flags: %d %q", code, errb.String())
+	}
+}
+
+func TestHealth(t *testing.T) {
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/readyz" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	defer ok.Close()
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"status":"down","pg":"down"}`, http.StatusServiceUnavailable)
+	}))
+	defer down.Close()
+	var out, errb bytes.Buffer
+	// Default target is /readyz on HUM_LISTEN, with an empty host meaning localhost.
+	port := strings.TrimPrefix(ok.URL, "http://127.0.0.1")
+	if code := run([]string{"health"}, env(map[string]string{"HUM_LISTEN": port}), &out, &errb); code != 0 {
+		t.Fatalf("healthy server: %d %s", code, errb.String())
+	}
+	if code := run([]string{"health", down.URL + "/readyz"}, env(nil), &out, &errb); code != 1 || !strings.Contains(errb.String(), "503") {
+		t.Fatalf("unready server: %d %s", code, errb.String())
+	}
+	if code := run([]string{"health"}, env(map[string]string{"HUM_LISTEN": "nonsense"}), &out, &errb); code != 2 {
+		t.Fatalf("bad HUM_LISTEN: %d", code)
+	}
+}
+
+func TestCreateBucketFlag(t *testing.T) {
+	m := map[string]string{"HUM_PG_DSN": "x", "HUM_S3_ENDPOINT": "http://s3:8333", "HUM_S3_BUCKET": "b", "HUM_S3_ACCESS_KEY": "a", "HUM_S3_SECRET_KEY": "s"}
+	c, _ := LoadConfig(env(m))
+	if c.S3.CreateBucket {
+		t.Fatal("bucket creation must be opt-in")
+	}
+	m["HUM_S3_CREATE_BUCKET"] = "true"
+	if c, _ = LoadConfig(env(m)); !c.S3.CreateBucket {
+		t.Fatal("HUM_S3_CREATE_BUCKET=true ignored")
 	}
 }
