@@ -9,14 +9,20 @@
 //	store.FSStore               -> core.ObjectStore (temp dir, signed GETs on /_objects/)
 //	store.ULIDs                 -> core.IDs
 //	merge.Merger                -> core.FileMerger
-//	events.Dispatcher           -> webhook delivery, woken by core and by store.Listener
+//	events.Dispatcher           -> webhook delivery, woken by core and by store.Listener,
+//	                               filtered by the hook key's paths (store.KeyAccess)
+//	store.EventsAPI             -> api.Events, api.Webhooks (GET /events, /webhooks)
+//	gitbridge.Runner            -> api.Jobs (POST /imports, /exports) via gitbridge.APIJobs,
+//	                               jobs in bridge_jobs (store.JobStore), run as their key
+//	                               (store.KeyCaller)
 //	pgcore.Service              -> core.Service
 //	api.Server                  -> /healthz, /readyz, /api/v1/* on an httptest.Server
 //	pgcore.Bootstrap            -> the first admin key (humd bootstrap)
 //
 // Test-only shortcuts, which humd must not copy: webhook secrets are stored
-// in plaintext (OpenSecret is the identity function; humd decrypts with
-// HUM_MASTER_KEY), and every Server gets its own database that Close drops.
+// in plaintext (store.PlainSecrets; humd seals them with its HUM_MASTER_KEY
+// box), webhook URLs may be http, and every Server gets its own database
+// that Close drops.
 package testserver
 
 import (
@@ -41,6 +47,7 @@ import (
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/core/pgcore"
 	"github.com/airingursb/hum/internal/events"
+	"github.com/airingursb/hum/internal/gitbridge"
 	"github.com/airingursb/hum/internal/merge"
 	"github.com/airingursb/hum/internal/store"
 )
@@ -59,6 +66,10 @@ type Options struct {
 	WebhookPoll time.Duration
 	// Version is reported by /healthz; "" means "testserver".
 	Version string
+	// JobPoll is how often the git bridge runner looks for jobs queued
+	// elsewhere; 0 means 200 ms. Jobs queued through this server start at
+	// once.
+	JobPoll time.Duration
 }
 
 // Server is one running in-process humd.
@@ -75,6 +86,12 @@ type Server struct {
 	Objects    *store.FSStore
 	Events     *store.EventStore
 	Dispatcher *events.Dispatcher
+	// EventsAPI serves GET /events and /webhooks.
+	EventsAPI *store.EventsAPI
+	// Jobs and Runner serve /imports and /exports; Bridge is the runner's.
+	Jobs   *store.JobStore
+	Bridge *gitbridge.Bridge
+	Runner *gitbridge.Runner
 	// Database is the name of the database Start created.
 	Database string
 
@@ -83,6 +100,7 @@ type Server struct {
 	wg        sync.WaitGroup
 	adminDSN  string
 	objectDir string
+	workDir   string
 	closeOnce sync.Once
 }
 
@@ -154,9 +172,11 @@ func Start(ctx context.Context, opt Options) (srv *Server, err error) {
 	if poll <= 0 {
 		poll = 500 * time.Millisecond
 	}
+	secrets := store.PlainSecrets{} // test only: plaintext secrets
 	s.Dispatcher, err = events.New(events.Config{
 		Store:        s.Events,
-		OpenSecret:   func(enc []byte) ([]byte, error) { return enc, nil }, // test only: plaintext secrets
+		OpenSecret:   secrets.Open,
+		Access:       store.NewKeyAccess(s.Pool),
 		Timeout:      2 * time.Second,
 		BackoffBase:  backoff,
 		BackoffMax:   2 * time.Second,
@@ -167,12 +187,21 @@ func Start(ctx context.Context, opt Options) (srv *Server, err error) {
 		return nil, err
 	}
 
+	ids := store.NewULIDs(time.Now, rand.Reader)
+	s.EventsAPI, err = store.NewEventsAPI(store.EventsAPIConfig{Store: s.Events, Secrets: secrets, IDs: ids,
+		AllowHTTP: true, Poll: poll})
+	if err != nil {
+		return nil, err
+	}
+	notify := store.Notifiers{s.Dispatcher, s.EventsAPI}
+
 	s.Core, err = pgcore.New(pgcore.Config{
-		Pool:     s.Pool,
-		Objects:  s.Objects,
-		IDs:      store.NewULIDs(time.Now, rand.Reader),
-		Merger:   merge.Merger{},
-		Notifier: s.Dispatcher,
+		Pool:         s.Pool,
+		Objects:      s.Objects,
+		IDs:          ids,
+		Merger:       merge.Merger{},
+		ConfigParser: merge.ConfigParser{},
+		Notifier:     notify,
 	})
 	if err != nil {
 		return nil, err
@@ -188,11 +217,22 @@ func Start(ctx context.Context, opt Options) (srv *Server, err error) {
 		return nil, fmt.Errorf("testserver: authenticate admin: %w", err)
 	}
 
+	if s.workDir, err = os.MkdirTemp("", "hum-e2e-bridge-"); err != nil {
+		return nil, err
+	}
+	s.Bridge = gitbridge.New(s.Core, gitbridge.Config{WorkDir: s.workDir,
+		Committer: gitbridge.Identity{Name: "hum", Email: "hum@example.com"}})
+	s.Jobs = store.NewJobStore(s.Pool, 0)
+	s.Runner = gitbridge.NewRunner(s.Bridge, s.Jobs, ids, store.NewKeyCaller(s.Pool).JobCaller(), nil)
+
 	apiSrv := api.New(api.Config{
-		Core:    s.Core,
-		Idem:    store.NewIdemStore(s.Pool),
-		Version: orDefault(opt.Version, "testserver"),
-		PingDB:  func(ctx context.Context) error { return store.Ready(ctx, s.Pool) },
+		Core:     s.Core,
+		Events:   s.EventsAPI,
+		Webhooks: s.EventsAPI,
+		Jobs:     gitbridge.APIJobs{Runner: s.Runner},
+		Idem:     store.NewIdemStore(s.Pool),
+		Version:  orDefault(opt.Version, "testserver"),
+		PingDB:   func(ctx context.Context) error { return store.Ready(ctx, s.Pool) },
 		PingObjectStore: func(ctx context.Context) error {
 			_, err := s.Objects.Exists(ctx, "blobs/ping")
 			return err
@@ -205,10 +245,15 @@ func Start(ctx context.Context, opt Options) (srv *Server, err error) {
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
-	listener := store.NewListener(s.Pool, s.Dispatcher, store.WithListenerLogger(log))
-	s.wg.Add(2)
+	listener := store.NewListener(s.Pool, notify, store.WithListenerLogger(log))
+	jobPoll := opt.JobPoll
+	if jobPoll <= 0 {
+		jobPoll = 200 * time.Millisecond
+	}
+	s.wg.Add(3)
 	go func() { defer s.wg.Done(); _ = listener.Run(runCtx) }()
 	go func() { defer s.wg.Done(); _ = s.Dispatcher.Run(runCtx) }()
+	go func() { defer s.wg.Done(); _ = s.Runner.Run(runCtx, jobPoll) }()
 	return s, nil
 }
 
@@ -232,6 +277,9 @@ func (s *Server) Close() {
 		}
 		if s.objectDir != "" {
 			_ = os.RemoveAll(s.objectDir)
+		}
+		if s.workDir != "" {
+			_ = os.RemoveAll(s.workDir)
 		}
 	})
 }
