@@ -175,6 +175,7 @@
 - **建议：接口层收到请求先占一行（状态「处理中」，租约 60 秒）；核心层在业务的同一个数据库事务里写最终结果。** 写法：接口层把一个 `Idempotency` 结构传给核心层的写方法，里面带一个把结果编码成响应的函数，核心层在提交事务前调用它。
 - 理由：结果和业务数据同一事务落库，进程在两者之间崩掉也不会出现「改了但没记」或「记了但没改」。
 - 幂等范围 = sha256(钥匙主体 + 方法 + 路由 + 键)，不同的人用同一个键互不影响。
+- 不经过核心层的写（12-18 补）：`POST /imports`、`POST /exports` 插 `bridge_jobs`，`POST /webhooks`、`DELETE /webhooks/{hook_id}` 改 `webhooks`，由 `internal/store` 在同一个事务里调 `Idempotency.Encode` 写结果（`gitbridge.IdemJobStore`、`store.EventsAPI`），和核心层一样；接口层事后的 `Complete` 就成了空操作。
 
 ### D22. git 导入导出
 
