@@ -585,7 +585,7 @@ func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, hs [
 func (s *Service) WriteChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest) (core.WriteChangesResult, error) {
 	r, err := s.writeChanges(ctx, c, req)
 	if err != nil {
-		s.auditDenied(ctx, c, "draft.write", "draft/"+req.DraftID, req.Idem, err)
+		s.auditDenied(ctx, c, "draft.changes", "draft/"+req.DraftID, req.Idem, err)
 	}
 	return r, err
 }
@@ -811,7 +811,7 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		if err := saveIdem(ctx, tx, req.Idem, res, nil); err != nil {
 			return err
 		}
-		a := auditFor(c, now, "draft.write", "draft/"+d.id, req.Idem)
+		a := auditFor(c, now, "draft.changes", "draft/"+d.id, req.Idem)
 		a.Detail = map[string]any{"rev": rev, "files": len(paths)}
 		_, err = appendAudit(ctx, tx, a)
 		return err
