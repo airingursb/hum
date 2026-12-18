@@ -119,8 +119,9 @@ func TestListTools(t *testing.T) {
 			t.Errorf("%s has no input schema", tool.Name)
 		}
 	}
-	for _, want := range []string{"hum_read", "hum_read_many", "hum_list", "hum_draft_open", "hum_draft_status",
-		"hum_write", "hum_delete", "hum_submit", "hum_abandon"} {
+	for _, want := range []string{"hum_read", "hum_read_many", "hum_list", "hum_log", "hum_diff", "hum_show",
+		"hum_active", "hum_draft_open", "hum_draft_status", "hum_write", "hum_delete", "hum_submit", "hum_sync",
+		"hum_resolve", "hum_abandon"} {
 		if !got[want] {
 			t.Errorf("missing tool %s", want)
 		}
@@ -404,5 +405,116 @@ func TestDeleteUnseen(t *testing.T) {
 	e, _ := toolErr(t, cs, "hum_delete", map[string]any{"draft": d.DraftID, "path": "/hum/a.md"})
 	if e.Code != "BASE_MISMATCH" || len(e.Next) == 0 || !strings.Contains(e.Next[0], "hum cat /hum/a.md") {
 		t.Errorf("error = %+v", e)
+	}
+}
+
+// TestHistoryAndConflictLoop walks the rest of 9.9: hints from hum_active,
+// hum_log, hum_show and hum_diff after someone else merges, then hum_sync
+// into a conflict, hum_resolve it, write on top and submit.
+func TestHistoryAndConflictLoop(t *testing.T) {
+	srv, b := humd(t, map[string]string{"/hum/a.md": "one\n"})
+	cs := connect(t, b)
+	ctx := context.Background()
+
+	var f client.FileResponse
+	call(t, cs, "hum_read", map[string]any{"path": "/hum/a.md"}, &f)
+	var d client.DraftOpened
+	call(t, cs, "hum_draft_open", map[string]any{"title": "mine", "paths": []string{"/hum/"}}, &d)
+	var w client.RevisionResult
+	call(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/a.md", "content": "mine\n"}, &w)
+
+	other, _ := b.OpenDraft(ctx, client.OpenDraftRequest{Title: "theirs", Paths: []string{"/hum/a.md"}}, "o:1")
+	var act client.ActiveChangesResponse
+	call(t, cs, "hum_active", map[string]any{"paths": []string{"/hum/a.md"}}, &act)
+	if len(act.Items) != 2 || act.Items[0].How != "modified" || act.Items[1].How != "declared" {
+		t.Fatalf("active = %+v", act.Items)
+	}
+	if _, err := b.WriteChanges(ctx, other.DraftID, client.ChangesRequest{Changes: []client.Change{
+		{Path: "/hum/a.md", Op: "modify", BaseBlob: &f.Blob, ContentB64: client.InlineContent([]byte("theirs\n"))}}}, "o:2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Merge(ctx, other.DraftID, 1, "o:3"); err != nil {
+		t.Fatal(err)
+	}
+
+	var h client.HistoryResponse
+	call(t, cs, "hum_log", map[string]any{"path": "/hum/a.md", "limit": 5}, &h)
+	if len(h.Entries) != 2 || h.Entries[0].Seq != 2 || h.Entries[0].Message != "theirs" {
+		t.Fatalf("log = %+v", h.Entries)
+	}
+	for _, name := range []string{"main@2", "2"} {
+		var c client.Changeset
+		call(t, cs, "hum_show", map[string]any{"changeset": name}, &c)
+		if c.Seq != 2 || len(c.Files) != 1 || c.Files[0].Path != "/hum/a.md" {
+			t.Fatalf("show %s = %+v", name, c)
+		}
+	}
+	if e, _ := toolErr(t, cs, "hum_show", map[string]any{"changeset": "main@x"}); e.Code != "INVALID_ARGUMENT" || len(e.Next) == 0 {
+		t.Errorf("bad changeset = %+v", e)
+	}
+	var df client.DiffResponse
+	call(t, cs, "hum_diff", map[string]any{"from": "main@1", "to": "main@2", "prefix": "/hum/"}, &df)
+	if len(df.Entries) != 1 || df.Entries[0].Op != "modify" {
+		t.Fatalf("diff = %+v", df)
+	}
+
+	e, _ := toolErr(t, cs, "hum_sync", map[string]any{"draft": d.DraftID})
+	if e.Code != "MERGE_CONFLICT" || len(e.Next) != 3 || e.Next[1] != "hum sync "+d.DraftID {
+		t.Fatalf("sync = %+v", e)
+	}
+	var st struct {
+		Draft     client.Draft           `json:"draft"`
+		Conflicts client.ConflictDetails `json:"conflicts"`
+	}
+	call(t, cs, "hum_draft_status", map[string]any{"draft": d.DraftID}, &st)
+	if st.Draft.State != "conflicted" || st.Draft.Conflicts != 1 || len(st.Conflicts.Conflicts) != 1 ||
+		st.Conflicts.Conflicts[0].Path != "/hum/a.md" {
+		t.Fatalf("status = %+v", st)
+	}
+	if e, _ := toolErr(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/a.md", "content": "x"}); e.Code != "CONFLICT_UNRESOLVED" {
+		t.Errorf("write on a conflict = %+v", e)
+	}
+	before := len(srv.Requests())
+	if e, _ := toolErr(t, cs, "hum_resolve", map[string]any{"draft": d.DraftID, "path": "/hum/a.md", "take": "content"}); e.Code != "INVALID_ARGUMENT" {
+		t.Errorf("resolve without content = %+v", e)
+	}
+	if len(srv.Requests()) != before {
+		t.Error("resolve without content reached humd")
+	}
+
+	call(t, cs, "hum_resolve", map[string]any{"draft": d.DraftID, "path": "/hum/a.md", "take": "content", "content": "both\n"}, &w)
+	if w.State != "open" || w.Rev != 3 {
+		t.Fatalf("resolve = %+v", w)
+	}
+	call(t, cs, "hum_write", map[string]any{"draft": d.DraftID, "path": "/hum/a.md", "content": "both!\n"}, &w)
+	var m client.MergeResponse
+	call(t, cs, "hum_submit", map[string]any{"draft": d.DraftID}, &m)
+	if got, _ := srv.MainFile("/hum/a.md"); got != "both!\n" || m.Seq != 3 {
+		t.Errorf("main = %q at %d", got, m.Seq)
+	}
+
+	var keys []string
+	for _, r := range writes(srv) {
+		keys = append(keys, r.IdempotencyKey)
+	}
+	want := "test:1,test:2,o:1,o:2,o:3,test:3,test:4,test:5,test:6,test:7"
+	if strings.Join(keys, ",") != want {
+		t.Errorf("keys = %v, want %s", keys, want)
+	}
+}
+
+func TestParseChangeset(t *testing.T) {
+	for in, want := range map[string]struct {
+		ref string
+		seq int64
+		ok  bool
+	}{
+		"main@1237": {"main", 1237, true}, "legacy/hum@12": {"legacy/hum", 12, true}, "7": {"", 7, true},
+		"@3": {"", 0, false}, "main@0": {"main", 0, false}, "main": {"", 0, false},
+	} {
+		ref, seq, ok := parseChangeset(in)
+		if ok != want.ok || (ok && (ref != want.ref || seq != want.seq)) {
+			t.Errorf("parseChangeset(%q) = %q, %d, %v", in, ref, seq, ok)
+		}
 	}
 }

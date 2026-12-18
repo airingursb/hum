@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -62,6 +63,22 @@ func New(b Backend, opts *Options) *mcp.Server {
 			"Pass next_cursor back as cursor for the next page.",
 	}, s.list)
 	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "hum_log",
+		Description: "Change history of one file, newest first. Pass next_cursor back as cursor for more.",
+	}, s.log)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "hum_diff",
+		Description: "What changed under a prefix between two versions (from exclusive, to inclusive), e.g. main@1230 to main@1237.",
+	}, s.diff)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "hum_show",
+		Description: "Show one changeset, e.g. main@1237: message, who made it, the files it changed.",
+	}, s.show)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "hum_active",
+		Description: "Which other live drafts are changing or have declared these paths. Hints only; nothing is locked.",
+	}, s.active)
+	mcp.AddTool(srv, &mcp.Tool{
 		Name: "hum_draft_open",
 		Description: "Open a draft declaring the paths (files or prefixes ending in /) it may change. " +
 			"Returns draft_id for the other tools, and active_changes: other drafts on the same paths.",
@@ -87,6 +104,16 @@ func New(b Backend, opts *Options) *mcp.Server {
 		Description: "Merge a draft into main. rev defaults to the draft's current revision. " +
 			"On conflict the error's details list each conflict and next says what to run.",
 	}, s.submit)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "hum_sync",
+		Description: "Move a draft's base to latest main (or to). Clean files are merged in; the rest fail as " +
+			"MERGE_CONFLICT with each conflict in details. The new revision is kept either way.",
+	}, s.sync)
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "hum_resolve",
+		Description: "Resolve one conflicting path: take draft (keep the draft's content), target (take main's) " +
+			"or content (use content).",
+	}, s.resolve)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "hum_abandon",
 		Description: "Abandon a draft. It can be restored with the hum CLI for 30 days.",
@@ -200,6 +227,81 @@ func (s *session) list(ctx context.Context, _ *mcp.CallToolRequest, in listIn) (
 		dir += "/"
 	}
 	r, err := s.backend.Tree(ctx, client.TreeRequest{Path: dir, Ref: in.Ref, Depth: in.Depth, Cursor: in.Cursor})
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	return nil, r.Raw, nil
+}
+
+type logIn struct {
+	Path   string `json:"path" jsonschema:"file path"`
+	Limit  int    `json:"limit,omitempty" jsonschema:"entries per page; default 100"`
+	Cursor string `json:"cursor,omitempty" jsonschema:"next_cursor of the previous page"`
+}
+
+func (s *session) log(ctx context.Context, _ *mcp.CallToolRequest, in logIn) (*mcp.CallToolResult, any, error) {
+	r, err := s.backend.History(ctx, client.HistoryRequest{Path: in.Path, Limit: in.Limit, Cursor: in.Cursor})
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	return nil, r.Raw, nil
+}
+
+type diffIn struct {
+	From   string `json:"from" jsonschema:"older version, e.g. main@1230"`
+	To     string `json:"to" jsonschema:"newer version, e.g. main@1237 or draft/<id>"`
+	Prefix string `json:"prefix" jsonschema:"file or directory prefix to compare, e.g. /hum/internal/"`
+}
+
+func (s *session) diff(ctx context.Context, _ *mcp.CallToolRequest, in diffIn) (*mcp.CallToolResult, any, error) {
+	r, err := s.backend.Diff(ctx, client.DiffRequest{From: in.From, To: in.To, Prefix: in.Prefix})
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	return nil, r.Raw, nil
+}
+
+type showIn struct {
+	Changeset string `json:"changeset" jsonschema:"<line>@<seq>, e.g. main@1237; a bare number means main"`
+}
+
+func (s *session) show(ctx context.Context, _ *mcp.CallToolRequest, in showIn) (*mcp.CallToolResult, any, error) {
+	ref, seq, ok := parseChangeset(in.Changeset)
+	if !ok {
+		return toolError(&Error{
+			Code:    apierr.InvalidArgument,
+			Message: fmt.Sprintf("changeset %q is not <line>@<seq>, e.g. main@1237", in.Changeset),
+			Next:    []string{"hum show main@<seq>"},
+			Details: map[string]any{"changeset": in.Changeset},
+		}), nil, nil
+	}
+	r, err := s.backend.Changeset(ctx, seq, ref)
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	return nil, r.Raw, nil
+}
+
+// parseChangeset splits "main@1237" or "legacy/hum@12" into line and seq;
+// "1237" alone has no line (humd's default, main).
+func parseChangeset(v string) (ref string, seq int64, ok bool) {
+	n := v
+	if i := strings.LastIndexByte(v, '@'); i >= 0 {
+		ref, n = v[:i], v[i+1:]
+		if ref == "" {
+			return "", 0, false
+		}
+	}
+	seq, err := strconv.ParseInt(n, 10, 64)
+	return ref, seq, err == nil && seq >= 1
+}
+
+type activeIn struct {
+	Paths []string `json:"paths" jsonschema:"files or directory prefixes (ending in /)"`
+}
+
+func (s *session) active(ctx context.Context, _ *mcp.CallToolRequest, in activeIn) (*mcp.CallToolResult, any, error) {
+	r, err := s.backend.ActiveChanges(ctx, in.Paths, "")
 	if err != nil {
 		return toolError(err), nil, nil
 	}
@@ -327,6 +429,58 @@ func (s *session) submit(ctx context.Context, _ *mcp.CallToolRequest, in submitI
 	if err != nil {
 		return toolError(err), nil, nil
 	}
+	return nil, r.Raw, nil
+}
+
+type syncIn struct {
+	Draft string `json:"draft" jsonschema:"draft id"`
+	To    string `json:"to,omitempty" jsonschema:"main (default) or main@N"`
+}
+
+func (s *session) sync(ctx context.Context, _ *mcp.CallToolRequest, in syncIn) (*mcp.CallToolResult, any, error) {
+	rev, err := s.currentRev(ctx, in.Draft, 0)
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	r, err := s.backend.Rebase(ctx, in.Draft, client.RebaseRequest{ExpectedRev: rev, To: in.To}, s.idemKey())
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	s.rememberChanged(r.Changed)
+	return nil, r.Raw, nil
+}
+
+type resolveIn struct {
+	Draft   string  `json:"draft" jsonschema:"draft id"`
+	Path    string  `json:"path" jsonschema:"conflicting file"`
+	Take    string  `json:"take" jsonschema:"draft, target or content"`
+	Content *string `json:"content,omitempty" jsonschema:"the resolved file, with take content"`
+}
+
+func (s *session) resolve(ctx context.Context, _ *mcp.CallToolRequest, in resolveIn) (*mcp.CallToolResult, any, error) {
+	res := client.Resolution{Path: in.Path, Take: in.Take}
+	switch {
+	case in.Take == "content" && in.Content == nil:
+		return toolError(&Error{
+			Code:    apierr.InvalidArgument,
+			Message: "take content needs content: the whole resolved file",
+			Next:    []string{"hum conflicts " + in.Draft},
+			Details: map[string]any{"path": in.Path, "take": in.Take},
+		}), nil, nil
+	case in.Content != nil && len(*in.Content) > client.InlineContentLimit:
+		return toolError(tooLarge(in.Draft, in.Path, len(*in.Content))), nil, nil
+	case in.Content != nil:
+		res.ContentB64 = client.InlineContent([]byte(*in.Content))
+	}
+	rev, err := s.currentRev(ctx, in.Draft, 0)
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	r, err := s.backend.Resolve(ctx, in.Draft, client.ResolveRequest{ExpectedRev: rev, Resolutions: []client.Resolution{res}}, s.idemKey())
+	if err != nil {
+		return toolError(err), nil, nil
+	}
+	s.rememberChanged(r.Changed)
 	return nil, r.Raw, nil
 }
 

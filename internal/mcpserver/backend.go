@@ -28,6 +28,10 @@ type Backend interface {
 	ReadFile(ctx context.Context, r client.ReadFileRequest) (*client.FileResponse, error)
 	BatchGetFiles(ctx context.Context, r client.BatchGetRequest) (*client.BatchGetResponse, error)
 	Tree(ctx context.Context, r client.TreeRequest) (*client.TreeResponse, error)
+	History(ctx context.Context, r client.HistoryRequest) (*client.HistoryResponse, error)
+	Diff(ctx context.Context, r client.DiffRequest) (*client.DiffResponse, error)
+	Changeset(ctx context.Context, seq int64, ref string) (*client.Changeset, error)
+	ActiveChanges(ctx context.Context, paths []string, excludeDraft string) (*client.ActiveChangesResponse, error)
 
 	// Drafts.
 	OpenDraft(ctx context.Context, r client.OpenDraftRequest, idemKey string) (*client.DraftOpened, error)
@@ -35,6 +39,8 @@ type Backend interface {
 	DraftDiff(ctx context.Context, draftID string, r client.DraftDiffRequest) (*client.DiffResponse, error)
 	DraftConflicts(ctx context.Context, draftID string) (*client.ConflictDetails, error)
 	WriteChanges(ctx context.Context, draftID string, r client.ChangesRequest, idemKey string) (*client.RevisionResult, error)
+	Rebase(ctx context.Context, draftID string, r client.RebaseRequest, idemKey string) (*client.RevisionResult, error)
+	Resolve(ctx context.Context, draftID string, r client.ResolveRequest, idemKey string) (*client.RevisionResult, error)
 	Merge(ctx context.Context, draftID string, rev int, idemKey string) (*client.MergeResponse, error)
 	Abandon(ctx context.Context, draftID, reason, idemKey string) (*client.Draft, error)
 }

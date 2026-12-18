@@ -1024,19 +1024,24 @@ func (s *Server) resolve(w http.ResponseWriter, d *draft, body []byte) {
 	changed := []any{}
 	target := s.versions[d.conflictSeq]
 	for _, r := range req.Resolutions {
+		view, _, _ := s.view("draft/" + d.id)
+		newBlob := blobOf(view, r.Path) // take draft keeps it
 		switch r.Take {
 		case "target":
 			delete(d.files, r.Path)
 			delete(d.deleted, r.Path)
 			delete(d.changed, r.Path)
+			newBlob = blobOf(target, r.Path)
 		case "content":
 			data, _ := base64.StdEncoding.DecodeString(*r.ContentB64)
 			d.files[r.Path] = string(data)
 			delete(d.deleted, r.Path)
-			d.changed[r.Path] = changedFile{op: "modify", base: blobOf(target, r.Path), newBlob: Blob(string(data)), rev: d.rev}
+			newBlob = Blob(string(data))
+			d.changed[r.Path] = changedFile{op: "modify", base: blobOf(target, r.Path), newBlob: newBlob, rev: d.rev}
 		}
 		d.dropConflict(r.Path)
-		changed = append(changed, map[string]any{"path": r.Path, "op": "modify", "rev": d.rev})
+		changed = append(changed, map[string]any{"path": r.Path, "op": "modify", "rev": d.rev,
+			"base_blob": nullable(blobOf(target, r.Path)), "new_blob": nullable(newBlob), "mode": "file"})
 	}
 	writeJSON(w, 200, map[string]any{"draft_id": d.id, "rev": d.rev, "state": d.state, "base_seq": d.baseSeq,
 		"changed": changed, "auto_merged": []any{}, "active_changes": []any{}})

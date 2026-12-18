@@ -70,6 +70,36 @@ func (h *HTTP) Abandon(ctx context.Context, draftID, reason, idemKey string) (*c
 	return v, toError(err)
 }
 
+func (h *HTTP) History(ctx context.Context, r client.HistoryRequest) (*client.HistoryResponse, error) {
+	v, err := h.C.History(ctx, r)
+	return v, toError(err)
+}
+
+func (h *HTTP) Diff(ctx context.Context, r client.DiffRequest) (*client.DiffResponse, error) {
+	v, err := h.C.Diff(ctx, r)
+	return v, toError(err)
+}
+
+func (h *HTTP) Changeset(ctx context.Context, seq int64, ref string) (*client.Changeset, error) {
+	v, err := h.C.Changeset(ctx, seq, ref)
+	return v, toError(err)
+}
+
+func (h *HTTP) ActiveChanges(ctx context.Context, paths []string, excludeDraft string) (*client.ActiveChangesResponse, error) {
+	v, err := h.C.ActiveChanges(ctx, paths, excludeDraft)
+	return v, toError(err)
+}
+
+func (h *HTTP) Rebase(ctx context.Context, draftID string, r client.RebaseRequest, idemKey string) (*client.RevisionResult, error) {
+	v, err := h.C.Rebase(ctx, draftID, r, idemKey)
+	return v, toError(err)
+}
+
+func (h *HTTP) Resolve(ctx context.Context, draftID string, r client.ResolveRequest, idemKey string) (*client.RevisionResult, error) {
+	v, err := h.C.Resolve(ctx, draftID, r, idemKey)
+	return v, toError(err)
+}
+
 // toError maps a *client.Error to *Error, keeping humd's object byte for
 // byte in Raw. Other errors (a cancelled context, say) are returned as is;
 // tools report them as INTERNAL.
