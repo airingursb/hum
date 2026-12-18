@@ -115,7 +115,7 @@ type route struct {
 	ops    []core.Op // x-hum-ops, checked before core is called
 	read   func(rc *reqCtx) (int, any, error)
 	write  func(rc *reqCtx) (writeOp, error) // needs Idempotency-Key
-	body   bool                              // read the request body (read-only POSTs)
+	body   bool                              // read the request body (read-only POSTs); false leaves r.Body to the handler
 }
 
 // writeOp is a parsed write: run calls core, wire maps its result to JSON.
@@ -176,6 +176,8 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/drafts/{draft_id}", ops: R, read: (*reqCtx).getDraft},
 		{method: "GET", path: "/drafts/{draft_id}/diff", ops: R, read: (*reqCtx).draftDiff},
 		{method: "GET", path: "/drafts/{draft_id}/conflicts", ops: R, read: (*reqCtx).draftConflicts},
+		{method: "POST", path: "/drafts/{draft_id}/uploads:check", ops: W, read: (*reqCtx).checkUploads, body: true},
+		{method: "PUT", path: "/drafts/{draft_id}/uploads/{sha256}", ops: W, read: (*reqCtx).uploadContent},
 		{method: "POST", path: "/drafts/{draft_id}/changes", ops: W, write: (*reqCtx).writeChanges},
 		{method: "POST", path: "/drafts/{draft_id}/scope", ops: W, write: (*reqCtx).changeDraftScope},
 		{method: "POST", path: "/drafts/{draft_id}/rebase", ops: W, write: (*reqCtx).rebaseDraft},

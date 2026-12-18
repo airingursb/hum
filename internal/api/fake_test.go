@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,8 @@ type fakeCore struct {
 	conflicts    func(core.Caller, string) (*core.ConflictDetails, error)
 	restore      func(core.Caller, string) (core.Draft, error)
 	setScope     func(core.Caller, core.ScopeRequest) (core.ScopeResult, error)
+	checkUploads func(core.Caller, string, []core.UploadProbe) ([]core.UploadProbeResult, error)
+	upload       func(core.Caller, string, core.Hash, int64, io.Reader) (core.UploadResult, error)
 }
 
 func newFakeCore() *fakeCore {
@@ -214,4 +217,14 @@ func (f *fakeCore) Restore(_ context.Context, c core.Caller, id string, idem *co
 func (f *fakeCore) SetScope(_ context.Context, c core.Caller, req core.ScopeRequest) (core.ScopeResult, error) {
 	f.record("SetScope", req.Idem)
 	return f.setScope(c, req)
+}
+
+func (f *fakeCore) CheckUploads(_ context.Context, c core.Caller, id string, probes []core.UploadProbe) ([]core.UploadProbeResult, error) {
+	f.record("CheckUploads", nil)
+	return f.checkUploads(c, id, probes)
+}
+
+func (f *fakeCore) Upload(_ context.Context, c core.Caller, id string, sha core.Hash, size int64, body io.Reader) (core.UploadResult, error) {
+	f.record("Upload", nil)
+	return f.upload(c, id, sha, size, body)
 }
