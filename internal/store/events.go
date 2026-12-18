@@ -168,6 +168,10 @@ func (s *EventStore) Webhook(ctx context.Context, hookID string) (events.Webhook
 // PutWebhook inserts or replaces a webhook row (State 0 = active, zero
 // CreatedAt = now). The webhook API sets Cursor from MaxEventID on create.
 func (s *EventStore) PutWebhook(ctx context.Context, h events.Webhook) error {
+	return putWebhook(ctx, s.pool, h)
+}
+
+func putWebhook(ctx context.Context, q Querier, h events.Webhook) error {
 	if h.State == 0 {
 		h.State = events.HookActive
 	}
@@ -184,7 +188,7 @@ func (s *EventStore) PutWebhook(ctx context.Context, h events.Webhook) error {
 		c := h.CreatedAt.UTC()
 		created = &c
 	}
-	_, err := s.pool.Exec(ctx, `
+	_, err := q.Exec(ctx, `
 		INSERT INTO webhooks (hook_id, key_id, url, types, prefixes, secret_enc, owner, state, cursor, attempts,
 			next_attempt_at, last_status, last_error, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, coalesce($14::timestamptz, now()))

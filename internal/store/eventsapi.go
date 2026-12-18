@@ -198,7 +198,9 @@ const webhookSecretBytes = 32
 // CreateWebhook: see api.Webhooks. The hook belongs to the caller's key and
 // starts after the newest committed event (no backfill, 15.4). The secret
 // is base64url (no padding) of 32 random bytes; its ASCII bytes are the HMAC
-// key, so receivers use the string exactly as returned.
+// key, so receivers use the string exactly as returned. The reply goes into
+// r.Idem's placeholder in the insert's transaction (D21): a crash before the
+// HTTP layer settles the key cannot make a retry register a second hook.
 func (a *EventsAPI) CreateWebhook(ctx context.Context, c core.Caller, r api.CreateWebhookRequest) (api.CreatedWebhook, error) {
 	if err := needAdmin(c, "webhooks"); err != nil {
 		return api.CreatedWebhook{}, err
@@ -227,10 +229,27 @@ func (a *EventsAPI) CreateWebhook(ctx context.Context, c core.Caller, r api.Crea
 	h := events.Webhook{HookID: a.cfg.IDs.New("wh"), KeyID: c.KeyID, URL: r.URL, Types: r.Types,
 		Prefixes: r.Prefixes, SecretEnc: enc, Owner: c.Principal, State: events.HookActive, Cursor: cur,
 		CreatedAt: a.cfg.Now().UTC().Truncate(time.Microsecond)}
-	if err := a.cfg.Store.PutWebhook(ctx, h); err != nil {
+	out := api.CreatedWebhook{Webhook: toAPIWebhook(h), Secret: secret}
+	status, body, ok, err := idemReply(r.Idem, out)
+	if err != nil {
 		return api.CreatedWebhook{}, err
 	}
-	return api.CreatedWebhook{Webhook: toAPIWebhook(h), Secret: secret}, nil
+	if !ok {
+		if err := a.cfg.Store.PutWebhook(ctx, h); err != nil {
+			return api.CreatedWebhook{}, err
+		}
+		return out, nil
+	}
+	err = pgx.BeginFunc(ctx, a.cfg.Store.pool, func(tx pgx.Tx) error {
+		if err := putWebhook(ctx, tx, h); err != nil {
+			return err
+		}
+		return FinishIdempotency(ctx, tx, r.Idem.ScopeHash, status, body)
+	})
+	if err != nil {
+		return api.CreatedWebhook{}, err
+	}
+	return out, nil
 }
 
 // ListWebhooks: see api.Webhooks. Webhooks are an admin feature, so an
