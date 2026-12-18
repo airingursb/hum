@@ -31,10 +31,11 @@ hum/
 │   ├── events/               待发事件、webhook
 │   ├── store/                PostgreSQL、对象存储，实现 core.Service
 │   ├── gitbridge/            git 导入、导出
-│   └── audit/                操作记录哈希链
+│   ├── audit/                操作记录哈希链
+│   └── testserver/         ✓ 进程内把各层接起来的测试用服务端（不是 humd）
 ├── deploy/                   docker compose：humd + PostgreSQL + MinIO
 ├── testdata/golden/        ✓ 三方合并标准用例（保留原许可声明）
-├── tests/e2e/                验收清单的自动化脚本
+├── tests/e2e/              ✓ 验收清单第 1～17 条，一条命令跑完（见 tests/e2e/README.md）
 ├── tools/genrepo/            造数脚本：造一份大知识库仓那样的假数据，模拟多个写入方同时写
 └── docs/
     ├── design/               设计稿，一节一个文件
@@ -71,6 +72,8 @@ npx @redocly/cli preview-docs api/openapi.yaml
 # 存储层测试要连真的 PostgreSQL：起一个临时库，把连接串交给测试；不设 HUM_TEST_PG_DSN 这些测试就跳过
 HUM_TEST_PG_DSN="$(scripts/dev-pg.sh start)" go test ./...
 scripts/dev-pg.sh clean                      # 用完停掉并删数据目录
+
+tests/e2e/run.sh                             # 验收清单第 1～17 条：自己起临时库，每条打印 ✓、✗ 或跳过原因
 
 goose -dir migrations postgres "$HUM_PG_DSN" up     # 建表（humd 也能在启动时调 internal/store.Migrate 自己跑）
 goose -dir migrations postgres "$HUM_PG_DSN" down   # 删光，只在开发时用
