@@ -28,6 +28,7 @@ type Core interface {
 	core.Merger
 	core.Keys
 	core.Repos
+	core.Audit
 }
 
 // Config wires a Server.
@@ -191,6 +192,9 @@ func (s *Server) table() []route {
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
+
+		{method: "GET", path: "/audit", ops: A, read: (*reqCtx).listAudit},
+		{method: "POST", path: "/audit:verify", ops: A, read: (*reqCtx).verifyAudit, body: true},
 
 		{method: "GET", path: "/whoami", read: (*reqCtx).whoami},
 		{method: "POST", path: "/keys", ops: I, write: (*reqCtx).issueKey},

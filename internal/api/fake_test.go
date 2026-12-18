@@ -42,6 +42,7 @@ type fakeCore struct {
 	core.Merger
 	core.Keys
 	core.Repos
+	core.Audit
 
 	mu    sync.Mutex
 	calls map[string]int
@@ -64,6 +65,8 @@ type fakeCore struct {
 	changeset    func(core.Caller, string, int64) (core.Changeset, error)
 	resolveGit   func(core.Caller, string, string) (core.GitResolution, error)
 	retention    func(core.Caller, string, string) (core.RetentionInfo, error)
+	listAudit    func(core.Caller, core.AuditQuery) (core.AuditPage, error)
+	verifyAudit  func(core.Caller, core.VerifyOptions) (core.VerifyReport, error)
 }
 
 func newFakeCore() *fakeCore {
@@ -245,4 +248,14 @@ func (f *fakeCore) ResolveGit(_ context.Context, c core.Caller, repo, git string
 func (f *fakeCore) Retention(_ context.Context, c core.Caller, path, version string) (core.RetentionInfo, error) {
 	f.record("Retention", nil)
 	return f.retention(c, path, version)
+}
+
+func (f *fakeCore) ListAudit(_ context.Context, c core.Caller, q core.AuditQuery) (core.AuditPage, error) {
+	f.record("ListAudit", nil)
+	return f.listAudit(c, q)
+}
+
+func (f *fakeCore) VerifyAudit(_ context.Context, c core.Caller, o core.VerifyOptions) (core.VerifyReport, error) {
+	f.record("VerifyAudit", nil)
+	return f.verifyAudit(c, o)
 }
