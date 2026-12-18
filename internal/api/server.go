@@ -167,9 +167,12 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/tree", ops: R, read: (*reqCtx).listTree},
 		{method: "GET", path: "/files", ops: R, read: (*reqCtx).readFile},
 		{method: "POST", path: "/files:batchGet", ops: R, read: (*reqCtx).batchGetFiles, body: true},
+		{method: "GET", path: "/changesets/{seq}", ops: R, read: (*reqCtx).getChangeset},
 		{method: "GET", path: "/history", ops: R, read: (*reqCtx).fileHistory},
+		{method: "GET", path: "/resolve", ops: R, read: (*reqCtx).resolveGitCommit},
 		{method: "GET", path: "/diff", ops: R, read: (*reqCtx).diffVersions},
 		{method: "GET", path: "/active-changes", ops: R, read: (*reqCtx).activeChanges},
+		{method: "GET", path: "/retention", ops: R, read: (*reqCtx).getRetention},
 
 		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
 		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},

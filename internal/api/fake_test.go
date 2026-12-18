@@ -61,6 +61,9 @@ type fakeCore struct {
 	setScope     func(core.Caller, core.ScopeRequest) (core.ScopeResult, error)
 	checkUploads func(core.Caller, string, []core.UploadProbe) ([]core.UploadProbeResult, error)
 	upload       func(core.Caller, string, core.Hash, int64, io.Reader) (core.UploadResult, error)
+	changeset    func(core.Caller, string, int64) (core.Changeset, error)
+	resolveGit   func(core.Caller, string, string) (core.GitResolution, error)
+	retention    func(core.Caller, string, string) (core.RetentionInfo, error)
 }
 
 func newFakeCore() *fakeCore {
@@ -227,4 +230,19 @@ func (f *fakeCore) CheckUploads(_ context.Context, c core.Caller, id string, pro
 func (f *fakeCore) Upload(_ context.Context, c core.Caller, id string, sha core.Hash, size int64, body io.Reader) (core.UploadResult, error) {
 	f.record("Upload", nil)
 	return f.upload(c, id, sha, size, body)
+}
+
+func (f *fakeCore) Changeset(_ context.Context, c core.Caller, ref string, seq int64) (core.Changeset, error) {
+	f.record("Changeset", nil)
+	return f.changeset(c, ref, seq)
+}
+
+func (f *fakeCore) ResolveGit(_ context.Context, c core.Caller, repo, git string) (core.GitResolution, error) {
+	f.record("ResolveGit", nil)
+	return f.resolveGit(c, repo, git)
+}
+
+func (f *fakeCore) Retention(_ context.Context, c core.Caller, path, version string) (core.RetentionInfo, error) {
+	f.record("Retention", nil)
+	return f.retention(c, path, version)
 }
