@@ -315,7 +315,7 @@ v0.1 就做第 1～3 条（导出时跳过）：导出规则一旦用过就冻�
 2. `git_map` 的主键是（仓, 提交号），源仓头提交在旧历史线上已经记了关系 1，导入快照再记一行关系 1 会撞主键。建议主线那条不记，`/resolve` 照旧落到旧历史线。
 3. `ImportedChangeset.SideCommits` 只有提交号，没有旁支提交的原始元数据，`git_commits` 里写不了它们（12.2 第 3 步要写）。
 4. `ExportRecord.ChangedTrees` 按目录路径（`/<仓>/docs/`，根是 `/<仓>/`）给，表里是 `dir_id`，由核心换；目录被删光时 `ExportRecord` 里没法说"删掉这行"；`export_rule_version` 也不在 `ExportRecord` 里（gitbridge 的 `ExportRuleVersion` 现在是 1）。
-5. `core.Changeset` 没有接口文件里的 `git_commits` 字段。
+5. `core.Changeset` 没有接口文件里的 `git_commits` 字段。现在加了 `GitCommits`，接口层照它回 `git_commits`（没有就是空数组，跳过导出的变更集也是空，D31 的建议）；PostgreSQL 核心的 `Changeset` 还没填，要按 `git_map (ref_id, seq)` 查出这一版的提交号（关系 1、2、3）。
 6. 导出时远端被绕过直推、树哈希对不上，没有专门的错误码，任务里先记 `INTERNAL` 加说明；第 12.4 节第 6 步要把挂载改成"暂停"，v0.1 没有这个状态（12.8）。
 
 ## 12.13 核心层这边的 git 桥方法（`internal/core/pgcore`，v0.1）

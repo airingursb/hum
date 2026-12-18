@@ -10,6 +10,7 @@ import (
 func TestGetChangeset(t *testing.T) {
 	h := newHarness(t)
 	var gotRef string
+	var gits []core.SHA1
 	h.core.changeset = func(c core.Caller, ref string, seq int64) (core.Changeset, error) {
 		gotRef = ref
 		if seq != 1237 {
@@ -18,7 +19,7 @@ func TestGetChangeset(t *testing.T) {
 		ob, nb := hashOf(1), hashOf(2)
 		return core.Changeset{Ref: ref, Seq: seq, Hash: hashOf(3), ParentHash: hashOf(4), Kind: core.ChangesetNormal, Message: "keep newline",
 			By: core.Provenance{Author: "user:alice", AgentSession: "s_1", Ticket: "hum#42"}, DraftID: draftID, DraftRev: 1,
-			AutoMergedFiles: 1, FileCount: 2, CreatedAt: t0,
+			AutoMergedFiles: 1, FileCount: 2, CreatedAt: t0, GitCommits: gits,
 			Files: []core.ChangesetFile{{Path: "/hum/a.go", Op: core.OpModify, OldBlob: &ob, NewBlob: &nb, OldMode: core.ModeFile, NewMode: core.ModeFile, MergeKind: core.MergeDiff3}}}, nil
 	}
 	r := h.do("GET", "/api/v1/changesets/1237", secretReadOnly, "", nil)
@@ -28,9 +29,17 @@ func TestGetChangeset(t *testing.T) {
 		m["file_count"] != float64(2) || m["by"].(map[string]any)["agent_session"] != "s_1" || f["merge_kind"] != "diff3" || f["old_mode"] != "file" {
 		t.Fatalf("changeset: %d %s", r.status, r.body)
 	}
-	h.do("GET", "/api/v1/changesets/1237?ref=legacy/hum", secretReadOnly, "", nil)
+	if gc, ok := m["git_commits"].([]any); !ok || len(gc) != 0 {
+		t.Fatalf("git_commits without git rows: %s", r.body)
+	}
+	// An imported merge maps itself and its side commits; the reply sorts them.
+	gits = []core.SHA1{{0xbb, 1}, {0xaa, 2}}
+	r = h.do("GET", "/api/v1/changesets/1237?ref=legacy/hum", secretReadOnly, "", nil)
 	if gotRef != "legacy/hum" {
 		t.Fatalf("ref %q", gotRef)
+	}
+	if gc := r.json(t)["git_commits"].([]any); len(gc) != 2 || gc[0] != "aa02000000000000000000000000000000000000" || gc[1] != "bb01000000000000000000000000000000000000" {
+		t.Fatalf("git_commits: %s", r.body)
 	}
 	h.do("GET", "/api/v1/changesets/9", secretReadOnly, "", nil).errObj(t, 404, apierr.NotFound)
 	calls := h.core.count("Changeset")
