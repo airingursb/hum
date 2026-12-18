@@ -191,6 +191,6 @@ func (a *app) diff(ctx context.Context, cmd string, args []string) error {
 	if !g.human {
 		return a.emit(d.Raw)
 	}
-	a.printDiff(d, prefix)
+	a.printDiff(d, prefix, *unified)
 	return nil
 }
