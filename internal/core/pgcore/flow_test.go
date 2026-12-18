@@ -424,6 +424,63 @@ func TestMergeIdempotency(t *testing.T) {
 	}
 }
 
+// freezeOnMerge freezes main the first time the merge asks it for a
+// three-way merge, which is after the precheck and the attempt's head read
+// and before the CAS on refs.
+type freezeOnMerge struct {
+	testMerger
+	e    *env
+	once sync.Once
+}
+
+func (m *freezeOnMerge) Merge3(st core.Strategy, base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
+	m.once.Do(func() {
+		_, err := m.e.pool.Exec(m.e.ctx, `UPDATE refs SET frozen = true, frozen_reason = 'maintenance', version = version + 1 WHERE ref_id = 1`)
+		must(m.e.t, err)
+	})
+	return m.testMerger.Merge3(st, base, target, draft)
+}
+
+// 7.4: a freeze that lands between the precheck and the commit answers
+// FROZEN, not REF_MOVED, and leaves the draft as it was.
+func TestMergeFrozenMidway(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a, b := e.agent("/kb/"), e.agent("/kb/")
+	base := "a\nb\nc\n"
+	e.commit(a, put("/kb/log.md", base))
+	db := e.open(b, "B")
+	wb := e.write(b, db.Draft.ID, 0, modify("/kb/log.md", h(base), base+"from b\n"))
+	moved := e.commit(a, modify("/kb/log.md", h(base), base+"from a\n"))
+
+	e.svc.merger = &freezeOnMerge{e: e}
+	_, err := e.svc.Merge(e.ctx, b, core.MergeRequest{DraftID: db.Draft.ID, Rev: wb.Rev})
+	ce := wantCode(t, err, apierr.Frozen)
+	if !strings.Contains(ce.Message, "maintenance") {
+		t.Fatalf("message %q", ce.Message)
+	}
+	var head int64
+	must(t, e.pool.QueryRow(e.ctx, `SELECT head_seq FROM refs WHERE ref_id = 1`).Scan(&head))
+	if head != moved.Seq {
+		t.Fatalf("head %d, want %d", head, moved.Seq)
+	}
+	got, err := e.svc.GetDraft(e.ctx, b, db.Draft.ID)
+	must(t, err)
+	if got.State != core.DraftOpen || got.Rev != wb.Rev {
+		t.Fatalf("draft %+v", got)
+	}
+
+	// unfrozen, the same merge goes through
+	_, err = e.pool.Exec(e.ctx, `UPDATE refs SET frozen = false, frozen_reason = NULL, version = version + 1 WHERE ref_id = 1`)
+	must(t, err)
+	e.svc.merger = &testMerger{}
+	m, err := e.svc.Merge(e.ctx, b, core.MergeRequest{DraftID: db.Draft.ID, Rev: wb.Rev})
+	must(t, err)
+	if m.Seq != moved.Seq+1 || len(m.AutoMerged) != 1 {
+		t.Fatalf("merge %+v", m)
+	}
+}
+
 // Acceptance 8: 20 concurrent merges all land with contiguous versions.
 func TestConcurrentMerges(t *testing.T) {
 	e := newEnv(t)
