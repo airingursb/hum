@@ -2,3 +2,5 @@
 /bin/
 *.test
 .hum/local/
+/hum
+/humd
