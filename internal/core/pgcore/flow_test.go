@@ -403,9 +403,10 @@ func TestMergeIdempotency(t *testing.T) {
 	m, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev, Idem: idem})
 	must(t, err)
 	var state, status int
-	var body string
-	must(t, e.pool.QueryRow(e.ctx, `SELECT state, status_code, response::text FROM idempotency_keys WHERE scope_hash = $1`, scope[:]).Scan(&state, &status, &body))
-	if state != 2 || status != 200 || body != `{"seq": 1}` {
+	var body []byte
+	must(t, e.pool.QueryRow(e.ctx, `SELECT state, status_code, response FROM idempotency_keys WHERE scope_hash = $1`, scope[:]).Scan(&state, &status, &body))
+	// byte-exact: no jsonb re-serialisation (migration 0002)
+	if state != 2 || status != 200 || string(body) != `{"seq":1}` {
 		t.Fatalf("idem row %d %d %s", state, status, body)
 	}
 	var idemKey string

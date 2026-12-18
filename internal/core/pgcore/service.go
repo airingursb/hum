@@ -230,7 +230,8 @@ func finalOutcome(status int, err error) bool {
 // saveIdem writes the final result of a write into the placeholder row the
 // HTTP layer reserved, inside the business transaction (D21). nil idem (git
 // bridge, tests) does nothing. A row that is missing or already done is left
-// alone.
+// alone. The body is stored as the exact bytes Encode returned: the column is
+// bytea since migration 0002, so a replay sends what the first call sent.
 func saveIdem(ctx context.Context, tx q, idem *core.Idempotency, result any, callErr error) error {
 	if idem == nil || idem.Encode == nil || len(idem.ScopeHash) == 0 {
 		return nil
@@ -243,8 +244,8 @@ func saveIdem(ctx context.Context, tx q, idem *core.Idempotency, result any, cal
 		return nil
 	}
 	_, err = tx.Exec(ctx, `UPDATE idempotency_keys
-	   SET state = 2, status_code = $2, response = $3::jsonb, locked_until = NULL
-	 WHERE scope_hash = $1 AND state = 1`, idem.ScopeHash, int16(status), string(body))
+	   SET state = 2, status_code = $2, response = $3, locked_until = NULL
+	 WHERE scope_hash = $1 AND state = 1`, idem.ScopeHash, int16(status), body)
 	return internal(err, "store idempotent result")
 }
 
