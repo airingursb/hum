@@ -323,3 +323,15 @@ v0.1 就做第 1～3 条（导出时跳过）：导出规则一旦用过就冻�
 | `.hum/merge.yaml` | 快照带进来的这个文件当场编译（合并规则、保留规则集，规则集的 `source_seq` = 快照版本号），和合入一样；文件写错了回 `INVALID_ARGUMENT`（`ConfigInvalidDetails`），快照不写 | 主线上的规则只从主线上的文件来（6.13）；导入不绕过 D30 之外的检查 |
 | 解冻 | 旧历史线解除冻结（快照写完 = 导入完成）。之后再调 `EnsureLegacyRef` 不会再冻结 | 第 12.2 节、第 12.8 节"导入中"只到快照为止 |
 | 还没做的 | 导入期间主线上这个前缀没有设成只读（第 12.8 节表里写"导入中，只读"），靠快照把多出来的改动删掉；`repos.remote_url`、`default_branch` 没有地方传进来，还是空的 | 要设只读得等 `repos.mode` 有"导入中"这个状态（12.8 说用新迁移加）|
+
+### 记下导出进度：`RecordExport`
+
+| 事 | 做法 | 为什么 |
+|---|---|---|
+| 写什么 | 一个事务里写 `git_map`（关系 3）、`export_trees`、`repos.last_exported_seq`（= `SkippedThrough`，至少是这个提交的版本号）和 `last_exported_sha` | 第 12.4 节第 7 步 |
+| 目录怎么对上（12.12 第 4 条） | `ChangedTrees` 的键是以 `/` 结尾的目录路径（`/<仓>/` 是根），核心换成 `dir_id`；不在这个仓下、或从没登记过的目录回 `INVALID_ARGUMENT`。`ChangedTrees` 里没有根、`RootTreeSHA` 不为空时，根那一行按 `RootTreeSHA` 更新 | 表里是 `dir_id`，git 桥只知道路径 |
+| 目录删光了 | 树哈希给全零、或 `TreeEntries` 里这个目录给 0，就删掉那一行 | `ExportRecord` 原来没法说"删掉这行"；不加字段，用约定 |
+| 只前进、不产生提交 | `CommitSHA` 全零 = 只记进度：`SkippedThrough` 之前的变更集都看过了、没出提交（D31），只更新 `last_exported_seq` | 跳过的变更集不记 `git_map` |
+| 重复记、往回记 | 同一个提交在同一个版本号上已经记过：再记一次不报错；如果进度已经过了它（远端落后、补推旧提交），什么都不改。同一个提交号已经对着别的版本或别的关系（比如导入的旧提交）回 `ALREADY_EXISTS`；没记过的提交、版本号不在进度之后回 `INVALID_ARGUMENT`；`SkippedThrough` 超过主线头也回 `INVALID_ARGUMENT` | 进度永远不往回走；12.12"远端落后、或推了没记上"那一行要能重放 |
+| 导出规则版本（12.12 第 4 条） | `ExportRecord` 加了 `RuleVersion`（0 当 1）。第一次记的时候写进 `repos.export_rule_version`，之后版本不一样回 `INVALID_ARGUMENT` | 第 12.4 节"规则一旦用过就冻结" |
+| 没存的 | `Pushed` 没有列可存，核心不记（推没推看 `bridge_jobs.result`）；`export_trees` 由核心存，但 `core.Bridge` 还没有读它的方法，git 桥每次从区间表重算起点（12.12） | 需要的时候再加读方法 |

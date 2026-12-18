@@ -283,4 +283,14 @@ type ExportRecord struct {
 	// changesets that touched only ExportSkip paths and produced no commit;
 	// repos.last_exported_seq is set to it so they are not re-examined.
 	SkippedThrough int64
+	// RuleVersion is the export rule version the commit was built with
+	// (12.4); 0 means 1. The first record freezes it in
+	// repos.export_rule_version; a different version later is refused.
+	RuleVersion int16
 }
+
+// ExportRecord conventions (pgcore, 12.13): ChangedTrees keys are directory
+// paths ending with "/" ("/<repo>/" is the root tree); a zero sha, or a
+// TreeEntries value of 0, removes the directory's export_trees row (the
+// directory no longer exists). A zero CommitSHA records progress only: the
+// changesets through SkippedThrough produced no commit.
