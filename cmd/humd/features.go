@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -76,8 +77,15 @@ func newEvents(cfg Config, pool *pgxpool.Pool, ids core.IDs, log *slog.Logger) (
 	return f, nil
 }
 
-// addGit builds the git bridge and its job runner on top of core.
-func (f *features) addGit(cfg Config, pool *pgxpool.Pool, svc core.Service, ids core.IDs) {
+// addGit builds the git bridge and its job runner on top of core. It
+// creates the work directory now, so a bad HUM_GIT_WORKDIR stops humd at
+// startup instead of failing every import and export later.
+func (f *features) addGit(cfg Config, pool *pgxpool.Pool, svc core.Service, ids core.IDs) error {
+	if cfg.Git.WorkDir != "" {
+		if err := os.MkdirAll(cfg.Git.WorkDir, 0o700); err != nil {
+			return fmt.Errorf("HUM_GIT_WORKDIR: %w", err)
+		}
+	}
 	bridge := gitbridge.New(svc, gitbridge.Config{
 		WorkDir:     cfg.Git.WorkDir,
 		Committer:   gitbridge.Identity{Name: cfg.Git.CommitterName, Email: cfg.Git.CommitterEmail},
@@ -85,6 +93,7 @@ func (f *features) addGit(cfg Config, pool *pgxpool.Pool, svc core.Service, ids 
 	})
 	f.runner = gitbridge.NewRunner(bridge, store.NewJobStore(pool, 0), ids, store.NewKeyCaller(pool).JobCaller(), nil)
 	f.jobsAPI = gitbridge.APIJobs{Runner: f.runner}
+	return nil
 }
 
 // gitCredentials hands credentials to git only for the configured host over

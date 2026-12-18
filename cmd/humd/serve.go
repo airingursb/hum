@@ -106,7 +106,9 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	feat.addGit(cfg, pool, svc, ids)
+	if err := feat.addGit(cfg, pool, svc, ids); err != nil {
+		return err
+	}
 
 	apiCfg := api.Config{
 		Core: svc, Idem: store.NewIdemStore(pool), Version: version, Logger: log,
