@@ -225,9 +225,23 @@ type outboxEvent struct {
 	payload any
 }
 
-// emit writes an outbox row and pg_notify('hum_events') in the same
-// transaction; the Notifier hears about it after commit.
-func (s *Service) emit(ctx context.Context, tx pgx.Tx, st *txState, c core.Caller, at time.Time, ev outboxEvent) error {
+// outboxLock is the transaction-level advisory lock taken before outbox
+// rows get their event_id. It is the key internal/store.AppendOutbox takes
+// (the ASCII of "humoutbx"), so pgcore and the store queue on one lock.
+const outboxLock int64 = 0x68756d6f75746278
+
+// pendingEvent is an outbox row emit queued for the end of the transaction.
+type pendingEvent struct {
+	ev      outboxEvent
+	actor   []byte
+	payload []byte
+	at      time.Time
+}
+
+// emit queues an outbox row; inTx writes it, with pg_notify('hum_events'),
+// at the end of the same transaction (flushOutbox), and the Notifier hears
+// about it after commit.
+func (s *Service) emit(_ context.Context, _ pgx.Tx, st *txState, c core.Caller, at time.Time, ev outboxEvent) error {
 	actor, err := json.Marshal(actorOf(c))
 	if err != nil {
 		return internal(err, "encode event actor")
@@ -236,29 +250,58 @@ func (s *Service) emit(ctx context.Context, tx pgx.Tx, st *txState, c core.Calle
 	if err != nil {
 		return internal(err, "encode event payload")
 	}
-	paths := ev.paths
-	if paths == nil {
-		paths = []string{}
+	st.pending = append(st.pending, pendingEvent{ev: ev, actor: actor, payload: payload, at: at})
+	return nil
+}
+
+// flushOutbox writes the queued outbox rows just before commit.
+//
+// event_id comes from an identity column: two transactions can take ids 10
+// and 11 and commit 11 first, and a reader that saw 11 would move a webhook
+// or events cursor past 10 before 10 is visible and never deliver it. Like
+// store.AppendOutbox, the rows are written under outboxLock, so from the
+// lock on, event-writing transactions take ids and commit one at a time and
+// every id below a visible one is final.
+//
+// The lock is taken here, as the last lock of the transaction, and not in
+// emit: several transactions emit and then lock more rows (an abandon emits
+// its state event before it locks the drafts stacked on it), and holding
+// the outbox lock while waiting for a row that a writer holds, while that
+// writer waits for the outbox lock, is a deadlock. audit_chain_head is
+// always taken before it, as AppendOutbox asks.
+func flushOutbox(ctx context.Context, tx pgx.Tx, st *txState) error {
+	if len(st.pending) == 0 {
+		return nil
 	}
-	var refID *int16
-	var seq *int64
-	if ev.refID != 0 {
-		refID = &ev.refID
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, outboxLock); err != nil {
+		return internal(err, "lock outbox")
 	}
-	if ev.seq != 0 {
-		seq = &ev.seq
+	for _, p := range st.pending {
+		ev := p.ev
+		paths := ev.paths
+		if paths == nil {
+			paths = []string{}
+		}
+		var refID *int16
+		var seq *int64
+		if ev.refID != 0 {
+			refID = &ev.refID
+		}
+		if ev.seq != 0 {
+			seq = &ev.seq
+		}
+		var id int64
+		if err := tx.QueryRow(ctx, `INSERT INTO outbox (type, schema, ref_id, seq, draft_id, prefixes, paths, actor, payload, created_at)
+		  VALUES ($1, 1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9) RETURNING event_id`,
+			string(ev.typ), refID, seq, nullStr(ev.draftID), topPrefixes(paths), paths, string(p.actor), string(p.payload), p.at).Scan(&id); err != nil {
+			return internal(err, "write outbox")
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_notify('hum_events', $1)`, strconv.FormatInt(id, 10)); err != nil {
+			return internal(err, "notify")
+		}
+		st.events = append(st.events, id)
 	}
-	var id int64
-	err = tx.QueryRow(ctx, `INSERT INTO outbox (type, schema, ref_id, seq, draft_id, prefixes, paths, actor, payload, created_at)
-	  VALUES ($1, 1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9) RETURNING event_id`,
-		string(ev.typ), refID, seq, nullStr(ev.draftID), topPrefixes(paths), paths, string(actor), string(payload), at).Scan(&id)
-	if err != nil {
-		return internal(err, "write outbox")
-	}
-	if _, err := tx.Exec(ctx, `SELECT pg_notify('hum_events', $1)`, strconv.FormatInt(id, 10)); err != nil {
-		return internal(err, "notify")
-	}
-	st.events = append(st.events, id)
+	st.pending = nil
 	return nil
 }
 

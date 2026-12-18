@@ -135,11 +135,11 @@ type followResult struct {
 // waits on A's row while holding B's. The transactions that lock both lock
 // A first: a merge of A updates A and then the drafts stacked on it
 // (unstackMerged), an abandon or expiry locks A and then them
-// (unstackChildren, ExpireDrafts). The global lock audit_chain_head
-// (appendAudit) comes after every draft row. So the order everywhere is
-// refs, the draft below, the drafts stacked on it, audit_chain_head;
-// TestStackLockOrderMerge and TestStackLockOrderExpire run the pairs
-// concurrently.
+// (unstackChildren, ExpireDrafts). The global locks come after every draft
+// row: audit_chain_head (appendAudit), then the outbox lock, taken at
+// commit (flushOutbox). So the order everywhere is refs, the draft below,
+// the drafts stacked on it, audit_chain_head, outbox; the
+// TestStackLockOrder tests run the pairs concurrently.
 func (s *Service) followStack(ctx context.Context, c core.Caller, id string, idem *core.Idempotency, expectRev int) (followResult, error) {
 	explicit := expectRev >= 0
 	var fr followResult

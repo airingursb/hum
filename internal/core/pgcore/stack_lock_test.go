@@ -129,3 +129,48 @@ func TestStackLockOrderMerge(t *testing.T) {
 		}
 	}
 }
+
+// Abandoning drafts below while the drafts stacked on them are written:
+// the abandon writes its state event before it locks the stacked drafts, so
+// the outbox lock must not be taken until the end of the transaction.
+func TestStackLockOrderAbandon(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	ag := e.agent("/kb/")
+	e.commit(ag, put("/kb/base.md", "base\n"))
+	const k = 8
+	var below, above []string
+	revs := map[string]int{}
+	for i := 0; i < k; i++ {
+		a := e.open(ag, fmt.Sprintf("below %d", i))
+		e.write(ag, a.Draft.ID, 0, put(fmt.Sprintf("/kb/below-%d.md", i), "a\n"))
+		b := e.stack(ag, a.Draft.ID)
+		w := e.write(ag, b.Draft.ID, 0, put(fmt.Sprintf("/kb/above-%d.md", i), "b\n"))
+		below, above = append(below, a.Draft.ID), append(above, b.Draft.ID)
+		revs[b.Draft.ID] = w.Rev
+	}
+	start := make(chan struct{})
+	errs := make(chan error, 2*k)
+	var wg sync.WaitGroup
+	for i := range above {
+		wg.Add(2)
+		go func(id string) {
+			defer wg.Done()
+			errs <- writeLoop(e, ag, id, revs[id], 6, start)
+		}(above[i])
+		go func(id string) {
+			defer wg.Done()
+			<-start
+			_, err := e.svc.Abandon(e.ctx, ag, id, nil)
+			errs <- err
+		}(below[i])
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}

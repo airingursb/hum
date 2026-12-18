@@ -11,8 +11,10 @@
 //
 // Transactions: every state change writes its outbox rows, its idempotent
 // result (core.Idempotency, D21) and its audit row (13.7, D18) in the same
-// transaction. The audit row is appended last because it locks
-// audit_chain_head.
+// transaction. The audit row is appended last in the transaction's own
+// work because it locks audit_chain_head; the outbox rows are written after
+// it, at commit, under the outbox advisory lock (flushOutbox). Draft rows
+// are always locked before either.
 package pgcore
 
 import (
@@ -184,10 +186,12 @@ type q interface {
 
 // txState collects what to do after a successful commit.
 type txState struct {
-	events []int64
+	pending []pendingEvent // outbox rows emit queued, written by flushOutbox
+	events  []int64        // their event_ids, for the Notifier after commit
 }
 
-// inTx runs fn in a read-committed transaction and commits it. fn's error
+// inTx runs fn in a read-committed transaction, writes the outbox rows fn
+// emitted (flushOutbox, under the outbox lock) and commits. fn's error
 // rolls back. After commit the Notifier hears about outbox rows.
 func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, st *txState) error) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
@@ -196,6 +200,10 @@ func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, st *txState) erro
 	}
 	st := &txState{}
 	if err := fn(tx, st); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return err
+	}
+	if err := flushOutbox(ctx, tx, st); err != nil {
 		_ = tx.Rollback(context.WithoutCancel(ctx))
 		return err
 	}
