@@ -1,0 +1,192 @@
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func connect(t *testing.T, b Backend) *mcp.ClientSession {
+	t.Helper()
+	ctx := context.Background()
+	st, ct := mcp.NewInMemoryTransports()
+	if _, err := New(b, &Options{KeyPrefix: "test"}).Connect(ctx, st, nil); err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(func() { cs.Close() })
+	return cs
+}
+
+// call runs a tool and decodes its structured output into out. It fails the
+// test if the tool reported an error.
+func call(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any, out any) {
+	t.Helper()
+	res := callRaw(t, cs, name, args)
+	if res.IsError {
+		t.Fatalf("%s: tool error: %s", name, text(res))
+	}
+	raw, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		t.Fatalf("%s: decode %s: %v", name, raw, err)
+	}
+}
+
+func callRaw(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	return res
+}
+
+func text(res *mcp.CallToolResult) string {
+	var b strings.Builder
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			b.WriteString(tc.Text)
+		}
+	}
+	return b.String()
+}
+
+func TestListTools(t *testing.T) {
+	cs := connect(t, NewFake(nil))
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, tool := range res.Tools {
+		got[tool.Name] = true
+		if tool.InputSchema == nil {
+			t.Errorf("%s has no input schema", tool.Name)
+		}
+	}
+	for _, want := range []string{"hum_read", "hum_draft_open", "hum_write", "hum_submit"} {
+		if !got[want] {
+			t.Errorf("missing tool %s", want)
+		}
+	}
+}
+
+// TestReadDraftSubmit is acceptance item 15 against the fake: read a file,
+// open a draft, write without base_blob (the session remembers what it read),
+// submit, and see the change on main.
+func TestReadDraftSubmit(t *testing.T) {
+	fake := NewFake(map[string]string{"/hum/README.md": "hello\n"})
+	cs := connect(t, fake)
+
+	var f File
+	call(t, cs, "hum_read", map[string]any{"path": "/hum/README.md"}, &f)
+	if f.Content != "hello\n" {
+		t.Fatalf("read content = %q", f.Content)
+	}
+
+	var d Draft
+	call(t, cs, "hum_draft_open", map[string]any{"title": "update readme", "paths": []string{"/hum/README.md"}}, &d)
+	if d.ID == "" {
+		t.Fatal("no draft id")
+	}
+
+	var w WriteResult
+	call(t, cs, "hum_write", map[string]any{"draft": d.ID, "path": "/hum/README.md", "content": "hello hum\n"}, &w)
+	if w.Rev != 2 {
+		t.Errorf("rev after write = %d, want 2", w.Rev)
+	}
+
+	var s SubmitResult
+	call(t, cs, "hum_submit", map[string]any{"draft": d.ID}, &s)
+	if s.Changeset != "main@2" {
+		t.Errorf("changeset = %q, want main@2", s.Changeset)
+	}
+	if got, _ := fake.Main("/hum/README.md"); got != "hello hum\n" {
+		t.Errorf("main content = %q", got)
+	}
+}
+
+// TestSubmitConflict: main moves after this session read the file, so the
+// submit comes back as a tool error carrying the 9.7 object.
+func TestSubmitConflict(t *testing.T) {
+	fake := NewFake(map[string]string{"/hum/a.md": "v1"})
+	cs := connect(t, fake)
+
+	var f File
+	call(t, cs, "hum_read", map[string]any{"path": "/hum/a.md"}, &f)
+	var d Draft
+	call(t, cs, "hum_draft_open", map[string]any{"title": "edit a", "paths": []string{"/hum/"}}, &d)
+	var w WriteResult
+	call(t, cs, "hum_write", map[string]any{"draft": d.ID, "path": "/hum/a.md", "content": "mine"}, &w)
+
+	// Someone else merges first.
+	ctx := context.Background()
+	other, _ := fake.OpenDraft(ctx, OpenDraftRequest{Title: "other", Paths: []string{"/hum/a.md"}})
+	if _, err := fake.WriteFile(ctx, WriteRequest{Draft: other.ID, Path: "/hum/a.md", Content: "theirs", BaseBlob: f.Blob}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fake.Submit(ctx, SubmitRequest{Draft: other.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := callRaw(t, cs, "hum_submit", map[string]any{"draft": d.ID})
+	if !res.IsError {
+		t.Fatal("submit succeeded, want MERGE_CONFLICT")
+	}
+	var body struct {
+		Error Error `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(text(res)), &body); err != nil {
+		t.Fatalf("decode error body %q: %v", text(res), err)
+	}
+	if body.Error.Code != "MERGE_CONFLICT" || len(body.Error.Next) == 0 {
+		t.Errorf("error = %+v, want MERGE_CONFLICT with next", body.Error)
+	}
+}
+
+func TestWriteOutOfScope(t *testing.T) {
+	cs := connect(t, NewFake(nil))
+	var d Draft
+	call(t, cs, "hum_draft_open", map[string]any{"title": "docs only", "paths": []string{"/hum/docs/"}}, &d)
+	res := callRaw(t, cs, "hum_write", map[string]any{"draft": d.ID, "path": "/hum/cmd/main.go", "content": "x"})
+	if !res.IsError || !strings.Contains(text(res), "OUT_OF_DRAFT_SCOPE") {
+		t.Errorf("want OUT_OF_DRAFT_SCOPE, got %s", text(res))
+	}
+}
+
+func TestIdempotencyKeys(t *testing.T) {
+	rec := &recorder{Backend: NewFake(nil)}
+	cs := connect(t, rec)
+	var d Draft
+	call(t, cs, "hum_draft_open", map[string]any{"title": "a", "paths": []string{"/x"}}, &d)
+	var w WriteResult
+	call(t, cs, "hum_write", map[string]any{"draft": d.ID, "path": "/x", "content": "1"}, &w)
+	want := []string{"test:1", "test:2"}
+	if strings.Join(rec.keys, ",") != strings.Join(want, ",") {
+		t.Errorf("keys = %v, want %v", rec.keys, want)
+	}
+}
+
+type recorder struct {
+	Backend
+	keys []string
+}
+
+func (r *recorder) OpenDraft(ctx context.Context, req OpenDraftRequest) (Draft, error) {
+	r.keys = append(r.keys, req.IdempotencyKey)
+	return r.Backend.OpenDraft(ctx, req)
+}
+
+func (r *recorder) WriteFile(ctx context.Context, req WriteRequest) (WriteResult, error) {
+	r.keys = append(r.keys, req.IdempotencyKey)
+	return r.Backend.WriteFile(ctx, req)
+}
