@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -45,7 +46,9 @@ type Config struct {
 	MaxBodyBytes int64
 	Now          func() time.Time
 	Rand         io.Reader
-	Logger       *slog.Logger
+	// Logger receives every 5xx with its request_id and internal cause, and
+	// panics. nil means slog.Default().
+	Logger *slog.Logger
 }
 
 // DefaultMaxBodyBytes allows a large write of inline content (each item is
@@ -185,7 +188,7 @@ func (s *Server) table() []route {
 // endpoint authenticates, checks x-hum-ops, then serves a read or a write.
 func (s *Server) endpoint(rt route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rc := &reqCtx{s: s, w: w, r: r, ec: errorContext{requestID: requestID(r.Context()), draftID: r.PathValue("draft_id")}}
+		rc := &reqCtx{s: s, w: w, r: r, ec: errorContext{requestID: requestID(r.Context()), draftID: r.PathValue("draft_id"), log: s.log}}
 		c, err := s.authenticate(r)
 		if err != nil {
 			writeError(w, err, rc.ec)
@@ -277,18 +280,25 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
-	ec := errorContext{requestID: requestID(r.Context())}
+	ec := errorContext{requestID: requestID(r.Context()), log: s.log}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	h := wireHealth{Status: "ok", Version: s.version, PG: "ok", ObjectStore: "ok"}
-	if s.pingDB != nil && s.pingDB(ctx) != nil {
-		h.PG, h.Status = "down", "degraded"
+	var causes []error
+	if s.pingDB != nil {
+		if err := s.pingDB(ctx); err != nil {
+			h.PG, h.Status = "down", "degraded"
+			causes = append(causes, fmt.Errorf("pg: %w", err))
+		}
 	}
-	if s.pingObj != nil && s.pingObj(ctx) != nil {
-		h.ObjectStore, h.Status = "down", "degraded"
+	if s.pingObj != nil {
+		if err := s.pingObj(ctx); err != nil {
+			h.ObjectStore, h.Status = "down", "degraded"
+			causes = append(causes, fmt.Errorf("object store: %w", err))
+		}
 	}
 	if h.Status != "ok" {
-		writeError(w, &core.Error{Code: apierr.Unavailable, Message: "not ready: pg " + h.PG + ", object store " + h.ObjectStore}, ec)
+		writeError(w, &core.Error{Code: apierr.Unavailable, Message: "not ready: pg " + h.PG + ", object store " + h.ObjectStore, Cause: errors.Join(causes...)}, ec)
 		return
 	}
 	writeJSON(w, http.StatusOK, h, ec)

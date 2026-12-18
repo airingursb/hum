@@ -56,7 +56,6 @@ func (s *Server) serveWrite(rc *reqCtx, rt route) {
 		RequestSHA256: reqHash,
 	}, core.IdempotencyLease)
 	if err != nil {
-		s.log.Error("idempotency reserve failed", "request_id", rc.ec.requestID, "err", err)
 		writeError(w, &core.Error{Code: apierr.Unavailable, Message: "idempotency store unavailable", Cause: err}, rc.ec)
 		return
 	}
@@ -94,7 +93,6 @@ func (s *Server) serveWrite(rc *reqCtx, rt route) {
 	res, callErr := op.run(ctx, &core.Idempotency{Key: key, ScopeHash: scope, Encode: encode})
 	status, body, encErr := encode(res, callErr)
 	if encErr != nil {
-		s.log.Error("encoding write result failed", "request_id", rc.ec.requestID, "err", encErr)
 		callErr = &core.Error{Code: apierr.Internal, Message: "internal error", Cause: encErr}
 		status, body, _ = encodeError(callErr, rc.ec)
 	}
@@ -108,6 +106,7 @@ func (s *Server) serveWrite(rc *reqCtx, rt route) {
 		s.log.Error("idempotency settle failed", "request_id", rc.ec.requestID, "err", err)
 	}
 	if callErr != nil {
+		logServerError(rc.ec, status, callErr)
 		switch toCoreError(callErr).Code {
 		case apierr.RateLimited, apierr.Unavailable, apierr.IdemInProgress:
 			w.Header().Set("Retry-After", "1")
