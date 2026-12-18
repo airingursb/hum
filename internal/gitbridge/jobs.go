@@ -168,6 +168,7 @@ func (r *Runner) create(ctx context.Context, c core.Caller, kind JobKind, repo s
 
 // StartImport validates and queues an import.
 func (r *Runner) StartImport(ctx context.Context, c core.Caller, repo string, p ImportParams) (Job, error) {
+	p.RemoteURL = NormalizeRemote(p.RemoteURL)
 	if err := ValidateRemote(p.RemoteURL, false); err != nil {
 		return Job{}, err
 	}
@@ -182,6 +183,7 @@ func (r *Runner) StartImport(ctx context.Context, c core.Caller, repo string, p 
 // StartExport validates and queues an export.
 func (r *Runner) StartExport(ctx context.Context, c core.Caller, repo string, p ExportParams) (Job, error) {
 	if p.Remote != "" {
+		p.Remote = NormalizeRemote(p.Remote)
 		if err := ValidateRemote(p.Remote, true); err != nil {
 			return Job{}, err
 		}

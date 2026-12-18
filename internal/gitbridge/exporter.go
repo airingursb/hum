@@ -110,6 +110,7 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 		if remote == "" {
 			return res, invalid("repo has no export_remote; pass remote or push=false")
 		}
+		remote = NormalizeRemote(remote)
 		if err := ValidateRemote(remote, true); err != nil {
 			return res, err
 		}
