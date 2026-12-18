@@ -644,50 +644,7 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 			len(auto), len(files), now); err != nil {
 			return internal(err, "insert changeset")
 		}
-		sizes, err := blobMetas(ctx, tx, outBlobs(out))
-		if err != nil {
-			return err
-		}
-		dirDelta := map[string]int{}
-		for _, x := range out {
-			e := in.entries[pathKey(x.path, false)]
-			var om, nm *int16
-			if x.cur.exists {
-				m := int16(x.cur.mode)
-				om = &m
-			}
-			if x.out.exists {
-				m := int16(x.out.mode)
-				nm = &m
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO changeset_files (ref_id, seq, path_id, op, old_blob, new_blob, old_mode, new_mode, merge_kind)
-			  VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8)`, seq, e.id, int16(opOf(x.cur, x.out)), hashBytes(x.cur.blobPtr()),
-				hashBytes(x.out.blobPtr()), om, nm, int16(x.kind)); err != nil {
-				return internal(err, "insert changeset file")
-			}
-			if x.cur.exists {
-				if _, err := tx.Exec(ctx, `UPDATE path_versions SET to_seq = $3 WHERE ref_id = 1 AND path_id = $1 AND to_seq IS NULL AND from_seq <= $2`,
-					e.id, h, seq); err != nil {
-					return internal(err, "close file interval")
-				}
-			}
-			if x.out.exists {
-				if _, err := tx.Exec(ctx, `INSERT INTO path_versions (ref_id, path_id, from_seq, to_seq, parent_id, name_fold, blob, mode, size)
-				  VALUES (1, $1, $2, NULL, $3, $4, $5, $6, $7)`, e.id, seq, e.parentID, e.fold, x.out.blob[:], int16(x.out.mode), sizes[x.out.blob].size); err != nil {
-					if isUniqueViolation(err) {
-						return withDetails(cerrf(apierr.CaseCollision, "%s collides with another name in its directory", x.path), &core.CollisionDetails{Path: x.path})
-					}
-					return internal(err, "open file interval")
-				}
-			}
-			switch {
-			case !x.cur.exists && x.out.exists:
-				dirDelta[parentDir(x.path)]++
-			case x.cur.exists && !x.out.exists:
-				dirDelta[parentDir(x.path)]--
-			}
-		}
-		if err := s.applyDirDeltas(ctx, tx, in.entries, dirDelta, h, seq); err != nil {
+		if err := s.writeLineFiles(ctx, tx, mainRefID, h, seq, in.entries, out); err != nil {
 			return err
 		}
 		tag, err = tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, closed_at = $4, updated_at = $4 WHERE draft_id = $1 AND rev = $2 AND state = 1`,
@@ -734,6 +691,62 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 	return err == nil, err
 }
 
+// writeLineFiles is the file part of a commit onto a line (7.4 step 10):
+// changeset_files rows, path_versions intervals and dir_versions counts for
+// refID moving from h to seq. Every interval is closed before any is opened,
+// so a rename that only changes case does not trip the live-name index. Used
+// by merges, imports onto legacy lines and the import snapshot (12.2).
+func (s *Service) writeLineFiles(ctx context.Context, tx q, refID int16, h, seq int64, entries map[string]pathEntry, out []decision) error {
+	sizes, err := blobMetas(ctx, tx, outBlobs(out))
+	if err != nil {
+		return err
+	}
+	dirDelta := map[string]int{}
+	for _, x := range out {
+		e := entries[pathKey(x.path, false)]
+		var om, nm *int16
+		if x.cur.exists {
+			m := int16(x.cur.mode)
+			om = &m
+		}
+		if x.out.exists {
+			m := int16(x.out.mode)
+			nm = &m
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO changeset_files (ref_id, seq, path_id, op, old_blob, new_blob, old_mode, new_mode, merge_kind)
+		  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, refID, seq, e.id, int16(opOf(x.cur, x.out)), hashBytes(x.cur.blobPtr()),
+			hashBytes(x.out.blobPtr()), om, nm, int16(x.kind)); err != nil {
+			return internal(err, "insert changeset file")
+		}
+		if x.cur.exists {
+			if _, err := tx.Exec(ctx, `UPDATE path_versions SET to_seq = $4 WHERE ref_id = $1 AND path_id = $2 AND to_seq IS NULL AND from_seq <= $3`,
+				refID, e.id, h, seq); err != nil {
+				return internal(err, "close file interval")
+			}
+		}
+		switch {
+		case !x.cur.exists && x.out.exists:
+			dirDelta[parentDir(x.path)]++
+		case x.cur.exists && !x.out.exists:
+			dirDelta[parentDir(x.path)]--
+		}
+	}
+	for _, x := range out {
+		if !x.out.exists {
+			continue
+		}
+		e := entries[pathKey(x.path, false)]
+		if _, err := tx.Exec(ctx, `INSERT INTO path_versions (ref_id, path_id, from_seq, to_seq, parent_id, name_fold, blob, mode, size)
+		  VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8)`, refID, e.id, seq, e.parentID, e.fold, x.out.blob[:], int16(x.out.mode), sizes[x.out.blob].size); err != nil {
+			if isUniqueViolation(err) {
+				return withDetails(cerrf(apierr.CaseCollision, "%s collides with another name in its directory", x.path), &core.CollisionDetails{Path: x.path})
+			}
+			return internal(err, "open file interval")
+		}
+	}
+	return s.applyDirDeltas(ctx, tx, refID, entries, dirDelta, h, seq)
+}
+
 var errCASLost = &core.Error{Code: apierr.RefMoved, Message: "cas lost"}
 
 func outBlobs(ds []decision) []core.Hash {
@@ -748,7 +761,7 @@ func outBlobs(ds []decision) []core.Hash {
 
 // applyDirDeltas updates dir_versions deepest-first: a directory's
 // live_children counts its live files and live subdirectories.
-func (s *Service) applyDirDeltas(ctx context.Context, tx q, entries map[string]pathEntry, delta map[string]int, h, seq int64) error {
+func (s *Service) applyDirDeltas(ctx context.Context, tx q, refID int16, entries map[string]pathEntry, delta map[string]int, h, seq int64) error {
 	for len(delta) > 0 {
 		deepest, dep := "", -1
 		for d := range delta {
@@ -775,7 +788,7 @@ func (s *Service) applyDirDeltas(ctx context.Context, tx q, entries map[string]p
 			e = pathEntry{id: id, parentID: pid, fold: fold, dir: true}
 		}
 		var old int
-		err := tx.QueryRow(ctx, `SELECT live_children FROM dir_versions WHERE ref_id = 1 AND dir_id = $1 AND to_seq IS NULL`, e.id).Scan(&old)
+		err := tx.QueryRow(ctx, `SELECT live_children FROM dir_versions WHERE ref_id = $1 AND dir_id = $2 AND to_seq IS NULL`, refID, e.id).Scan(&old)
 		had := err == nil
 		if err != nil && !isNoRows(err) {
 			return internal(err, "read directory interval")
@@ -785,13 +798,13 @@ func (s *Service) applyDirDeltas(ctx context.Context, tx q, entries map[string]p
 			n = 0
 		}
 		if had {
-			if _, err := tx.Exec(ctx, `UPDATE dir_versions SET to_seq = $2 WHERE ref_id = 1 AND dir_id = $1 AND to_seq IS NULL`, e.id, seq); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE dir_versions SET to_seq = $3 WHERE ref_id = $1 AND dir_id = $2 AND to_seq IS NULL`, refID, e.id, seq); err != nil {
 				return internal(err, "close directory interval")
 			}
 		}
 		if n > 0 {
 			if _, err := tx.Exec(ctx, `INSERT INTO dir_versions (ref_id, dir_id, from_seq, to_seq, parent_id, name_fold, live_children)
-			  VALUES (1, $1, $2, NULL, $3, $4, $5)`, e.id, seq, e.parentID, e.fold, n); err != nil {
+			  VALUES ($1, $2, $3, NULL, $4, $5, $6)`, refID, e.id, seq, e.parentID, e.fold, n); err != nil {
 				if isUniqueViolation(err) {
 					return withDetails(cerrf(apierr.CaseCollision, "directory %s collides with another name", deepest), &core.CollisionDetails{Path: deepest + "/"})
 				}
