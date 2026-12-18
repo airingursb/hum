@@ -404,8 +404,8 @@ func TestMergeIdempotency(t *testing.T) {
 	must(t, err)
 	var state, status int
 	var body string
-	must(t, e.pool.QueryRow(e.ctx, `SELECT state, status_code, response::text FROM idempotency_keys WHERE scope_hash = $1`, scope[:]).Scan(&state, &status, &body))
-	if state != 2 || status != 200 || body != `{"seq": 1}` {
+	must(t, e.pool.QueryRow(e.ctx, `SELECT state, status_code, convert_from(response, 'UTF8') FROM idempotency_keys WHERE scope_hash = $1`, scope[:]).Scan(&state, &status, &body))
+	if state != 2 || status != 200 || body != `{"seq":1}` {
 		t.Fatalf("idem row %d %d %s", state, status, body)
 	}
 	var idemKey string

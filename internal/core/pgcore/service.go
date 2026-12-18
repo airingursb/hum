@@ -243,8 +243,8 @@ func saveIdem(ctx context.Context, tx q, idem *core.Idempotency, result any, cal
 		return nil
 	}
 	_, err = tx.Exec(ctx, `UPDATE idempotency_keys
-	   SET state = 2, status_code = $2, response = $3::jsonb, locked_until = NULL
-	 WHERE scope_hash = $1 AND state = 1`, idem.ScopeHash, int16(status), string(body))
+	   SET state = 2, status_code = $2, response = $3, locked_until = NULL
+	 WHERE scope_hash = $1 AND state = 1`, idem.ScopeHash, int16(status), body)
 	return internal(err, "store idempotent result")
 }
 

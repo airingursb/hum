@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -24,23 +25,36 @@ import (
 )
 
 // Tests need a PostgreSQL 16 server: HUM_TEST_PG_DSN is a DSN for a role that
-// may create databases. Each test gets a fresh database with migrations/0001
-// applied and dropped afterwards. Without the variable the tests are skipped.
+// may create databases. Each test gets a fresh database with every migration
+// applied in order and dropped afterwards. Without the variable the tests are
+// skipped.
 
+// migrationUp returns the Up sections of migrations/*.sql in file order, so
+// tests see the same schema humd runs on.
 func migrationUp(t *testing.T) string {
 	t.Helper()
 	_, file, _, _ := runtime.Caller(0)
-	b, err := os.ReadFile(filepath.Join(filepath.Dir(file), "..", "..", "..", "migrations", "0001_init.sql"))
-	if err != nil {
-		t.Fatal(err)
+	files, err := filepath.Glob(filepath.Join(filepath.Dir(file), "..", "..", "..", "migrations", "*.sql"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no migrations found: %v", err)
 	}
-	s := string(b)
-	i := strings.Index(s, "-- +goose Up")
-	j := strings.Index(s, "-- +goose Down")
-	if i < 0 || j < 0 {
-		t.Fatal("migration markers not found")
+	sort.Strings(files)
+	var all strings.Builder
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(b)
+		i := strings.Index(s, "-- +goose Up")
+		j := strings.Index(s, "-- +goose Down")
+		if i < 0 || j < 0 {
+			t.Fatalf("%s: migration markers not found", filepath.Base(f))
+		}
+		all.WriteString(s[i:j])
+		all.WriteString("\n")
 	}
-	return s[i:j]
+	return all.String()
 }
 
 type env struct {
