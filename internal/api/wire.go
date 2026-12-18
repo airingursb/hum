@@ -611,6 +611,7 @@ type wireDiffEntry struct {
 	NewBlob *string `json:"new_blob"`
 	OldMode *string `json:"old_mode"`
 	NewMode *string `json:"new_mode"`
+	Unified string  `json:"unified,omitempty"`
 	Pruned  bool    `json:"pruned,omitempty"`
 }
 

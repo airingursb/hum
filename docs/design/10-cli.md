@@ -67,7 +67,7 @@
 
 `hum key create` 不给 `--ops` 也不给 `--can-merge` 时，操作是 `read,write,merge`（`--can-merge=false` 才去掉 `merge`，D6）；`--ops` 和 `--can-merge` 不能同时给。种类默认 `person`，带 `--session` 时默认 `session`（会话钥匙必须带 `--ttl`）。`--ttl` 收 Go 的时长写法，外加 `7d` 这样的整天数，最少 1 分钟。给了 `--out` 时明文写进这个新文件（权限 600，文件已存在就拒绝、不覆盖），标准输出里不带 `secret`，换成 `secret_file`。
 
-`hum show`、`hum diff <草稿>`、`hum diff <从> <到>` 在 v0.1 只出文件清单（JSON 是接口返回原样加 `ok`，`-H` 是一张表）。接口的 `format=unified` 还没实现（服务端回 `INVALID_ARGUMENT`），所以 `hum show --patch` 先不做，`hum diff --patch` 只用于两个版本之间、等服务端支持后才有结果；补丁内容先用 `hum cat --ref` 两边各读一次。`hum show` 不带线名时当 `main`（`hum show 1237` 就是 `main@1237`）。
+`hum show`、`hum diff <草稿>`、`hum diff <从> <到>` 在 v0.1 只出文件清单（JSON 是接口返回原样加 `ok`，`-H` 是一张表）。接口的 `format=unified` 在 `GET /diff` 和 `GET /drafts/{id}/diff` 上都有了（9.2），`hum diff <从> <到> --patch` 带上逐行 diff；`hum show --patch` 和 `hum diff <草稿> --patch` 命令行还没接，这两处的补丁内容先用 `hum cat --ref` 两边各读一次。`hum show` 不带线名时当 `main`（`hum show 1237` 就是 `main@1237`）。
 
 `hum resolve-git` 收 `hum resolve-git <仓> <提交号>` 和 `hum resolve-git <提交号>` 两种写法（提交号 7 到 40 位十六进制，前面可以带 `git:`）；不给仓时，命名空间里只有一个仓就用它，有多个就报 `INVALID_ARGUMENT`，下一步是 `hum repo list`。
 

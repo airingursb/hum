@@ -2138,7 +2138,14 @@ components:
         new_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
         old_mode: { oneOf: [{ $ref: '#/components/schemas/Mode' }, { type: 'null' }] }
         new_mode: { oneOf: [{ $ref: '#/components/schemas/Mode' }, { type: 'null' }] }
-        unified: { type: string, description: 'format=unified, text files only.' }
+        unified:
+          type: string
+          description: |
+            format=unified, text files only: `diff -u` style with 3 lines of
+            context, headers `--- a<path>` / `+++ b<path>` (`/dev/null` for an
+            added or deleted side) and `\ No newline at end of file` after a
+            last line without one. Left out for binary files, files over 1 MB,
+            pruned sides and mode-only changes.
         pruned: { type: boolean, description: 'One side''s content was reclaimed; no line diff (from v0.2).' }
     DiffResponse:
       type: object
