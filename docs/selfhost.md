@@ -57,8 +57,11 @@ docker compose -f deploy/docker-compose.yml exec -e HUM_KEY="$ADMIN" humd \
 每个人一把，只管 `/hum/`，能读、写、合入（不给 `--ops` 时默认就是这三样）。agent 用的就是这把，合入记在这个人名下。
 
 ```sh
-HUM_SERVER=$HUM HUM_KEY=$ADMIN hum key create --paths /hum/ --kind person --name siyao --out siyao.key
+HUM_SERVER=$HUM HUM_KEY=$ADMIN hum key create --paths /hum/ --kind person --name siyao \
+  --principal user:siyao --author-name <GitHub 上的名字> --author-email <GitHub 上的邮箱> --out siyao.key
 ```
+
+`--principal` 和两个 `--author-*` 一定要写：不写的话这把钥匙记在发钥匙的人（管理员）名下，这个人的合入在操作记录里算成管理员的，导出到 GitHub 的提交作者也会是管理员。作者邮箱用这个人在 GitHub 上认的邮箱，GitHub 才会把提交挂到他名下。
 
 把 `.key` 文件私下交给本人。之后谁的钥匙丢了就 `hum key revoke <key>`，不影响别人。
 
@@ -133,5 +136,7 @@ GitHub 一直有到最后一次导出为止的全部历史，所以退回就是�
 3. 一个人按第 5 步改一个文件、合入；第 6 步导出到彩排远端。
 4. 按第 7 步核一遍；再导出一次，确认提交号不变、远端没有新提交。
 5. 删掉彩排用的远端。hum 里的 `hum-rehearsal` 留着不碍事。
+
+12-19 凌晨在本机按这份手册彩排过一次（humd 用 #49、命令行用 `siyao/cli-patch`，源仓是 `siyao/cli-patch` 那段 58 个主线提交的历史，GitHub 换成本机的裸仓）：导入 58 个提交、11,342 个文件核对无差；`hum cat` 读出的 README 和 git 逐字节一样；按第 3 步发的钥匙写一笔、合入；导出推上去是快进，作者是这个人、提交者是 hum、说明末尾有 `Hum-Changeset: main@2`；再导出一次不产生新提交；操作记录校验通过。彩排里查出的两个问题已经修了：`HUM_GIT_WORKDIR` 目录不存在时导入导出全失败（#49）；`hum resolve-git` 只认 40 位完整提交号（#54）。
 
 `deploy/smoke.sh` 每次 CI 都在容器里跑一遍这套的缩小版（建一个小 git 仓、导入、改一笔、导出，核对是快进），彩排主要验的是 GitHub 那一段：凭据、网络、私有仓。
