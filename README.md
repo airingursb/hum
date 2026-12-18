@@ -20,7 +20,7 @@ hum/
 ├── api/openapi.yaml        ✓ 接口定义（OpenAPI 3.1），先改它再改代码
 ├── migrations/             ✓ 建表（goose 格式，PostgreSQL 15+）
 ├── cmd/
-│   ├── humd/                 服务端入口
+│   ├── humd/               ✓ 服务端入口：读配置、建表、发第一把钥匙、建仓、起服务
 │   └── hum/                  命令行，含 hum mcp
 ├── internal/
 │   ├── core/               ✓ 核心层接口和类型：读、草稿、合入、钥匙、审计、保留策略、事件
@@ -77,6 +77,28 @@ goose -dir migrations postgres "$HUM_PG_DSN" down   # 删光，只在开发时�
 ```
 
 建表后自带三行初始数据：主线 `main`（版本号 0）、根目录 `/`、操作记录链头。第一把钥匙用 `humd bootstrap` 发。
+
+## 本机跑起来
+
+配置全走环境变量，完整清单在 `cmd/humd/config.go` 开头。对象存储二选一：`HUM_S3_*`（S3 兼容），或 `HUM_FS_DIR`（本机目录，只用来开发）。
+
+```sh
+export HUM_PG_DSN="postgres://hum@localhost:5432/hum?sslmode=disable"
+export HUM_FS_DIR=./data/objects
+export HUM_MASTER_KEY="$(openssl rand -hex 32)"   # 加密 webhook 密钥；不设就不发 webhook
+
+go build -o bin/ ./cmd/humd ./cmd/hum
+bin/humd migrate                                  # serve 默认也会先建表，HUM_MIGRATE=off 关掉
+bin/humd bootstrap --principal user:me --author-name Me --author-email me@example.com
+export HUM_KEY=<上一步打出来的钥匙>
+bin/humd repo create demo                         # 接口层还没有 POST /repos，先用这个
+bin/humd serve                                    # 默认听 :8080；/healthz 看进程，/readyz 看库和对象存储
+
+export HUM_SERVER=http://127.0.0.1:8080
+export HUM_DRAFT=$(bin/hum draft new "first" --paths /demo/ | jq -r .draft_id)
+echo hello | bin/hum write /demo/hello.txt --from -
+bin/hum submit
+```
 
 ## 参与开发
 
