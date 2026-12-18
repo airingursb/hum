@@ -88,6 +88,11 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("object storage: %w", err)
 	}
+	if s3, ok := objects.(*store.S3Store); ok && cfg.S3.CreateBucket {
+		if err := ensureBucket(ctx, s3, log); err != nil {
+			return fmt.Errorf("object storage: %w", err)
+		}
+	}
 
 	var disp *events.Dispatcher
 	if cfg.MasterKey != nil {
@@ -316,4 +321,23 @@ func keyFromEnv(getenv func(string) string) (string, error) {
 		return strings.TrimSpace(string(b)), nil
 	}
 	return "", usageError{"set HUM_KEY or HUM_KEY_FILE to an admin key"}
+}
+
+// ensureBucket creates the bucket when HUM_S3_CREATE_BUCKET=true. The object
+// store may still be starting (docker compose), so it retries for a while.
+func ensureBucket(ctx context.Context, s3 *store.S3Store, log *slog.Logger) error {
+	const tries = 30
+	var err error
+	for i := 1; i <= tries; i++ {
+		if err = s3.EnsureBucket(ctx); err == nil {
+			return nil
+		}
+		log.Warn("object store not ready, retrying", "attempt", i, "err", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return fmt.Errorf("create bucket: %w", err)
 }
