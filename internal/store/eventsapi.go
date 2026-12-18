@@ -269,19 +269,30 @@ func (a *EventsAPI) ListWebhooks(ctx context.Context, c core.Caller) ([]api.Webh
 	return out, nil
 }
 
-// DeleteWebhook: see api.Webhooks.
-func (a *EventsAPI) DeleteWebhook(ctx context.Context, c core.Caller, hookID string, _ *core.Idempotency) error {
+// DeleteWebhook: see api.Webhooks. The 204 reply goes into idem's
+// placeholder in the delete's transaction (D21), so a retry after a crash
+// replays 204 instead of answering NOT_FOUND.
+func (a *EventsAPI) DeleteWebhook(ctx context.Context, c core.Caller, hookID string, idem *core.Idempotency) error {
 	if err := needAdmin(c, "webhooks"); err != nil {
 		return err
 	}
-	tag, err := a.cfg.Store.pool.Exec(ctx, `DELETE FROM webhooks WHERE hook_id = $1`, hookID)
+	status, body, ok, err := idemReply(idem, nil)
 	if err != nil {
-		return fmt.Errorf("store: delete webhook: %w", err)
+		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return &core.Error{Code: apierr.NotFound, Message: "no webhook " + hookID}
-	}
-	return nil
+	return pgx.BeginFunc(ctx, a.cfg.Store.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM webhooks WHERE hook_id = $1`, hookID)
+		if err != nil {
+			return fmt.Errorf("store: delete webhook: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return &core.Error{Code: apierr.NotFound, Message: "no webhook " + hookID}
+		}
+		if !ok {
+			return nil
+		}
+		return FinishIdempotency(ctx, tx, idem.ScopeHash, status, body)
+	})
 }
 
 func toAPIWebhook(h events.Webhook) api.Webhook {

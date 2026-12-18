@@ -261,3 +261,32 @@ func TestEventsAPICreateWebhookCrashWindow(t *testing.T) {
 	}
 	cw2.pending()
 }
+
+// The same window on DELETE /webhooks/{hook_id}: the retry replays 204
+// instead of answering NOT_FOUND for the hook the first request removed.
+func TestEventsAPIDeleteWebhookCrashWindow(t *testing.T) {
+	ctx := context.Background()
+	a, es, db := newEventsAPI(t, false)
+	idems := store.NewIdemStore(db.Pool)
+	created, err := a.CreateWebhook(ctx, adminCaller, api.CreateWebhookRequest{URL: "https://example.com/h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cw, idem := newCrashWindow(t, idems, "del-1", 204)
+	if err := a.DeleteWebhook(ctx, adminCaller, created.Webhook.HookID, idem); err != nil {
+		t.Fatal(err)
+	}
+	if got := cw.replay(); got.StatusCode != 204 || got.Response != nil {
+		t.Fatalf("stored reply %d %q, want 204 with no body", got.StatusCode, got.Response)
+	}
+	if hooks, err := es.Webhooks(ctx); err != nil || len(hooks) != 0 {
+		t.Fatalf("webhooks = %d (%v), want 0", len(hooks), err)
+	}
+
+	cw2, idem2 := newCrashWindow(t, idems, "del-2", 204)
+	if err := a.DeleteWebhook(ctx, adminCaller, created.Webhook.HookID, idem2); !isCode(err, apierr.NotFound) {
+		t.Fatalf("second delete: %v", err)
+	}
+	cw2.pending()
+}
