@@ -74,3 +74,59 @@ func isCode(err error, code apierr.Code) bool {
 	ce, ok := err.(*core.Error)
 	return ok && ce.Code == code
 }
+
+// idemJobs is a MemJobStore that records what CreateJobIdem was given.
+type idemJobs struct {
+	*MemJobStore
+	idem   *core.Idempotency
+	result any
+	calls  int
+}
+
+func (s *idemJobs) CreateJobIdem(ctx context.Context, j Job, idem *core.Idempotency, result any) error {
+	s.calls++
+	s.idem, s.result = idem, result
+	return s.CreateJob(ctx, j)
+}
+
+// The request's Idempotency reaches the store with the api.Job that the
+// HTTP layer renders, so the store can keep the 202 reply in the insert's
+// transaction (D21).
+func TestAPIJobsPassReplyToStore(t *testing.T) {
+	fc := newFakeCore()
+	seedHistory(fc)
+	st := &idemJobs{MemJobStore: NewMemJobStore()}
+	a := APIJobs{Runner: newRunner(t, fc, st)}
+	ctx := context.Background()
+	idem := &core.Idempotency{Key: "k1", ScopeHash: []byte("scope"),
+		Encode: func(any, error) (int, []byte, error) { return 202, nil, nil }}
+
+	for _, start := range []func() (api.Job, error){
+		func() (api.Job, error) {
+			return a.StartImport(ctx, admin, api.ImportRequest{Repo: "kb", RemoteURL: "/src", Idem: idem})
+		},
+		func() (api.Job, error) {
+			return a.StartExport(ctx, admin, api.ExportRequest{Repo: "kb", Push: false, Idem: idem})
+		},
+	} {
+		before := st.calls
+		j, err := start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ok := st.result.(api.Job)
+		if st.calls != before+1 || st.idem != idem || !ok || got.ID != j.ID || got.Kind != j.Kind || !got.CreatedAt.Equal(j.CreatedAt) {
+			t.Fatalf("store got idem %v result %#v (calls %d), want the returned job %+v", st.idem, st.result, st.calls, j)
+		}
+	}
+
+	// Without an Idempotency (git bridge callers other than the API) the
+	// plain CreateJob runs.
+	before := st.calls
+	if _, err := a.StartImport(ctx, admin, api.ImportRequest{Repo: "kb", RemoteURL: "/src"}); err != nil {
+		t.Fatal(err)
+	}
+	if st.calls != before {
+		t.Fatalf("CreateJobIdem called without an Idempotency")
+	}
+}
