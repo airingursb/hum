@@ -178,9 +178,20 @@ func TestVerifyAuditUnderWrites(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	a := e.agent("/kb/")
+	const (
+		minChecks  = 40               // checks to run at the least
+		minOverlap = 3                // merges that must land while a check runs
+		limit      = 20 * time.Second // give up instead of hanging
+	)
 	ctx, cancel := context.WithCancel(e.ctx)
 	var wg sync.WaitGroup
+	// Stop the writers before newEnv's cleanup closes the pool, also when
+	// the test fails half way.
+	stop := sync.OnceFunc(func() { cancel(); wg.Wait() })
+	defer stop()
 	var writes atomic.Int64
+	merged := make(chan struct{}) // closed once the first merge lands
+	var first sync.Once
 	for w := 0; w < 3; w++ {
 		wg.Add(1)
 		go func(w int) {
@@ -196,34 +207,40 @@ func TestVerifyAuditUnderWrites(t *testing.T) {
 				}
 				if _, err := e.svc.Merge(ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: r.Rev}); err == nil {
 					writes.Add(1)
+					first.Do(func() { close(merged) })
 				}
 			}
 		}(w)
 	}
-	for deadline := time.Now().Add(20 * time.Second); writes.Load() < 3; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			cancel()
-			wg.Wait()
-			t.Fatal("writers made no progress")
-		}
+	deadline := time.Now().Add(limit)
+	select {
+	case <-merged:
+	case <-time.After(time.Until(deadline)):
+		t.Fatal("writers made no progress")
 	}
-	before := writes.Load()
-	bad := 0
-	for i := 0; i < 40; i++ {
+	// Check until enough merges have landed while a check was running: a
+	// busy machine may need more rounds than an idle one.
+	checks, overlap, bad := 0, int64(0), 0
+	for checks < minChecks || overlap < minOverlap {
+		if time.Now().After(deadline) {
+			break
+		}
+		before := writes.Load()
 		rep, err := e.svc.VerifyAudit(e.ctx, e.admin, core.VerifyOptions{})
 		must(t, err)
+		overlap += writes.Load() - before
 		if !rep.OK {
 			bad++
-			t.Logf("verify %d: %+v", i, rep.FirstFailure)
+			t.Logf("verify %d: %+v", checks, rep.FirstFailure)
 		}
+		checks++
 	}
-	cancel()
-	wg.Wait()
-	if writes.Load() == before {
-		t.Fatal("no writes ran alongside the checks")
+	stop()
+	if overlap < minOverlap {
+		t.Fatalf("only %d merges landed during %d checks in %v, want %d", overlap, checks, limit, minOverlap)
 	}
 	if bad > 0 {
-		t.Fatalf("%d of 40 checks reported tampering", bad)
+		t.Fatalf("%d of %d checks reported tampering", bad, checks)
 	}
 }
 
