@@ -65,9 +65,9 @@ type Decision struct {
 	// Allowed is true when every charge fit; then all were taken. When it
 	// is false none was taken.
 	Allowed bool
-	// The bucket the decision is about: the first one that did not fit, or,
-	// when allowed, the one with the smallest share left. Zero when no
-	// charge had a limit.
+	// The bucket the decision is about: the first one (in charge order)
+	// that did not fit, or, when allowed, the one with the smallest share
+	// left. Zero when no charge had a limit.
 	Subject Subject
 	Class   Class
 	Limit   int64
@@ -77,7 +77,9 @@ type Decision struct {
 	Remaining int64
 	// Reset is how long until that bucket is full again.
 	Reset time.Duration
-	// RetryAfter is how long until the request would fit (denied only).
+	// RetryAfter is how long until the request would fit (denied only):
+	// the longest wait of all the buckets that are short, not only of the
+	// one named above.
 	RetryAfter time.Duration
 }
 
@@ -173,16 +175,25 @@ func (m *MemLimiter) Take(_ context.Context, charges []Charge) Decision {
 		}
 		ps = append(ps, pending{b: b, c: c, n: n, level: b.level(now)})
 	}
+	var denied *Decision
 	for _, p := range ps {
-		if p.level < p.n {
-			rps := p.c.Rate.perSecond()
-			return Decision{
+		if p.level >= p.n {
+			continue
+		}
+		rps := p.c.Rate.perSecond()
+		retry := secs((p.n - p.level) / rps)
+		if denied == nil {
+			denied = &Decision{
 				Subject: p.c.Subject, Class: p.c.Class, Limit: p.c.Rate.Limit, Window: p.c.Rate.Window,
-				Remaining:  int64(math.Floor(p.level)),
-				Reset:      secs((float64(p.c.Rate.Limit) - p.level) / rps),
-				RetryAfter: secs((p.n - p.level) / rps),
+				Remaining: int64(math.Floor(p.level)),
+				Reset:     secs((float64(p.c.Rate.Limit) - p.level) / rps),
 			}
 		}
+		// The request fits only once every short bucket has refilled.
+		denied.RetryAfter = max(denied.RetryAfter, retry)
+	}
+	if denied != nil {
+		return *denied
 	}
 	d := Decision{Allowed: true}
 	share := math.Inf(1)
