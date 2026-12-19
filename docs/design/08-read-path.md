@@ -111,7 +111,7 @@
 | 场景 | 返回什么 | 服务端怎么判 |
 |---|---|---|
 | 读一个文件的某个旧版本（`hum cat 路径 --ref main@N`） | 410 `VERSION_PRUNED`。`details` 带：路径、要的版本、被回收的那一段（`from` 到 `to`，`to` 不含）、这一段有过几次改动、这个路径最早还能读的版本 `oldest_kept`、用的是哪条策略 | 按 6.10 Q1 查区间表没查到行；再按（线, 路径）查 `pruned_ranges` 里 `from_seq <= N < to_seq` 的那一行，查到就是被回收，查不到才是 404 `NOT_FOUND`。两次都是主键点查 |
-| 批量读里有几个被回收 | 整个请求照样 200；那几个路径单独标 `"error": "VERSION_PRUNED"` 和上面的 `details`（放在 `pruned` 字段，`exists` 仍是 true），别的照常返回 | 同上，批量查 |
+| 批量读里有几个被回收 | 整个请求照样 200；那几个路径单独标 `"error": "VERSION_PRUNED"` 和上面的 `details`（放在 `pruned` 字段，`exists` 仍是 true），别的照常返回 | 同上，批量查；`details` 里的仓、策略集、`oldest_kept` 一次请求只各查一次，不按文件逐个查 |
 | 列某个旧版本的目录（`hum ls --ref main@N`） | 这类文件照样列出来（那时它确实在），标 `"pruned": true`，不给内容哈希和大小 | 6.10 Q3 之外，再按（线, 目录）查 `pruned_ranges` 的 `pr_dir` 索引，把 `from_seq <= N < to_seq` 的补进去 |
 | 看一个文件的历史（`hum log 路径`） | 默认把连续被回收的几次并成一条：`{"kind":"pruned","pruned":{"from":"main@a","to":"main@b","changes":K,"first_at":…,"last_at":…}}`；加 `--expand`（接口 `expand=true`）逐条列出这几次改动是谁、什么时候改的（变更记录都在），只是不给内容 | 历史照旧从 `changeset_files` 读（6.10 Q4），落在 `pruned_ranges` 里的那几条合并 |
 | 两个版本之间的差异（`GET /diff`） | 文件清单照常给（哈希都在）；要逐行 diff 而某一头的内容被回收了，这个文件标 `"pruned": true`、不给逐行差异，别的照常 | — |

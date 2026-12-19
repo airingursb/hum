@@ -100,6 +100,18 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 	if err != nil {
 		return res, err
 	}
+	// Pruned files share one lookup: repos, rule sets and oldest kept
+	// versions are read once for the batch, not once per file.
+	pl := s.newPrunedLookup(s.pool)
+	var prunedIDs []int64
+	for id, st := range states {
+		if st.pruned != nil {
+			prunedIDs = append(prunedIDs, id)
+		}
+	}
+	if err := pl.prefetchOldest(ctx, v.rv.RefID, v.rv.Ref, prunedIDs); err != nil {
+		return res, err
+	}
 	for i, spec := range req.Files {
 		p := paths[i]
 		fr := core.FileResult{Path: p}
@@ -108,7 +120,7 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		if ok && st.pruned != nil {
 			// The version is inside a pruned range (8.6): the file existed,
 			// its content is gone. GET /files answers 410, batchGet marks it.
-			if fr.Pruned, err = s.prunedDetails(ctx, s.pool, v.rv, p, id, st.pruned); err != nil {
+			if fr.Pruned, err = pl.details(ctx, v.rv, p, id, st.pruned); err != nil {
 				return res, err
 			}
 			fr.Exists = true

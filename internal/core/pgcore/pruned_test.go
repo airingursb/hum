@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/merge"
@@ -50,16 +52,22 @@ func newPruneFixture(t *testing.T) *pruneFixture {
 
 // prune does what the prune job does to the interval table for [from, to).
 func (f *pruneFixture) prune(from, to int64, changes int) {
-	e := f.e
+	f.e.t.Helper()
+	pruneRange(f.e, f.id, from, to, changes, f.ruleSeq)
+}
+
+// pruneRange deletes the main line's closed interval rows of path id in
+// [from, to) and writes the pruned_ranges row the prune job would.
+func pruneRange(e *env, id, from, to int64, changes int, ruleSeq int64) {
 	e.t.Helper()
-	tag, err := e.pool.Exec(e.ctx, `DELETE FROM path_versions WHERE ref_id = 1 AND path_id = $1 AND from_seq >= $2 AND from_seq < $3 AND to_seq <= $3`, f.id, from, to)
+	tag, err := e.pool.Exec(e.ctx, `DELETE FROM path_versions WHERE ref_id = 1 AND path_id = $1 AND from_seq >= $2 AND from_seq < $3 AND to_seq <= $3`, id, from, to)
 	must(e.t, err)
 	if int(tag.RowsAffected()) != changes {
 		e.t.Fatalf("deleted %d rows, want %d", tag.RowsAffected(), changes)
 	}
 	_, err = e.pool.Exec(e.ctx, `INSERT INTO pruned_ranges (ref_id, path_id, from_seq, to_seq, parent_id, name_fold, change_count, first_at, last_at, rule_set_seq, pruned_at)
 	  SELECT 1, p.path_id, $2, $3, p.parent_id, p.name_fold, $4, $5, $6, $7, $6 FROM paths p WHERE p.path_id = $1`,
-		f.id, from, to, changes, time.Unix(1_700_000_000, 0), time.Unix(1_700_000_600, 0), f.ruleSeq)
+		id, from, to, changes, time.Unix(1_700_000_000, 0), time.Unix(1_700_000_600, 0), ruleSeq)
 	must(e.t, err)
 }
 
@@ -499,4 +507,119 @@ func TestReclaimedDuringRead(t *testing.T) {
 	must(t, e.obj.Put(e.ctx, key, int64(len("first draft\n")), strings.NewReader("first draft\n")))
 	_, _, err = e.svc.contentOf(e.ctx, e.pool, gone)
 	wantCode(t, err, apierr.VersionPruned)
+}
+
+// countingQ counts the statements a prunedLookup sends.
+type countingQ struct {
+	q
+	n int
+}
+
+func (c *countingQ) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	c.n++
+	return c.q.Query(ctx, sql, args...)
+}
+
+func (c *countingQ) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	c.n++
+	return c.q.QueryRow(ctx, sql, args...)
+}
+
+// Review of #161: a batch read of many pruned files reads repos, the rule
+// set and the oldest kept versions once, with the same details as one read
+// per file.
+func TestPrunedReadFilesBatch(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	adm, _ := e.key(core.IssueKeyRequest{Paths: []string{"/"}, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin}})
+	a := e.agent("/kb/")
+	ruleSeq := e.commit(adm, put("/kb/.hum/merge.yaml", "retention:\n  - paths: [\"state/**\"]\n    keep_versions: 1\n  - paths: [\"**\"]\n    keep_days: 30\n")).Seq
+	const n = 12
+	paths := make([]string, n)
+	var first []core.Change
+	for i := range paths {
+		paths[i] = "/kb/state/f" + strconv.Itoa(i) + ".json"
+		if i%2 == 1 {
+			paths[i] = "/kb/other/f" + strconv.Itoa(i) + ".json" // the ** rule
+		}
+		first = append(first, put(paths[i], "1\n"))
+	}
+	s1 := e.commit(a, first...).Seq
+	var second, third []core.Change
+	for _, p := range paths {
+		second = append(second, modify(p, h("1\n"), "2\n"))
+		third = append(third, modify(p, h("2\n"), "3\n"))
+	}
+	s2 := e.commit(a, second...).Seq
+	s3 := e.commit(a, third...).Seq
+	ids, err := e.svc.pathIDsOf(e.ctx, e.pool, paths)
+	must(t, err)
+	for _, p := range paths {
+		pruneRange(e, ids[p], s1, s2, 1, ruleSeq)
+	}
+	v := "main@" + strconv.FormatInt(s1, 10)
+	specs := make([]core.FileReadSpec, 0, n+1)
+	for _, p := range paths {
+		specs = append(specs, core.FileReadSpec{Path: p})
+	}
+	specs = append(specs, core.FileReadSpec{Path: paths[0]}) // a repeat
+	res, err := e.svc.ReadFiles(e.ctx, a, core.ReadFilesRequest{Version: v, Files: specs})
+	must(t, err)
+	if len(res.Files) != n+1 {
+		t.Fatalf("files %d", len(res.Files))
+	}
+	for i, r := range res.Files {
+		p := specs[i].Path
+		one := e.read(a, v, p) // one file per call: the unbatched path
+		want := core.VersionPrunedDetails{Path: p, Version: v,
+			Pruned:     core.PrunedRange{From: v, To: "main@" + strconv.FormatInt(s2, 10), Changes: 1, FirstAt: time.Unix(1_700_000_000, 0).UTC(), LastAt: time.Unix(1_700_000_600, 0).UTC()},
+			OldestKept: "main@" + strconv.FormatInt(s2, 10),
+			Rule:       core.RetentionRuleRef{Repo: "/kb/", Pattern: "state/**", KeepVersions: 1}}
+		if strings.HasPrefix(p, "/kb/other/") {
+			want.Rule = core.RetentionRuleRef{Repo: "/kb/", Pattern: "**", KeepDays: 30}
+		}
+		if !r.Exists || r.Pruned == nil || *r.Pruned != want || one.Pruned == nil || *one.Pruned != want {
+			t.Fatalf("%s batch %+v single %+v want %+v", p, r.Pruned, one.Pruned, want)
+		}
+	}
+	if r := e.read(a, "main@"+strconv.FormatInt(s3, 10), paths[0]); string(r.Content) != "3\n" {
+		t.Fatalf("head %+v", r)
+	}
+
+	// The lookup itself: one query each for oldest versions, repos and the
+	// rule set (two: the set and its rules), whatever the number of files.
+	states, err := lineStates(e.ctx, e.pool, 1, s1, idsOf(ids))
+	must(t, err)
+	cq := &countingQ{q: e.pool}
+	l := e.svc.newPrunedLookup(cq)
+	must(t, l.prefetchOldest(e.ctx, 1, "main", idsOf(ids)))
+	rv := res.Version
+	for _, p := range paths {
+		if _, err := l.details(e.ctx, rv, p, ids[p], states[ids[p]].pruned); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cq.n != 4 {
+		t.Fatalf("lookup sent %d queries for %d files, want 4", cq.n, n)
+	}
+	// without the prefetch, still one oldest query per path but repos and
+	// the rule set once
+	cq.n = 0
+	l = e.svc.newPrunedLookup(cq)
+	for _, p := range paths {
+		if _, err := l.details(e.ctx, rv, p, ids[p], states[ids[p]].pruned); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if cq.n != n+3 {
+		t.Fatalf("lookup without prefetch sent %d queries, want %d", cq.n, n+3)
+	}
+}
+
+func idsOf(m map[string]int64) []int64 {
+	out := make([]int64, 0, len(m))
+	for _, id := range m {
+		out = append(out, id)
+	}
+	return out
 }
