@@ -141,6 +141,14 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 			return res, cerrf(apierr.NotText, "%s is not a text file; read it whole", p)
 		}
 		content, err := s.readBlob(ctx, st.blob, m)
+		if isReclaimed(err) {
+			// Reclaimed after metas was read: marked like the case above,
+			// and so are later items naming the same content.
+			m.reclaimed = true
+			metas[st.blob] = m
+			res.Files = append(res.Files, core.FileResult{Path: p, Exists: true, Pruned: reclaimedDetails(p, v.rv)})
+			continue
+		}
 		if err != nil {
 			return res, err
 		}

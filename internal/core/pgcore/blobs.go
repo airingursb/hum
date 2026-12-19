@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -191,7 +192,7 @@ func (s *Service) readBlob(ctx context.Context, h core.Hash, m blobMeta) ([]byte
 	}
 	rc, err := s.objects.Get(ctx, blobKey(h, m.level, m.compression))
 	if err != nil {
-		return nil, &core.Error{Code: apierr.Unavailable, Message: "object storage read failed", Cause: err}
+		return nil, s.objectReadFailed(ctx, h, m, err)
 	}
 	defer rc.Close()
 	if m.compression != 0 {
@@ -199,9 +200,30 @@ func (s *Service) readBlob(ctx context.Context, h core.Hash, m blobMeta) ([]byte
 	}
 	b, err := io.ReadAll(rc)
 	if err != nil {
-		return nil, &core.Error{Code: apierr.Unavailable, Message: "object storage read failed", Cause: err}
+		return nil, s.objectReadFailed(ctx, h, m, err)
 	}
 	return b, nil
+}
+
+// objectReadFailed is readBlob's answer when the object store read fails.
+// m was read before the reclaim job committed (reclaimed_at still empty)
+// and the object is gone now: the row says so once that commit is visible,
+// and the answer is 410 like any reclaimed content, not a 503 the caller
+// would retry for ever. Otherwise, including while the job's transaction
+// is still open, it is the retryable 503; the retry then sees the 410.
+func (s *Service) objectReadFailed(ctx context.Context, h core.Hash, m blobMeta, cause error) error {
+	var reclaimed bool
+	err := s.pool.QueryRow(ctx, `SELECT reclaimed_at IS NOT NULL FROM blobs WHERE sha256 = $1 AND level = $2`, h[:], m.level).Scan(&reclaimed)
+	if err == nil && reclaimed {
+		return errReclaimed(h)
+	}
+	return &core.Error{Code: apierr.Unavailable, Message: "object storage read failed", Cause: cause}
+}
+
+// isReclaimed reports whether err is readBlob's 410 for reclaimed content.
+func isReclaimed(err error) bool {
+	var ce *core.Error
+	return errors.As(err, &ce) && ce.Code == apierr.VersionPruned
 }
 
 // contentOf reads a blob by hash, looking up its metadata.

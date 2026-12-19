@@ -1,6 +1,8 @@
 package pgcore
 
 import (
+	"context"
+	"io"
 	"strconv"
 	"strings"
 	"testing"
@@ -421,4 +423,80 @@ func TestRetentionMatcherAgreement(t *testing.T) {
 			t.Errorf("Retention(%s) = %q, want %q", path, got, want)
 		}
 	}
+}
+
+// reclaimOnGet stands in for the reclaim job (R5) committing between a
+// reader's blobMetas and its object read: the first Get of key deletes the
+// object and, if mark is set, fills reclaimed_at, then fails as a missing
+// object does.
+type reclaimOnGet struct {
+	*memStore
+	e    *env
+	key  string
+	h    core.Hash
+	mark bool
+	hits int
+}
+
+func (s *reclaimOnGet) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	if key == s.key {
+		s.hits++
+		_ = s.memStore.Delete(ctx, key)
+		if s.mark {
+			_, err := s.e.pool.Exec(ctx, `UPDATE blobs SET reclaim_after = NULL, reclaimed_at = now() WHERE sha256 = $1`, s.h[:])
+			must(s.e.t, err)
+		}
+	}
+	return s.memStore.Get(ctx, key)
+}
+
+// Review of #161: a reader that saw reclaimed_at empty and then finds the
+// object gone answers 410 once the reclaim is committed, 503 before.
+func TestReclaimedDuringRead(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	d := e.open(a, "tmp")
+	e.write(a, d.Draft.ID, 0, put("/kb/x.md", "first draft\n"))
+	w := e.write(a, d.Draft.ID, 1, modify("/kb/x.md", h("first draft\n"), "final\n"))
+	_, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+	must(t, err)
+	gone := h("first draft\n")
+	key := blobKey(gone, blobLevel, 0)
+	r1 := "draft/" + d.Draft.ID + "@r1"
+	read := func() (core.ReadFilesResult, error) {
+		return e.svc.ReadFiles(e.ctx, a, core.ReadFilesRequest{Version: r1, Files: []core.FileReadSpec{
+			{Path: "/kb/x.md"}, {Path: "/kb/x.md", Lines: []core.LineRange{{From: 1, To: 1}}}}})
+	}
+
+	// Object gone, reclaimed_at still empty (the job's transaction is open,
+	// or its commit failed after the delete): retryable 503.
+	st := &reclaimOnGet{memStore: e.obj, e: e, key: key, h: gone}
+	e.svc.objects = st
+	_, err = read()
+	wantCode(t, err, apierr.Unavailable)
+	_, _, err = e.svc.contentOf(e.ctx, e.pool, gone)
+	wantCode(t, err, apierr.Unavailable)
+
+	// Put the object back; this time the reclaim commits between the
+	// metadata read and the object read: 410, marked like reclaimed content.
+	must(t, e.obj.Put(e.ctx, key, int64(len("first draft\n")), strings.NewReader("first draft\n")))
+	st.mark, st.hits = true, 0
+	res, err := read()
+	must(t, err)
+	if st.hits != 1 {
+		t.Fatalf("object reads %d, want 1 (the second item sees reclaimed_at)", st.hits)
+	}
+	for i, r := range res.Files {
+		if !r.Exists || r.Pruned == nil || r.Content != nil || r.Ranges != nil || r.Blob != (core.Hash{}) ||
+			*r.Pruned != *reclaimedDetails("/kb/x.md", res.Version) {
+			t.Fatalf("item %d %+v", i, r)
+		}
+	}
+	// contentOf (merge, import) gives the bare 410 too
+	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaimed_at = NULL WHERE sha256 = $1`, gone[:])
+	must(t, err)
+	must(t, e.obj.Put(e.ctx, key, int64(len("first draft\n")), strings.NewReader("first draft\n")))
+	_, _, err = e.svc.contentOf(e.ctx, e.pool, gone)
+	wantCode(t, err, apierr.VersionPruned)
 }
