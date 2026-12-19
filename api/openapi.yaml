@@ -1140,9 +1140,9 @@ paths:
       operationId: startImport
       summary: Import a git repo with its full history (background job)
       description: |
-        The server fetches `remote_url` itself (https URL or a path on the
-        server; credentials come from deployment config, never from the
-        request). First-parent history goes to `legacy/<repo>`, every commit's
+        The server fetches `remote_url` itself (https URL or an absolute path
+        on the server, also written `file:///abs/path`; credentials come from
+        deployment config, never from the request). First-parent history goes to `legacy/<repo>`, every commit's
         tree hash is verified, then an import snapshot changeset is written on
         `main` (12.2). The repo must exist and have no content on main.
       x-hum-ops: [admin]
@@ -2138,7 +2138,14 @@ components:
         new_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
         old_mode: { oneOf: [{ $ref: '#/components/schemas/Mode' }, { type: 'null' }] }
         new_mode: { oneOf: [{ $ref: '#/components/schemas/Mode' }, { type: 'null' }] }
-        unified: { type: string, description: 'format=unified, text files only.' }
+        unified:
+          type: string
+          description: |
+            format=unified, text files only: `diff -u` style with 3 lines of
+            context, headers `--- a<path>` / `+++ b<path>` (`/dev/null` for an
+            added or deleted side) and `\ No newline at end of file` after a
+            last line without one. Left out for binary files, files over 1 MB,
+            pruned sides and mode-only changes.
         pruned: { type: boolean, description: 'One side''s content was reclaimed; no line diff (from v0.2).' }
     DiffResponse:
       type: object
@@ -2615,7 +2622,7 @@ components:
       required: [repo, remote_url]
       properties:
         repo: { $ref: '#/components/schemas/RepoName' }
-        remote_url: { type: string, description: 'https URL or a path readable by humd.' }
+        remote_url: { type: string, description: 'https URL or an absolute path readable by humd (plain or file:///abs/path).' }
         branch: { type: string, description: 'Default branch of the source when omitted.' }
     StartExportRequest:
       type: object
