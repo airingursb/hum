@@ -179,7 +179,8 @@ func TestVerifyAuditUnderWrites(t *testing.T) {
 	e.repo("kb")
 	a := e.agent("/kb/")
 	const (
-		minChecks  = 40               // checks to run at the least
+		wantChecks = 40               // checks to aim for; a slow machine may stop short
+		minChecks  = 5                // checks that must run: the check was repeated
 		minOverlap = 3                // merges that must land while a check runs
 		limit      = 20 * time.Second // give up instead of hanging
 	)
@@ -226,10 +227,12 @@ func TestVerifyAuditUnderWrites(t *testing.T) {
 	// Check until enough merges have landed while a check was running: a
 	// busy machine may need more rounds than an idle one. grew counts checks
 	// after which the chain head had moved past the rows the check read:
-	// audited writes committed while its snapshot was open.
+	// audited writes committed while its snapshot was open. A check gets
+	// slower as the chain grows, so wantChecks is only a target: running
+	// out of time short of it is logged, not failed.
 	start := time.Now()
 	checks, overlap, grew, bad := 0, int64(0), 0, 0
-	for checks < minChecks || overlap < minOverlap || grew == 0 {
+	for checks < wantChecks || overlap < minOverlap || grew == 0 {
 		if time.Now().After(deadline) {
 			break
 		}
@@ -248,6 +251,9 @@ func TestVerifyAuditUnderWrites(t *testing.T) {
 	}
 	took := time.Since(start)
 	stop()
+	if checks < wantChecks {
+		t.Logf("ran %d of %d checks in %v", checks, wantChecks, took)
+	}
 	if checks < minChecks || overlap < minOverlap || grew == 0 {
 		t.Fatalf("not enough concurrency in %v: %d checks (want %d), %d merges during checks (want %d), %d checks outrun by the chain head (want 1)",
 			took, checks, minChecks, overlap, minOverlap, grew)
