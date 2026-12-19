@@ -178,14 +178,18 @@ func Start(ctx context.Context, opt Options) (srv *Server, err error) {
 	}
 	secrets := store.PlainSecrets{} // test only: plaintext secrets
 	s.Dispatcher, err = events.New(events.Config{
-		Store:        s.Events,
-		OpenSecret:   secrets.Open,
-		Access:       store.NewKeyAccess(s.Pool),
-		Timeout:      2 * time.Second,
-		BackoffBase:  backoff,
-		BackoffMax:   2 * time.Second,
-		PollInterval: poll,
-		Logger:       log,
+		Store:      s.Events,
+		OpenSecret: secrets.Open,
+		Access:     store.NewKeyAccess(s.Pool),
+		// Receivers in end-to-end tests are httptest servers on
+		// http://127.0.0.1, which the default policy refuses (15.4).
+		AllowHTTP:     true,
+		AllowInternal: true,
+		Timeout:       2 * time.Second,
+		BackoffBase:   backoff,
+		BackoffMax:    2 * time.Second,
+		PollInterval:  poll,
+		Logger:        log,
 	})
 	if err != nil {
 		return nil, err

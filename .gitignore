@@ -4,3 +4,6 @@
 .hum/local/
 /hum
 /humd
+
+# docker compose settings with real passwords
+deploy/.env
