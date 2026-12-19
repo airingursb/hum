@@ -365,7 +365,10 @@
 - **Q9 草稿的哪些基线受保护**：开着的草稿当前的 `base_seq`，叠草稿沿链取到底；历史修订的基线不算。
 - **Q10 默认开不开**：默认关，部署配置 `HUM_RETENTION=on` 才跑；不加「马上跑一轮」的接口。`GET /admin/retention` 的结果带 `enabled`（作业开没开）和 `reclaim_held`（因为某个仓在暂停，删内容整步跳过）（siyao）。
   - 结果里队列、`last_seq`、`pruned_ranges`、`pruned_changes` 是这个仓的；`reclaim_pending`、`reclaim_pending_bytes`、`reclaimed` 是**所有仓合计**，每个仓查到的都一样。原因：`blobs` 不记仓，`pruned_ranges` 没有内容哈希列，同一份内容还可能被几个仓共用，按仓分不出来（和 Q15 整步跳过是同一个原因）。
-- **Q11 删对象在事务里还是事务外**：在事务里，拿着 `blobs` 行锁删。写入方复用 `reclaim_after` 或 `reclaimed_at` 不为空的内容时，按哈希顺序加行锁、重新写对象、清空这两列。
+- **Q11 删对象在事务里还是事务外**：在事务里，拿着 `blobs` 行锁删。写入方复用已有内容分两种情况（#162 审查）：
+  - 复用已打标记的行（`reclaim_after` 或 `reclaimed_at` 不为空）：按哈希顺序加 `blobs` 行锁，在锁下重新写对象、清空这两列。回收作业取行用 `FOR UPDATE SKIP LOCKED`，两边拿同一把行锁，互斥。`copy_from` 复制的内容在 `blobs` 里已打标记时，也走这条加锁的路径，不直接复用（#162 评审）。
+  - 复用未打标记的行（`reclaim_after` 为空）：不加锁。前提是写入事务在宽限期内提交。回收作业只处理 `reclaim_after <= 当前时间` 的行，`reclaim_after` 至少比打标记的时间晚一个宽限期；写入方读到「未打标记」之后，这一行最早也要过一个宽限期才会被回收作业取到，那时写入事务已经提交，回收作业核引用时能看到它写下的引用，不删。宽限期默认 7 天，远大于任何写入事务的时长。
+  - 回收作业和写入方的事务都显式用 READ COMMITTED：回收作业拿到行锁后核引用的语句，看得到在它之前提交的写入。
 - **Q12 `retention.pruned` 带不带路径**：带。`data` 是 `{repo, rule_set_seq, path_count, version_count, bytes, from_seq, to_seq, files, files_truncated}`：数量字段不叫 `paths`（别的事件里 `paths` 都是路径数组）；路径清单照 `changeset.merged` 叫 `files`，最多 200 个，`files_truncated` 必填；版本范围用整数 `from_seq`、`to_seq`。按钥匙过滤（D38）时只删 `files` 里看不到的路径，数量和范围是整批的（siyao）。
 - **Q13 `oldest_kept` 的意思**：这个路径在主线区间表里最早那一行的版本，和 `GET /retention`、8.6 的例子一致（siyao）。
 - **Q14 对象存储旧版本**：部署文档要求给旧版本对象配生命周期规则，建议保留 30 天后清除，怎么配见部署手册（#134，`deploy/retention.md`，还没合）。
