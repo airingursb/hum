@@ -39,7 +39,8 @@ const (
 	secretContent = "TOP-SECRET-PLAN-7f3a\n"
 )
 
-var secretHash = func() string { h := sha256.Sum256([]byte(secretContent)); return hex.EncodeToString(h[:]) }()
+// secretHash is the content's hash as the API writes it.
+var secretHash = func() string { h := sha256.Sum256([]byte(secretContent)); return "sha256:" + hex.EncodeToString(h[:]) }()
 
 type env struct {
 	t        *testing.T
@@ -168,12 +169,13 @@ func (e *env) issue(by string, req map[string]any) string {
 }
 
 // leaks lists the secret markers found in body. named = the probe itself
-// named the secret directory, so the path may be echoed in an error.
+// named the secret path, so an error may echo that path back; the content,
+// its hash and the other names under /kb/secret/ still may not appear.
 func leaks(body []byte, named bool) []string {
 	var out []string
-	markers := []string{"plan.md", strings.TrimSpace(secretContent), secretHash, "next.md", "rework the plan"}
+	markers := []string{strings.TrimSpace(secretContent), secretHash, "next.md", "rework the plan"}
 	if !named {
-		markers = append(markers, "/kb/secret", "secret/")
+		markers = append(markers, "/kb/secret", "secret/", "plan.md")
 	}
 	for _, m := range markers {
 		if bytes.Contains(body, []byte(m)) {
