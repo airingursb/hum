@@ -22,6 +22,18 @@ curl http://localhost:8080/readyz       # {"status":"ok",...,"pg":"ok","object_s
 
 `--wait` 会等三个容器的健康检查都通过才返回。humd 启动时自己建表、自己在对象存储里建桶。
 
+默认端口只绑定 `127.0.0.1`，humd 和 S3 分别映射为 `127.0.0.1:8080:8080`、`127.0.0.1:8333:8333`。本机的反向代理可以直接连这些端口。需要让其它机器直连时，在 `deploy/.env` 中设置：
+
+```dotenv
+HUM_BIND=0.0.0.0
+HUM_PUBLIC_URL=https://hum.example.com
+HUM_S3_PUBLIC_ENDPOINT=https://objects.example.com
+```
+
+`HUM_BIND=0.0.0.0` 会把两个端口都绑定到所有 IPv4 网卡；两个公开地址应指向客户端能访问的入口，对外使用时给 humd 和 S3 配 HTTPS 反向代理。
+
+humd 的 `stop_grace_period` 设为 `30s`，覆盖 `HUM_SHUTDOWN_TIMEOUT` 默认的 `20s`，避免 compose 默认等 `10s` 就发 SIGKILL。
+
 ## 第一把钥匙和第一个仓
 
 ```sh
@@ -46,6 +58,8 @@ hum cat /demo/hello.txt
 
 都在 `deploy/.env`（compose 自动读），没写的用开发默认值：
 
+`HUM_PG_PASSWORD`、`HUM_S3_SECRET_KEY` 各自运行一次 `openssl rand -hex 24` 生成。密码会直接插入 PostgreSQL DSN 和 SeaweedFS JSON 配置；hex 只含 `0-9`、`a-f`，无需额外转义或 URL 编码，也避免 base64 的 `/`、`+`、`=` 在 DSN 中造成解析问题。`HUM_MASTER_KEY` 需要 32 字节，仍用 `openssl rand -hex 32`。
+
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `HUM_PG_PASSWORD` | `hum-dev-password` | PostgreSQL 密码 |
@@ -55,6 +69,7 @@ hum cat /demo/hello.txt
 | `HUM_WEBHOOK_ALLOW_INTERNAL` | 空 | `true` 时 webhook 可以发到本机、内网、云上元数据这类内部地址；默认拒绝。和上一个分开配：本机试 http 不等于放开内网 |
 | `HUM_PUBLIC_URL` | `http://localhost:8080` | 外面怎么访问 humd |
 | `HUM_S3_PUBLIC_ENDPOINT` | `http://localhost:8333` | 大文件的下载链接指向这里，要让客户端能连到 |
+| `HUM_BIND` | `127.0.0.1` | 两个映射端口的宿主机绑定地址；设 `0.0.0.0` 对所有 IPv4 网卡开放 |
 | `HUM_PORT` / `HUM_S3_PORT` | `8080` / `8333` | 映射到本机的端口 |
 | `HUM_GIT_COMMITTER_NAME` / `HUM_GIT_COMMITTER_EMAIL` | `hum` / `hum@localhost` | 导出到 git 的提交用的提交者 |
 | `HUM_GIT_HOST` / `HUM_GIT_USERNAME` / `HUM_GIT_PASSWORD_FILE_HOST` | 空 | 导出推到 GitHub 用的 https 凭据，只发给 `HUM_GIT_HOST` 这一个主机。令牌放在一个单独的文件里（uid 65532 能读），`HUM_GIT_PASSWORD_FILE_HOST` 写它的路径；compose 把它挂成密钥文件，不进容器的环境变量。建议用只勾镜像仓、内容读写的细粒度令牌。从公开仓或服务器上的目录导入不用填 |
@@ -68,6 +83,8 @@ humd 的全部配置见 `cmd/humd/config.go` 开头。
 **不要在正式部署的机器上跑。** 收尾是 `docker compose down -v`，会删卷。脚本为此用单独的 compose 项目 `hum-smoke`（`HUM_SMOKE_PROJECT` 可改，设成正式部署用的 `hum` 会直接拒绝），只删它自己建的卷；端口默认 `18080`、`18333`（`HUM_SMOKE_PORT`、`HUM_SMOKE_S3_PORT`），不看 `deploy/.env` 里的 `HUM_PORT`、`HUM_S3_PORT`，免得和正式部署抢端口。但它仍会读 `deploy/.env` 的其它配置、在同一个 Docker 里起容器，所以只在开发机和 CI 上跑。
 
 GitHub Actions 的 `compose smoke` 每次改到相关代码都跑它。
+
+默认绑定 `127.0.0.1` 时，脚本通过 `localhost` 访问映射端口，CI 无需改地址。没有 Docker 的机器只能做静态检查，compose 实际跑通要看 compose-smoke CI。
 
 ## 备份
 

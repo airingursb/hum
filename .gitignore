@@ -7,3 +7,5 @@
 
 # docker compose settings with real passwords
 deploy/.env
+deploy/git_password
+*.key
