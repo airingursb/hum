@@ -11,13 +11,11 @@ import (
 // APIJobs adapts a Runner to api.Jobs, the interface internal/api calls for
 // POST /imports, POST /exports and GET /imports|exports/{job_id}.
 //
-// The request's core.Idempotency is not passed on: a queued job is one
-// bridge_jobs row, and the HTTP layer stores the 202 reply under the
-// Idempotency-Key itself (api.IdemStore.Complete) once StartImport or
-// StartExport returns. Unlike core writes the two are not one transaction,
-// so a crash between them can leave a job whose key a retry does not find;
-// the retry then queues a second job for the same repo, which runs after
-// the first and finds nothing left to do.
+// The request's core.Idempotency goes on to the job store: when the store is
+// an IdemJobStore (bridge_jobs in PG) the 202 reply is stored in the same
+// transaction as the job's insert, as core does for its writes (D21), so a
+// retry with the same Idempotency-Key replays that job even if the process
+// died before the HTTP layer settled the key.
 type APIJobs struct {
 	Runner *Runner
 }
@@ -26,7 +24,7 @@ var _ api.Jobs = APIJobs{}
 
 // StartImport: see api.Jobs.
 func (a APIJobs) StartImport(ctx context.Context, c core.Caller, r api.ImportRequest) (api.Job, error) {
-	j, err := a.Runner.StartImport(ctx, c, r.Repo, ImportParams{RemoteURL: r.RemoteURL, Branch: r.Branch})
+	j, err := a.Runner.StartImportIdem(ctx, c, r.Repo, ImportParams{RemoteURL: r.RemoteURL, Branch: r.Branch}, apiReply(r.Idem))
 	if err != nil {
 		return api.Job{}, err
 	}
@@ -35,7 +33,7 @@ func (a APIJobs) StartImport(ctx context.Context, c core.Caller, r api.ImportReq
 
 // StartExport: see api.Jobs.
 func (a APIJobs) StartExport(ctx context.Context, c core.Caller, r api.ExportRequest) (api.Job, error) {
-	j, err := a.Runner.StartExport(ctx, c, r.Repo, ExportParams{Push: r.Push, Remote: r.Remote})
+	j, err := a.Runner.StartExportIdem(ctx, c, r.Repo, ExportParams{Push: r.Push, Remote: r.Remote}, apiReply(r.Idem))
 	if err != nil {
 		return api.Job{}, err
 	}
@@ -49,6 +47,15 @@ func (a APIJobs) Job(ctx context.Context, c core.Caller, id string) (api.Job, er
 		return api.Job{}, err
 	}
 	return toAPIJob(j), nil
+}
+
+// apiReply makes the stored reply the api.Job that StartImport and
+// StartExport return, which is what idem.Encode renders.
+func apiReply(idem *core.Idempotency) IdemReply {
+	if idem == nil {
+		return IdemReply{}
+	}
+	return IdemReply{Idem: idem, Result: func(j Job) any { return toAPIJob(j) }}
 }
 
 // toAPIJob converts a job; the kind and state numbers are the same

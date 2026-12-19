@@ -112,10 +112,13 @@ type Idempotency struct {
 	Key string
 	// ScopeHash is idempotency_keys.scope_hash of the reserved placeholder.
 	ScopeHash []byte
-	// Encode renders what the HTTP layer would send for (result, err). Core
-	// calls it inside the transaction and stores (status, body) when the outcome
-	// is final (2xx or a deterministic 4xx). Not stored: REF_MOVED,
-	// IDEM_IN_PROGRESS, RATE_LIMITED, 5xx.
+	// Encode renders the reply to store for (result, err): what the HTTP
+	// layer sends, except that for creates whose reply carries a secret
+	// shown once (POST /keys, POST /webhooks) it leaves the secret out and a
+	// replay answers SECRET_NOT_REPLAYABLE (D40). Core calls it inside the
+	// transaction and stores (status, body) when the outcome is final (2xx
+	// or a deterministic 4xx). Not stored: REF_MOVED, IDEM_IN_PROGRESS,
+	// RATE_LIMITED, 5xx.
 	Encode func(result any, err error) (status int, body []byte, encErr error)
 }
 
