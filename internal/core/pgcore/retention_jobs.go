@@ -735,11 +735,13 @@ func (s *Service) pruneBatch(ctx context.Context, tx pgx.Tx, st *txState, run co
 			return internal(err, "mark blobs for reclaim")
 		}
 	}
-	var more bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM retention_queue WHERE repo_id = $1 AND due_at <= $2)`, r.id, run.Now).Scan(&more); err != nil {
+	var one int
+	switch err := tx.QueryRow(ctx, retentionMoreDueSQL, r.id, run.Now).Scan(&one); {
+	case isNoRows(err):
+		rep.Drained = true
+	case err != nil:
 		return internal(err, "check retention queue")
 	}
-	rep.Drained = !more
 	if rep.Rows == 0 {
 		return nil // no audit, no event (D42)
 	}
@@ -892,7 +894,70 @@ func writePrunedRange(ctx context.Context, tx q, pathID int64, seg pruneSegment,
 	return rest, nil
 }
 
+// retentionMoreDueSQL: does repo $1 still have queue rows due at $2? A row,
+// or none. Written as ORDER BY due_at LIMIT 1 rather than EXISTS so the plan
+// is a range read of retention_queue_due (repo_id, due_at) that stops at the
+// first row; the EXISTS form was planned as a Seq Scan of the whole queue,
+// reading other repos' rows first (the planner drops ORDER BY/LIMIT inside
+// EXISTS, so they have to be at the top level).
+const retentionMoreDueSQL = `SELECT 1 FROM retention_queue WHERE repo_id = $1 AND due_at <= $2 ORDER BY due_at LIMIT 1`
+
 // ---------- ReclaimBlobs (6.13 step 4, proposal 4.4) ----------
+
+// reclaimRefCheckSQL returns the hashes of $1 (bytea[], the locked batch)
+// that are still referenced. $2: closed drafts count when closed after it
+// (now - draftRefWindow); $3: now, for uploads.expires_at. One statement, one
+// set query per table over the whole batch (no per-hash subplan).
+//
+//   - h: the batch, deduplicated. Each table's hash test is a semi-join
+//     against h, not "col = ANY($1)":
+//     with pgx's statement cache a connection switches to the generic plan
+//     from the sixth run, and there "= ANY($1)" cannot be hashed and compares
+//     every row with every candidate.
+//   - path_versions: pv_blob index. A semi-join from h, so each hash is one
+//     index probe that stops at the first row: a hash used by many rows (an
+//     empty file) costs one probe.
+//   - live: drafts that count (Q1), open, or abandoned/expired within the
+//     restore window + 1 day. state IN (1, 2, 3, 4) and IN (6, 7) are ranges
+//     of drafts_expiry (state, expires_at); closed_at is a filter, so the
+//     closed part reads every abandoned/expired draft ever (small rows, one
+//     per draft). Aggregated to one array, computed once; each table below
+//     reads it as an InitPlan parameter.
+//   - draft_files, draft_file_revs, draft_conflicts: no index on the content
+//     columns (0003 header, proposal 3c). Each is read through its primary
+//     key (draft_id, ...) with "draft_id = ANY(live ids)" as the index
+//     condition (a Bitmap Index Scan on the pkey, custom and generic plan
+//     alike), so only the working set of open drafts plus 31 days of
+//     closed ones is read (a draft touches tens of paths, a few revisions
+//     each), not the tables' history, which keeps every merged draft's rows
+//     for a year. A join with live (the earlier form) got a Seq Scan of the
+//     whole table plus a Hash Join in the generic plan: seconds per run.
+//   - uploads: uploads_draft (draft_id, sha256) by draft_id = ANY(live ids),
+//     and/or uploads_gc (state, expires_at) for the live states; either way
+//     only live rows are read.
+//
+// TestRetentionPlanExplain (HUM_RETENTION_EXPLAIN=1) checks these plans.
+//
+// The LATERAL VALUES turn a row's content columns into one value each, so
+// only the columns that matched (never NULL) come back.
+const reclaimRefCheckSQL = `WITH live AS (SELECT coalesce(array_agg(draft_id), '{}') AS ids FROM drafts
+    WHERE state IN (1, 2, 3, 4) OR (state IN (6, 7) AND closed_at > $2)),
+  h AS (SELECT DISTINCT sha FROM unnest($1::bytea[]) AS h(sha))
+SELECT h.sha FROM h
+ WHERE EXISTS (SELECT 1 FROM path_versions pv WHERE pv.blob = h.sha)
+UNION
+SELECT x.b FROM draft_files f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.new_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h)
+UNION
+SELECT x.b FROM draft_file_revs f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.new_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h)
+UNION
+SELECT x.b FROM draft_conflicts f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.target_blob), (f.draft_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h)
+UNION
+SELECT u.sha256 FROM uploads u
+ WHERE u.draft_id = ANY ((SELECT ids FROM live)::text[]) AND u.sha256 IN (SELECT sha FROM h)
+   AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3`
 
 // ReclaimBlobs implements core.RetentionJobs. One transaction; locks: leases
 // row; every repos row FOR SHARE in repo_id order (HoldRetention waits for
@@ -961,44 +1026,8 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 		}
 		// Reference re-check, after the blobs rows are locked, by sha256
 		// across levels: content still used at any level keeps every level
-		// (4.4 "保密级别"). One statement, one set query per table over the
-		// whole batch (no per-hash subplan); the inUse filter is done in Go.
-		//
-		//   - path_versions: pv_blob index. A semi-join over the batch, so
-		//     each hash is one index probe that stops at the first row: a
-		//     hash used by many rows (an empty file) costs one probe, where
-		//     "blob = ANY($1)" would read every row using it.
-		//   - Drafts that count (Q1): open, or abandoned/expired within the
-		//     restore window + 1 day (draftRefWindow). state IN (1, 2, 3, 4) and IN (6, 7) are ranges
-		//     of drafts_expiry (state, expires_at); closed_at is a filter, so
-		//     the closed part reads every abandoned/expired draft ever (small
-		//     rows, one per draft).
-		//   - draft_files, draft_file_revs, draft_conflicts: no index on the
-		//     content columns (0003 header, proposal 3c). The join starts
-		//     from the drafts above and reaches each table through its
-		//     primary key (draft_id, ...); the hash test is a filter on those
-		//     rows only. That is the working set of open drafts plus 31 days
-		//     of closed ones (a draft touches tens of paths, a few revisions
-		//     each), not the tables' history, which keeps every merged
-		//     draft's rows for a year.
-		//   - uploads: uploads_draft (draft_id, sha256) answers both columns.
-		rows, err = tx.Query(ctx, `WITH live AS (SELECT draft_id FROM drafts
-		    WHERE state IN (1, 2, 3, 4) OR (state IN (6, 7) AND closed_at > $2))
-		SELECT h.sha FROM unnest($1::bytea[]) AS h(sha)
-		 WHERE EXISTS (SELECT 1 FROM path_versions pv WHERE pv.blob = h.sha)
-		UNION
-		SELECT unnest(ARRAY[f.base_blob, f.new_blob]) FROM draft_files f JOIN live USING (draft_id)
-		 WHERE f.base_blob = ANY($1) OR f.new_blob = ANY($1)
-		UNION
-		SELECT unnest(ARRAY[f.base_blob, f.new_blob]) FROM draft_file_revs f JOIN live USING (draft_id)
-		 WHERE f.base_blob = ANY($1) OR f.new_blob = ANY($1)
-		UNION
-		SELECT unnest(ARRAY[f.base_blob, f.target_blob, f.draft_blob]) FROM draft_conflicts f JOIN live USING (draft_id)
-		 WHERE f.base_blob = ANY($1) OR f.target_blob = ANY($1) OR f.draft_blob = ANY($1)
-		UNION
-		SELECT u.sha256 FROM uploads u JOIN live USING (draft_id)
-		 WHERE u.sha256 = ANY($1) AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3`,
-			hs, run.Now.Add(-draftRefWindow), run.Now)
+		// (4.4 "保密级别"). One statement; see reclaimRefCheckSQL.
+		rows, err = tx.Query(ctx, reclaimRefCheckSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
 		if err != nil {
 			return internal(err, "check blob references")
 		}
@@ -1006,8 +1035,7 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 		if err != nil {
 			return internal(err, "check blob references")
 		}
-		// A row can carry other hashes next to the one that matched (and
-		// NULLs); only the candidates' entries are looked up.
+		// The statement only returns candidates; the seen test is a guard.
 		inUse := make(map[string]bool, len(used))
 		for _, u := range used {
 			if u != nil && seen[string(u)] {
