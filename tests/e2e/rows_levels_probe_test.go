@@ -106,7 +106,19 @@ type lvFixture struct {
 	gaps  []string // gaps every row repeats
 	notes []string
 
-	keyIDs []string // every key the fixture and the rows issued, revoked at the end
+	// keyIDs is every key the fixture and the rows issued, revoked at the
+	// end. keyMu guards it so rows may issue keys from parallel subtests.
+	keyMu  sync.Mutex
+	keyIDs []string
+}
+
+// addKey records a key id for cleanup; empty and repeated ids are skipped.
+func (f *lvFixture) addKey(id string) {
+	f.keyMu.Lock()
+	defer f.keyMu.Unlock()
+	if id != "" && !slices.Contains(f.keyIDs, id) {
+		f.keyIDs = append(f.keyIDs, id)
+	}
 }
 
 var (
@@ -185,7 +197,7 @@ func (f *lvFixture) issue(r *R, name string, fields map[string]any) keyReply {
 	if !strings.HasPrefix(k.Secret, "hum_") {
 		r.Fatalf("POST /keys %s returned no secret: %s", name, x.body)
 	}
-	f.keyIDs = append(f.keyIDs, k.Key.KeyID)
+	f.addKey(k.Key.KeyID)
 	return k
 }
 
@@ -233,13 +245,16 @@ func (f *lvFixture) cleanup() {
 			fmt.Fprintf(os.Stderr, "e2e rows 27-29 cleanup: abandon draft %s: %v\n", f.draftID, err)
 		}
 	}
+	f.keyMu.Lock()
+	ids := slices.Clone(f.keyIDs)
+	f.keyMu.Unlock()
 	revoked := 0
 	defer func() {
 		if testing.Verbose() {
-			fmt.Fprintf(os.Stderr, "e2e rows 27-29 cleanup: draft %s %s, %d of %d keys revoked\n", f.draftID, draft, revoked, len(f.keyIDs))
+			fmt.Fprintf(os.Stderr, "e2e rows 27-29 cleanup: draft %s %s, %d of %d keys revoked\n", f.draftID, draft, revoked, len(ids))
 		}
 	}()
-	for _, id := range f.keyIDs {
+	for _, id := range ids {
 		if id == "" {
 			continue
 		}
@@ -348,9 +363,7 @@ func (f *lvFixture) build(r *R) {
 	default:
 		r.Fatalf("POST /keys (high key, max_level 2): HTTP %d %s", x.status, x.body)
 	}
-	if hi.Key.KeyID != "" && !slices.Contains(f.keyIDs, hi.Key.KeyID) {
-		f.keyIDs = append(f.keyIDs, hi.Key.KeyID)
-	}
+	f.addKey(hi.Key.KeyID)
 	f.hiKey = hi.Secret
 	lv := f.issue(r, "lvlow-"+runID, map[string]any{"paths": []string{"/"}, "ops": []string{"read", "write", "merge"}})
 	if lv.Key.MaxLevel != nil && *lv.Key.MaxLevel != 1 {
@@ -428,9 +441,9 @@ func (f *lvFixture) build(r *R) {
 		r.Fatalf("GET /files %s reports level %d while the policy is in force, want 2", f.planPath, *lvRes.Level)
 	}
 
-	// Ids and hashes of restricted entries that only the server knows
-	// (directory or tree hashes, path ids, repo ids): whatever /tree, /diff
-	// and /repos show the high key on an entry whose name is restricted.
+	// Hashes of restricted entries that only the server knows (blob, tree
+	// or directory hashes, git shas): whatever hash fields /tree, /diff and
+	// /repos show the high key on an entry whose name is restricted.
 	f.harvest(r)
 
 	// Webhooks are registered after the policy, so every delivery is judged
@@ -517,17 +530,38 @@ func (f *lvFixture) build(r *R) {
 	}
 }
 
-// idLike is a value worth adding to the word list: an id or a hash, not a
-// timestamp, a ref or a word of the schema.
+// idLike is a value worth adding to the word list: a hash, not a timestamp,
+// a ref or a word of the schema.
 var (
 	idLike = regexp.MustCompile(`^[0-9A-Za-z_\-]{12,}$`)
 	hexRun = regexp.MustCompile(`^[0-9a-f]+$`)
+	// hashAlgo is the algorithm prefix the server puts on hashes (Sha256 is
+	// "sha256:<hex>"); the word is the hex after it.
+	hashAlgo = regexp.MustCompile(`^(sha1|sha256|sha512):`)
 )
 
-// harvest asks the high key for the restricted entries and adds every
-// id-like string field on them to the word list. TreeEntry and DiffEntry
-// carry no directory hash or path id today (only the blob, which is in the
-// list as a content hash); this picks such fields up when they appear.
+// hashField reports whether a field name is a known hash field: blob, hash,
+// tree, sha, or one ending in _blob, _hash, _tree or _sha (old_blob,
+// new_blob, tree_hash, last_exported_sha). Other fields of an entry (op,
+// mode, type, a field added later) are not hashes and stay out of the word
+// list, so a new field cannot turn into a false leak.
+func hashField(k string) bool {
+	switch k {
+	case "blob", "hash", "tree", "sha":
+		return true
+	}
+	for _, suf := range []string{"_blob", "_hash", "_tree", "_sha"} {
+		if strings.HasSuffix(k, suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// harvest asks the high key for the restricted entries and adds every hash
+// field (hashField) on them to the word list. TreeEntry and DiffEntry carry
+// no directory or tree hash today (only the blob, which is in the list as a
+// content hash); this picks such fields up when they appear.
 func (f *lvFixture) harvest(r *R) {
 	r.Helper()
 	q := url.QueryEscape
@@ -552,8 +586,10 @@ func (f *lvFixture) harvest(r *R) {
 			}
 			for _, k := range slices.Sorted(maps.Keys(t)) {
 				sv, ok := t[k].(string)
-				if !ok || name == "" || strings.Contains(sv, f.sens) || strings.Contains(k, "cursor") ||
-					strings.HasSuffix(k, "_at") || !idLike.MatchString(sv) {
+				if ok {
+					sv = hashAlgo.ReplaceAllString(sv, "") // "sha256:<hex>" -> "<hex>"
+				}
+				if !ok || name == "" || !hashField(k) || strings.Contains(sv, f.sens) || !idLike.MatchString(sv) {
 					continue
 				}
 				if len(sv) > 16 && hexRun.MatchString(sv) {
@@ -576,10 +612,12 @@ func (f *lvFixture) harvest(r *R) {
 		fmt.Sprintf("/api/v1/diff?from=main@%d&to=main&prefix=%s&format=files", f.seqStart, q("/")),
 		"/api/v1/repos",
 	} {
-		x := E.do(r, http.MethodGet, p, f.hiKey, nil, "")
-		if x.status != http.StatusOK && f.enforced && !f.hiLevel2 {
+		x := E.do(r, http.MethodGet, p, f.hiKey, nil, "") // a network error fails the row in E.do
+		if (x.status == http.StatusForbidden || x.status == http.StatusNotFound) && f.enforced && !f.hiLevel2 {
 			// The level-1 high key no longer sees the restricted entries.
-			f.notes = append(f.notes, fmt.Sprintf("word list: no ids or hashes harvested from GET %s (HTTP %d, the high key is level 1)", p, x.status))
+			// Only a refusal is expected; 5xx, 429 and anything else fail
+			// below, so the word list never shrinks silently.
+			f.notes = append(f.notes, fmt.Sprintf("word list: no hashes harvested from GET %s (HTTP %d, the high key is level 1)", p, x.status))
 			continue
 		}
 		if x.status != http.StatusOK {
@@ -590,10 +628,10 @@ func (f *lvFixture) harvest(r *R) {
 		walk(v, "GET "+strings.TrimPrefix(p, "/api/v1"))
 	}
 	if f.enforced && !f.hiLevel2 {
-		f.notes = append(f.notes, "word list: the high key is level 1, so ids and hashes of restricted entries were not harvested")
+		f.notes = append(f.notes, "word list: the high key is level 1, so hashes of restricted entries were not harvested")
 	}
 	if n := len(f.words) - before; n > 0 {
-		f.notes = append(f.notes, fmt.Sprintf("word list: %d ids or hashes of restricted entries taken from the high key's /tree, /diff and /repos", n))
+		f.notes = append(f.notes, fmt.Sprintf("word list: %d hashes of restricted entries taken from the high key's /tree, /diff and /repos", n))
 	}
 }
 
