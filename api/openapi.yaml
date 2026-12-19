@@ -2214,11 +2214,17 @@ components:
         webhook_id: { type: string, pattern: '^wh_[0-9A-HJKMNP-TV-Z]{26}$' }
     ConfigInvalidDetails:
       type: object
+      description: |
+        Details of 400 INVALID_ARGUMENT when a config is wrong: a
+        `.hum/merge.yaml` in a draft being merged, a `.hum/policy.yaml` in a
+        draft being merged (v0.2), or the deployment's level config (v0.2).
+        `file` is the path of the broken file; it is empty when the error is
+        in the deployment's level config.
       required: [file, line, reason]
       properties:
-        file: { type: string, examples: ['/kb/.hum/merge.yaml', '/kb/.hum/policy.yaml'] }
+        file: { type: string, examples: ['/kb/.hum/merge.yaml', '/kb/.hum/policy.yaml', ''] }
         line: { type: integer }
-        field: { type: string, examples: ['retention[1].keep_versions', 'rules[0].classification'] }
+        field: { type: string, examples: ['retention[1].keep_versions', 'rules[0].classification', 'default'] }
         reason:
           type: string
           enum: [missing_keep, below_minimum, bad_pattern, unknown_field, bad_value, syntax, unknown_level, below_parent_level, missing_labels]
@@ -2226,6 +2232,16 @@ components:
             The last three are for .hum/policy.yaml (v0.2): a level name not in
             the deployment config, a prefix with a lower level than its
             parent, `agent_read: labels` without `agent_read_labels`.
+
+            From v0.2 `bad_value` is also used for a policy whose repo name
+            is invalid, two policies for the same repo, a rule prefix that is
+            not canonical or does not end with `/`, a prefix outside the
+            repo, the same prefix twice in one policy, and an `agent_read`
+            value that is not recognized.
+
+            From v0.2 `unknown_level` is also used when the deployment's
+            level config names a default level that is not one of its
+            levels; then `file` is empty and `field` is `default`.
 
     # ---------- shared objects ----------
     Health:
