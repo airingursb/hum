@@ -371,7 +371,7 @@
 - **Q14 对象存储旧版本**：部署文档要求给旧版本对象配生命周期规则，建议保留 30 天后清除，怎么配见部署手册（#134，`deploy/retention.md`，还没合）。
 - **Q15 有仓暂停时删内容**：v0.2 整步跳过；prune 照常。
 - **规则匹配**（#131）：一个路径匹配多条规则时取 `Ord` 最小的那条；结尾的 `**` 匹配一段或多段，不匹配零段（`docs/**` 不匹配名叫 `docs` 的文件）。回收作业、`GET /retention`、git 导出统一用 `merge.RetentionMatcher`，三处对同一个路径判出同一条规则。
-- **全扫游标**（#132）：规则集变化后的全扫按路径分批，游标记在 `retention_progress`。游标比较和排序都用 `COLLATE "C"`（按字节序），或者改用 `path_id` 当游标；不能用库的默认排序规则，否则排序和比较不一致时会漏路径或重复扫。
+- **全扫游标**（#132）：规则集变化后的全扫按路径分批，游标记在 `retention_progress.sweep_after_id`，存 `path_id`，按主键顺序扫。全扫只要求每个路径覆盖一次，顺序没有语义；按路径文本排序时，库的默认排序规则下排序和比较可能对不上，会漏路径或重复扫，`COLLATE "C"` 又用不上索引（#144 审查），所以用 `path_id`。游标之后插入、`path_id` 更小的路径由增量那一路覆盖。
 - **审计和事件**：`PruneBatch` 删了区间行（`Rows > 0`）才写一条 `retention.prune` 操作记录和一条 `retention.pruned` 事件；一行没删的批次两样都不写。作业没有钥匙，这两条的操作人都写系统身份 `principal=app:humd`（合 `Principal` 的格式 `app:<名字>`），事件 `actor` 的其它字段为空。
 - Go 接口：占位的 `core.RetentionAdmin` 改名 `core.RetentionJobs`（`EnqueueRetention`、`PruneBatch`、`ReclaimBlobs`、`RetentionRepos`，都带 `RetentionRun{Holder, Now, LeaseTTL}`），只有 humd 调；另加 `core.RetentionAdmin`（`RetentionStatus`、`HoldRetention`、`ReleaseRetention`）给接入层。作业里和当前时间比较的 SQL 都用 `RetentionRun.Now`。每个作业事务开头续租并核对 `retention-prune` 租约，核不上回 `core.ErrRetentionLeaseLost`。`ErrRetentionLeaseLost` 是普通的哨兵错误，不是 `*core.Error`，只在 humd 的循环里用 `errors.Is` 判，不会传到 API。
 - **为什么两个接口都不嵌进 `core.Service`**（和 #119 提案 3a 不同，3a 是嵌进去）：`core.Service` 是 pgcore 对外的整体接口，`var _ core.Service = (*Service)(nil)` 要求 pgcore 全部实现；接入层的 `api.Core`、git 桥都从它取一部分用。`RetentionJobs` 没有 `Caller`、不判权限、每个事务要续租，只该 humd 的后台循环调，放进 `core.Service` 就成了拿到服务的谁都能调的入口，所以 humd 用 pgcore 的具体类型调它。`RetentionAdmin` 只有接入层用；嵌进 `core.Service` 的话，这份只有接口的 contract 一合，pgcore 就编不过（实现在后面几步才写），所以也不嵌。`api.Core` 加嵌 `core.RetentionAdmin` 放在 R7，和三个管理接口的处理函数、pgcore 的实现一起到位。
