@@ -1,0 +1,934 @@
+package pgcore
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/core"
+)
+
+// The v0.2 retention prune job (6.13 steps 1-4, D42, proposal #119 4.1-4.4):
+// core.RetentionJobs on *Service. Only humd's retention loop calls it (R6),
+// on the concrete type; it is not part of core.Service.
+//
+// Dependencies on work not merged yet (keep the job off, HUM_RETENTION
+// unset, until both are in):
+//   - R3 (Airing): reads of a pruned version answer 410 VERSION_PRUNED.
+//     Before R3 a read of a pruned interval looks like "file absent".
+//   - R4 (Airing): a writer that reuses a blob whose reclaim_after or
+//     reclaimed_at is set locks the blobs rows in hash order, re-puts the
+//     object and clears both columns. ReclaimBlobs locks the rows it deletes
+//     (FOR UPDATE SKIP LOCKED) and re-checks every reference inside that
+//     transaction, so a reference committed before the check always keeps
+//     the content. A writer that reuses the row without R4's lock, and
+//     commits its reference after the check, can still end up pointing at a
+//     deleted object: that window is what R4 closes.
+//
+// Every method runs in one transaction whose first statement renews lease
+// retention-prune for run.Holder (as #79 does for bridge jobs); every
+// comparison with the current time uses run.Now, never now().
+
+// RetentionConfig is the deployment configuration of the prune job.
+type RetentionConfig struct {
+	// Enabled mirrors HUM_RETENTION=on. pgcore only reports it
+	// (RetentionStatus.Enabled); humd decides whether to run the loop (R6).
+	Enabled bool
+	// MinAge is HUM_RETENTION_MIN_AGE: a version replaced less than this ago
+	// is never pruned. Zero is allowed (tests, genrepo soak).
+	MinAge time.Duration
+	// Grace is HUM_RETENTION_GRACE: interval rows deleted -> object deleted.
+	Grace time.Duration
+	// SweepPaths caps the paths one EnqueueRetention call reads for the rule
+	// change sweep; <= 0 means core.RetentionSweepPaths.
+	SweepPaths int
+}
+
+// DefaultRetentionConfig is the D26/D42 default: off, initial values.
+func DefaultRetentionConfig() RetentionConfig {
+	return RetentionConfig{MinAge: core.RetentionMinAge, Grace: core.RetentionGracePeriod, SweepPaths: core.RetentionSweepPaths}
+}
+
+var _ core.RetentionJobs = (*Service)(nil)
+
+// RetentionLeaseName is the leases row the prune job holds (6.8).
+const RetentionLeaseName = "retention-prune"
+
+// errRetentionHeld rolls a job transaction back when the repo (PruneBatch)
+// or any repo (ReclaimBlobs) is on hold; the caller turns it into a report.
+var errRetentionHeld = errors.New("pgcore: retention hold")
+
+func normRun(run core.RetentionRun) core.RetentionRun {
+	run.Now = run.Now.UTC().Truncate(time.Microsecond)
+	if run.LeaseTTL <= 0 {
+		run.LeaseTTL = core.RetentionLeaseTTL
+	}
+	return run
+}
+
+// renewRetentionLease is the first statement of every job transaction
+// (proposal 4.1, G7). The row lock it takes is held to commit, so another
+// instance taking the lease over (store.Leases.Acquire's upsert) waits for
+// this transaction; afterwards holder has changed and our next renewal
+// changes no row.
+func renewRetentionLease(ctx context.Context, tx q, run core.RetentionRun) error {
+	tag, err := tx.Exec(ctx, `UPDATE leases SET until = $3, version = version + 1 WHERE name = $1 AND holder = $2`,
+		RetentionLeaseName, run.Holder, run.Now.Add(run.LeaseTTL))
+	if err != nil {
+		return internal(err, "renew retention lease")
+	}
+	if tag.RowsAffected() != 1 {
+		return core.ErrRetentionLeaseLost
+	}
+	return nil
+}
+
+// retentionRepo is one repos row as the job sees it.
+type retentionRepo struct {
+	id     int16
+	name   string
+	prefix string
+	hold   *time.Time
+	reason *string
+}
+
+// loadRuleSets reads every rule set of a repo with its rules, source_seq
+// ascending.
+func loadRuleSets(ctx context.Context, tx q, repoID int16, prefix string) ([]core.RetentionRuleSet, error) {
+	rows, err := tx.Query(ctx, `SELECT s.source_seq, s.created_at, r.ord, r.pattern, r.keep_versions, r.keep_days, r.export_mode
+	  FROM retention_rule_sets s LEFT JOIN retention_rules r ON r.repo_id = s.repo_id AND r.source_seq = s.source_seq
+	 WHERE s.repo_id = $1 ORDER BY s.source_seq, r.ord`, repoID)
+	if err != nil {
+		return nil, internal(err, "read retention rule sets")
+	}
+	defer rows.Close()
+	var out []core.RetentionRuleSet
+	for rows.Next() {
+		var seq int64
+		var at time.Time
+		var ord *int32
+		var pattern *string
+		var kv, kd *int32
+		var em *int16
+		if err := rows.Scan(&seq, &at, &ord, &pattern, &kv, &kd, &em); err != nil {
+			return nil, internal(err, "scan retention rule set")
+		}
+		if len(out) == 0 || out[len(out)-1].SourceSeq != seq {
+			out = append(out, core.RetentionRuleSet{Repo: prefix, SourceSeq: seq, CreatedAt: at.UTC()})
+		}
+		if ord == nil {
+			continue // empty set: the section was removed
+		}
+		rr := core.RetentionRule{Ord: int(*ord), Pattern: *pattern}
+		if kv != nil {
+			rr.KeepVersions = int(*kv)
+		}
+		if kd != nil {
+			rr.KeepDays = int(*kd)
+		}
+		if em != nil {
+			rr.Export = core.RetentionExport(*em)
+		}
+		set := &out[len(out)-1]
+		set.Rules = append(set.Rules, rr)
+	}
+	return out, internal(rows.Err(), "read retention rule sets")
+}
+
+// setAt returns the rule set in force at seq (largest source_seq <= seq), or
+// an empty set when there is none.
+func setAt(sets []core.RetentionRuleSet, prefix string, seq int64) core.RetentionRuleSet {
+	i := sort.Search(len(sets), func(i int) bool { return sets[i].SourceSeq > seq }) - 1
+	if i < 0 {
+		return core.RetentionRuleSet{Repo: prefix}
+	}
+	return sets[i]
+}
+
+// upsertQueue puts paths in retention_queue due at due, or moves an existing
+// row earlier; it returns the rows inserted or moved (idempotent, 4.2).
+func upsertQueue(ctx context.Context, tx q, repoID int16, ids []int64, due time.Time, reason int16) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO retention_queue (repo_id, path_id, due_at, reason)
+	  SELECT $1, id, $3, $4 FROM unnest($2::bigint[]) AS id
+	  ON CONFLICT (repo_id, path_id) DO UPDATE SET due_at = EXCLUDED.due_at, reason = EXCLUDED.reason
+	  WHERE retention_queue.due_at > EXCLUDED.due_at`, repoID, dedupIDs(ids), due, reason)
+	if err != nil {
+		return 0, internal(err, "enqueue retention paths")
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+func dedupIDs(ids []int64) []int64 {
+	out := append([]int64(nil), ids...)
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	n := 0
+	for i, id := range out {
+		if i == 0 || id != out[n-1] {
+			out[n] = id
+			n++
+		}
+	}
+	return out[:n]
+}
+
+// ---------- EnqueueRetention (6.13 step 1, proposal 4.2) ----------
+
+// EnqueueRetention implements core.RetentionJobs. One transaction: lease,
+// then per repo with rule sets (repo_id order) its retention_progress row
+// (FOR UPDATE), the incremental pass over at most maxSeqs main seqs, and one
+// slice of the rule change sweep. Locks: leases, retention_progress rows,
+// retention_queue rows (upsert); nothing a merge holds.
+func (s *Service) EnqueueRetention(ctx context.Context, run core.RetentionRun, maxSeqs int) (core.EnqueueReport, error) {
+	run = normRun(run)
+	if maxSeqs <= 0 {
+		maxSeqs = core.RetentionEnqueueSeqs
+	}
+	var rep core.EnqueueReport
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
+		rep = core.EnqueueReport{}
+		if err := renewRetentionLease(ctx, tx, run); err != nil {
+			return err
+		}
+		var head int64
+		if err := tx.QueryRow(ctx, `SELECT head_seq FROM refs WHERE ref_id = $1`, mainRefID).Scan(&head); err != nil {
+			return internal(err, "read main head")
+		}
+		rows, err := tx.Query(ctx, `SELECT r.repo_id, r.name, r.prefix FROM repos r
+		 WHERE EXISTS (SELECT 1 FROM retention_rule_sets s WHERE s.repo_id = r.repo_id) ORDER BY r.repo_id`)
+		if err != nil {
+			return internal(err, "list retention repos")
+		}
+		repos, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (retentionRepo, error) {
+			var r retentionRepo
+			return r, row.Scan(&r.id, &r.name, &r.prefix)
+		})
+		if err != nil {
+			return internal(err, "list retention repos")
+		}
+		budget := s.ret.SweepPaths
+		for _, r := range repos {
+			used, err := s.enqueueRepo(ctx, tx, run, r, head, maxSeqs, budget, &rep)
+			if err != nil {
+				return err
+			}
+			budget -= used
+		}
+		return nil
+	})
+	if err != nil {
+		return core.EnqueueReport{}, err
+	}
+	return rep, nil
+}
+
+// enqueueRepo runs steps 2-5 of 4.2 for one repo; it returns the sweep
+// paths it read.
+func (s *Service) enqueueRepo(ctx context.Context, tx pgx.Tx, run core.RetentionRun, r retentionRepo, head int64, maxSeqs, budget int, rep *core.EnqueueReport) (int, error) {
+	sets, err := loadRuleSets(ctx, tx, r.id, r.prefix)
+	if err != nil || len(sets) == 0 {
+		return 0, err
+	}
+	// Versions written before the first rule set are not eligible (their
+	// from_seq is outside any rule), so the cursor starts just before it.
+	if _, err := tx.Exec(ctx, `INSERT INTO retention_progress (repo_id, last_seq) VALUES ($1, $2) ON CONFLICT (repo_id) DO NOTHING`,
+		r.id, max(sets[0].SourceSeq-1, 0)); err != nil {
+		return 0, internal(err, "start retention progress")
+	}
+	var last, swept int64
+	var target *int64
+	var after *string
+	if err := tx.QueryRow(ctx, `SELECT last_seq, swept_rule_set_seq, sweep_target_seq, sweep_after
+	  FROM retention_progress WHERE repo_id = $1 FOR UPDATE`, r.id).Scan(&last, &swept, &target, &after); err != nil {
+		return 0, internal(err, "read retention progress")
+	}
+
+	// Incremental: paths changed in (last, upper] that matched the rule set
+	// in force at that seq.
+	upper := min(head, last+int64(maxSeqs))
+	if upper > last {
+		rows, err := tx.Query(ctx, `SELECT cf.seq, cf.path_id, p.path FROM changeset_files cf JOIN paths p ON p.path_id = cf.path_id
+		 WHERE cf.ref_id = $1 AND cf.seq > $2 AND cf.seq <= $3 AND starts_with(p.path, $4)`, mainRefID, last, upper, r.prefix)
+		if err != nil {
+			return 0, internal(err, "read changed paths")
+		}
+		var ids []int64
+		for rows.Next() {
+			var seq, id int64
+			var path string
+			if err := rows.Scan(&seq, &id, &path); err != nil {
+				rows.Close()
+				return 0, internal(err, "scan changed path")
+			}
+			if retentionMatcher.Match(setAt(sets, r.prefix, seq), strings.TrimPrefix(path, r.prefix)) != nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return 0, internal(err, "read changed paths")
+		}
+		n, err := upsertQueue(ctx, tx, r.id, ids, run.Now, queueChanged)
+		if err != nil {
+			return 0, err
+		}
+		rep.Changesets += int(upper - last)
+		rep.Paths += n
+		last = upper
+	}
+
+	// Rule change sweep (Q4): one slice of at most budget paths, cursor
+	// compared and ordered with COLLATE "C" (D42, #132).
+	used := 0
+	newest := sets[len(sets)-1].SourceSeq
+	if target == nil && newest > swept {
+		t := newest
+		target, after = &t, nil
+	}
+	if target != nil && budget > 0 {
+		tset := setAt(sets, r.prefix, *target)
+		done := len(tset.Rules) == 0 // section removed: nothing can match
+		if !done {
+			rows, err := tx.Query(ctx, `SELECT path_id, path FROM paths
+			 WHERE NOT is_dir AND starts_with(path, $1) AND ($2::text IS NULL OR path COLLATE "C" > $2::text COLLATE "C")
+			 ORDER BY path COLLATE "C" LIMIT $3`, r.prefix, after, budget)
+			if err != nil {
+				return 0, internal(err, "sweep paths")
+			}
+			var ids []int64
+			var lastPath string
+			for rows.Next() {
+				var id int64
+				if err := rows.Scan(&id, &lastPath); err != nil {
+					rows.Close()
+					return 0, internal(err, "scan swept path")
+				}
+				used++
+				if retentionMatcher.Match(tset, strings.TrimPrefix(lastPath, r.prefix)) != nil {
+					ids = append(ids, id)
+				}
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return 0, internal(err, "sweep paths")
+			}
+			n, err := upsertQueue(ctx, tx, r.id, ids, run.Now, queueRuleSet)
+			if err != nil {
+				return 0, err
+			}
+			rep.Paths += n
+			rep.SweptPaths += used
+			if used < budget {
+				done = true
+			} else {
+				after = &lastPath
+			}
+		}
+		if done {
+			swept, target, after = *target, nil, nil
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE retention_progress SET last_seq = $2, swept_rule_set_seq = $3, sweep_target_seq = $4, sweep_after = $5
+	  WHERE repo_id = $1`, r.id, last, swept, target, after); err != nil {
+		return 0, internal(err, "write retention progress")
+	}
+	rep.LastSeq = max(rep.LastSeq, last)
+	return used, nil
+}
+
+// ---------- RetentionRepos ----------
+
+// RetentionRepos implements core.RetentionJobs: repo names with due queue
+// rows and no hold at run.Now, by name.
+func (s *Service) RetentionRepos(ctx context.Context, run core.RetentionRun) ([]string, error) {
+	run = normRun(run)
+	var out []string
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
+		if err := renewRetentionLease(ctx, tx, run); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT r.name FROM repos r
+		 WHERE (r.retention_hold_until IS NULL OR r.retention_hold_until <= $1)
+		   AND EXISTS (SELECT 1 FROM retention_queue q WHERE q.repo_id = r.repo_id AND q.due_at <= $1)
+		 ORDER BY r.name`, run.Now)
+		if err != nil {
+			return internal(err, "list due repos")
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return internal(err, "list due repos")
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ---------- PruneBatch (6.13 steps 2-3, proposal 4.3) ----------
+
+// prRow is one pruned_ranges row of a path.
+type prRow struct {
+	from, to int64
+	count    int
+	firstAt  time.Time
+	lastAt   time.Time
+	bytes    int64
+	prunedAt time.Time
+}
+
+// retentionPrunedPayload is RetentionPrunedData on the wire (openapi).
+type retentionPrunedPayload struct {
+	Repo           string   `json:"repo"`
+	RuleSetSeq     int64    `json:"rule_set_seq"`
+	PathCount      int      `json:"path_count"`
+	VersionCount   int      `json:"version_count"`
+	Bytes          int64    `json:"bytes"`
+	FromSeq        int64    `json:"from_seq"`
+	ToSeq          int64    `json:"to_seq"`
+	Files          []string `json:"files"`
+	FilesTruncated bool     `json:"files_truncated"`
+}
+
+// PruneBatch implements core.RetentionJobs. One transaction; locks in this
+// order: leases row; the repos row FOR SHARE (HoldRetention's UPDATE waits
+// for the batch); due retention_queue rows FOR UPDATE SKIP LOCKED; the
+// closed path_versions rows of the batch's paths FOR UPDATE, path_id then
+// from_seq ascending (the live rows are read without a lock, so a merge of
+// the same path never waits for the batch); their pruned_ranges rows; the
+// blobs rows of the deleted rows in (sha256, level) order; audit_chain_head;
+// the outbox lock at commit.
+//
+// retentionHook, when set (tests only), runs after the locking reads.
+func (s *Service) PruneBatch(ctx context.Context, run core.RetentionRun, repo string, limit int) (core.PruneReport, error) {
+	run = normRun(run)
+	if limit <= 0 {
+		limit = core.RetentionBatchPaths
+	}
+	var rep core.PruneReport
+	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
+		rep = core.PruneReport{}
+		return s.pruneBatch(ctx, tx, st, run, repo, limit, &rep)
+	})
+	if errors.Is(err, errRetentionHeld) {
+		return core.PruneReport{Repo: rep.Repo, Held: true}, nil
+	}
+	if err != nil {
+		return core.PruneReport{}, err
+	}
+	return rep, nil
+}
+
+func (s *Service) pruneBatch(ctx context.Context, tx pgx.Tx, st *txState, run core.RetentionRun, repo string, limit int, rep *core.PruneReport) error {
+	// Step 0: lease, then the repo row FOR SHARE.
+	if err := renewRetentionLease(ctx, tx, run); err != nil {
+		return err
+	}
+	r, err := lockRetentionRepo(ctx, tx, repo, "FOR SHARE")
+	if err != nil {
+		return err
+	}
+	rep.Repo = r.prefix
+	if r.hold != nil && r.hold.After(run.Now) {
+		return errRetentionHeld
+	}
+	// Step 1: due queue rows.
+	rows, err := tx.Query(ctx, `SELECT path_id FROM retention_queue WHERE repo_id = $1 AND due_at <= $2
+	  ORDER BY due_at, path_id LIMIT $3 FOR UPDATE SKIP LOCKED`, r.id, run.Now, limit)
+	if err != nil {
+		return internal(err, "read retention queue")
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return internal(err, "read retention queue")
+	}
+	if len(ids) == 0 {
+		rep.Drained = true
+		return nil
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	// Step 2: rule sets, protected versions, paths.
+	var head int64
+	if err := tx.QueryRow(ctx, `SELECT head_seq FROM refs WHERE ref_id = $1`, mainRefID).Scan(&head); err != nil {
+		return internal(err, "read main head")
+	}
+	sets, err := loadRuleSets(ctx, tx, r.id, r.prefix)
+	if err != nil {
+		return err
+	}
+	headSet := setAt(sets, r.prefix, head)
+	rep.RuleSetSeq = headSet.SourceSeq
+	// Open drafts' current bases (Q9). A stacked draft's base_seq is already
+	// the base of the draft below it (drafts.base_seq), so the chain's
+	// bottom base is in this set.
+	rows, err = tx.Query(ctx, `SELECT DISTINCT base_seq FROM drafts WHERE ref_id = $1 AND state IN (1, 2, 3, 4) ORDER BY 1`, mainRefID)
+	if err != nil {
+		return internal(err, "read protected versions")
+	}
+	protected, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return internal(err, "read protected versions")
+	}
+	paths := make(map[int64]string, len(ids))
+	rows, err = tx.Query(ctx, `SELECT path_id, path FROM paths WHERE path_id = ANY($1)`, ids)
+	if err != nil {
+		return internal(err, "read paths")
+	}
+	for rows.Next() {
+		var id int64
+		var p string
+		if err := rows.Scan(&id, &p); err != nil {
+			rows.Close()
+			return internal(err, "scan path")
+		}
+		paths[id] = p
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return internal(err, "read paths")
+	}
+
+	// Step 3: (a) closed rows, locked, path_id then from_seq ascending;
+	// (b) live rows without a lock. A merge committing between (a) and (b)
+	// makes (b) see its new live row while the row it closed is in neither
+	// read: that row is simply kept this time (never deleted, not locked).
+	byPath := make(map[int64][]pvRow, len(ids))
+	readRows := func(sql string) error {
+		rows, err := tx.Query(ctx, sql, mainRefID, ids)
+		if err != nil {
+			return internal(err, "read path versions")
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var to *int64
+			var pv pvRow
+			if err := rows.Scan(&id, &pv.from, &to, &pv.blob, &pv.size, &pv.parentID, &pv.nameFold); err != nil {
+				return internal(err, "scan path version")
+			}
+			if to != nil {
+				pv.to = *to
+			}
+			byPath[id] = append(byPath[id], pv)
+		}
+		return internal(rows.Err(), "read path versions")
+	}
+	if err := readRows(`SELECT path_id, from_seq, to_seq, blob, size, parent_id, name_fold FROM path_versions
+	  WHERE ref_id = $1 AND path_id = ANY($2) AND to_seq IS NOT NULL ORDER BY path_id, from_seq FOR UPDATE`); err != nil {
+		return err
+	}
+	if err := readRows(`SELECT path_id, from_seq, to_seq, blob, size, parent_id, name_fold FROM path_versions
+	  WHERE ref_id = $1 AND path_id = ANY($2) AND to_seq IS NULL`); err != nil {
+		return err
+	}
+	existing := make(map[int64][]prRow)
+	rows, err = tx.Query(ctx, `SELECT path_id, from_seq, to_seq, change_count, first_at, last_at, reclaimed_bytes, pruned_at
+	  FROM pruned_ranges WHERE ref_id = $1 AND path_id = ANY($2) ORDER BY path_id, from_seq FOR UPDATE`, mainRefID, ids)
+	if err != nil {
+		return internal(err, "read pruned ranges")
+	}
+	for rows.Next() {
+		var id int64
+		var x prRow
+		if err := rows.Scan(&id, &x.from, &x.to, &x.count, &x.firstAt, &x.lastAt, &x.bytes, &x.prunedAt); err != nil {
+			rows.Close()
+			return internal(err, "scan pruned range")
+		}
+		existing[id] = append(existing[id], x)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return internal(err, "read pruned ranges")
+	}
+	times, err := changesetTimes(ctx, tx, byPath)
+	if err != nil {
+		return err
+	}
+	if s.retentionHook != nil {
+		s.retentionHook("prune:locked")
+	}
+
+	// Steps 4-7, path by path.
+	type listEntry struct {
+		path            string
+		from, to, count int64
+	}
+	var list []listEntry
+	var prunedPaths []string
+	deleted := map[string][]byte{}
+	for _, id := range ids {
+		pvs := byPath[id]
+		sort.Slice(pvs, func(i, j int) bool { return pvs[i].from < pvs[j].from })
+		for i := range pvs {
+			pvs[i].versionAt = times[pvs[i].from]
+			if pvs[i].to != 0 {
+				pvs[i].replaced = times[pvs[i].to]
+			}
+		}
+		path, ok := paths[id]
+		if !ok || !strings.HasPrefix(path, r.prefix) || len(pvs) == 0 {
+			if err := dropQueue(ctx, tx, r.id, id); err != nil {
+				return err
+			}
+			continue
+		}
+		plan := planPath(planInput{rel: strings.TrimPrefix(path, r.prefix), rows: pvs, head: headSet, sets: sets,
+			protected: protected, now: run.Now, minAge: s.ret.MinAge, recheck: core.RetentionDeferRecheck})
+		if plan.noRule {
+			// The head rule set has no rule for the path: nothing of it is
+			// pruned (6.13 step 2).
+			if err := dropQueue(ctx, tx, r.id, id); err != nil {
+				return err
+			}
+			continue
+		}
+		if overlaps(existing[id], plan.segments) {
+			// Invariant broken (a pruned range overlaps a live interval row):
+			// leave the path alone and look again in an hour rather than fail
+			// the whole batch (4.3 "failure").
+			if _, err := tx.Exec(ctx, `UPDATE retention_queue SET due_at = $3, reason = $4 WHERE repo_id = $1 AND path_id = $2`,
+				r.id, id, run.Now.Add(time.Hour), queueTimer); err != nil {
+				return internal(err, "requeue path")
+			}
+			continue
+		}
+		for _, seg := range plan.segments {
+			froms := make([]int64, len(seg.rows))
+			for i, pv := range seg.rows {
+				froms[i] = pv.from
+				deleted[string(pv.blob)] = pv.blob
+			}
+			tag, err := tx.Exec(ctx, `DELETE FROM path_versions WHERE ref_id = $1 AND path_id = $2 AND from_seq = ANY($3) AND to_seq IS NOT NULL`,
+				mainRefID, id, froms)
+			if err != nil {
+				return internal(err, "delete path versions")
+			}
+			if int(tag.RowsAffected()) != len(froms) {
+				return internal(errors.New("deleted "+strconv.FormatInt(tag.RowsAffected(), 10)+" rows, want "+strconv.Itoa(len(froms))), "delete path versions")
+			}
+			merged, err := writePrunedRange(ctx, tx, id, seg, existing[id], headSet.SourceSeq, run.Now)
+			if err != nil {
+				return err
+			}
+			existing[id] = merged
+			list = append(list, listEntry{path, seg.from, seg.to, int64(seg.changeCnt)})
+			rep.Rows += seg.changeCnt
+			rep.Ranges++
+			rep.Bytes += seg.bytes
+		}
+		if len(plan.segments) > 0 {
+			rep.Paths++
+			prunedPaths = append(prunedPaths, path)
+		}
+		if plan.deferred {
+			rep.Deferred++
+		}
+		// Step 7: requeue or drop.
+		if plan.nextDue == nil {
+			if err := dropQueue(ctx, tx, r.id, id); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := tx.Exec(ctx, `UPDATE retention_queue SET due_at = $3, reason = $4 WHERE repo_id = $1 AND path_id = $2`,
+			r.id, id, *plan.nextDue, plan.reason); err != nil {
+			return internal(err, "requeue path")
+		}
+		rep.Requeued++
+	}
+
+	// Step 6: reclaim_after on the deleted rows' content, rows locked in
+	// (sha256, level) order like R4's writers.
+	if len(deleted) > 0 {
+		hs := make([][]byte, 0, len(deleted))
+		for _, b := range deleted {
+			hs = append(hs, b)
+		}
+		if _, err := tx.Exec(ctx, `SELECT 1 FROM blobs WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL
+		  ORDER BY sha256, level FOR UPDATE`, hs); err != nil {
+			return internal(err, "lock blobs")
+		}
+		if _, err := tx.Exec(ctx, `UPDATE blobs SET reclaim_after = greatest(coalesce(reclaim_after, '-infinity'::timestamptz), $2)
+		  WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL`, hs, run.Now.Add(s.ret.Grace)); err != nil {
+			return internal(err, "mark blobs for reclaim")
+		}
+	}
+	var more bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM retention_queue WHERE repo_id = $1 AND due_at <= $2)`, r.id, run.Now).Scan(&more); err != nil {
+		return internal(err, "check retention queue")
+	}
+	rep.Drained = !more
+	if rep.Rows == 0 {
+		return nil // no audit, no event (D42)
+	}
+
+	// Steps 8-9: one audit entry (no paths, 13.11) and one event.
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].path != list[j].path {
+			return list[i].path < list[j].path
+		}
+		return list[i].from < list[j].from
+	})
+	var enc strings.Builder
+	enc.WriteString("hum-retention-list-v1\n")
+	fromSeq, toSeq := list[0].from, list[0].to
+	for _, l := range list {
+		enc.WriteString(l.path + "\t" + strconv.FormatInt(l.from, 10) + "\t" + strconv.FormatInt(l.to, 10) + "\t" + strconv.FormatInt(l.count, 10) + "\n")
+		fromSeq, toSeq = min(fromSeq, l.from), max(toSeq, l.to)
+	}
+	rep.ListSHA256 = sha256.Sum256([]byte(enc.String()))
+	sort.Strings(prunedPaths)
+	files, truncated := prunedPaths, false
+	if len(files) > core.EventFilesLimit {
+		files, truncated = files[:core.EventFilesLimit], true
+	}
+	if err := s.emit(ctx, tx, st, systemCaller, run.Now, outboxEvent{typ: core.EventRetentionPruned, refID: mainRefID, paths: prunedPaths,
+		payload: retentionPrunedPayload{Repo: r.prefix, RuleSetSeq: rep.RuleSetSeq, PathCount: rep.Paths, VersionCount: rep.Rows,
+			Bytes: rep.Bytes, FromSeq: fromSeq, ToSeq: toSeq, Files: files, FilesTruncated: truncated}}); err != nil {
+		return err
+	}
+	a := auditFor(systemCaller, run.Now, "retention.prune", "repo/"+r.name, nil)
+	a.Detail = map[string]any{"rule_set_seq": rep.RuleSetSeq, "paths": rep.Paths, "rows": rep.Rows, "ranges": rep.Ranges,
+		"bytes": rep.Bytes, "list_sha256": wHash(rep.ListSHA256)}
+	_, err = appendAudit(ctx, tx, a)
+	return err
+}
+
+// lockRetentionRepo reads a repo by name ("kb") or prefix ("/kb/") with the
+// given row lock.
+func lockRetentionRepo(ctx context.Context, tx q, repo, lock string) (retentionRepo, error) {
+	var r retentionRepo
+	name := strings.Trim(repo, "/")
+	err := tx.QueryRow(ctx, `SELECT repo_id, name, prefix, retention_hold_until, retention_hold_reason FROM repos WHERE name = $1 `+lock, name).
+		Scan(&r.id, &r.name, &r.prefix, &r.hold, &r.reason)
+	if isNoRows(err) {
+		return r, cerrf(apierr.NotFound, "repo %s not found", repo)
+	}
+	if err != nil {
+		return r, internal(err, "read repo")
+	}
+	return r, nil
+}
+
+func dropQueue(ctx context.Context, tx q, repoID int16, pathID int64) error {
+	_, err := tx.Exec(ctx, `DELETE FROM retention_queue WHERE repo_id = $1 AND path_id = $2`, repoID, pathID)
+	return internal(err, "drop queue row")
+}
+
+// changesetTimes reads changesets.created_at of every from/to seq of the rows.
+func changesetTimes(ctx context.Context, tx q, byPath map[int64][]pvRow) (map[int64]time.Time, error) {
+	seen := map[int64]bool{}
+	var seqs []int64
+	for _, pvs := range byPath {
+		for _, pv := range pvs {
+			for _, s := range []int64{pv.from, pv.to} {
+				if s != 0 && !seen[s] {
+					seen[s] = true
+					seqs = append(seqs, s)
+				}
+			}
+		}
+	}
+	out := make(map[int64]time.Time, len(seqs))
+	if len(seqs) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT seq, created_at FROM changesets WHERE ref_id = $1 AND seq = ANY($2)`, mainRefID, seqs)
+	if err != nil {
+		return nil, internal(err, "read changeset times")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int64
+		var at time.Time
+		if err := rows.Scan(&seq, &at); err != nil {
+			return nil, internal(err, "scan changeset time")
+		}
+		out[seq] = at.UTC()
+	}
+	return out, internal(rows.Err(), "read changeset times")
+}
+
+// overlaps: some pruned range already covers part of a segment about to be
+// written (it should not: those versions still have interval rows).
+func overlaps(existing []prRow, segs []pruneSegment) bool {
+	for _, seg := range segs {
+		for _, x := range existing {
+			if x.from < seg.to && x.to > seg.from {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// writePrunedRange writes seg into pruned_ranges, joined with the range
+// ending at seg.from and the one starting at seg.to (6.13 step 3): from_seq
+// and first_at of the leftmost piece, to_seq and last_at of the rightmost,
+// change_count and reclaimed_bytes summed, rule_set_seq of this batch,
+// pruned_at the earliest of the pieces (when the range was first pruned).
+// It returns the path's ranges afterwards.
+func writePrunedRange(ctx context.Context, tx q, pathID int64, seg pruneSegment, existing []prRow, ruleSetSeq int64, now time.Time) ([]prRow, error) {
+	nr := prRow{from: seg.from, to: seg.to, count: seg.changeCnt, firstAt: seg.firstAt, lastAt: seg.lastAt, bytes: seg.bytes, prunedAt: now}
+	var drop []int64
+	rest := existing[:0:0]
+	for _, x := range existing {
+		switch {
+		case x.to == seg.from:
+			nr.from, nr.firstAt = x.from, x.firstAt
+			nr.count += x.count
+			nr.bytes += x.bytes
+			if x.prunedAt.Before(nr.prunedAt) {
+				nr.prunedAt = x.prunedAt
+			}
+			drop = append(drop, x.from)
+		case x.from == seg.to:
+			nr.to, nr.lastAt = x.to, x.lastAt
+			nr.count += x.count
+			nr.bytes += x.bytes
+			if x.prunedAt.Before(nr.prunedAt) {
+				nr.prunedAt = x.prunedAt
+			}
+			drop = append(drop, x.from)
+		default:
+			rest = append(rest, x)
+		}
+	}
+	if len(drop) > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM pruned_ranges WHERE ref_id = $1 AND path_id = $2 AND from_seq = ANY($3)`, mainRefID, pathID, drop); err != nil {
+			return nil, internal(err, "join pruned ranges")
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO pruned_ranges (ref_id, path_id, from_seq, to_seq, parent_id, name_fold, change_count,
+	    first_at, last_at, reclaimed_bytes, rule_set_seq, pruned_at)
+	  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+		mainRefID, pathID, nr.from, nr.to, seg.parentID, seg.nameFold, nr.count, nr.firstAt, nr.lastAt, nr.bytes, ruleSetSeq, nr.prunedAt); err != nil {
+		return nil, internal(err, "write pruned range")
+	}
+	rest = append(rest, nr)
+	sort.Slice(rest, func(i, j int) bool { return rest[i].from < rest[j].from })
+	return rest, nil
+}
+
+// ---------- ReclaimBlobs (6.13 step 4, proposal 4.4) ----------
+
+// ReclaimBlobs implements core.RetentionJobs. One transaction; locks: leases
+// row; every repos row FOR SHARE in repo_id order (HoldRetention waits for
+// the step; any hold skips it, Q15); up to limit due blobs rows FOR UPDATE
+// SKIP LOCKED. References are re-checked inside the transaction, after the
+// row locks (proposal 4.4 step 3, D42 Q1), and the objects are deleted
+// while the locks are held (Q11).
+func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit int) (core.ReclaimReport, error) {
+	run = normRun(run)
+	if limit <= 0 {
+		limit = core.RetentionReclaimBatch
+	}
+	if s.objects == nil {
+		return core.ReclaimReport{}, internal(errors.New("no object store"), "reclaim blobs")
+	}
+	var rep core.ReclaimReport
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
+		rep = core.ReclaimReport{}
+		if err := renewRetentionLease(ctx, tx, run); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT retention_hold_until FROM repos ORDER BY repo_id FOR SHARE`)
+		if err != nil {
+			return internal(err, "check retention holds")
+		}
+		holds, err := pgx.CollectRows(rows, pgx.RowTo[*time.Time])
+		if err != nil {
+			return internal(err, "check retention holds")
+		}
+		for _, h := range holds {
+			if h != nil && h.After(run.Now) {
+				return errRetentionHeld
+			}
+		}
+		type cand struct {
+			sha         []byte
+			level, comp int16
+			size        int64
+		}
+		rows, err = tx.Query(ctx, `SELECT sha256, level, compression, size FROM blobs
+		 WHERE reclaim_after <= $1 AND reclaimed_at IS NULL AND purged_at IS NULL
+		 ORDER BY reclaim_after, sha256, level LIMIT $2 FOR UPDATE SKIP LOCKED`, run.Now, limit)
+		if err != nil {
+			return internal(err, "read due blobs")
+		}
+		cands, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (cand, error) {
+			var c cand
+			return c, row.Scan(&c.sha, &c.level, &c.comp, &c.size)
+		})
+		if err != nil {
+			return internal(err, "read due blobs")
+		}
+		if len(cands) == 0 {
+			return nil
+		}
+		hs := make([][]byte, len(cands))
+		for i, c := range cands {
+			hs[i] = c.sha
+		}
+		// By sha256 across levels: content still used at any level keeps
+		// every level (4.4 "保密级别").
+		rows, err = tx.Query(ctx, `WITH h AS (SELECT DISTINCT unnest($1::bytea[]) AS sha),
+		  live AS (SELECT draft_id FROM drafts WHERE state IN (1, 2, 3, 4) OR (state IN (6, 7) AND closed_at > $2))
+		SELECT h.sha FROM h WHERE
+		     EXISTS (SELECT 1 FROM path_versions pv WHERE pv.blob = h.sha)
+		  OR EXISTS (SELECT 1 FROM draft_files f JOIN live USING (draft_id) WHERE f.base_blob = h.sha OR f.new_blob = h.sha)
+		  OR EXISTS (SELECT 1 FROM draft_file_revs f JOIN live USING (draft_id) WHERE f.base_blob = h.sha OR f.new_blob = h.sha)
+		  OR EXISTS (SELECT 1 FROM draft_conflicts f JOIN live USING (draft_id)
+		              WHERE f.base_blob = h.sha OR f.target_blob = h.sha OR f.draft_blob = h.sha)
+		  OR EXISTS (SELECT 1 FROM uploads u JOIN live USING (draft_id)
+		              WHERE u.sha256 = h.sha AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3)`,
+			hs, run.Now.Add(-core.DraftRestoreWindow), run.Now)
+		if err != nil {
+			return internal(err, "check blob references")
+		}
+		used, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+		if err != nil {
+			return internal(err, "check blob references")
+		}
+		inUse := make(map[string]bool, len(used))
+		for _, u := range used {
+			inUse[string(u)] = true
+		}
+		for _, c := range cands {
+			if inUse[string(c.sha)] {
+				if _, err := tx.Exec(ctx, `UPDATE blobs SET reclaim_after = NULL WHERE sha256 = $1 AND level = $2`, c.sha, c.level); err != nil {
+					return internal(err, "keep blob")
+				}
+				rep.Kept++
+				continue
+			}
+			if err := s.objects.Delete(ctx, blobKey(mustHash(c.sha), c.level, c.comp)); err != nil {
+				// Left as is: the next round checks and deletes it again.
+				rep.Failed++
+				continue
+			}
+			if _, err := tx.Exec(ctx, `UPDATE blobs SET reclaimed_at = $3, reclaim_after = NULL WHERE sha256 = $1 AND level = $2`,
+				c.sha, c.level, run.Now); err != nil {
+				return internal(err, "mark blob reclaimed")
+			}
+			rep.Deleted++
+			rep.Bytes += c.size
+		}
+		return nil
+	})
+	if errors.Is(err, errRetentionHeld) {
+		return core.ReclaimReport{SkippedHeld: true}, nil
+	}
+	if err != nil {
+		return core.ReclaimReport{}, err
+	}
+	return rep, nil
+}

@@ -1,0 +1,176 @@
+package pgcore
+
+import (
+	"context"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/auth"
+	"github.com/airingursb/hum/internal/core"
+)
+
+// core.RetentionAdmin (GET /admin/retention, POST /admin/retention:hold and
+// :release; D42 Q7, Q10). Every method needs op admin (OP_FORBIDDEN) and key
+// paths covering the whole repo root (PATH_FORBIDDEN), as POST /exports and
+// POST /imports do (12.12); an unknown repo is NOT_FOUND. Times are compared
+// with the service clock s.now(). Enabled comes from Config.Retention.
+
+var _ core.RetentionAdmin = (*Service)(nil)
+
+// maxHoldReason is RetentionHoldRequest.reason's maxLength (openapi).
+const maxHoldReason = 500
+
+// retentionAccess checks op admin, finds the repo and checks the key covers
+// its root. Order as gitbridge's jobs: admin, repo, scope.
+func (s *Service) retentionAccess(ctx context.Context, tx q, c core.Caller, repo, lock string) (retentionRepo, error) {
+	if err := requireAdmin(c); err != nil {
+		return retentionRepo{}, err
+	}
+	r, err := lockRetentionRepo(ctx, tx, repo, lock)
+	if err != nil {
+		return r, err
+	}
+	if !auth.Covers(c.Paths, r.prefix) {
+		return r, withDetails(cerrf(apierr.PathForbidden, "retention admin needs a key whose paths cover the whole repo %s", r.prefix),
+			&core.PathForbiddenDetails{Path: r.prefix, Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops})
+	}
+	return r, nil
+}
+
+// retentionStatus reads one repo's status in tx at now.
+func (s *Service) retentionStatus(ctx context.Context, tx q, r retentionRepo, now time.Time) (core.RetentionStatus, error) {
+	st := core.RetentionStatus{Repo: r.prefix, Enabled: s.ret.Enabled}
+	if r.hold != nil && r.hold.After(now) {
+		h := r.hold.UTC()
+		st.HoldUntil = &h
+		st.HoldReason = strOr(r.reason)
+	}
+	err := tx.QueryRow(ctx, `SELECT
+	    coalesce((SELECT last_seq FROM retention_progress WHERE repo_id = $1), 0),
+	    (SELECT count(*) FROM retention_queue WHERE repo_id = $1 AND due_at <= $3),
+	    (SELECT count(*) FROM retention_queue WHERE repo_id = $1),
+	    (SELECT count(*) FROM pruned_ranges pr JOIN paths p ON p.path_id = pr.path_id WHERE pr.ref_id = $4 AND starts_with(p.path, $2)),
+	    (SELECT coalesce(sum(pr.change_count), 0) FROM pruned_ranges pr JOIN paths p ON p.path_id = pr.path_id WHERE pr.ref_id = $4 AND starts_with(p.path, $2)),
+	    (SELECT count(*) FROM blobs WHERE reclaim_after IS NOT NULL AND reclaimed_at IS NULL),
+	    (SELECT coalesce(sum(size), 0) FROM blobs WHERE reclaim_after IS NOT NULL AND reclaimed_at IS NULL),
+	    (SELECT count(*) FROM blobs WHERE reclaimed_at IS NOT NULL),
+	    EXISTS (SELECT 1 FROM repos WHERE retention_hold_until > $3)`,
+		r.id, r.prefix, now, mainRefID).Scan(&st.LastSeq, &st.QueueDue, &st.QueueTotal, &st.PrunedRanges, &st.PrunedChanges,
+		&st.ReclaimPending, &st.ReclaimPendingBytes, &st.Reclaimed, &st.ReclaimHeld)
+	if err != nil {
+		return st, internal(err, "read retention status")
+	}
+	return st, nil
+}
+
+// RetentionStatus implements core.RetentionAdmin.
+func (s *Service) RetentionStatus(ctx context.Context, c core.Caller, repo string) (core.RetentionStatus, error) {
+	r, err := s.retentionAccess(ctx, s.pool, c, repo, "")
+	if err != nil {
+		return core.RetentionStatus{}, err
+	}
+	return s.retentionStatus(ctx, s.pool, r, s.now())
+}
+
+// HoldRetention implements core.RetentionAdmin. The UPDATE of the repos row
+// waits for any PruneBatch of the repo (FOR SHARE on that row) and any
+// ReclaimBlobs (FOR SHARE on every repos row), so when it returns no prune
+// or reclaim transaction is in flight, and the next ones see the hold.
+func (s *Service) HoldRetention(ctx context.Context, c core.Caller, req core.RetentionHoldRequest) (core.RetentionStatus, error) {
+	out, err := s.holdRetention(ctx, c, req)
+	if err != nil {
+		s.auditDenied(ctx, c, "retention.hold", "repo/"+req.Repo, req.Idem, err)
+	}
+	return out, err
+}
+
+func (s *Service) holdRetention(ctx context.Context, c core.Caller, req core.RetentionHoldRequest) (core.RetentionStatus, error) {
+	if err := requireAdmin(c); err != nil {
+		return core.RetentionStatus{}, err
+	}
+	now := s.now()
+	until := req.Until.UTC().Truncate(time.Microsecond)
+	if !until.After(now) {
+		return core.RetentionStatus{}, cerrf(apierr.InvalidArgument, "until %s must be later than now (%s)", until.Format(time.RFC3339), now.Format(time.RFC3339))
+	}
+	if utf8.RuneCountInString(req.Reason) > maxHoldReason {
+		return core.RetentionStatus{}, cerrf(apierr.InvalidArgument, "reason must be at most %d characters", maxHoldReason)
+	}
+	if !utf8.ValidString(req.Reason) {
+		return core.RetentionStatus{}, cerr(apierr.InvalidArgument, "reason must be UTF-8")
+	}
+	var out core.RetentionStatus
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
+		r, err := s.retentionAccess(ctx, tx, c, req.Repo, "")
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE repos SET retention_hold_until = $2, retention_hold_reason = $3 WHERE repo_id = $1`,
+			r.id, until, nullStr(req.Reason)); err != nil {
+			return internal(err, "hold retention")
+		}
+		r.hold, r.reason = &until, nullStr(req.Reason)
+		if out, err = s.retentionStatus(ctx, tx, r, now); err != nil {
+			return err
+		}
+		if err := saveIdem(ctx, tx, req.Idem, out, nil); err != nil {
+			return err
+		}
+		a := auditFor(c, now, "retention.hold", "repo/"+r.name, req.Idem)
+		a.Detail = map[string]any{"until": until.Format(auditTimeFormat), "reason": req.Reason}
+		_, err = appendAudit(ctx, tx, a)
+		return err
+	})
+	if err != nil {
+		return core.RetentionStatus{}, err
+	}
+	return out, nil
+}
+
+// ReleaseRetention implements core.RetentionAdmin. Releasing a repo with no
+// hold changes nothing but still writes its audit entry (detail held=false).
+func (s *Service) ReleaseRetention(ctx context.Context, c core.Caller, req core.RetentionReleaseRequest) (core.RetentionStatus, error) {
+	out, err := s.releaseRetention(ctx, c, req)
+	if err != nil {
+		s.auditDenied(ctx, c, "retention.release", "repo/"+req.Repo, req.Idem, err)
+	}
+	return out, err
+}
+
+func (s *Service) releaseRetention(ctx context.Context, c core.Caller, req core.RetentionReleaseRequest) (core.RetentionStatus, error) {
+	if err := requireAdmin(c); err != nil {
+		return core.RetentionStatus{}, err
+	}
+	now := s.now()
+	var out core.RetentionStatus
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
+		r, err := s.retentionAccess(ctx, tx, c, req.Repo, "")
+		if err != nil {
+			return err
+		}
+		held := r.hold != nil && r.hold.After(now)
+		if r.hold != nil || r.reason != nil {
+			if _, err := tx.Exec(ctx, `UPDATE repos SET retention_hold_until = NULL, retention_hold_reason = NULL WHERE repo_id = $1`, r.id); err != nil {
+				return internal(err, "release retention")
+			}
+		}
+		r.hold, r.reason = nil, nil
+		if out, err = s.retentionStatus(ctx, tx, r, now); err != nil {
+			return err
+		}
+		if err := saveIdem(ctx, tx, req.Idem, out, nil); err != nil {
+			return err
+		}
+		a := auditFor(c, now, "retention.release", "repo/"+r.name, req.Idem)
+		a.Detail = map[string]any{"held": held}
+		_, err = appendAudit(ctx, tx, a)
+		return err
+	})
+	if err != nil {
+		return core.RetentionStatus{}, err
+	}
+	return out, nil
+}
