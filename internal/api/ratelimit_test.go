@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"io"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -459,5 +461,73 @@ func TestRateLimitPersonDenialNoPause(t *testing.T) {
 		if r := postDraft(h, s, "after"+s[4:6]); r.status != 201 {
 			t.Fatalf("write after refill: %d %s", r.status, r.body)
 		}
+	}
+}
+
+// readCounter counts the bytes a handler reads from a request body.
+type readCounter struct {
+	r io.Reader
+	n int
+}
+
+func (c *readCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+// TestRateLimitBeforeBody: a limited or paused write is answered before
+// its body is read; batchGet reads its body first to count the files.
+func TestRateLimitBeforeBody(t *testing.T) {
+	pauser := NewMemPauser()
+	cfg := DefaultRateLimit()
+	cfg.Session.WritePerMin = 1
+	cfg.PauseAfter = 2
+	cfg.Pauser = pauser
+	h := rlHarness(t, cfg)
+	send := func(method, target, key string, body []byte) (resp, int) {
+		t.Helper()
+		rc := &readCounter{r: bytes.NewReader(body)}
+		req := httptest.NewRequest(method, target, rc)
+		req.Header.Set("Authorization", "Bearer "+secretS1)
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		rec := httptest.NewRecorder()
+		h.srv.Handler().ServeHTTP(rec, req)
+		return resp{status: rec.Code, header: rec.Header(), body: rec.Body.Bytes()}, rc.n
+	}
+	big := bytes.Repeat([]byte(" "), 1<<20)
+	draft := append([]byte(`{"title":"t","paths":["/hum/"]}`), big...)
+	if r, n := send("POST", "/api/v1/drafts", "a", draft); r.status != 201 || n != len(draft) {
+		t.Fatalf("first write: %d, read %d of %d bytes: %s", r.status, n, len(draft), r.body)
+	}
+	r, n := send("POST", "/api/v1/drafts", "b", draft)
+	checkLimited(t, r, ClassWrite, SubjectSession, 1, time.Minute)
+	if n != 0 {
+		t.Fatalf("a limited write read %d body bytes", n)
+	}
+	send("POST", "/api/v1/drafts", "c", draft) // second limit: paused
+	h.advance(time.Minute)
+	r, n = send("POST", "/api/v1/drafts", "d", draft)
+	r.errObj(t, 429, apierr.SessionPaused)
+	if n != 0 {
+		t.Fatalf("a paused write read %d body bytes", n)
+	}
+
+	cfg = DefaultRateLimit()
+	cfg.Session.ReadFilesPerMin = 2
+	h = rlHarness(t, cfg)
+	h.core.readFiles = func(_ core.Caller, req core.ReadFilesRequest) (core.ReadFilesResult, error) {
+		return core.ReadFilesResult{Version: core.ResolvedVersion{Kind: core.VersionRefHead, Ref: "main", Seq: 7}}, nil
+	}
+	if r := h.do("GET", "/api/v1/refs", secretS1, "", nil); r.status != 200 {
+		t.Fatalf("refs: %d %s", r.status, r.body)
+	}
+	three := []byte(`{"files":[{"path":"/hum/a"},{"path":"/hum/b"},{"path":"/hum/c"}]}`)
+	r, n = send("POST", "/api/v1/files:batchGet", "", three)
+	checkLimited(t, r, ClassReadFiles, SubjectSession, 2, time.Minute)
+	if n != len(three) {
+		t.Fatalf("batchGet read %d of %d body bytes", n, len(three))
 	}
 }

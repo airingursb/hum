@@ -158,9 +158,11 @@ type route struct {
 	body   bool                              // read the request body (read-only POSTs); false leaves r.Body to the handler
 	// Rate limiting (ratelimit_http.go): free routes cost nothing; cost,
 	// when set, says what the request uses. Otherwise a read costs one
-	// read_files and a write one write.
-	free bool
-	cost func(rc *reqCtx) []cost
+	// read_files and a write one write. Requests are admitted before their
+	// body is read, unless costBody says cost needs rc.body.
+	free     bool
+	cost     func(rc *reqCtx) []cost
+	costBody bool
 }
 
 // writeOp is a parsed write: run calls core, wire maps its result to JSON.
@@ -214,7 +216,7 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/refs", ops: R, read: (*reqCtx).listRefs},
 		{method: "GET", path: "/tree", ops: R, read: (*reqCtx).listTree},
 		{method: "GET", path: "/files", ops: R, read: (*reqCtx).readFile},
-		{method: "POST", path: "/files:batchGet", ops: R, read: (*reqCtx).batchGetFiles, body: true, cost: costBatchGet},
+		{method: "POST", path: "/files:batchGet", ops: R, read: (*reqCtx).batchGetFiles, body: true, cost: costBatchGet, costBody: true},
 		{method: "GET", path: "/changesets/{seq}", ops: R, read: (*reqCtx).getChangeset},
 		{method: "GET", path: "/history", ops: R, read: (*reqCtx).fileHistory},
 		{method: "GET", path: "/resolve", ops: R, read: (*reqCtx).resolveGitCommit},
@@ -261,9 +263,11 @@ func (s *Server) table() []route {
 	}
 }
 
-// endpoint authenticates, checks x-hum-ops, reads the body, applies rate
-// limits (before a write reserves its Idempotency-Key, so a limited write
-// can be sent again with the same key), then serves a read or a write.
+// endpoint authenticates, checks x-hum-ops, applies rate limits, reads the
+// body, then serves a read or a write. Limits come before the body is read
+// (up to 32 MiB), except on routes whose cost needs it (batchGet), and
+// always before a write reserves its Idempotency-Key, so a limited write
+// can be sent again with the same key.
 func (s *Server) endpoint(rt route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rc := &reqCtx{s: s, w: w, r: r, ec: errorContext{requestID: requestID(r.Context()), draftID: r.PathValue("draft_id"), log: s.log}}
@@ -277,6 +281,19 @@ func (s *Server) endpoint(rt route) http.Handler {
 			writeError(w, err, rc.ec)
 			return
 		}
+		admit := func() bool {
+			if s.limits == nil {
+				return true
+			}
+			if err := s.limits.admit(rc, rt.costs(rc)); err != nil {
+				writeError(w, err, rc.ec)
+				return false
+			}
+			return true
+		}
+		if !rt.costBody && !admit() {
+			return
+		}
 		if rt.write != nil || rt.body {
 			b, err := s.readBody(w, r)
 			if err != nil {
@@ -285,11 +302,8 @@ func (s *Server) endpoint(rt route) http.Handler {
 			}
 			rc.body = b
 		}
-		if s.limits != nil {
-			if err := s.limits.admit(rc, rt.costs(rc)); err != nil {
-				writeError(w, err, rc.ec)
-				return
-			}
+		if rt.costBody && !admit() {
+			return
 		}
 		if rt.write != nil {
 			s.serveWrite(rc, rt)
