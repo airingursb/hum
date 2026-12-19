@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -380,18 +381,28 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 		return usagef(cmd, "--mode is file or exec")
 	}
 
-	data, err := a.readContent(cmd, *from)
+	src, err := a.openContent(cmd, path, *from)
 	if err != nil {
 		return err
 	}
-	if len(data) > client.InlineContentLimit {
-		return localError(apierr.TooLarge, fmt.Sprintf("%s is %d bytes; this hum sends at most %d inline and cannot upload larger content yet",
-			path, len(data), client.InlineContentLimit))
-	}
+	defer src.close()
 
 	c, err := a.client(g)
 	if err != nil {
 		return err
+	}
+	change := client.Change{Path: path, Op: "add", Mode: *mode}
+	var up *client.FileUpload
+	if src.file == nil {
+		change.ContentB64 = client.InlineContent(src.data)
+	} else {
+		// Over 1 MB: into the draft's upload area first, then named by
+		// new_blob (7.3 step 2). Before the revision is read, so a long
+		// upload does not leave it stale.
+		if up, err = c.UploadFile(ctx, id, path, src.file, src.size); err != nil {
+			return err
+		}
+		change.NewBlob = up.SHA256
 	}
 	expected := *rev
 	if expected < 0 {
@@ -402,7 +413,6 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 		expected = d.Rev
 	}
 
-	change := client.Change{Path: path, Op: "add", Mode: *mode, ContentB64: client.InlineContent(data)}
 	if *baseBlob != "" {
 		change.Op, change.BaseBlob = "modify", baseBlob
 	} else {
@@ -428,6 +438,12 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 	if !g.human {
 		return a.emit(res.Raw)
 	}
+	switch {
+	case up != nil && up.Skipped:
+		fmt.Fprintf(a.stdout, "%s (%d bytes) is already in %s, not uploaded again\n", up.SHA256, up.Size, res.DraftID)
+	case up != nil:
+		fmt.Fprintf(a.stdout, "uploaded %d bytes as %s\n", up.Size, up.SHA256)
+	}
 	fmt.Fprintf(a.stdout, "wrote %s to %s (%s), now rev %d\n", path, res.DraftID, change.Op, res.Rev)
 	for _, m := range res.AutoMerged {
 		fmt.Fprintf(a.stdout, "auto-merged %s with %s (%s)\n", m.Path, m.With, m.Strategy)
@@ -452,6 +468,81 @@ func (a *app) readContent(cmd, from string) ([]byte, error) {
 		return nil, usagef(cmd, "read stdin: %v", err)
 	}
 	return data, nil
+}
+
+// content is what hum write sends: data inline when it fits in 1 MB,
+// else a file of size bytes to upload.
+type content struct {
+	data []byte
+	file *os.File
+	size int64
+	temp bool // file is a spooled copy of stdin, removed by close
+}
+
+func (s *content) close() {
+	if s.file == nil {
+		return
+	}
+	s.file.Close()
+	if s.temp {
+		os.Remove(s.file.Name())
+	}
+}
+
+// openContent opens what hum write sends to path: the --from file, else
+// stdin. Up to 1 MB is read into memory and goes inline; a larger regular
+// file is left on disk to be streamed, and larger stdin is copied to a
+// temporary file first, since an upload is hashed before it is sent. Over
+// one upload's limit is TOO_LARGE before anything is sent.
+func (a *app) openContent(cmd, path, from string) (*content, error) {
+	r := a.stdin
+	if from != "" && from != "-" {
+		f, err := os.Open(from)
+		if err != nil {
+			return nil, usagef(cmd, "read --from: %v", err)
+		}
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, usagef(cmd, "read --from: %v", err)
+		}
+		if st.Mode().IsRegular() {
+			if st.Size() > client.MaxUploadSize {
+				f.Close()
+				return nil, client.TooLargeForUpload(path, st.Size())
+			}
+			if st.Size() > client.InlineContentLimit {
+				return &content{file: f, size: st.Size()}, nil
+			}
+		}
+		defer f.Close()
+		r = f // small, or a pipe: read it as a stream
+	} else if isTerminal(a.stdin) {
+		return nil, usagef(cmd, "no content: pass --from <file> or pipe it on stdin")
+	}
+	head, err := io.ReadAll(io.LimitReader(r, client.InlineContentLimit+1))
+	if err != nil {
+		return nil, usagef(cmd, "read content: %v", err)
+	}
+	if len(head) <= client.InlineContentLimit {
+		return &content{data: head, size: int64(len(head))}, nil
+	}
+	tmp, err := os.CreateTemp("", "hum-write-*")
+	if err != nil {
+		return nil, localError(apierr.Internal, "spool content: "+err.Error())
+	}
+	src := &content{file: tmp, temp: true}
+	n, err := io.Copy(tmp, io.MultiReader(bytes.NewReader(head), io.LimitReader(r, client.MaxUploadSize+1-int64(len(head)))))
+	if err != nil {
+		src.close()
+		return nil, usagef(cmd, "read content: %v", err)
+	}
+	if n > client.MaxUploadSize {
+		src.close()
+		return nil, client.TooLargeForUpload(path, n)
+	}
+	src.size = n
+	return src, nil
 }
 
 // submit: POST /drafts/{id}/merge.

@@ -332,10 +332,70 @@ func TestWhoamiAndAbandon(t *testing.T) {
 }
 
 func TestWriteTooLarge(t *testing.T) {
-	r := run(t, nil, env{"HUM_SERVER": "http://127.0.0.1:1", "HUM_DRAFT": "d_x"}, strings.Repeat("x", client.InlineContentLimit+1),
-		"write", "/hum/big.bin")
-	if r.code != apierr.ExitUsage || r.errCode(t) != "TOO_LARGE" {
+	// A sparse file one byte over the upload limit: refused before it is
+	// read or anything is sent.
+	big := filepath.Join(t.TempDir(), "big.bin")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(client.MaxUploadSize + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	r := run(t, nil, env{"HUM_SERVER": "http://127.0.0.1:1", "HUM_DRAFT": "d_x"}, "", "write", "/hum/big.bin", "--from", big)
+	if r.code != apierr.ExitUsage || r.errCode(t) != "TOO_LARGE" || !strings.Contains(r.stdout, "#85") {
 		t.Fatalf("exit %d: %s", r.code, r.stdout)
+	}
+}
+
+func TestWriteUploadsOverOneMB(t *testing.T) {
+	srv := clienttest.New(nil)
+	defer srv.Close()
+	r := run(t, srv, nil, "", "draft", "new", "big files", "--paths", "/hum/")
+	id := r.out(t)["draft_id"].(string)
+	data := strings.Repeat("0123456789", client.InlineContentLimit/10+50)
+	file := filepath.Join(t.TempDir(), "big.txt")
+	if err := os.WriteFile(file, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	blob := clienttest.Blob(data)
+
+	r = run(t, srv, env{"HUM_DRAFT": id}, "", "write", "/hum/big.txt", "--from", file, "-H")
+	if r.code != 0 || !strings.Contains(r.stdout, fmt.Sprintf("uploaded %d bytes as %s\n", len(data), blob)) ||
+		!strings.Contains(r.stdout, "wrote /hum/big.txt to "+id+" (add), now rev 1") {
+		t.Fatalf("write: exit %d: %s", r.code, r.stdout)
+	}
+	routes := func(from int) []string {
+		var out []string
+		for _, req := range srv.Requests()[from:] {
+			out = append(out, req.Method+" "+strings.TrimPrefix(req.Path, "/drafts/"+id))
+		}
+		return out
+	}
+	if got := strings.Join(routes(1), ", "); got != "POST /uploads:check, PUT /uploads/"+blob+", GET , GET /files, POST /changes" {
+		t.Fatalf("requests: %s", got)
+	}
+	reqs := srv.Requests()
+	if last := reqs[len(reqs)-1]; !strings.Contains(last.Body, `"new_blob":"`+blob+`"`) || strings.Contains(last.Body, "content_b64") {
+		t.Fatalf("changes body: %.300s", last.Body)
+	}
+
+	// The same content again, from stdin (spooled, then hashed): the draft
+	// has it, so nothing is uploaded.
+	n := len(srv.Requests())
+	r = run(t, srv, env{"HUM_DRAFT": id}, data, "write", "/hum/copy.txt")
+	if r.code != 0 || r.out(t)["rev"] != float64(2) {
+		t.Fatalf("second write: exit %d: %s", r.code, r.stdout)
+	}
+	for _, got := range routes(n) {
+		if strings.HasPrefix(got, "PUT ") {
+			t.Fatalf("second write uploaded again: %v", routes(n))
+		}
+	}
+	r = run(t, srv, nil, "", "cat", "/hum/copy.txt", "--ref", "draft/"+id)
+	if r.code != 0 || r.out(t)["blob"] != blob {
+		t.Fatalf("cat: exit %d: %.300s", r.code, r.stdout)
 	}
 }
 
