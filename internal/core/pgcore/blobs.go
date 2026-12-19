@@ -193,6 +193,37 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 	return out, nil
 }
 
+// liveBlobsAt is the set of pairs with a blobs row at exactly that level
+// whose object is still there (not reclaimed or purged). Unlike
+// blobMetasAt it never answers from another level: it decides whether
+// content is present at a level, not where to read it from.
+func liveBlobsAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]bool, error) {
+	out := make(map[blobAt]bool, len(ps))
+	if len(ps) == 0 {
+		return out, nil
+	}
+	raw, lvs := make([][]byte, len(ps)), make([]int16, len(ps))
+	for i, p := range ps {
+		raw[i], lvs[i] = append([]byte(nil), p.h[:]...), int16(p.lv)
+	}
+	rows, err := tx.Query(ctx, `SELECT b.sha256, b.level FROM blobs b
+	  JOIN unnest($1::bytea[], $2::int2[]) AS x(h, l) ON b.sha256 = x.h AND b.level = x.l
+	  WHERE b.reclaimed_at IS NULL AND b.purged_at IS NULL`, raw, lvs)
+	if err != nil {
+		return nil, internal(err, "read blobs")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var h []byte
+		var l int16
+		if err := rows.Scan(&h, &l); err != nil {
+			return nil, internal(err, "scan blob")
+		}
+		out[blobAt{mustHash(h), core.Level(l)}] = true
+	}
+	return out, internal(rows.Err(), "read blobs")
+}
+
 // isText is git's heuristic: no NUL byte in the first 8000 bytes.
 func isText(b []byte) bool {
 	if len(b) > 8000 {
@@ -246,8 +277,8 @@ func (s *Service) putBlobs(ctx context.Context, tx q, contents [][]byte, levels 
 }
 
 // archiveItem is content to archive at one level and where its bytes come
-// from: content in memory, or the object src (a staging upload, or the
-// same content archived at another level).
+// from: content in memory, or the object src (a staging upload of the
+// draft). Content is never copied from another level's prefix (13.4).
 type archiveItem struct {
 	at      blobAt
 	content []byte   // nil when copying from src

@@ -1207,15 +1207,16 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 				case r.Content != nil:
 					nw = fileState{exists: true, blob: inline[i], mode: mode}
 				case r.NewBlob != nil:
-					have, err := s.availableBlobs(ctx, tx, d.id, []core.Hash{*r.NewBlob})
+					at := blobAt{*r.NewBlob, levels[i]}
+					have, err := s.availableBlobs(ctx, tx, d.id, []blobAt{at})
 					if err != nil {
 						return err
 					}
-					if !have[*r.NewBlob] {
+					if !have[at] {
 						return withDetails(cerrf(apierr.BlobMissing, "content for %s has not been uploaded", p),
 							&core.BlobMissingDetails{Missing: []core.UploadProbe{{Path: p, SHA256: *r.NewBlob}}})
 					}
-					if err := s.promoteUploads(ctx, tx, d.id, []blobAt{{*r.NewBlob, levels[i]}}); err != nil {
+					if err := s.promoteUploads(ctx, tx, d.id, []blobAt{at}); err != nil {
 						return err
 					}
 					nw = fileState{exists: true, blob: *r.NewBlob, mode: mode}
