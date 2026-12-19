@@ -218,26 +218,39 @@ func TestVerifyAuditUnderWrites(t *testing.T) {
 	case <-time.After(time.Until(deadline)):
 		t.Fatal("writers made no progress")
 	}
+	head := func() int64 {
+		var id int64
+		must(t, e.pool.QueryRow(e.ctx, `SELECT id FROM audit_chain_head`).Scan(&id))
+		return id
+	}
 	// Check until enough merges have landed while a check was running: a
-	// busy machine may need more rounds than an idle one.
-	checks, overlap, bad := 0, int64(0), 0
-	for checks < minChecks || overlap < minOverlap {
+	// busy machine may need more rounds than an idle one. grew counts checks
+	// after which the chain head had moved past the rows the check read:
+	// audited writes committed while its snapshot was open.
+	start := time.Now()
+	checks, overlap, grew, bad := 0, int64(0), 0, 0
+	for checks < minChecks || overlap < minOverlap || grew == 0 {
 		if time.Now().After(deadline) {
 			break
 		}
-		before := writes.Load()
+		before, headBefore := writes.Load(), head()
 		rep, err := e.svc.VerifyAudit(e.ctx, e.admin, core.VerifyOptions{})
 		must(t, err)
 		overlap += writes.Load() - before
+		if headAfter := head(); headAfter > headBefore && headAfter > rep.AuditChecked {
+			grew++
+		}
 		if !rep.OK {
 			bad++
 			t.Logf("verify %d: %+v", checks, rep.FirstFailure)
 		}
 		checks++
 	}
+	took := time.Since(start)
 	stop()
-	if overlap < minOverlap {
-		t.Fatalf("only %d merges landed during %d checks in %v, want %d", overlap, checks, limit, minOverlap)
+	if checks < minChecks || overlap < minOverlap || grew == 0 {
+		t.Fatalf("not enough concurrency in %v: %d checks (want %d), %d merges during checks (want %d), %d checks outrun by the chain head (want 1)",
+			took, checks, minChecks, overlap, minOverlap, grew)
 	}
 	if bad > 0 {
 		t.Fatalf("%d of %d checks reported tampering", bad, checks)
