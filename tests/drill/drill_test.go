@@ -21,8 +21,15 @@
 // database and checks that verify reports it, so a green drill is not a
 // verify that cannot fail.
 //
+// Two sizes: by default (CI) a small history of 60 concurrent merges that
+// runs in about 15 seconds; with HUM_DRILL_FULL=1 the full size of the
+// monthly drill (8 agents × 40 = 320 concurrent merges, 330 in main). The
+// drill calls the library functions (backup, verify, gitbridge); the flag
+// wiring of tools/humbackup, tools/humverify and tools/humbundle is covered by
+// their own tests and by the manual drill of docs/drill.md.
+//
 // Needs HUM_TEST_PG_DSN and a git binary; skipped without either, and with
-// -short (it takes about a minute).
+// -short.
 package drill_test
 
 import (
@@ -59,13 +66,31 @@ import (
 	"github.com/airingursb/hum/internal/store/verify"
 )
 
-// Size of the generated history.
 const (
-	workers         = 8  // concurrent agents
-	mergesPerWorker = 40 // so workers × mergesPerWorker merges run concurrently
-	backupPrefix    = "backups/hum"
-	verifySeed      = 20261219
+	backupPrefix = "backups/hum"
+	verifySeed   = 20261219
 )
+
+// scale is the size of the generated history: workers concurrent agents,
+// each merging mergesPerWorker times.
+type scale struct {
+	Name            string `json:"name"`
+	Workers         int    `json:"workers"`
+	MergesPerWorker int    `json:"merges_per_worker"`
+}
+
+var (
+	smallScale = scale{Name: "small", Workers: 6, MergesPerWorker: 10} // CI: 60 concurrent merges
+	fullScale  = scale{Name: "full", Workers: 8, MergesPerWorker: 40}  // monthly drill: 320 concurrent merges
+)
+
+// drillScale is fullScale with HUM_DRILL_FULL=1, smallScale otherwise.
+func drillScale() scale {
+	if os.Getenv("HUM_DRILL_FULL") == "1" {
+		return fullScale
+	}
+	return smallScale
+}
 
 // committer is the export identity; source and restored bundles use the same.
 var committer = gb.Identity{Name: "hum", Email: "hum@noreply.example.com"}
@@ -377,7 +402,7 @@ type history struct {
 	importResult                                gb.ImportResult
 }
 
-func buildHistory(t *testing.T, h *hum) history {
+func buildHistory(t *testing.T, h *hum, sc scale) history {
 	t.Helper()
 	ctx := h.ctx
 	var hs history
@@ -438,8 +463,8 @@ func buildHistory(t *testing.T, h *hum) history {
 	// concurrent merges: every worker owns its files, spread over the repos
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	errs := make(chan error, workers)
-	for i := 0; i < workers; i++ {
+	errs := make(chan error, sc.Workers)
+	for i := 0; i < sc.Workers; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -454,7 +479,7 @@ func buildHistory(t *testing.T, h *hum) history {
 			}
 			files := map[string]*state{}
 			var names []string // creation order, for deterministic picks
-			for j := 0; j < mergesPerWorker; j++ {
+			for j := 0; j < sc.MergesPerWorker; j++ {
 				repo := repos[(i+j)%len(repos)]
 				var ch []core.Change
 				var mine []string
@@ -522,7 +547,7 @@ func buildHistory(t *testing.T, h *hum) history {
 	for err := range errs {
 		t.Fatalf("concurrent merge: %v", err)
 	}
-	hs.concurrent = workers * mergesPerWorker
+	hs.concurrent = sc.Workers * sc.MergesPerWorker
 	hs.merges += hs.concurrent
 
 	// after the concurrent load: more edge history on top of the export
@@ -618,6 +643,7 @@ type report struct {
 	StartedAt time.Time `json:"started_at"`
 	OK        bool      `json:"ok"`
 	History   struct {
+		Scale          scale            `json:"scale"`
 		Repos          []string         `json:"repos"`
 		Lines          map[string]int64 `json:"lines"`
 		Merges         int              `json:"merges"`
@@ -668,7 +694,8 @@ func (r *report) markdown() string {
 		lines = append(lines, fmt.Sprintf("%s@%d", n, s))
 	}
 	sort.Strings(lines)
-	fmt.Fprintf(&b, "## 历史\n\n- 仓：%s\n- 线：%s\n- 主线合入 %d 笔（并发 %d 笔，REF_MOVED 重试 %d 次）\n- 开着的草稿 %d 份，冲突草稿 %d 份\n- git 导入：%d 个提交，%d 个旁支提交，legacy 线 %s@%d\n- 内容对象 %d 个，共 %d 字节\n\n",
+	fmt.Fprintf(&b, "## 历史\n\n- 规模：%s（%d 个 agent × 每个 %d 笔）\n", h.Scale.Name, h.Scale.Workers, h.Scale.MergesPerWorker)
+	fmt.Fprintf(&b, "- 仓：%s\n- 线：%s\n- 主线合入 %d 笔（并发 %d 笔，REF_MOVED 重试 %d 次）\n- 开着的草稿 %d 份，冲突草稿 %d 份\n- git 导入：%d 个提交，%d 个旁支提交，legacy 线 %s@%d\n- 内容对象 %d 个，共 %d 字节\n\n",
 		strings.Join(h.Repos, ", "), strings.Join(lines, ", "), h.Merges, h.Concurrent, h.RefMovedRetry, h.OpenDrafts, h.ConflictDrafts,
 		h.Imported.CommitsImported, h.Imported.SideCommitsMapped, h.Imported.LegacyRef, h.Imported.LegacyHeadSeq, h.ContentObjects, h.ContentBytes)
 	b.WriteString("## 步骤\n\n| 步骤 | 耗时（秒） | 结果 | 说明 |\n|---|---:|---|---|\n")
@@ -748,7 +775,7 @@ func (r *report) write(t *testing.T) {
 
 func (r *report) logSummary(t *testing.T) {
 	t.Helper()
-	t.Logf("drill %s: %d merges (%d concurrent), lines %v", map[bool]string{true: "OK", false: "FAILED"}[r.OK],
+	t.Logf("drill %s (%s scale): %d merges (%d concurrent), lines %v", map[bool]string{true: "OK", false: "FAILED"}[r.OK], r.History.Scale.Name,
 		r.History.Merges, r.History.Concurrent, r.History.Lines)
 	for _, s := range r.Steps {
 		t.Logf("  %-28s %8.3fs  ok=%v  %s", s.Name, s.Seconds, s.OK, s.Note)
@@ -795,7 +822,7 @@ func contentObjects(t *testing.T, root string) (int, int64) {
 
 func TestRestoreDrill(t *testing.T) {
 	if testing.Short() {
-		t.Skip("restore drill takes about a minute; skipped with -short")
+		t.Skip("restore drill skipped with -short")
 	}
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary not installed")
@@ -815,8 +842,10 @@ func TestRestoreDrill(t *testing.T) {
 		rep.logSummary(t)
 	}()
 
+	sc := drillScale()
+	rep.History.Scale = sc
 	start := time.Now()
-	hs := buildHistory(t, src)
+	hs := buildHistory(t, src, sc)
 	rep.History.Repos = repoNames
 	rep.History.Lines = src.refs()
 	rep.History.Merges, rep.History.Concurrent, rep.History.RefMovedRetry = hs.merges, hs.concurrent, hs.retries
@@ -851,6 +880,9 @@ func TestRestoreDrill(t *testing.T) {
 	if exportSecs > 0 {
 		rep.Export.Rate = fmt.Sprintf("%.0f rows/s", float64(rep.Export.Rows)/exportSecs)
 	}
+	if rep.Export.Rows <= 0 {
+		rep.problem(t, "export wrote %d rows", rep.Export.Rows)
+	}
 	rep.step("1 export", start, true, fmt.Sprintf("%d rows, %d bytes, watermark main@%d audit %d", rep.Export.Rows, rep.Export.Bytes, wm.Refs[1], wm.AuditID))
 
 	// 2. restore into a new migrated schema
@@ -877,6 +909,13 @@ func TestRestoreDrill(t *testing.T) {
 			rep.problem(t, "recomputed %s differs: source %s, restored %s", tb, src.tableDigest(tb), dst.tableDigest(tb))
 		}
 		rep.Recomputed = append(rep.Recomputed, tr)
+	}
+	// the tables the drill is about must not be empty on either side, so a
+	// "same" above is not two empty tables
+	for _, tb := range []string{"changesets", "changeset_files", "path_versions", "dir_versions", "blobs"} {
+		if s, d := src.count(tb), dst.count(tb); s <= 0 || d <= 0 {
+			rep.problem(t, "table %s: source %d rows, restored %d rows, want both > 0", tb, s, d)
+		}
 	}
 	if got := dst.refs(); fmt.Sprint(got) != fmt.Sprint(rep.History.Lines) {
 		rep.problem(t, "lines after restore %v, source %v", got, rep.History.Lines)
@@ -958,6 +997,9 @@ func TestRestoreDrill(t *testing.T) {
 		if !p.Same || s.Seq != d.Seq || s.Commits != d.Commits {
 			rep.problem(t, "bundle %s: source %+v, restored %+v", repo, s, d)
 		}
+		if d.Commits <= 0 {
+			rep.problem(t, "bundle %s: %d commits built from hum, want > 0", repo, d.Commits)
+		}
 	}
 
 	// 5. clone each restored bundle and compare every version's tree
@@ -967,6 +1009,17 @@ func TestRestoreDrill(t *testing.T) {
 	for _, repo := range repoNames {
 		cc, ok := compareClone(t, rep, dst, objects, repo, dstBundles[repo], gitIDs)
 		rep.Clones = append(rep.Clones, cc)
+		// every commit of the clone is either compared or a side commit, and
+		// the comparison saw files
+		if cc.Compared <= 0 || cc.Files <= 0 || cc.Compared+cc.SideMerged != cc.Commits {
+			rep.problem(t, "clone %s: %d commits, %d compared, %d side commits, %d file entries; want compared > 0, files > 0, compared + side = commits",
+				repo, cc.Commits, cc.Compared, cc.SideMerged, cc.Files)
+			ok = false
+		}
+		if repo == "edge" && cc.SideMerged <= 0 {
+			rep.problem(t, "clone edge: no side commit met, the side-branch path was not exercised")
+			ok = false
+		}
 		allOK = allOK && ok
 	}
 	rep.step("5 clone and compare", start, allOK, "")
@@ -975,8 +1028,12 @@ func TestRestoreDrill(t *testing.T) {
 	start = time.Now()
 	b := dst.auth(hs.bSecret)
 	dst.auth(hs.aSecret)
+	// a revoked key fails with KEY_EXPIRED (pgcore reports revoked and
+	// expired keys alike), not with some other error
 	if _, err := dst.svc.Authenticate(ctx, hs.revokedSecret); err == nil {
 		rep.problem(t, "revoked key authenticates after restore")
+	} else if ce := (*core.Error)(nil); !errors.As(err, &ce) || ce.Code != apierr.KeyExpired {
+		rep.problem(t, "revoked key after restore: got %v, want %s", err, apierr.KeyExpired)
 	}
 	seq := dst.commit(b, "after restore", add("/kb/after-restore.md", "ok\n"))
 	writeOK := seq == rep.History.Lines["main"]+1
@@ -1005,12 +1062,22 @@ func TestRestoreDrill(t *testing.T) {
 	  WHERE (ref_id, path_id, from_seq) = (SELECT ref_id, path_id, from_seq FROM path_versions
 	    WHERE ref_id = (SELECT ref_id FROM refs WHERE name = 'main') AND to_seq IS NULL ORDER BY path_id LIMIT 1)
 	  RETURNING path_id, from_seq`).Scan(&pathID, &from))
-	vr, err := verify.Run(ctx, dst.db.Pool, objects, verify.Options{Versions: 3, Ref: "main", Seed: verifySeed, Checks: []string{verify.CheckTree}})
+	// every version, so the corrupted live row is rebuilt whatever the seed;
+	// no cap on the problems listed, so the blob mismatch is not truncated
+	vr, err := verify.Run(ctx, dst.db.Pool, objects, verify.Options{Full: true, Versions: -1, Ref: "main", Seed: verifySeed,
+		Checks: []string{verify.CheckTree}, MaxProblems: 1 << 30})
 	if err != nil {
 		t.Fatal(err)
 	}
-	caught := !vr.OK && vr.Check(verify.CheckTree) != nil && len(vr.Check(verify.CheckTree).Problems) > 0 &&
-		vr.Check(verify.CheckTree).Problems[0].Kind == verify.ProblemBlobMismatch
+	caught := false
+	if tc := vr.Check(verify.CheckTree); !vr.OK && tc != nil {
+		for _, p := range tc.Problems {
+			if p.Kind == verify.ProblemBlobMismatch {
+				caught = true
+				break
+			}
+		}
+	}
 	if !caught {
 		rep.problem(t, "a corrupted interval row (path_id %d from main@%d) was not reported: %s", pathID, from, vr.Summary)
 	}

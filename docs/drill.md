@@ -8,13 +8,21 @@
 | `tools/humverify` | 只读校验：内容、变更集链和操作记录链、区间表 | [tools/humverify/README.md](../tools/humverify/README.md) |
 | `tools/humbundle` | 给每个仓打冷备 git bundle，放对象存储 | `tools/humbundle/main.go` 文件头注释 |
 
-同样的流程在 `tests/drill/` 里有一份自动化的版本（造一段历史 → 导出 → 恢复 → 校验 → 两边打 bundle → 克隆后逐版本比树），改了 backup、verify、gitbridge 之后跑它：
+同样的流程在 `tests/drill/` 里有一份自动化的版本（造一段历史 → 导出 → 恢复 → 校验 → 两边打 bundle → 克隆后逐版本比树 → 改坏一行区间表确认校验能报出来），改了 backup、verify、gitbridge 之后跑它。它有两种规模：
+
+| 规模 | 怎么跑 | 历史 | 用在 |
+|---|---|---|---|
+| 小 | 默认 | 3 个仓，并发合入 60 笔（6 个 agent × 10） | CI，约 15 秒内 |
+| 完整 | `HUM_DRILL_FULL=1` | 3 个仓，并发合入 320 笔（8 × 40），主线约 330 个版本 | 每月演练前先在测试数据上跑一遍 |
 
 ```sh
-HUM_TEST_PG_DSN=... go test -count=1 ./tests/drill/ -args -drill.out=/path/to/keep
+HUM_TEST_PG_DSN=... go test -count=1 ./tests/drill/                                   # 小规模（CI）
+HUM_TEST_PG_DSN=... HUM_DRILL_FULL=1 go test -count=1 -v ./tests/drill/ -args -drill.out=/path/to/keep   # 完整规模
 ```
 
-它生成的 JSON 和 Markdown 报告可以当作下面演练记录的格式参考。
+`-short` 时跳过。它生成的 JSON 和 Markdown 报告（报告里记了用的规模）可以当作下面演练记录的格式参考。
+
+演练测试直接调库函数（`backup.Export`/`Restore`、`verify.Run`、`gitbridge` 的 `Bundle`），不经过命令行；`tools/humbackup`、`tools/humverify`、`tools/humbundle` 的参数接线只在各 tools 自己的测试和下面的手工演练里覆盖。
 
 ## 准备
 
