@@ -5,6 +5,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/airingursb/hum/internal/apierr"
 )
@@ -44,11 +47,20 @@ func (d *Denied) Error() string { return string(d.Code) + ": " + d.Message }
 
 // Covers reports whether path is inside one of prefixes. path may itself be
 // a directory prefix (ending with "/"), as in a draft's declared scope; it is
-// covered only by a directory prefix that contains it. Paths are compared as
-// given: callers NFC-normalise first.
+// covered only by a directory prefix that contains it.
+//
+// The comparison is on strings, so it is only sound for canonical paths:
+// Covers answers false when path or a prefix is not Canonical (not
+// absolute, not NFC, or with an empty, "." or ".." segment). A key scoped
+// to /hum/docs/ therefore does not cover /hum/docs/../secret/k.txt, whatever
+// the caller checked before. Callers still NFC-normalise and validate paths
+// first (core does, 6.2), so a valid request never hits this.
 func Covers(prefixes []string, path string) bool {
+	if !Canonical(path) {
+		return false
+	}
 	for _, p := range prefixes {
-		if coversOne(p, path) {
+		if Canonical(p) && coversOne(p, path) {
 			return true
 		}
 	}
@@ -56,13 +68,34 @@ func Covers(prefixes []string, path string) bool {
 }
 
 func coversOne(prefix, path string) bool {
-	if prefix == "" || path == "" {
-		return false
-	}
 	if strings.HasSuffix(prefix, "/") {
 		return strings.HasPrefix(path, prefix)
 	}
 	return prefix == path
+}
+
+// Canonical reports whether p is an absolute path in the form core stores
+// (6.2, 10.4): valid UTF-8, Unicode NFC, starting with "/", with no empty
+// ("//"), "." or ".." segment and no backslash. A trailing "/" (a directory
+// prefix) is allowed, and "/" alone is the root. It does not check the
+// other 6.2 rules (lengths, control characters, reserved names); those make
+// a path invalid but cannot make one prefix cover a path outside it.
+func Canonical(p string) bool {
+	if !strings.HasPrefix(p, "/") || !utf8.ValidString(p) || !norm.NFC.IsNormalString(p) {
+		return false
+	}
+	if p == "/" {
+		return true
+	}
+	if strings.ContainsRune(p, '\\') {
+		return false
+	}
+	for _, seg := range strings.Split(strings.TrimSuffix(p[1:], "/"), "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // HasOp reports whether ops contains op.
@@ -84,7 +117,7 @@ func CheckOp(s Scope, op string) *Denied {
 
 // CheckPaths checks that every path is covered by the key's prefixes and that
 // the key holds op; the op is checked first. The first uncovered path is
-// reported as PATH_FORBIDDEN.
+// reported as PATH_FORBIDDEN; a path that is not Canonical is never covered.
 func CheckPaths(s Scope, op string, paths ...string) *Denied {
 	if d := CheckOp(s, op); d != nil {
 		return d
