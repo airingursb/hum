@@ -61,7 +61,7 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 | `webhooks` | 订阅和投递游标；`secret_enc` 是用 `HUM_MASTER_KEY` 加密的签名密钥密文，原样导出（见下面「恢复到新机器」） |
 | `merge_rules`、`retention_rule_sets`、`retention_rules` | 由 `.hum/merge.yaml` 编译来的规则；能从内容重算但要读对象存储、跑解析器，量小，直接导 |
 | `git_map`、`git_commits` | git 提交到变更集的映射、导入提交的原始元数据（12.2，要永久保留，按 sha 重建旧提交）；`git_map` 的导出行会补旧 seq，没有单调列，所以整表 |
-| `pruned_ranges`、`retention_progress` | 保留策略回收过的范围（重算区间表后要据此删掉已回收的区间）和进度 |
+| `pruned_ranges`、`retention_progress`、`retention_queue` | 保留策略回收过的范围（重算区间表后要据此删掉已回收的区间）、进度和待处理队列（0003）；队列和进度在同一个快照里，不导队列的话备份时已排队、还没到期的路径恢复后就没人再回收了 |
 | `bridge_jobs` | 导入/导出作业的状态和进度 |
 
 **不导**的：

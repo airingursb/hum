@@ -117,6 +117,10 @@ var tables = []tableSpec{
 	{"retention_rules", ModeSnapshot, "repo_id, source_seq, ord"},
 	{"pruned_ranges", ModeSnapshot, "ref_id, path_id, from_seq"},
 	{"retention_progress", ModeSnapshot, "repo_id"},
+	// The prune job's work list goes with its cursor (same snapshot):
+	// without it, paths queued but not yet due before the backup would
+	// never be pruned after a restore.
+	{"retention_queue", ModeSnapshot, "repo_id, path_id"},
 	{"bridge_jobs", ModeSnapshot, "job_id"},
 }
 
