@@ -19,7 +19,6 @@ import (
 	"github.com/airingursb/hum/internal/api"
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/core/pgcore"
-	"github.com/airingursb/hum/internal/events"
 	"github.com/airingursb/hum/internal/merge"
 	"github.com/airingursb/hum/internal/store"
 )
@@ -88,50 +87,49 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("object storage: %w", err)
 	}
-
-	var disp *events.Dispatcher
-	if cfg.MasterKey != nil {
-		box, err := NewSecretBox(cfg.MasterKey)
-		if err != nil {
-			return err
+	if s3, ok := objects.(*store.S3Store); ok && cfg.S3.CreateBucket {
+		if err := ensureBucket(ctx, s3, log); err != nil {
+			return fmt.Errorf("object storage: %w", err)
 		}
-		disp, err = events.New(events.Config{
-			Store: store.NewEventStore(pool), OpenSecret: box.Open,
-			UserAgent: "humd/" + version, Logger: log,
-		})
-		if err != nil {
-			return err
-		}
-	} else {
-		log.Warn("HUM_MASTER_KEY not set: webhooks are not delivered")
 	}
 
-	coreCfg := pgcore.Config{
-		Pool: pool, Objects: objects, IDs: store.NewULIDs(nil, nil),
-		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
-	}
-	if disp != nil {
-		coreCfg.Notifier = disp
-	}
-	svc, err := pgcore.New(coreCfg)
+	ids := store.NewULIDs(nil, nil)
+	feat, err := newEvents(cfg, pool, ids, log)
 	if err != nil {
 		return err
 	}
+	svc, err := pgcore.New(pgcore.Config{
+		Pool: pool, Objects: objects, IDs: ids,
+		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
+		Notifier: feat.notify,
+	})
+	if err != nil {
+		return err
+	}
+	if err := feat.addGit(cfg, pool, svc, ids); err != nil {
+		return err
+	}
 
-	srv := api.New(api.Config{
+	apiCfg := api.Config{
 		Core: svc, Idem: store.NewIdemStore(pool), Version: version, Logger: log,
 		PingDB: func(ctx context.Context) error { return store.Ready(ctx, pool) },
 		PingObjectStore: func(ctx context.Context) error {
 			_, err := objects.Exists(ctx, "readyz/probe")
 			return err
 		},
-	})
-	return runServer(ctx, cfg, log, srv.Handler(), objHandler, svc, pool, disp)
+		Events: feat.eventsAPI,
+		Jobs:   feat.jobsAPI,
+	}
+	if feat.webhooks {
+		apiCfg.Webhooks = feat.eventsAPI
+	}
+	srv := api.New(apiCfg)
+	return runServer(ctx, cfg, log, srv.Handler(), objHandler, svc, pool, feat)
 }
 
 // runServer serves HTTP and runs the background jobs until ctx ends, then drains.
 func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, objHandler http.Handler,
-	svc core.Drafts, pool *pgxpool.Pool, disp *events.Dispatcher) error {
+	svc core.Drafts, pool *pgxpool.Pool, feat *features) error {
 	mux := http.NewServeMux()
 	mux.Handle("/", apiHandler)
 	if objHandler != nil {
@@ -147,7 +145,7 @@ func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, ob
 	if err != nil {
 		return err
 	}
-	log.Info("humd listening", "addr", ln.Addr().String(), "version", version, "webhooks", disp != nil)
+	log.Info("humd listening", "addr", ln.Addr().String(), "version", version, "features", feat.String())
 
 	bg, stopBG := context.WithCancel(context.WithoutCancel(ctx))
 	var wg sync.WaitGroup
@@ -160,10 +158,7 @@ func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, ob
 			}
 		}()
 	}
-	if disp != nil {
-		goJob("webhooks", disp.Run)
-		goJob("hum_events listener", store.NewListener(pool, disp, store.WithListenerLogger(log)).Run)
-	}
+	feat.run(pool, log, goJob)
 	goJob("expire drafts", func(ctx context.Context) error { return expireLoop(ctx, svc, log) })
 
 	serveErr := make(chan error, 1)
@@ -316,4 +311,23 @@ func keyFromEnv(getenv func(string) string) (string, error) {
 		return strings.TrimSpace(string(b)), nil
 	}
 	return "", usageError{"set HUM_KEY or HUM_KEY_FILE to an admin key"}
+}
+
+// ensureBucket creates the bucket when HUM_S3_CREATE_BUCKET=true. The object
+// store may still be starting (docker compose), so it retries for a while.
+func ensureBucket(ctx context.Context, s3 *store.S3Store, log *slog.Logger) error {
+	const tries = 30
+	var err error
+	for i := 1; i <= tries; i++ {
+		if err = s3.EnsureBucket(ctx); err == nil {
+			return nil
+		}
+		log.Warn("object store not ready, retrying", "attempt", i, "err", err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	return fmt.Errorf("create bucket: %w", err)
 }
