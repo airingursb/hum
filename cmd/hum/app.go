@@ -26,7 +26,7 @@ Usage:
   hum write <path> [--from <file>|-] [--draft <draft>] [--base-blob sha256:...] [--rev N] [-m msg] [--mode file|exec]
   hum submit [<draft>] [--rev N]
   hum whoami
-  hum mcp --fake
+  hum mcp [--fake]                             (MCP server on stdin/stdout)
 
 Flags every command takes:
   -H                   human-readable output (not stable; do not parse)

@@ -278,3 +278,202 @@ type Key struct {
 
 	Raw json.RawMessage `json:"-"`
 }
+
+// Provenance says who made a change; it always comes from the key (13.1).
+type Provenance struct {
+	Author       string            `json:"author"`
+	AuthorName   string            `json:"author_name,omitempty"`
+	AuthorEmail  string            `json:"author_email,omitempty"`
+	OnBehalfOf   *string           `json:"on_behalf_of,omitempty"`
+	ActorKind    string            `json:"actor_kind,omitempty"`
+	KeyID        *string           `json:"key_id,omitempty"`
+	AgentSession *string           `json:"agent_session,omitempty"`
+	AgentRuntime *string           `json:"agent_runtime,omitempty"`
+	AgentModel   *string           `json:"agent_model,omitempty"`
+	Ticket       *string           `json:"ticket,omitempty"`
+	Labels       map[string]string `json:"labels,omitempty"`
+}
+
+// HistoryRequest holds the query of GET /history.
+type HistoryRequest struct {
+	Path   string
+	Ref    string
+	Expand bool
+	Cursor string
+	Limit  int // 0: server default (100)
+}
+
+// HistoryEntry is one entry of a file's history. Kind "change" carries seq,
+// op, blobs, message, by and created_at; kind "pruned" (v0.2) only Pruned.
+type HistoryEntry struct {
+	Kind      string          `json:"kind"`
+	Pruned    json.RawMessage `json:"pruned,omitempty"`
+	Ref       string          `json:"ref"`
+	Seq       int64           `json:"seq,omitempty"`
+	Op        string          `json:"op,omitempty"`
+	OldBlob   *string         `json:"old_blob,omitempty"`
+	NewBlob   *string         `json:"new_blob,omitempty"`
+	Message   string          `json:"message,omitempty"`
+	DraftID   *string         `json:"draft_id,omitempty"`
+	DraftRev  *int            `json:"draft_rev,omitempty"`
+	By        *Provenance     `json:"by,omitempty"`
+	CreatedAt string          `json:"created_at,omitempty"`
+}
+
+// HistoryResponse is the body of GET /history.
+type HistoryResponse struct {
+	Path       string         `json:"path"`
+	Entries    []HistoryEntry `json:"entries"`
+	NextCursor *string        `json:"next_cursor"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// DiffRequest holds the query of GET /diff.
+type DiffRequest struct {
+	From   string
+	To     string
+	Prefix string
+	Format string // "files" (server default) or "unified"
+}
+
+// DiffEntry is the net change of one path (schema DiffEntry).
+type DiffEntry struct {
+	Path    string  `json:"path"`
+	Op      string  `json:"op"`
+	OldBlob *string `json:"old_blob,omitempty"`
+	NewBlob *string `json:"new_blob,omitempty"`
+	OldMode *string `json:"old_mode,omitempty"`
+	NewMode *string `json:"new_mode,omitempty"`
+	Unified string  `json:"unified,omitempty"`
+	Pruned  bool    `json:"pruned,omitempty"`
+}
+
+// DiffResponse is the body of GET /diff and GET /drafts/{id}/diff.
+type DiffResponse struct {
+	From    string      `json:"from"`
+	To      string      `json:"to"`
+	Entries []DiffEntry `json:"entries"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// ChangesetFile is one file of a changeset.
+type ChangesetFile struct {
+	Path      string  `json:"path"`
+	Op        string  `json:"op"`
+	OldBlob   *string `json:"old_blob,omitempty"`
+	NewBlob   *string `json:"new_blob,omitempty"`
+	OldMode   *string `json:"old_mode,omitempty"`
+	NewMode   *string `json:"new_mode,omitempty"`
+	MergeKind string  `json:"merge_kind,omitempty"`
+}
+
+// Changeset is the body of GET /changesets/{seq}.
+type Changeset struct {
+	Ref             string          `json:"ref"`
+	Seq             int64           `json:"seq"`
+	Hash            string          `json:"hash"`
+	ParentHash      string          `json:"parent_hash"`
+	Kind            string          `json:"kind"`
+	Message         string          `json:"message"`
+	By              Provenance      `json:"by"`
+	DraftID         *string         `json:"draft_id,omitempty"`
+	DraftRev        *int            `json:"draft_rev,omitempty"`
+	AutoMergedFiles int             `json:"auto_merged_files,omitempty"`
+	FileCount       int             `json:"file_count"`
+	Files           []ChangesetFile `json:"files"`
+	GitCommits      []string        `json:"git_commits,omitempty"`
+	CreatedAt       string          `json:"created_at"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// ActiveChangesResponse is the body of GET /active-changes.
+type ActiveChangesResponse struct {
+	Items []ActiveChange `json:"items"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// DraftDiffRequest holds the query of GET /drafts/{id}/diff.
+type DraftDiffRequest struct {
+	Rev     int    // 0: the current revision
+	Against string // "base" (server default) or "rN"
+	Format  string // "files" (server default) or "unified"
+}
+
+// LineRange is an inclusive range of lines.
+type LineRange struct {
+	From int `json:"from"`
+	To   int `json:"to"`
+}
+
+// Hunk is one conflicting region of a text file.
+type Hunk struct {
+	BaseLines   LineRange `json:"base_lines"`
+	TargetLines LineRange `json:"target_lines"`
+	DraftLines  LineRange `json:"draft_lines"`
+	Base        string    `json:"base,omitempty"`
+	Target      string    `json:"target,omitempty"`
+	Draft       string    `json:"draft,omitempty"`
+	Truncated   bool      `json:"truncated,omitempty"`
+}
+
+// TargetChange is a change on the target side that a conflict ran into.
+type TargetChange struct {
+	Seq          int64   `json:"seq"`
+	Author       string  `json:"author"`
+	AgentSession *string `json:"agent_session,omitempty"`
+	DraftID      *string `json:"draft_id,omitempty"`
+	Ticket       *string `json:"ticket,omitempty"`
+}
+
+// Conflict is one unresolved path (7.5). Sides are base, target and draft.
+type Conflict struct {
+	Path          string         `json:"path"`
+	Kind          string         `json:"kind"`
+	Strategy      string         `json:"strategy,omitempty"`
+	Base          *string        `json:"base,omitempty"`
+	Target        *string        `json:"target,omitempty"`
+	Draft         *string        `json:"draft,omitempty"`
+	TargetChanges []TargetChange `json:"target_changes,omitempty"`
+	Hunks         []Hunk         `json:"hunks,omitempty"`
+	OtherPath     string         `json:"other_path,omitempty"`
+	Command       string         `json:"command,omitempty"`
+	Resolve       []string       `json:"resolve"`
+}
+
+// ConflictDetails is the body of GET /drafts/{id}/conflicts and the
+// details of MERGE_CONFLICT.
+type ConflictDetails struct {
+	DraftID   string     `json:"draft_id"`
+	Rev       int        `json:"rev"`
+	BaseSeq   int64      `json:"base_seq,omitempty"`
+	Against   string     `json:"against"`
+	Conflicts []Conflict `json:"conflicts"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// RebaseRequest is the body of POST /drafts/{id}/rebase.
+type RebaseRequest struct {
+	ExpectedRev int    `json:"expected_rev"`
+	To          string `json:"to,omitempty"` // "main" (server default) or "main@N"
+}
+
+// Resolution settles one conflicting path; Take is draft, target or
+// content. For content give one of ContentB64, NewBlob or CopyFrom.
+type Resolution struct {
+	Path       string    `json:"path"`
+	Take       string    `json:"take"`
+	ContentB64 *string   `json:"content_b64,omitempty"`
+	NewBlob    string    `json:"new_blob,omitempty"`
+	CopyFrom   *CopyFrom `json:"copy_from,omitempty"`
+}
+
+// ResolveRequest is the body of POST /drafts/{id}/resolve.
+type ResolveRequest struct {
+	ExpectedRev int          `json:"expected_rev"`
+	Resolutions []Resolution `json:"resolutions"`
+}

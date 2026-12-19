@@ -265,3 +265,114 @@ func TestULID(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHistoryDiffChangesetActive(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "one\n"})
+	defer srv.Close()
+	c, _ := newClient(t, srv)
+	ctx := context.Background()
+
+	d, err := c.OpenDraft(ctx, client.OpenDraftRequest{Title: "edit a", Paths: []string{"/hum/"}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := clienttest.Blob("one\n")
+	if _, err := c.WriteChanges(ctx, d.DraftID, client.ChangesRequest{ExpectedRev: 0, Changes: []client.Change{
+		{Path: "/hum/a.md", Op: "modify", BaseBlob: &base, ContentB64: client.InlineContent([]byte("two\n"))}}}, ""); err != nil {
+		t.Fatal(err)
+	}
+	act, err := c.ActiveChanges(ctx, []string{"/hum/a.md", "/hum/b.md"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(act.Items) != 2 || act.Items[0].How != "modified" || act.Items[1].How != "declared" {
+		t.Fatalf("unexpected hints: %+v", act.Items)
+	}
+	if q := srv.Requests()[len(srv.Requests())-1].Query; !strings.Contains(q, "paths=%2Fhum%2Fa.md%2C%2Fhum%2Fb.md") {
+		t.Fatalf("paths not sent comma separated: %s", q)
+	}
+	if _, err := c.Merge(ctx, d.DraftID, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	h, err := c.History(ctx, client.HistoryRequest{Path: "/hum/a.md", Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h.Entries) != 2 || h.Entries[0].Seq != 2 || h.Entries[0].Op != "modify" || h.Entries[1].Op != "add" {
+		t.Fatalf("unexpected history: %+v", h.Entries)
+	}
+	df, err := c.Diff(ctx, client.DiffRequest{From: "main@1", To: "main@2", Prefix: "/hum/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(df.Entries) != 1 || df.Entries[0].Op != "modify" || *df.Entries[0].NewBlob != clienttest.Blob("two\n") {
+		t.Fatalf("unexpected diff: %+v", df)
+	}
+	cs, err := c.Changeset(ctx, 2, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cs.Seq != 2 || cs.FileCount != 1 || cs.Files[0].Path != "/hum/a.md" || cs.By.Author == "" {
+		t.Fatalf("unexpected changeset: %+v", cs)
+	}
+	if _, err := c.Changeset(ctx, 9, "main"); err == nil {
+		t.Fatal("missing changeset gave no error")
+	}
+}
+
+func TestRebaseConflictResolve(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "one\n"})
+	defer srv.Close()
+	c, _ := newClient(t, srv)
+	ctx := context.Background()
+	base := clienttest.Blob("one\n")
+	edit := func(id string, rev int, content string) {
+		t.Helper()
+		if _, err := c.WriteChanges(ctx, id, client.ChangesRequest{ExpectedRev: rev, Changes: []client.Change{
+			{Path: "/hum/a.md", Op: "modify", BaseBlob: &base, ContentB64: client.InlineContent([]byte(content))}}}, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mine, _ := c.OpenDraft(ctx, client.OpenDraftRequest{Title: "mine", Paths: []string{"/hum/"}}, "")
+	other, _ := c.OpenDraft(ctx, client.OpenDraftRequest{Title: "other", Paths: []string{"/hum/"}}, "")
+	edit(mine.DraftID, 0, "mine\n")
+	edit(other.DraftID, 0, "other\n")
+	if _, err := c.Merge(ctx, other.DraftID, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := c.Rebase(ctx, mine.DraftID, client.RebaseRequest{ExpectedRev: 1}, "")
+	e, ok := client.AsError(err)
+	if !ok || e.Code != apierr.MergeConflict || len(e.Next) == 0 || !strings.Contains(e.Next[0], mine.DraftID) {
+		t.Fatalf("want MERGE_CONFLICT with next, got %v", err)
+	}
+	cd, err := c.DraftConflicts(ctx, mine.DraftID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cd.Rev != 2 || len(cd.Conflicts) != 1 || cd.Conflicts[0].Path != "/hum/a.md" || len(cd.Conflicts[0].Resolve) != 3 {
+		t.Fatalf("unexpected conflicts: %+v", cd)
+	}
+	res, err := c.Resolve(ctx, mine.DraftID, client.ResolveRequest{ExpectedRev: 2, Resolutions: []client.Resolution{
+		{Path: "/hum/a.md", Take: "content", ContentB64: client.InlineContent([]byte("both\n"))}}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Rev != 3 || res.State != "open" {
+		t.Fatalf("unexpected resolve result: %+v", res)
+	}
+	df, err := c.DraftDiff(ctx, mine.DraftID, client.DraftDiffRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if df.From != "main@2" || len(df.Entries) != 1 || *df.Entries[0].NewBlob != clienttest.Blob("both\n") {
+		t.Fatalf("unexpected draft diff: %+v", df)
+	}
+	if _, err := c.Merge(ctx, mine.DraftID, 3, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := srv.MainFile("/hum/a.md"); got != "both\n" {
+		t.Fatalf("main has %q", got)
+	}
+}

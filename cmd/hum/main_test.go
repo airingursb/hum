@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -328,5 +330,91 @@ func TestWriteTooLarge(t *testing.T) {
 		"write", "/hum/big.bin")
 	if r.code != apierr.ExitUsage || r.errCode(t) != "TOO_LARGE" {
 		t.Fatalf("exit %d: %s", r.code, r.stdout)
+	}
+}
+
+// mcpSession runs "hum mcp" with args as an agent would: it sends the
+// handshake and one hum_read of path on stdin, waits for the reply, then
+// closes stdin. It returns the exit code, the tools/call result and stderr.
+func mcpSession(t *testing.T, srv *clienttest.Server, path string, args ...string) (int, map[string]any, string) {
+	t.Helper()
+	vars := map[string]string{"HOME": t.TempDir(), "HUM_KEY": clienttest.Key}
+	if srv != nil {
+		vars["HUM_SERVER"] = srv.URL
+	}
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	var stderr bytes.Buffer
+	a := &app{stdin: inR, stdout: outW, stderr: &stderr, getenv: func(k string) string { return vars[k] }}
+	done := make(chan int, 1)
+	go func() {
+		code := a.run(context.Background(), append([]string{"mcp"}, args...))
+		outW.Close()
+		done <- code
+	}()
+
+	lines := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"hum_read","arguments":{"path":"` + path + `"}}}`,
+	}
+	go func() {
+		for _, l := range lines {
+			fmt.Fprintln(inW, l)
+		}
+	}()
+	var result map[string]any
+	dec := json.NewDecoder(outR)
+	for result == nil {
+		var m map[string]any
+		if err := dec.Decode(&m); err != nil {
+			t.Fatalf("reading replies: %v; stderr: %s", err, stderr.String())
+		}
+		if m["id"] == float64(2) {
+			result, _ = m["result"].(map[string]any)
+			if result == nil {
+				t.Fatalf("tool call failed: %v", m)
+			}
+		}
+	}
+	inW.Close()
+	go io.Copy(io.Discard, outR)
+	return <-done, result, stderr.String()
+}
+
+func TestMCPAgainstHumd(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "from humd\n"})
+	defer srv.Close()
+	code, res, stderr := mcpSession(t, srv, "/hum/a.md")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	sc, _ := res["structuredContent"].(map[string]any)
+	if res["isError"] == true || sc["content"] != "from humd\n" {
+		t.Fatalf("unexpected result: %v", res)
+	}
+	if reqs := srv.Requests(); len(reqs) != 1 || reqs[0].Path != "/files" {
+		t.Fatalf("humd saw %+v", reqs)
+	}
+}
+
+func TestMCPFake(t *testing.T) {
+	code, res, stderr := mcpSession(t, nil, "/hum/README.md", "--fake")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	sc, _ := res["structuredContent"].(map[string]any)
+	if !strings.Contains(fmt.Sprint(sc["content"]), "hum mcp --fake") {
+		t.Fatalf("unexpected result: %v", res)
+	}
+}
+
+func TestMCPNoServer(t *testing.T) {
+	r := run(t, nil, nil, "", "mcp")
+	if r.code != apierr.ExitUsage || r.stdout != "" {
+		t.Fatalf("exit %d, stdout %q", r.code, r.stdout)
+	}
+	if !strings.Contains(r.stderr, `"code":"INVALID_ARGUMENT"`) || !strings.Contains(r.stderr, "HUM_SERVER") {
+		t.Fatalf("stderr = %s", r.stderr)
 	}
 }
