@@ -58,9 +58,24 @@
 | git 桥 | `hum git-shell` | 在工作区里建或重建本地 git 外壳（10.7） | `hum git-shell init` | 后面 |
 | 其他 | `hum events` | 按编号拉事件，调试 webhook 用；`--follow` 一直等 | `hum events --types changeset.merged --prefix /hum/ --follow` | 有 |
 | 其他 | `hum webhook add` / `list` / `rm` | 注册、列出、删除推送地址 | `hum webhook add https://ci.example/hook --types changeset.merged` | 有 |
+| 其他 | `hum audit list` | 按编号往后翻操作记录（`GET /audit`，要 `admin`）；`--jsonl` 一行一条、自己翻完所有页 | `hum audit list --action draft.merge -H` | 有 |
 | 其他 | `hum audit verify` | 从头重算操作记录的哈希链，报出第一条被改过的 | `hum audit verify -H` | 有 |
 | 其他 | `hum help paths` | 打出路径规则（10.4），`INVALID_PATH` 的下一步命令就是它 | `hum help paths` | 有 |
 | MCP | `hum mcp` | 本机起 MCP 服务（标准输入输出），工具清单见 9.9 | `hum mcp` | 有 |
+
+`hum audit verify` 的输出和退出码：标准输出是 `POST /audit:verify` 的报告原样（报告里本来就有 `ok`，不再另加）。链完好时退出码 0。有一处对不上时，报告的 `ok` 是 `false`，命令行再加两项：`next`（下一步去看哪：操作记录链是 `hum audit list --after <编号-1> --limit 2 -H`，变更集链是 `hum show <线>@<号>`，外加一句「和库外的锚点核对、找管理员」，13.10），和 `record`（操作记录链出错时，用 `GET /audit` 读出的那一条现在库里的样子；读不到就不加）；退出码 1。接口本身出错（没权限、连不上）照 9.10 的错误对象和退出码走。
+
+`hum key create` 不给 `--ops` 也不给 `--can-merge` 时，操作是 `read,write,merge`（`--can-merge=false` 才去掉 `merge`，D6）；`--ops` 和 `--can-merge` 不能同时给。种类默认 `person`，带 `--session` 时默认 `session`（会话钥匙必须带 `--ttl`）。`--ttl` 收 Go 的时长写法，外加 `7d` 这样的整天数，最少 1 分钟。给了 `--out` 时明文写进这个新文件（权限 600，文件已存在就拒绝、不覆盖），标准输出里不带 `secret`，换成 `secret_file`。
+
+`hum show`、`hum diff <草稿>`、`hum diff <从> <到>` 在 v0.1 只出文件清单（JSON 是接口返回原样加 `ok`，`-H` 是一张表）。接口的 `format=unified` 还没实现（服务端回 `INVALID_ARGUMENT`），所以 `hum show --patch` 先不做，`hum diff --patch` 只用于两个版本之间、等服务端支持后才有结果；补丁内容先用 `hum cat --ref` 两边各读一次。`hum show` 不带线名时当 `main`（`hum show 1237` 就是 `main@1237`）。
+
+`hum resolve-git` 收 `hum resolve-git <仓> <提交号>` 和 `hum resolve-git <提交号>` 两种写法（提交号 7 到 40 位十六进制，前面可以带 `git:`）；不给仓时，命名空间里只有一个仓就用它，有多个就报 `INVALID_ARGUMENT`，下一步是 `hum repo list`。
+
+`hum import-git` / `hum export-git` 对应 `POST /imports`、`POST /exports`，返回的是作业（202）。不带 `--wait` 时打出作业、立刻返回；`--wait` 每隔 `--poll`（默认 2 秒）读一次 `GET /imports/{作业号}`，到成功或失败为止，最多等 `--timeout`（默认 1 小时，到点报 `UNAVAILABLE`，作业照常在服务端跑）。`--job <作业号>` 读一个已有的作业（可以配 `--wait`），不再新开。作业失败时，错误对象的 `code`、`message`、`next` 取作业自己的 `error`，`details.job` 是整个作业，退出码按那个错误码走。`hum export-git` 给 `--push <远端>` 推到这个远端，`--no-push` 只导出不推，两个都不给时按仓的配置走。
+
+`hum events` 不带 `--follow` 时读一页（`--jsonl` 一行一条）；`--follow` 带 `wait=30` 一直拉，每次从上一页的 `next_after` 接着拉，一行一条事件，按 Ctrl-C 退出（退出码 0）。`hum webhook add` 的返回里带签名密钥，只出现这一次；`hum webhook rm` 成功时接口回 204，命令行打出 `{"ok":true,"hook_id":…,"deleted":true}`。`hum webhook create` / `delete` 是 `add` / `rm` 的别名。
+
+`hum auth set` 只写配置文件（默认 `~/.hum/config.yaml`，`HUM_CONFIG` 可以改位置，权限 600），记 `server`、`key_file` 和 `output`，不读不存钥匙本身；`--key-file` 指向的文件必须已经存在，路径存成绝对路径。原文件里的其他行和注释保留。
 
 命令故意控制在二十来个（加上子命令）。Lit 号称 65 条以上命令，它自己文档里都对不上数；hum 先把核心做扎实。
 

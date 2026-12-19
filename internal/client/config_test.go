@@ -95,3 +95,34 @@ func TestParseFlatYAMLRejectsNesting(t *testing.T) {
 		}
 	}
 }
+
+func TestSetConfigValues(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hum", "config.yaml")
+	if err := SetConfigValues(path, map[string]string{"server": "https://hum.example.com", "key_file": "/k/main"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("# mine\noutput: human\nserver: http://old\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetConfigValues(path, map[string]string{"server": "https://new.example.com", "key_file": "/k/a #b"}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	want := "# mine\noutput: human\nserver: https://new.example.com\nkey_file: \"/k/a #b\"\n"
+	if string(data) != want {
+		t.Fatalf("config =\n%s\nwant\n%s", data, want)
+	}
+	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v", st.Mode())
+	}
+	cfg, err := LoadConfig(func(k string) string {
+		if k == "HUM_CONFIG" {
+			return path
+		}
+		return ""
+	}, Overrides{})
+	if cfg.Server != "https://new.example.com" || cfg.KeyFile != "/k/a #b" || err == nil {
+		t.Fatalf("load: %+v %v (want a key file read error)", cfg, err)
+	}
+}
