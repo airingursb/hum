@@ -610,8 +610,16 @@ func (w *workspace) parentInside(rel string, create bool) (string, error) {
 	return filepath.Join(w.root, filepath.FromSlash(rel)), nil
 }
 
-// placeFile writes data at rel with mode, replacing what is there, and
-// returns what is now on disk.
+// inTheWay reports whether something not in the index sits at rel on
+// disk (an ignored file, a directory), so placing a file there would
+// overwrite it.
+func (w *workspace) inTheWay(rel string) bool {
+	_, err := w.lstatInside(rel)
+	return err == nil
+}
+
+// placeFile writes data at rel with mode, replacing the file that is
+// there (never a non-empty directory), and returns what is now on disk.
 // Symlinks whose target leaves the workspace are not placed (10.4):
 // skipped says why.
 func (w *workspace) placeFile(rel string, data []byte, mode string) (seen *wsSeen, skipped string, err error) {
@@ -625,10 +633,12 @@ func (w *workspace) placeFile(rel string, data []byte, mode string) (seen *wsSee
 	if err != nil {
 		return nil, "", err
 	}
-	// a symlink or a directory in the way goes first (a file too, for a
-	// symlink)
+	// a symlink or an empty directory in the way goes first (a file too,
+	// for a symlink); a directory with files in it stays and the write fails
 	if info, err := os.Lstat(p); err == nil && (!info.Mode().IsRegular() || mode == "symlink") {
-		_ = os.RemoveAll(p)
+		if err := os.Remove(p); err != nil {
+			return nil, "", fmt.Errorf("%s is in the way: %w", rel, err)
+		}
 	}
 	switch mode {
 	case "symlink":

@@ -188,6 +188,55 @@ func TestWorkspaceNoWriteThroughSymlink(t *testing.T) {
 	}
 }
 
+// An ignored local file at a path upstream adds is kept: the sync reports
+// it, keeps the other side under .hum/local/conflicts/, and places the
+// file once the local one is moved away. hum write never sends it.
+func TestWorkspaceSyncKeepsIgnoredFile(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "a\n", "/hum/.gitignore": "secret.txt\nbuild/\n"})
+	defer srv.Close()
+	dir := fakeWS(t, srv)
+	writeFileT(t, filepath.Join(dir, "secret.txt"), "mine\n")
+	writeFileT(t, filepath.Join(dir, "build", "keep.o"), "obj\n")
+	fakeCommit(t, srv, map[string]string{"/hum/secret.txt": "theirs\n", "/hum/build": "a file named build\n"})
+
+	r := run(t, srv, env{wdKey: dir}, "", "sync")
+	if r.code != apierr.ExitReread || r.errCode(t) != string(apierr.MergeConflict) {
+		t.Fatalf("sync: %d %s", r.code, r.stdout)
+	}
+	if !strings.Contains(r.stdout, `"in_the_way"`) {
+		t.Fatalf("sync report: %s", r.stdout)
+	}
+	if got := readFileT(t, filepath.Join(dir, "secret.txt")); got != "mine\n" {
+		t.Fatalf("secret.txt = %q", got)
+	}
+	if got := readFileT(t, filepath.Join(dir, "build", "keep.o")); got != "obj\n" {
+		t.Fatalf("build/keep.o = %q", got)
+	}
+	if got := readFileT(t, filepath.Join(dir, ".hum/local/conflicts/secret.txt.target")); got != "theirs\n" {
+		t.Fatalf("target side = %q", got)
+	}
+	st := run(t, srv, env{wdKey: dir}, "", "status").out(t)
+	if len(st["changes"].([]any)) != 0 || len(st["conflicts"].([]any)) != 2 {
+		t.Fatalf("status after sync: %v", st)
+	}
+	n := len(srv.Requests())
+	if r := run(t, srv, env{wdKey: dir}, "", "write"); r.code != 0 || sentChanges(srv, n) {
+		t.Fatalf("write sent the ignored file: %d %s", r.code, r.stdout)
+	}
+	// moved away: the next sync places the upstream file
+	if err := os.Rename(filepath.Join(dir, "secret.txt"), filepath.Join(dir, "secret.mine")); err != nil {
+		t.Fatal(err)
+	}
+	r = run(t, srv, env{wdKey: dir}, "", "sync")
+	if got := readFileT(t, filepath.Join(dir, "secret.txt")); got != "theirs\n" {
+		t.Fatalf("secret.txt after moving the local one away = %q (%s)", got, r.stdout)
+	}
+	st = run(t, srv, env{wdKey: dir}, "", "status").out(t)
+	if c := st["conflicts"].([]any); len(c) != 1 || c[0] != "/hum/build" {
+		t.Fatalf("conflicts after the move: %v", c)
+	}
+}
+
 // The index is read again once the lock is held.
 func TestWorkspaceLockReloadsIndex(t *testing.T) {
 	srv := clienttest.New(map[string]string{"/hum/a.md": "a\n"})

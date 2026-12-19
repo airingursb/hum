@@ -514,7 +514,7 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 		touched[rel] = true
 	}
 	for rel, f := range w.st.Files {
-		if f.Draft != "" || f.Conflict != "" {
+		if f.Draft != "" || f.Conflict != "" || strings.HasPrefix(f.Skipped, skippedInTheWay) {
 			touched[rel] = true
 		}
 	}
@@ -587,19 +587,35 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 			f = &wsFile{}
 			w.st.Files[rel] = f
 		}
+		nw := newSide[p]
+		nb := baseSide[p]
 		if f.Skipped != "" {
-			nb := baseSide[p]
-			f.Blob, f.Mode = nb.blob, nb.mode
-			if !nb.exists {
-				delete(w.st.Files, rel)
+			inWay := strings.HasPrefix(f.Skipped, skippedInTheWay)
+			if !inWay || !nw.exists || w.inTheWay(rel) {
+				f.Blob, f.Mode = nb.blob, nb.mode
+				if !nb.exists {
+					delete(w.st.Files, rel)
+				} else if inWay {
+					if nw.exists {
+						a.saveTarget(w, rel, nw.data)
+					}
+					rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "in_the_way", Where: "local",
+						Next: "move " + rel + " away (it is not in the workspace's files), then hum sync"})
+				}
+				continue
 			}
+			// what was in the way is gone: place the file now
+			f.Skipped, f.Conflict = "", ""
+			if err := w.putSide(rel, f, nw, localFile{}); err != nil {
+				return nil, err
+			}
+			rep.Updated = append(rep.Updated, p)
+			w.followIndex(f, rel, live, nw, nb)
 			continue
 		}
 		lf := found[rel]
 		cb, cm, cok := f.clean()
 		localEdited := lf.exists != cok || cok && (lf.blob != cb || lf.mode != cm)
-		nw := newSide[p]
-		nb := baseSide[p]
 
 		switch {
 		case serverConflicts[p] && f.Conflict == conflictServer && lf.exists && fileHasMarkers(w, rel, lf):
@@ -621,6 +637,19 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 			f.Conflict = conflictServer
 			rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: kind, Where: "server",
 				Next: "edit " + rel + ", then hum resolve " + rel})
+		case !lf.exists && nw.exists && !(cok && nw.blob == cb && nw.mode == cm) && w.inTheWay(rel):
+			// an ignored file or a directory that is not in the index
+			// sits where the new version has a file: never overwrite it;
+			// the path is not placed (and not scanned) until it is moved
+			// away, the other side is kept in .hum/local/conflicts/
+			a.saveTarget(w, rel, nw.data)
+			f.Seen = nil
+			if !localEdited {
+				f.Skipped = skippedInTheWay + ": something not in the workspace's files is at this path"
+				f.Conflict = conflictLocal
+			}
+			rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "in_the_way", Where: "local",
+				Next: "move " + rel + " away (it is not in the workspace's files), then hum sync"})
 		case !localEdited:
 			if err := w.putSide(rel, f, nw, lf); err != nil {
 				return nil, err
@@ -667,24 +696,7 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 					Next: "edit " + rel + ", then hum write"})
 			}
 		}
-		// the index follows the new version
-		f.Blob, f.Mode = "", ""
-		if nb.exists {
-			f.Blob, f.Mode = nb.blob, nb.mode
-		}
-		f.Draft, f.DraftMode = "", ""
-		if live && (nw.exists != nb.exists || nw.exists && (nw.blob != nb.blob || nw.mode != nb.mode)) {
-			if nw.exists {
-				f.Draft, f.DraftMode = nw.blob, nw.mode
-			} else {
-				f.Draft = draftDeleted
-			}
-		}
-		if f.Blob == "" && f.Draft == "" && f.Conflict == "" {
-			if _, err := os.Lstat(w.diskPath(rel)); err != nil {
-				delete(w.st.Files, rel)
-			}
-		}
+		w.followIndex(f, rel, live, nw, nb)
 	}
 	w.st.BaseSeq = newSeq
 	w.st.Sync = nil
@@ -692,6 +704,43 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 		return nil, err
 	}
 	return rep, nil
+}
+
+// skippedInTheWay starts wsFile.Skipped for a path that hum sync did not
+// place because a file or directory outside the index was there.
+const skippedInTheWay = "in the way"
+
+// followIndex makes the index entry of rel follow the new version: nb is
+// the new base, nw the new clean side (the draft view for a live draft).
+func (w *workspace) followIndex(f *wsFile, rel string, live bool, nw, nb fetched) {
+	f.Blob, f.Mode = "", ""
+	if nb.exists {
+		f.Blob, f.Mode = nb.blob, nb.mode
+	}
+	f.Draft, f.DraftMode = "", ""
+	if live && (nw.exists != nb.exists || nw.exists && (nw.blob != nb.blob || nw.mode != nb.mode)) {
+		if nw.exists {
+			f.Draft, f.DraftMode = nw.blob, nw.mode
+		} else {
+			f.Draft = draftDeleted
+		}
+	}
+	if f.Blob == "" && f.Draft == "" && f.Conflict == "" && f.Skipped == "" {
+		if _, err := w.lstatInside(rel); err != nil {
+			delete(w.st.Files, rel)
+		}
+	}
+}
+
+// saveTarget keeps the other side of a conflict in .hum/local/conflicts/.
+func (a *app) saveTarget(w *workspace, rel string, data []byte) {
+	if checkRel(rel) != nil {
+		return
+	}
+	p := filepath.Join(w.localDir(), wsConflictsDir, filepath.FromSlash(rel)+".target")
+	if os.MkdirAll(filepath.Dir(p), 0o755) == nil {
+		_ = os.WriteFile(p, data, 0o644)
+	}
 }
 
 // putSide makes the disk hold side (or nothing when it does not exist).
@@ -749,10 +798,7 @@ func (a *app) writeConflict(w *workspace, rel string, base, ours, theirs fetched
 		_, _, _ = w.placeFile(rel, ours.data, mode)
 	}
 	if theirs.exists {
-		p := filepath.Join(w.localDir(), wsConflictsDir, filepath.FromSlash(rel)+".target")
-		if os.MkdirAll(filepath.Dir(p), 0o755) == nil {
-			_ = os.WriteFile(p, theirs.data, 0o644)
-		}
+		a.saveTarget(w, rel, theirs.data)
 	}
 	return "binary"
 }
