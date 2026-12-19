@@ -14,12 +14,16 @@ import (
 	"github.com/airingursb/hum/internal/merge"
 )
 
-// G6 / T17: the three retention matchers side by side. Where all three
-// agree the test asserts it (and the expected value, when the case has
-// one). Where they disagree the result is pinned in a snapshot,
-// testdata/matcher_disagreements.txt, until #131 picks which semantics
-// wins: any new, vanished or changed disagreement fails the test. After
-// an intended change, rewrite the snapshot with
+// G6 / T17: the three retention matchers side by side. The "gitbridge"
+// column is the matcher the exporter actually uses by default
+// (Config.withDefaults), which since #131 is merge.RetentionMatcher, so
+// those two columns must always agree. A case's want is the semantics #131
+// settled (lowest Ord wins; a trailing "**" matches one or more segments)
+// and is asserted on the gitbridge and merge columns whatever pgcore says.
+// Where pgcore still differs the row is pinned in a snapshot,
+// testdata/matcher_disagreements.txt, until pgcore switches to merge's
+// matcher (R3): any new, vanished or changed disagreement fails the test.
+// After an intended change, rewrite the snapshot with
 //
 //	go test ./internal/gitbridge/ -run TestMatcherCompare -update
 //
@@ -29,7 +33,7 @@ var updateMatcherSnapshot = flag.Bool("update", false, "rewrite testdata/matcher
 
 const (
 	matcherSnapshotPath = "testdata/matcher_disagreements.txt"
-	matcherSnapshotHead = "# Disagreements among the gitbridge, merge and pgcore retention matchers, pinned by TestMatcherCompare (matcher_compare_test.go) until #131 settles the semantics; regenerate with -update.\n" +
+	matcherSnapshotHead = "# Disagreements among the gitbridge, merge and pgcore retention matchers, pinned by TestMatcherCompare (matcher_compare_test.go); gitbridge is its default matcher (merge's since #131), so only pgcore differs; regenerate with -update.\n" +
 		"# group|rules|path|gitbridge|merge|pgcore  (rules are pattern#ord in slice order; empty fields are -)\n"
 	// matcherCaseCount guards against cases being dropped silently.
 	matcherCaseCount = 84
@@ -39,7 +43,7 @@ var compareMatchers = []struct {
 	name string
 	m    core.RetentionMatcher
 }{
-	{"gitbridge", GlobMatcher{}},
+	{"gitbridge", (&Config{}).withDefaults().Matcher},
 	{"merge", merge.RetentionMatcher{}},
 	{"pgcore", pgcore.RetentionMatcher{}},
 }
@@ -68,9 +72,12 @@ func runCompare(t *testing.T, group string, set core.RetentionRuleSet, path, wan
 	for i, cm := range compareMatchers {
 		row.got[i] = matchLabel(cm.m, set, path)
 	}
-	if row.got[0] == row.got[1] && row.got[1] == row.got[2] {
-		if want != "" && row.got[0] != want {
-			t.Errorf("%s: rules [%s] path %q: all three say %s, want %s", group, row.rules, path, row.got[0], want)
+	if row.got[0] != row.got[1] {
+		t.Errorf("%s: rules [%s] path %q: gitbridge default says %s, merge says %s; #131 makes them the same matcher", group, row.rules, path, row.got[0], row.got[1])
+	}
+	for i := 0; i < 2; i++ {
+		if want != "" && row.got[i] != want {
+			t.Errorf("%s: rules [%s] path %q: %s says %s, want %s (#131)", group, row.rules, path, compareMatchers[i].name, row.got[i], want)
 		}
 	}
 	return row
@@ -113,7 +120,7 @@ func TestMatcherCompare(t *testing.T) {
 		{"globstar", "**/x", "a/b/x", "y"},
 		{"globstar", "docs/**", "docs/a", "y"},
 		{"globstar", "docs/**", "docs/a/b", "y"},
-		{"globstar", "docs/**", "docs", ""},
+		{"globstar", "docs/**", "docs", "n"}, // #131: trailing ** needs a segment
 		{"globstar", "docs/**", "docsx/a", "n"},
 		{"globstar", "a/**/b", "a/b", "y"},
 		{"globstar", "a/**/b", "a/x/b", "y"},
@@ -121,7 +128,7 @@ func TestMatcherCompare(t *testing.T) {
 		{"globstar", "a/**/b", "a/x/y/c", "n"},
 		{"globstar", "**/**/x", "x", "y"},
 		{"globstar", "a/**/**", "a/b", "y"},
-		{"globstar", "a/**/**", "a", ""},
+		{"globstar", "a/**/**", "a", "n"}, // #131: trailing ** needs a segment
 		{"globstar", "a**", "abc", ""},
 		{"globstar", "**b", "ab", ""},
 		{"globstar", "a/**b/c", "a/xb/c", ""},
@@ -185,8 +192,9 @@ func TestMatcherCompare(t *testing.T) {
 		rows = append(rows, runCompare(t, c.group, oneRule(c.pattern), c.path, want))
 	}
 
-	// Rule order: Ord vs slice position, overlapping rules. pgcore takes the
-	// first matching rule in slice order; the other two the lowest Ord.
+	// Rule order: Ord vs slice position, overlapping rules. #131: the
+	// matching rule with the lowest Ord wins, whatever its slice position
+	// (pgcore still takes the first match in slice order).
 	ordered := []struct {
 		group string
 		set   core.RetentionRuleSet
@@ -195,15 +203,15 @@ func TestMatcherCompare(t *testing.T) {
 	}{
 		{"order-sorted", rulesOf("docs/a.md", 1, "docs/**", 2), "docs/a.md", "docs/a.md#1"},
 		{"order-sorted", rulesOf("docs/**", 1, "docs/a.md", 2), "docs/a.md", "docs/**#1"},
-		{"order-shuffled", rulesOf("docs/**", 2, "docs/a.md", 1), "docs/a.md", ""},
-		{"order-shuffled", rulesOf("docs/a.md", 2, "docs/**", 1), "docs/a.md", ""},
+		{"order-shuffled", rulesOf("docs/**", 2, "docs/a.md", 1), "docs/a.md", "docs/a.md#1"},
+		{"order-shuffled", rulesOf("docs/a.md", 2, "docs/**", 1), "docs/a.md", "docs/**#1"},
 		{"order-shuffled", rulesOf("docs/**", 2, "docs/a.md", 1), "docs/b.md", "docs/**#2"},
-		{"order-shuffled", rulesOf("**", 3, "*.md", 2, "a.md", 1), "a.md", ""},
-		{"order-shuffled", rulesOf("**", 3, "*.md", 2, "a.md", 1), "b.md", ""},
+		{"order-shuffled", rulesOf("**", 3, "*.md", 2, "a.md", 1), "a.md", "a.md#1"},
+		{"order-shuffled", rulesOf("**", 3, "*.md", 2, "a.md", 1), "b.md", "*.md#2"},
 		{"order-shuffled", rulesOf("**", 3, "*.md", 2, "a.md", 1), "x/b.txt", "**#3"},
-		{"order-shuffled", rulesOf("x/**", 5, "nomatch/**", 1, "**/*.log", 3), "x/a.log", ""},
-		{"order-gaps", rulesOf("**/*.log", 10, "logs/**", 7), "logs/a.log", ""},
-		{"order-dup-pattern", rulesOf("state/**", 2, "state/**", 1), "state/s.json", ""},
+		{"order-shuffled", rulesOf("x/**", 5, "nomatch/**", 1, "**/*.log", 3), "x/a.log", "**/*.log#3"},
+		{"order-gaps", rulesOf("**/*.log", 10, "logs/**", 7), "logs/a.log", "logs/**#7"},
+		{"order-dup-pattern", rulesOf("state/**", 2, "state/**", 1), "state/s.json", "state/**#1"},
 		{"order-none", rulesOf("a/**", 2, "b/**", 1), "c/x", "-"},
 	}
 	for _, c := range ordered {

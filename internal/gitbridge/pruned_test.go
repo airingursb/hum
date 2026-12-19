@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/merge"
 )
 
 // prunedCore marks ListTree entries as reclaimed (6.13: Pruned set, no blob)
@@ -47,7 +48,7 @@ func prunedFixture() *fakeCore {
 func TestCoreTreeSkipsPrunedSkippedPath(t *testing.T) {
 	fc := prunedFixture()
 	pc := &prunedCore{fc, func(_ int64, p string) bool { return p == "/kb/state/s.json" }}
-	skip := func(rel string) bool { return MatchGlob("state/**", rel) }
+	skip := func(rel string) bool { return merge.MatchPath("state/**", rel) }
 	tr, blobs, err := coreTree(context.Background(), pc, admin, "main@2", "/kb/", skip)
 	if err != nil {
 		t.Fatalf("skipped pruned path must not fail the tree: %v", err)
@@ -64,7 +65,7 @@ func TestCoreTreeSkipsPrunedSkippedPath(t *testing.T) {
 func TestCoreTreeFailsOnPrunedKeptPath(t *testing.T) {
 	fc := prunedFixture()
 	pc := &prunedCore{fc, func(_ int64, p string) bool { return p == "/kb/docs/a.md" }}
-	skip := func(rel string) bool { return MatchGlob("state/**", rel) }
+	skip := func(rel string) bool { return merge.MatchPath("state/**", rel) }
 	_, _, err := coreTree(context.Background(), pc, admin, "main@2", "/kb/", skip)
 	if err == nil || !strings.Contains(err.Error(), "/kb/docs/a.md pruned at main@2") {
 		t.Fatalf("want pruned error for a path the export keeps, got %v", err)

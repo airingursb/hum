@@ -11,6 +11,7 @@ import (
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/merge"
 )
 
 // Core is what gitbridge needs from core: core.Bridge, plus ListTree,
@@ -44,7 +45,9 @@ type Config struct {
 	Committer Identity
 	// Credentials for fetch and push (D22). Optional.
 	Credentials CredentialFunc
-	// Matcher decides which retention rule covers a path; default GlobMatcher.
+	// Matcher decides which retention rule covers a path; default
+	// merge.RetentionMatcher, the pattern semantics of .hum/merge.yaml (6.8,
+	// 6.13; #131).
 	Matcher core.RetentionMatcher
 	// Content opens file content for pushing blobs; default reads through
 	// core.Reader.ReadFiles (following DownloadURL for large files).
@@ -70,7 +73,7 @@ func (c *Config) withDefaults() Config {
 		out.WorkDir = os.TempDir()
 	}
 	if out.Matcher == nil {
-		out.Matcher = GlobMatcher{}
+		out.Matcher = merge.RetentionMatcher{}
 	}
 	if out.HTTPClient == nil {
 		out.HTTPClient = http.DefaultClient
