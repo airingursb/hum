@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -74,7 +75,15 @@ type exportRun struct {
 	push    bool
 	objDir  string // objects dir of the local bare repo when pushing
 	commits int
+	// paths are the absolute paths this export writes or may write (the
+	// tree at its start, files its changesets add or change), kept while
+	// export_max_level is set so they are checked again before every push.
+	paths map[string]bool
 }
+
+// testHookAfterLevelCheck, when set by a test, runs after checkLevels has
+// passed and before anything is built or pushed.
+var testHookAfterLevelCheck func()
 
 // Export turns main changesets of a repo after the last export into git
 // commits (12.4, 12.11), verifies each tree against core, optionally pushes
@@ -176,9 +185,14 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 	}
 	model.Hash() // prime: these trees are already in the parent commit
 	// Nothing has been pushed yet: refuse the whole export here rather than
-	// stop halfway (D43 Q10).
-	if err := run.checkLevels(model, startSeq); err != nil {
+	// stop halfway (D43 Q10). The export then stops at the head seen by the
+	// check; changesets merged later are left to the next export.
+	headSeq, err := run.checkLevels(model, startSeq, rules)
+	if err != nil {
 		return res, err
+	}
+	if testHookAfterLevelCheck != nil {
+		testHookAfterLevelCheck()
 	}
 
 	parent := startSHA
@@ -204,6 +218,10 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 			return nil
 		}
 		head := pending[len(pending)-1].rec.CommitSHA
+		// The policy may have raised a path's level since checkLevels.
+		if err := run.recheckLevels(); err != nil {
+			return err
+		}
 		if req.Push {
 			if unknownRemote != nil {
 				if !generated[*unknownRemote] {
@@ -237,12 +255,17 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 		return nil
 	}
 
-	for {
+	for done := false; !done; {
 		css, err := b.core.ChangesetsSince(ctx, "main", after, repo.Prefix, b.cfg.BatchSize)
 		if err != nil {
 			return res, err
 		}
+		done = len(css) < b.cfg.BatchSize
 		for _, cs := range css {
+			if cs.Seq > headSeq {
+				done = true // merged after checkLevels: left to the next export
+				break
+			}
 			after = cs.Seq
 			if cs.Seq > lastSeq {
 				if err := checkAnchor(); err != nil {
@@ -267,7 +290,7 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 				req.Progress(ExportProgress{Done: len(generated), LastSeq: cs.Seq, LastGitSHA: Hex(id)})
 			}
 		}
-		if len(css) < b.cfg.BatchSize {
+		if done {
 			break
 		}
 		if err := flush(false); err != nil {
@@ -307,57 +330,134 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 // retention rule keeps out of the export are checked too, which can only
 // refuse more. nil export_max_level means no limit. The error counts the
 // paths and never names them, so it does not leak restricted path names.
-func (r *exportRun) checkLevels(model *Tree, from int64) error {
+//
+// It returns the seq of the last changeset it checked. The export goes no
+// further, so a changeset merged after the check is left to the next export
+// instead of being exported unchecked. With no limit it returns
+// math.MaxInt64.
+//
+// The tree at from is listed through core.Reader as the caller: core.Bridge
+// has no listing that skips read authorization, and once reads hide paths
+// above the caller's max_level (K-3) that listing would miss restricted
+// files. So the caller's max_level must reach export_max_level, otherwise
+// the export is refused.
+func (r *exportRun) checkLevels(model *Tree, from int64, rules core.RetentionRuleSet) (int64, error) {
 	limit := r.repo.ExportMaxLevel
 	if limit == nil {
-		return nil
+		return math.MaxInt64, nil
+	}
+	if r.c.MaxLevel < *limit {
+		return 0, &core.Error{Code: apierr.PathForbidden,
+			Message: fmt.Sprintf("export refused: caller max_level %d is below export_max_level %d of repo %s", r.c.MaxLevel, *limit, r.repo.Name)}
 	}
 	ctx, cc := r.ctx, r.b.core
-	seen := map[string]bool{}
-	over := 0
-	check := func(abs string) error {
-		if seen[abs] {
-			return nil
+	r.paths = map[string]bool{}
+	if from > 0 {
+		start := model
+		if len(rules.Rules) > 0 {
+			// model leaves out what retention rules skip; check that too.
+			all, _, err := coreTree(ctx, cc, r.c, mainAt(from), r.prefix, nil)
+			if err != nil {
+				return 0, err
+			}
+			start = all
 		}
-		seen[abs] = true
-		l, err := cc.LevelOf(ctx, abs)
-		if err != nil {
-			return err
-		}
-		if l > *limit {
-			over++
-		}
-		return nil
-	}
-	for rel := range model.Files() {
-		if err := check(r.prefix + rel); err != nil {
-			return err
+		for rel := range start.Files() {
+			r.paths[r.prefix+rel] = true
 		}
 	}
-	after := from
+	head := from
 	for {
-		css, err := cc.ChangesetsSince(ctx, "main", after, r.prefix, r.b.cfg.BatchSize)
+		css, err := cc.ChangesetsSince(ctx, "main", head, r.prefix, r.b.cfg.BatchSize)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		for _, cs := range css {
-			after = cs.Seq
-			for _, f := range cs.Files {
-				if !strings.HasPrefix(f.Path, r.prefix) || f.Op == core.OpDelete || f.NewBlob == nil {
-					continue
-				}
-				if err := check(f.Path); err != nil {
-					return err
-				}
+			head = cs.Seq
+			for _, p := range r.written(cs) {
+				r.paths[p] = true
 			}
 		}
 		if len(css) < r.b.cfg.BatchSize {
 			break
 		}
 	}
+	over, err := r.countOver(r.paths)
+	if err != nil {
+		return 0, err
+	}
+	if over > 0 {
+		return 0, &core.Error{Code: apierr.PathForbidden,
+			Message: fmt.Sprintf("export refused: %d path(s) in repo %s are above its export_max_level %d", over, r.repo.Name, *limit)}
+	}
+	return head, nil
+}
+
+// written lists the paths under the repo prefix that cs adds or changes,
+// whether a retention rule skips them or not.
+func (r *exportRun) written(cs core.Changeset) []string {
+	var out []string
+	for _, f := range cs.Files {
+		if !strings.HasPrefix(f.Path, r.prefix) || f.Op == core.OpDelete || f.NewBlob == nil {
+			continue
+		}
+		out = append(out, f.Path)
+	}
+	return out
+}
+
+// countOver counts the paths above export_max_level under the policy now.
+func (r *exportRun) countOver(paths map[string]bool) (int, error) {
+	over := 0
+	for p := range paths {
+		l, err := r.b.core.LevelOf(r.ctx, p)
+		if err != nil {
+			return 0, err
+		}
+		if l > *r.repo.ExportMaxLevel {
+			over++
+		}
+	}
+	return over, nil
+}
+
+// checkChangeset checks the paths cs writes again under the policy now,
+// before apply builds its commit, so a level raised after checkLevels stops
+// the export before anything holding the path is pushed.
+func (r *exportRun) checkChangeset(cs core.Changeset) error {
+	if r.repo.ExportMaxLevel == nil {
+		return nil
+	}
+	ps := map[string]bool{}
+	for _, p := range r.written(cs) {
+		ps[p] = true
+		r.paths[p] = true
+	}
+	over, err := r.countOver(ps)
+	if err != nil {
+		return err
+	}
 	if over > 0 {
 		return &core.Error{Code: apierr.PathForbidden,
-			Message: fmt.Sprintf("export refused: %d path(s) in repo %s are above its export_max_level %d", over, r.repo.Name, *limit)}
+			Message: fmt.Sprintf("export stopped at main@%d: %d path(s) in repo %s are above its export_max_level %d", cs.Seq, over, r.repo.Name, *r.repo.ExportMaxLevel)}
+	}
+	return nil
+}
+
+// recheckLevels checks every path of this export again under the policy now,
+// just before each push and record, so a level raised after checkLevels on a
+// file the changesets do not touch (one of the starting tree) stops it too.
+func (r *exportRun) recheckLevels() error {
+	if r.repo.ExportMaxLevel == nil {
+		return nil
+	}
+	over, err := r.countOver(r.paths)
+	if err != nil {
+		return err
+	}
+	if over > 0 {
+		return &core.Error{Code: apierr.PathForbidden,
+			Message: fmt.Sprintf("export stopped: %d path(s) in repo %s are above its export_max_level %d", over, r.repo.Name, *r.repo.ExportMaxLevel)}
 	}
 	return nil
 }
@@ -384,6 +484,9 @@ func (r *exportRun) skipper(set core.RetentionRuleSet) func(string) bool {
 // after cs.
 func (r *exportRun) apply(cs core.Changeset, model *Tree, rules core.RetentionRuleSet, parent *core.SHA1) (*builtCommit, core.RetentionRuleSet, error) {
 	ctx, cc := r.ctx, r.b.core
+	if err := r.checkChangeset(cs); err != nil {
+		return nil, rules, err
+	}
 	next := rules
 	for _, f := range cs.Files {
 		if f.Path == r.prefix+core.HumConfigFile {

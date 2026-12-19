@@ -34,6 +34,9 @@ type fakeCore struct {
 	levels     map[string]core.Level
 	blobLevels map[core.Hash]map[core.Level]bool
 	levelCalls int
+	// unstorable: PutBlob refuses these levels, like a level missing from
+	// the level config (InvalidArgument).
+	unstorable map[core.Level]bool
 
 	// snapshotSetsAnchor: SnapshotToMain also sets last_exported_seq/sha to
 	// the snapshot and the source head (what this package asks core to do).
@@ -110,6 +113,9 @@ func (f *fakeCore) PutBlob(_ context.Context, level core.Level, size int64, body
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.unstorable[level] {
+		return core.BlobInfo{}, &core.Error{Code: apierr.InvalidArgument, Message: fmt.Sprintf("level %d is not in the level config", level)}
+	}
 	h := f.put(data)
 	if f.blobLevels[h] == nil {
 		f.blobLevels[h] = map[core.Level]bool{}

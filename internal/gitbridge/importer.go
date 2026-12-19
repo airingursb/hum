@@ -2,6 +2,7 @@ package gitbridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -450,6 +451,12 @@ func (im *importer) files(changes []change) ([]core.ImportedFile, error) {
 		}
 		h, err := im.storeContent(abs, ch.entry)
 		if err != nil {
+			var le *levelError
+			if errors.As(err, &le) {
+				// No path: the job status must not name a restricted path.
+				// The caller adds the commit id.
+				return nil, le.err
+			}
 			return nil, fmt.Errorf("%s: %w", ch.path, err)
 		}
 		rest = append(rest, core.ImportedFile{Path: abs, Op: op, Blob: &h, Mode: m})
@@ -457,20 +464,35 @@ func (im *importer) files(changes []change) ([]core.ImportedFile, error) {
 	return append(dels, rest...), nil
 }
 
+// levelError marks a failure to find or store at a path's level (LevelOf,
+// PutBlob). Such failures concern restricted paths most of all, so they are
+// reported with the commit id only, never the path (job status is visible to
+// callers who may not see the path).
+type levelError struct{ err error }
+
+func (e *levelError) Error() string { return e.err.Error() }
+func (e *levelError) Unwrap() error { return e.err }
+
 // storeContent stores a blob (streamed from cat-file) or, for a gitlink, the
 // submodule commit id as 40 hex characters, at the level of path abs under
 // the current policy (core.Bridge.LevelOf, #130 S-4), so restricted content
 // never lands at a lower level first.
+//
+// Errors from LevelOf and PutBlob (an unknown level, a level the store
+// refuses) come back as *levelError, which files reports without the path.
 func (im *importer) storeContent(abs string, e FileEntry) (core.Hash, error) {
 	ctx := im.ctx
 	level, err := im.b.core.LevelOf(ctx, abs)
 	if err != nil {
-		return core.Hash{}, err
+		return core.Hash{}, &levelError{err}
 	}
 	if e.Mode == ModeGitlink {
 		s := Hex(e.ID)
 		info, err := im.b.core.PutBlob(ctx, level, int64(len(s)), strings.NewReader(s))
-		return info.SHA256, err
+		if err != nil {
+			return core.Hash{}, &levelError{err}
+		}
+		return info.SHA256, nil
 	}
 	key := levelBlob{level: level, id: e.ID}
 	if h, ok := im.blobs[key]; ok {
@@ -484,11 +506,12 @@ func (im *importer) storeContent(abs string, e FileEntry) (core.Hash, error) {
 		return core.Hash{}, fmt.Errorf("object %s is a %s, want blob", Hex(e.ID), typ)
 	}
 	info, err := im.b.core.PutBlob(ctx, level, size, r)
-	if ferr := im.cat.finish(); err == nil {
-		err = ferr
-	}
+	ferr := im.cat.finish()
 	if err != nil {
-		return core.Hash{}, err
+		return core.Hash{}, &levelError{err}
+	}
+	if ferr != nil {
+		return core.Hash{}, ferr
 	}
 	if info.GitSHA1 != e.ID {
 		return core.Hash{}, fmt.Errorf("stored blob has git id %s, source %s", Hex(info.GitSHA1), Hex(e.ID))
