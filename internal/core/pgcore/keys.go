@@ -288,6 +288,20 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 	if d := auth.CheckNarrower(scopeOf(c), c.ExpiresAt, paths, ops, expires); d != nil {
 		return core.IssuedKey{}, denied(d)
 	}
+	// Revocation and the ancestor check walk the chain at most 64 deep, so
+	// the chain is capped well below that when a key is issued.
+	var depth int
+	if err := s.pool.QueryRow(ctx, `WITH RECURSIVE chain(key_id, parent_key_id, depth) AS (
+	    SELECT key_id, parent_key_id, 1 FROM access_keys WHERE key_id = $1
+	  UNION ALL
+	    SELECT k.key_id, k.parent_key_id, c.depth + 1 FROM access_keys k JOIN chain c ON k.key_id = c.parent_key_id
+	     WHERE c.depth <= $2)
+	  SELECT coalesce(max(depth), 0) FROM chain`, c.KeyID, MaxKeyChain).Scan(&depth); err != nil {
+		return core.IssuedKey{}, internal(err, "read key chain")
+	}
+	if depth >= MaxKeyChain {
+		return core.IssuedKey{}, cerrf(apierr.InvalidArgument, "key %s is %d keys below the root; keys can't be issued deeper than %d", c.KeyID, depth-1, MaxKeyChain)
+	}
 	secret, err := auth.GenerateSecret(s.rand)
 	if err != nil {
 		return core.IssuedKey{}, internal(err, "generate secret")
@@ -444,6 +458,10 @@ func (s *Service) ListKeys(ctx context.Context, c core.Caller, req core.ListKeys
 	}
 	return page, nil
 }
+
+// MaxKeyChain is the most keys in a chain from the root key down, counting
+// both ends. The recursive queries in Authenticate and RevokeKey stop at 64.
+const MaxKeyChain = 32
 
 // RevokeKey revokes a key and every key below it (13.1).
 func (s *Service) RevokeKey(ctx context.Context, c core.Caller, keyID string, reason string, idem *core.Idempotency) (core.KeyInfo, error) {

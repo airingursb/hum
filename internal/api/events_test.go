@@ -82,6 +82,7 @@ func TestCreateWebhook(t *testing.T) {
 	for i, b := range []any{
 		map[string]any{},
 		map[string]any{"url": "ftp://ci.example.com/"},
+		map[string]any{"url": "http://ci.example.com/"}, // https only by default
 		map[string]any{"url": "/relative"},
 		map[string]any{"url": "https://u:p@ci.example.com/"},
 		map[string]any{"url": "https://ci.example.com/", "types": []string{"retention.pruned"}},
@@ -173,4 +174,19 @@ func TestFeaturesOff(t *testing.T) {
 			t.Fatalf("%s %s consumed the Idempotency-Key", rt[0], rt[1])
 		}
 	}
+}
+
+func TestCreateWebhookAllowHTTP(t *testing.T) {
+	h, ff := newFeatureHarness(t)
+	h.srv = New(Config{Core: h.core, Idem: h.idem, Now: h.srv.now, Logger: quiet,
+		Events: ff, Webhooks: ff, Jobs: ff, WebhookAllowHTTP: true})
+	ff.createHook = func(_ core.Caller, r CreateWebhookRequest) (CreatedWebhook, error) {
+		return CreatedWebhook{Webhook: Webhook{HookID: hookID, URL: r.URL}, Secret: "s"}, nil
+	}
+	for i, u := range []string{"http://localhost:9000/hook", "https://ci.example.com/"} {
+		if r := h.do("POST", "/api/v1/webhooks", secretAdmin, "http-ok-"+string(rune('a'+i)), map[string]any{"url": u}); r.status != 201 {
+			t.Fatalf("POST /webhooks %s = %d %s, want 201", u, r.status, r.body)
+		}
+	}
+	h.do("POST", "/api/v1/webhooks", secretAdmin, "http-3", map[string]any{"url": "ftp://ci.example.com/"}).errObj(t, 400, apierr.InvalidArgument)
 }

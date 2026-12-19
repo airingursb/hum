@@ -154,8 +154,11 @@ func (s *Service) followStack(ctx context.Context, c core.Caller, id string, ide
 			return withDetails(cerrf(apierr.RevMismatch, "draft %s is at rev %d, not %d", d.id, d.rev, expectRev),
 				&core.RevMismatchDetails{DraftID: d.id, Expected: expectRev, Current: d.rev})
 		}
-		if d.stackedOn == "" || !live(d.state) || d.owner != c.Principal {
+		if d.stackedOn == "" || !live(d.state) {
 			return nil
+		}
+		if ok, err := s.ownsDraft(ctx, tx, c, d); err != nil || !ok {
+			return err
 		}
 		fr.stacked = true
 		name, err := s.refName(ctx, tx, d.refID)
@@ -484,8 +487,11 @@ func (s *Service) unstackGone(ctx context.Context, tx pgx.Tx, st *txState, c cor
 // followIfStacked runs followStack for a stacked draft and nothing else.
 func (s *Service) followIfStacked(ctx context.Context, c core.Caller, id string) (followResult, error) {
 	d, err := s.loadDraft(ctx, s.pool, id, false)
-	if err != nil || d.stackedOn == "" || !live(d.state) || d.owner != c.Principal {
+	if err != nil || d.stackedOn == "" || !live(d.state) {
 		return followResult{}, nil // the write reports these itself
+	}
+	if ok, err := s.ownsDraft(ctx, s.pool, c, d); err != nil || !ok {
+		return followResult{}, nil
 	}
 	return s.followStack(ctx, c, id, nil, -1)
 }

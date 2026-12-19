@@ -32,6 +32,14 @@ type Fixture interface {
 	MaxEventID(t testing.TB) int64
 }
 
+// OpenWriter is a Fixture that can hold an outbox write open: Begin takes
+// the write's event_id (inserts the row in a transaction it does not commit
+// yet) and returns it with a function that commits it. Fixtures that
+// implement it run the OutboxOrder case; the others skip it.
+type OpenWriter interface {
+	Begin(t testing.TB, ev events.OutboxEvent) (id int64, commit func())
+}
+
 // NewFixture returns an empty fixture whose leases use now.
 type NewFixture func(t *testing.T, now func() time.Time) Fixture
 
@@ -60,6 +68,7 @@ func Run(t *testing.T, newFixture NewFixture) {
 	}{
 		{"OutboxAfter", outboxAfter},
 		{"OutboxFields", outboxFields},
+		{"OutboxOrder", outboxOrder},
 		{"Webhooks", webhooks},
 		{"SaveDelivery", saveDelivery},
 		{"Leases", leases},
@@ -97,6 +106,43 @@ func outboxAfter(t *testing.T, f Fixture, _ *clock) {
 	}
 	if evs, _ := f.OutboxAfter(ctx, 0, 100); len(evs) != 5 {
 		t.Fatalf("from start: %d events", len(evs))
+	}
+}
+
+// outboxOrder checks the OutboxAfter ordering contract: while a write that
+// took a lower id is open, a write that starts after it is not returned,
+// whether the store makes the second writer wait (PG, the outbox lock) or
+// holds its row back (MemStore). Once the first commits, both are returned
+// in id order.
+func outboxOrder(t *testing.T, f Fixture, _ *clock) {
+	ow, ok := f.(OpenWriter)
+	if !ok {
+		t.Skip("fixture cannot hold an outbox write open")
+	}
+	ctx := context.Background()
+	ev := events.OutboxEvent{Type: core.EventType("changeset.merged"), Actor: json.RawMessage(`{}`), Payload: json.RawMessage(`{}`)}
+	before := f.Append(t, ev).EventID
+	first, commit := ow.Begin(t, ev)
+
+	second := make(chan int64, 1)
+	go func() { second <- f.Append(t, ev).EventID }()
+	time.Sleep(100 * time.Millisecond) // let the second write commit or block
+	evs, err := f.OutboxAfter(ctx, before, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("with id %d open, OutboxAfter(%d) returned id %d", first, before, evs[0].EventID)
+	}
+
+	commit()
+	id2 := <-second
+	if id2 <= first {
+		t.Fatalf("second write got id %d, not after %d", id2, first)
+	}
+	evs, err = f.OutboxAfter(ctx, before, 10)
+	if err != nil || len(evs) != 2 || evs[0].EventID != first || evs[1].EventID != id2 {
+		t.Fatalf("after commit: %+v, %v; want ids %d, %d", evs, err, first, id2)
 	}
 }
 
@@ -337,3 +383,8 @@ func (m memFixture) Webhook(_ testing.TB, id string) (events.Webhook, bool) {
 	return m.MemStore.Webhook(id)
 }
 func (m memFixture) MaxEventID(testing.TB) int64 { return m.MemStore.MaxEventID() }
+
+func (m memFixture) Begin(_ testing.TB, ev events.OutboxEvent) (int64, func()) {
+	tx := m.MemStore.Begin()
+	return tx.ID(), func() { tx.Commit(ev) }
+}

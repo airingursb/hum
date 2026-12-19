@@ -16,7 +16,7 @@ import (
 // ImportRequest is one import (POST /imports, 12.2).
 type ImportRequest struct {
 	Repo      string // repo name, e.g. "hum"; must exist with no content on main
-	RemoteURL string // https URL or an absolute path on the server (D22)
+	RemoteURL string // https URL or an absolute server path, plain or file:///abs/path (D22)
 	Branch    string // default: the remote's HEAD branch
 	// Resume continues after this commit of the first-parent chain (from
 	// bridge_jobs.progress.last_git_sha); nil starts from the root. Commits
@@ -93,6 +93,7 @@ func unixTime(sec int64) time.Time { return time.Unix(sec, 0).UTC() }
 // verifies every tree, then writes the import snapshot on main (12.2).
 func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (ImportResult, error) {
 	var res ImportResult
+	req.RemoteURL = NormalizeRemote(req.RemoteURL)
 	if err := ValidateRemote(req.RemoteURL, false); err != nil {
 		return res, err
 	}
@@ -103,6 +104,11 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 	}
 	repo, err := findRepo(ctx, b.core, c, req.Repo)
 	if err != nil {
+		return res, err
+	}
+	// Checked again here, not only when the job was queued: the job runs as
+	// its key re-authenticated, whose paths may have changed since.
+	if err := requireRepoScope(c, repo); err != nil {
 		return res, err
 	}
 	work, err := os.MkdirTemp(b.cfg.WorkDir, "hum-import-")

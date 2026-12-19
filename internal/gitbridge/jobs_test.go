@@ -122,3 +122,83 @@ func TestRunnerFailuresAndAuth(t *testing.T) {
 		t.Fatalf("job %+v", got)
 	}
 }
+
+func wantPathForbidden(t *testing.T, what string, err error) {
+	t.Helper()
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != apierr.PathForbidden {
+		t.Fatalf("%s: want PATH_FORBIDDEN, got %v", what, err)
+	}
+	d, ok := ce.Details.(*core.PathForbiddenDetails)
+	if !ok || d.Path != "/kb/" {
+		t.Fatalf("%s: details %#v", what, ce.Details)
+	}
+}
+
+// A key whose paths cover only part of the repo would read a partial tree
+// through core, and an export would then delete the rest from the mirror, so
+// imports and exports need the whole repo root (12.12).
+func TestRunnerNeedsWholeRepoScope(t *testing.T) {
+	fc := newFakeCore()
+	seedHistory(fc)
+	store := NewMemJobStore()
+	r := newRunner(t, fc, store)
+	ctx := context.Background()
+	scoped := func(paths ...string) core.Caller {
+		c := admin
+		c.KeyID = "k_scoped"
+		c.Paths = paths
+		return c
+	}
+	for _, paths := range [][]string{{"/kb/docs/"}, {"/kb"}, {"/other/"}, {"/kb/docs/", "/kb/notes/"}} {
+		c := scoped(paths...)
+		_, err := r.StartExport(ctx, c, "kb", ExportParams{})
+		wantPathForbidden(t, "export "+strings.Join(paths, ","), err)
+		_, err = r.StartImport(ctx, c, "kb", ImportParams{RemoteURL: "/tmp/x"})
+		wantPathForbidden(t, "import "+strings.Join(paths, ","), err)
+		_, err = r.bridge.Export(ctx, c, ExportRequest{Repo: "kb"})
+		wantPathForbidden(t, "Bridge.Export "+strings.Join(paths, ","), err)
+		_, err = r.bridge.Import(ctx, c, ImportRequest{Repo: "kb", RemoteURL: "/tmp/x"})
+		wantPathForbidden(t, "Bridge.Import "+strings.Join(paths, ","), err)
+	}
+	for _, paths := range [][]string{{"/kb/"}, {"/"}, {"/kb/docs/", "/kb/"}} {
+		if _, err := r.StartExport(ctx, scoped(paths...), "kb", ExportParams{}); err != nil {
+			t.Fatalf("export with %v: %v", paths, err)
+		}
+	}
+	if len(store.jobs) != 3 {
+		t.Fatalf("queued %d jobs, want 3", len(store.jobs))
+	}
+}
+
+// The scope is checked again when a queued job runs, as its key
+// re-authenticated: a key narrowed after the job was queued stops it before
+// anything is read or pushed.
+func TestRunnerRechecksScopeWhenJobRuns(t *testing.T) {
+	needGit(t)
+	fc := newFakeCore()
+	seedHistory(fc)
+	store := NewMemJobStore()
+	narrowed := admin
+	narrowed.Paths = []string{"/kb/docs/"}
+	r := NewRunner(newBridge(t, fc), store, &seqIDs{},
+		func(context.Context, Job) (core.Caller, error) { return narrowed, nil }, nil)
+	remote := bareRemote(t)
+	j, err := r.StartExport(context.Background(), admin, "kb", ExportParams{Push: true, Remote: remote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ran, err := r.RunOnce(context.Background()); !ran || err != nil {
+		t.Fatalf("RunOnce %v %v", ran, err)
+	}
+	got, _ := store.GetJob(context.Background(), j.ID)
+	if got.State != JobFailed || got.ErrorCode != apierr.PathForbidden {
+		t.Fatalf("job %+v", got)
+	}
+	if out := gitIn(t, remote, nil, "", "for-each-ref"); strings.TrimSpace(out) != "" {
+		t.Fatalf("remote was written: %q", out)
+	}
+	if fc.repos["kb"].LastExportedSHA != nil {
+		t.Fatal("export recorded")
+	}
+}
