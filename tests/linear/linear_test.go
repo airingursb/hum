@@ -13,11 +13,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -113,13 +115,32 @@ func TestConcurrentMergesAreLinearizable(t *testing.T) {
 			}
 		}
 	}
+	// Refused merges: conflicts (shared file only) and, rarely, merges that
+	// lost the CAS race on every retry (REF_MOVED, either kind of file).
+	// Neither was acknowledged: its draft is still open and its content never
+	// shows up (checked for own files here, for the shared file in 3).
+	var conflicts, moved []*op
 	for _, o := range refused {
-		if !o.shared || o.code != apierr.MergeConflict {
+		switch {
+		case o.code == apierr.MergeConflict && o.shared:
+			conflicts = append(conflicts, o)
+		case o.code == apierr.RefMoved:
+			moved = append(moved, o)
+		default:
 			t.Fatalf("w%02d r%d refused with %s (shared=%v); only shared-file merges may conflict", o.writer, o.round, o.code, o.shared)
 		}
+		dr, err := svc.GetDraft(ctx, admin, o.draftID)
+		if err != nil || dr.State != core.DraftOpen {
+			t.Fatalf("w%02d r%d refused (%s) but its draft is %+v %v", o.writer, o.round, o.code, dr, err)
+		}
+		if !o.shared {
+			if got := readAt(ctx, t, svc, admin, "main", o.path); got.exists {
+				t.Fatalf("w%02d r%d refused (%s) but %s is at head", o.writer, o.round, o.code, o.path)
+			}
+		}
 	}
-	if len(okShared) == 0 || len(refused) == 0 {
-		t.Fatalf("want both outcomes on the shared file to test anything: %d merged, %d conflicts", len(okShared), len(refused))
+	if len(okShared) == 0 || len(conflicts) == 0 {
+		t.Fatalf("want both outcomes on the shared file to test anything: %d merged, %d conflicts", len(okShared), len(conflicts))
 	}
 
 	// 1. Versions: every acknowledged merge has its own seq, and together with
@@ -181,7 +202,7 @@ func TestConcurrentMergesAreLinearizable(t *testing.T) {
 			}
 		}
 	}
-	for _, o := range refused {
+	for _, o := range conflicts {
 		if o.conflict.Path != shared || o.conflict.Kind != core.ConflictBothModified || o.against <= o.base {
 			t.Fatalf("w%02d r%d: conflict %+v against main@%d from base %d; want both_modified on %s after the base",
 				o.writer, o.round, o.conflict, o.against, o.base, shared)
@@ -200,7 +221,8 @@ func TestConcurrentMergesAreLinearizable(t *testing.T) {
 	if err != nil || !rep.OK {
 		t.Fatalf("audit verify: %v %+v", err, rep.FirstFailure)
 	}
-	t.Logf("%d merges: %d own, %d shared merged, %d shared conflicts", len(all), len(all)-len(okShared)-len(refused), len(okShared), len(refused))
+	t.Logf("%d merges: %d own, %d shared merged, %d shared conflicts, %d REF_MOVED after retries",
+		len(all), len(all)-len(okShared)-len(refused), len(okShared), len(conflicts), len(moved))
 }
 
 // prepare opens a draft on main and writes the op's file.
@@ -232,10 +254,18 @@ func prepare(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
 	o.draftID, o.rev = d.Draft.ID, w.Rev
 }
 
-// mergeOp merges the prepared draft, retrying REF_MOVED like the CLI does
-// (D24), and records a conflict's details.
+// mergeTries bounds the REF_MOVED retries. The CLI retries 3 times (D24);
+// this test starts many merges at once, so it retries more, with jitter, and
+// treats a merge still at REF_MOVED after that as refused, not as an error.
+const mergeTries = 8
+
+// mergeOp merges the prepared draft, retrying REF_MOVED, and records a
+// conflict's details.
 func mergeOp(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
-	for try := 0; try < 4; try++ {
+	for try := 0; try < mergeTries; try++ {
+		if try > 0 {
+			time.Sleep(time.Duration(rand.Intn(20*try)) * time.Millisecond)
+		}
 		m, err := svc.Merge(ctx, c, core.MergeRequest{DraftID: o.draftID, Rev: o.rev})
 		if err == nil {
 			if m.Unchanged {
@@ -251,6 +281,7 @@ func mergeOp(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
 			return
 		}
 		if ce.Code == apierr.RefMoved {
+			o.code = apierr.RefMoved
 			continue
 		}
 		o.code = ce.Code
@@ -264,7 +295,7 @@ func mergeOp(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
 		}
 		return
 	}
-	o.err = errors.New("REF_MOVED after 4 tries")
+	// still REF_MOVED: refused, o.code says so
 }
 
 func mergeOnce(ctx context.Context, t *testing.T, svc *pgcore.Service, c core.Caller, ch core.Change) *op {
