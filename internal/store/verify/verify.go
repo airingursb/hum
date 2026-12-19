@@ -88,11 +88,18 @@ type Options struct {
 	// Check.Truncated); 0 means DefaultMaxProblems.
 	MaxProblems int
 	// Levels is the deployment level config the level_coverage check
-	// compiles the policy with; nil means core.DefaultLevelConfig(). It must
-	// be the config humd runs with (HUM_LEVELS_FILE). There is no
-	// store.LoadLevels on this branch yet; when it lands, humverify should
-	// load the same file and pass it here.
+	// compiles the policy with; nil means core.DefaultLevelConfig(), and then
+	// the check ends with an error when levels_used names a level that config
+	// does not know (a deployment with its own levels file). It must be the
+	// config humd runs with (HUM_LEVELS_FILE). There is no store.LoadLevels on
+	// this branch yet; when it lands, humverify should load the same file and
+	// pass it here.
 	Levels *core.LevelConfig
+	// LevelsStatementTimeout is the statement_timeout the level_coverage
+	// transaction sets for itself (SET LOCAL, overriding the connection's);
+	// 0 means DefaultLevelsStatementTimeout, < 0 keeps the connection's. A
+	// statement that runs past it ends the check with an error.
+	LevelsStatementTimeout time.Duration
 }
 
 // Status of one check.
