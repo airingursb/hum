@@ -224,3 +224,69 @@ func isCode(err error, code apierr.Code) bool {
 	var ce *core.Error
 	return errors.As(err, &ce) && ce.Code == code
 }
+
+// A crash after CreateWebhook commits but before the HTTP layer stores the
+// 201 reply: the retry with the same Idempotency-Key replays the first hook
+// (same hook_id and secret) and webhooks has one row (D21).
+func TestEventsAPICreateWebhookCrashWindow(t *testing.T) {
+	ctx := context.Background()
+	a, es, db := newEventsAPI(t, false)
+	idems := store.NewIdemStore(db.Pool)
+
+	cw, idem := newCrashWindow(t, idems, "wh-1", 201)
+	created, err := a.CreateWebhook(ctx, adminCaller, api.CreateWebhookRequest{URL: "https://example.com/h", Idem: idem})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cw.replay()
+	var stored api.CreatedWebhook
+	if err := json.Unmarshal(got.Response, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if got.StatusCode != 201 || stored.Webhook.HookID != created.Webhook.HookID || stored.Secret != created.Secret {
+		t.Fatalf("stored reply %d %s, created %s", got.StatusCode, got.Response, created.Webhook.HookID)
+	}
+	cw.complete(201, []byte(`{}`))
+	if again := cw.replay(); string(again.Response) != string(got.Response) {
+		t.Fatalf("Complete after the store's write changed the reply to %s", again.Response)
+	}
+	if hooks, err := es.Webhooks(ctx); err != nil || len(hooks) != 1 {
+		t.Fatalf("webhooks = %d (%v), want 1", len(hooks), err)
+	}
+
+	// A rejected request stores nothing; the HTTP layer settles the key.
+	cw2, idem2 := newCrashWindow(t, idems, "wh-2", 201)
+	if _, err := a.CreateWebhook(ctx, adminCaller, api.CreateWebhookRequest{URL: "http://example.com/h", Idem: idem2}); !isCode(err, apierr.InvalidArgument) {
+		t.Fatalf("http URL: %v", err)
+	}
+	cw2.pending()
+}
+
+// The same window on DELETE /webhooks/{hook_id}: the retry replays 204
+// instead of answering NOT_FOUND for the hook the first request removed.
+func TestEventsAPIDeleteWebhookCrashWindow(t *testing.T) {
+	ctx := context.Background()
+	a, es, db := newEventsAPI(t, false)
+	idems := store.NewIdemStore(db.Pool)
+	created, err := a.CreateWebhook(ctx, adminCaller, api.CreateWebhookRequest{URL: "https://example.com/h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cw, idem := newCrashWindow(t, idems, "del-1", 204)
+	if err := a.DeleteWebhook(ctx, adminCaller, created.Webhook.HookID, idem); err != nil {
+		t.Fatal(err)
+	}
+	if got := cw.replay(); got.StatusCode != 204 || got.Response != nil {
+		t.Fatalf("stored reply %d %q, want 204 with no body", got.StatusCode, got.Response)
+	}
+	if hooks, err := es.Webhooks(ctx); err != nil || len(hooks) != 0 {
+		t.Fatalf("webhooks = %d (%v), want 0", len(hooks), err)
+	}
+
+	cw2, idem2 := newCrashWindow(t, idems, "del-2", 204)
+	if err := a.DeleteWebhook(ctx, adminCaller, created.Webhook.HookID, idem2); !isCode(err, apierr.NotFound) {
+		t.Fatalf("second delete: %v", err)
+	}
+	cw2.pending()
+}

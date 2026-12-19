@@ -112,11 +112,9 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 			in.Idem = idem
 			return rc.s.core.IssueKey(ctx, rc.caller, in)
 		},
-		// TODO(design): the stored idempotent response of POST /keys holds
-		// the plaintext secret (idempotency_keys.response, 14 days), which
-		// D4 says the database never stores. Kept byte-exact for now so a
-		// replay still returns the secret; to be decided.
-		wire: wireAs(func(k core.IssuedKey) any { return wireKeyIssued{Key: toKey(k.Info), Secret: k.Secret} }),
+		// The secret is sent once and never stored for replay (D4, D40).
+		wire:   wireAs(func(k core.IssuedKey) any { return wireKeyIssued{Key: toKey(k.Info), Secret: k.Secret} }),
+		secret: keySecretReply,
 	}, nil
 }
 

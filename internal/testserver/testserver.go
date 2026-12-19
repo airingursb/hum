@@ -70,6 +70,10 @@ type Options struct {
 	// elsewhere; 0 means 200 ms. Jobs queued through this server start at
 	// once.
 	JobPoll time.Duration
+	// WrapIdem, when set, wraps the idempotency store the API uses, for
+	// tests that stand in for a crash between a write and the HTTP layer
+	// storing its reply.
+	WrapIdem func(api.IdemStore) api.IdemStore
 }
 
 // Server is one running in-process humd.
@@ -225,12 +229,16 @@ func Start(ctx context.Context, opt Options) (srv *Server, err error) {
 	s.Jobs = store.NewJobStore(s.Pool, 0)
 	s.Runner = gitbridge.NewRunner(s.Bridge, s.Jobs, ids, store.NewKeyCaller(s.Pool).JobCaller(), nil)
 
+	var idem api.IdemStore = store.NewIdemStore(s.Pool)
+	if opt.WrapIdem != nil {
+		idem = opt.WrapIdem(idem)
+	}
 	apiSrv := api.New(api.Config{
 		Core:     s.Core,
 		Events:   s.EventsAPI,
 		Webhooks: s.EventsAPI,
 		Jobs:     gitbridge.APIJobs{Runner: s.Runner},
-		Idem:     store.NewIdemStore(s.Pool),
+		Idem:     idem,
 		Version:  orDefault(opt.Version, "testserver"),
 		PingDB:   func(ctx context.Context) error { return store.Ready(ctx, s.Pool) },
 		PingObjectStore: func(ctx context.Context) error {

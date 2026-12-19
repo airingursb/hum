@@ -42,10 +42,35 @@ func NewJobStore(pool *pgxpool.Pool, staleAfter time.Duration) *JobStore {
 	return &JobStore{pool: pool, stale: staleAfter}
 }
 
+var _ gitbridge.IdemJobStore = (*JobStore)(nil)
+
 // CreateJob inserts a queued job; NOT_FOUND when the repo does not exist,
 // ALREADY_EXISTS for a duplicate id.
 func (s *JobStore) CreateJob(ctx context.Context, j gitbridge.Job) error {
-	tag, err := s.pool.Exec(ctx, `
+	return createJob(ctx, s.pool, j)
+}
+
+// CreateJobIdem: see gitbridge.IdemJobStore. The job row and the reply to
+// the request that queued it commit together (D21), so a retry with the
+// same Idempotency-Key finds the reply and never queues a second job.
+func (s *JobStore) CreateJobIdem(ctx context.Context, j gitbridge.Job, idem *core.Idempotency, result any) error {
+	status, body, ok, err := idemReply(idem, result)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return s.CreateJob(ctx, j)
+	}
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := createJob(ctx, tx, j); err != nil {
+			return err
+		}
+		return FinishIdempotency(ctx, tx, idem.ScopeHash, status, body)
+	})
+}
+
+func createJob(ctx context.Context, q Querier, j gitbridge.Job) error {
+	tag, err := q.Exec(ctx, `
 		INSERT INTO bridge_jobs (job_id, kind, repo_id, state, params, progress, result, error_code, error,
 			created_by, key_id, created_at, started_at, finished_at, updated_at)
 		SELECT $1, $2, r.repo_id, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, $12, $13, $14
@@ -61,7 +86,7 @@ func (s *JobStore) CreateJob(ctx context.Context, j gitbridge.Job) error {
 		return nil
 	}
 	var exists bool
-	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bridge_jobs WHERE job_id = $1)`, j.ID).Scan(&exists); err != nil {
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bridge_jobs WHERE job_id = $1)`, j.ID).Scan(&exists); err != nil {
 		return fmt.Errorf("store: create job: %w", err)
 	}
 	if exists {

@@ -850,7 +850,10 @@ func TestKeys(t *testing.T) {
 		key["expires_at"] != "2026-12-19T11:00:00Z" || key["parent_key_id"] != callers[secretAdmin].KeyID || key["can_merge"] != false {
 		t.Fatalf("issue: %d %s", r.status, r.body)
 	}
-	checkStored(t, h, "IssueKey", r)
+	// The stored reply has no secret (D40); TestIssueKeyReplayNeverStoresSecret.
+	if rec, ok := h.idem.Get(h.core.lastIdem("IssueKey").ScopeHash); !ok || rec.StatusCode != 201 || bytes.Contains(rec.Response, []byte(m["secret"].(string))) {
+		t.Fatalf("issue stored: %+v", rec)
+	}
 
 	h.do("DELETE", "/api/v1/keys/k_01JFR3ZB8W1V2Q6X7Y8Z9A0B9Z", secretAdmin, "", nil).errObj(t, 400, apierr.IdemKeyRequired)
 	r = h.do("DELETE", "/api/v1/keys/k_01JFR3ZB8W1V2Q6X7Y8Z9A0B9Z?reason=done", secretAdmin, "rv", nil)

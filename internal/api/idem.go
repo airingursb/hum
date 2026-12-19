@@ -64,7 +64,8 @@ type IdemStore interface {
 
 	// Complete stores the final (status, body) of a reserved row and marks it
 	// done. In production core writes the final result inside its business
-	// transaction through core.Idempotency (D21); the HTTP layer calls
+	// transaction through core.Idempotency (D21), and so do the PG stores
+	// behind Jobs and Webhooks for the rows they insert; the HTTP layer calls
 	// Complete afterwards, which is a no-op when core already did so. It
 	// covers final outcomes that never reached core's transaction (for
 	// example a PATH_FORBIDDEN raised in core's precheck) and fakes in tests.
