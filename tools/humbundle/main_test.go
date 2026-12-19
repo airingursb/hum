@@ -22,7 +22,36 @@ import (
 func envOf(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
 func TestParseUsage(t *testing.T) {
-	base := map[string]string{"HUM_PG_DSN": "postgres://x", "HUM_FS_DIR": "/tmp/o", "HUM_KEY": "k"}
+	base := map[string]string{"HUM_PG_DSN": "postgres://x", "HUM_FS_DIR": "/tmp/o", "HUM_KEY": "k",
+		"HUM_GIT_COMMITTER_NAME": "hum bot", "HUM_GIT_COMMITTER_EMAIL": "bot@example.com"}
+	fromEnv := gitbridge.Identity{Name: "hum bot", Email: "bot@example.com"}
+	env := func(over map[string]string) func(string) string {
+		m := map[string]string{}
+		for k, v := range base {
+			m[k] = v
+		}
+		for k, v := range over {
+			m[k] = v
+		}
+		return envOf(m)
+	}
+	// The committer has no default; flags win over the environment.
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+		want gitbridge.Identity
+	}{
+		{"from env", nil, nil, fromEnv},
+		{"from flags", []string{"-committer-name", "x", "-committer-email", "x@example.com"},
+			map[string]string{"HUM_GIT_COMMITTER_NAME": "", "HUM_GIT_COMMITTER_EMAIL": ""}, gitbridge.Identity{Name: "x", Email: "x@example.com"}},
+		{"flag over env", []string{"-committer-name", "x"}, nil, gitbridge.Identity{Name: "x", Email: "bot@example.com"}},
+	} {
+		o, err := parse(append([]string{"-repo", "a"}, tc.args...), env(tc.env), &bytes.Buffer{})
+		if err != nil || o.committer != tc.want {
+			t.Errorf("committer %s: %+v, %v; want %+v", tc.name, o.committer, err, tc.want)
+		}
+	}
 	for _, tc := range []struct {
 		name string
 		args []string
@@ -31,6 +60,10 @@ func TestParseUsage(t *testing.T) {
 	}{
 		{"ok", []string{"-repo", "a, b"}, nil, ""},
 		{"repos from env", nil, map[string]string{"HUM_BUNDLE_REPOS": "a"}, ""},
+		{"no committer name", []string{"-repo", "a"}, map[string]string{"HUM_GIT_COMMITTER_NAME": ""}, "HUM_GIT_COMMITTER_NAME"},
+		{"no committer email", []string{"-repo", "a"}, map[string]string{"HUM_GIT_COMMITTER_EMAIL": ""}, "HUM_GIT_COMMITTER_EMAIL"},
+		{"no committer", []string{"-repo", "a"}, map[string]string{"HUM_GIT_COMMITTER_NAME": "", "HUM_GIT_COMMITTER_EMAIL": ""}, "-committer-name"},
+		{"blank committer flag", []string{"-repo", "a", "-committer-name", " "}, nil, "HUM_GIT_COMMITTER_NAME"},
 		{"no repo", nil, nil, "-repo"},
 		{"repo and all", []string{"-repo", "a", "-all"}, nil, "not both"},
 		{"remote needs one repo", []string{"-repo", "a,b", "-remote", "/r"}, nil, "exactly one"},
@@ -44,19 +77,12 @@ func TestParseUsage(t *testing.T) {
 		{"stray argument", []string{"-repo", "a", "extra"}, nil, "unexpected"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			env := map[string]string{}
-			for k, v := range base {
-				env[k] = v
-			}
-			for k, v := range tc.env {
-				env[k] = v
-			}
-			o, err := parse(tc.args, envOf(env), &bytes.Buffer{})
+			o, err := parse(tc.args, env(tc.env), &bytes.Buffer{})
 			if tc.want == "" {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(o.repos) == 0 || o.committer != (gitbridge.Identity{Name: "hum", Email: "hum@localhost"}) {
+				if len(o.repos) == 0 || o.committer != fromEnv {
 					t.Fatalf("options %+v", o)
 				}
 				return
@@ -69,6 +95,11 @@ func TestParseUsage(t *testing.T) {
 	var out, errb bytes.Buffer
 	if code := run(context.Background(), []string{"-h"}, envOf(base), &out, &errb); code != 0 {
 		t.Fatalf("-h exit %d", code)
+	}
+	errb.Reset()
+	if code := run(context.Background(), []string{"-repo", "a"}, env(map[string]string{"HUM_GIT_COMMITTER_EMAIL": ""}), &out, &errb); code != 2 ||
+		!strings.Contains(errb.String(), "HUM_GIT_COMMITTER_EMAIL is required") {
+		t.Fatalf("no committer email: exit %d, stderr %s", code, errb.String())
 	}
 	if code := run(context.Background(), nil, envOf(base), &out, &errb); code != 2 {
 		t.Fatalf("no repo: exit %d", code)
@@ -154,6 +185,9 @@ func TestRunBundlesRepo(t *testing.T) {
 		"HUM_FS_DIR":      objDir,
 		"HUM_KEY":         issued.Secret,
 		"HUM_GIT_WORKDIR": t.TempDir(),
+
+		"HUM_GIT_COMMITTER_NAME":  "hum bot",
+		"HUM_GIT_COMMITTER_EMAIL": "bot@example.com",
 	}
 	var out, errb bytes.Buffer
 	if code := run(ctx, []string{"-repo", "cli"}, envOf(env), &out, &errb); code != 0 {
@@ -167,6 +201,9 @@ func TestRunBundlesRepo(t *testing.T) {
 	keyOn := func(t time.Time) string { return "backup/bundles/cli/" + t.UTC().Format("2006-01-02") + ".bundle" }
 	if l.Error != "" || l.Commits != 1 || l.Head == "" || (l.Key != keyOn(time.Now()) && l.Key != keyOn(time.Now().Add(-time.Minute))) {
 		t.Fatalf("result %+v", l)
+	}
+	if l.Committer != "hum bot <bot@example.com>" || !strings.Contains(errb.String(), "committer hum bot <bot@example.com>") {
+		t.Fatalf("committer in output %q, stderr %s", l.Committer, errb.String())
 	}
 	rc, err := objects.Get(ctx, l.Key)
 	if err != nil {
@@ -201,6 +238,9 @@ func TestRunBundlesRepo(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(clone, "big.bin")); err != nil || !bytes.Equal(got, big) {
 		t.Fatalf("big.bin in the clone: %d bytes, %v", len(got), err)
+	}
+	if c := git(clone, "log", "-1", "--format=%cn <%ce>"); c != l.Committer {
+		t.Fatalf("head committer %q, output says %q", c, l.Committer)
 	}
 	git(clone, "fsck", "--no-dangling")
 

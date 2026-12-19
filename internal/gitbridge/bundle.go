@@ -68,6 +68,9 @@ type BundleResult struct {
 	// repo that was never imported.
 	SourceHead string `json:"source_head,omitempty"`
 	Remote     string `json:"remote,omitempty"`
+	// Committer is the committer identity of the commits built from hum,
+	// "Name <email>"; it has to be humd's for Head to match the export.
+	Committer string `json:"committer,omitempty"`
 }
 
 // ErrNothingToBundle: the repo has no exported commit and no imported
@@ -93,9 +96,14 @@ func (b *Bridge) Bundle(ctx context.Context, c core.Caller, objects BundleObject
 	if objects == nil {
 		return res, errors.New("gitbridge: Bundle needs an object store")
 	}
+	// No default identity: the committer is part of every exported commit
+	// id, and before the first export there is no recorded commit to catch a
+	// wrong one, so a guessed identity would make a bundle whose commits are
+	// not the ones the export will push, and nothing would say so.
 	if b.cfg.Committer.Name == "" || b.cfg.Committer.Email == "" {
-		return res, errors.New("gitbridge: Config.Committer is required for a bundle (it is part of every exported commit)")
+		return res, errors.New("gitbridge: Config.Committer (name and email) is required for a bundle and must be the identity humd exports with; it is part of every exported commit id")
 	}
+	res.Committer = b.cfg.Committer.Name + " <" + b.cfg.Committer.Email + ">"
 	repo, err := findRepo(ctx, b.core, c, req.Repo)
 	if err != nil {
 		return res, err
@@ -327,25 +335,31 @@ func (b *Bridge) importedHead(ctx context.Context, c core.Caller, repo core.Repo
 const fetchRefs = "refs/hum/src/"
 
 // fetchCommit brings commit id and everything it reaches into dir from
-// remote: first every branch (the imported head is normally on one), then,
-// if that did not bring it, the commit by id (needs a server that allows
-// it). It leaves no refs behind, so the bundle holds only what the caller
-// points a ref at; the objects stay (auto gc is off for the fetch, and
-// nothing else here runs gc).
+// remote: first the commit by id, which brings only the imported history
+// (git protocol v2 servers, and v0 ones with uploadpack.allowReachableSHA1InWant,
+// allow it); if the server refuses that or it did not bring the whole
+// history, every branch (the imported head is normally on one), which may
+// also bring branches the bundle does not need. It leaves no refs behind, so
+// the bundle holds only what the caller points a ref at; the objects stay
+// (auto gc is off for the fetch, and nothing else here runs gc).
 func fetchCommit(ctx context.Context, g *gitRunner, dir, remote string, id core.SHA1) error {
 	fetch := func(refspec string) error {
 		_, err := g.run(ctx, dir, remote, exportProtocols, nil, "-c", "gc.auto=0", "fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "--",
 			remote, refspec)
 		return err
 	}
-	err := fetch("+refs/heads/*:" + fetchRefs + "*")
-	if err == nil && !hasCommit(ctx, g, dir, id) {
-		if err = fetch("+" + Hex(id) + ":" + fetchRefs + "imported-head"); err == nil && !hasCommit(ctx, g, dir, id) {
-			err = errors.New("commit not found")
+	byID := fetch("+" + Hex(id) + ":" + fetchRefs + "imported-head")
+	if byID != nil || !hasCommit(ctx, g, dir, id) {
+		err := fetch("+refs/heads/*:" + fetchRefs + "*")
+		if err == nil && !hasCommit(ctx, g, dir, id) {
+			err = errors.New("commit not found on any branch")
 		}
-	}
-	if err != nil {
-		return fmt.Errorf("gitbridge: remote %s does not have the imported head %s: %w", remote, Hex(id), err)
+		if err != nil {
+			if byID != nil {
+				err = fmt.Errorf("by id: %v; by branches: %w", byID, err)
+			}
+			return fmt.Errorf("gitbridge: remote %s does not have the imported head %s: %w", remote, Hex(id), err)
+		}
 	}
 	out, err := g.run(ctx, dir, "", "", nil, "for-each-ref", "--format=delete %(refname)", fetchRefs)
 	if err != nil {

@@ -454,3 +454,109 @@ func TestBundleRemoteWithoutHistory(t *testing.T) {
 		t.Fatal("a failed bundle was uploaded")
 	}
 }
+
+// Bundle has no default committer: before the first export nothing would
+// catch a wrong one, so a caller that does not give one gets an error, not a
+// bundle whose commit ids differ from the export's.
+func TestBundleNeedsCommitter(t *testing.T) {
+	e := newBundleEnv(t)
+	ctx := context.Background()
+	const name = "who"
+	if _, err := e.svc.CreateRepo(ctx, e.admin, core.CreateRepoRequest{Name: name}); err != nil {
+		t.Fatal(err)
+	}
+	e.mergeChanges(t, "feat: start", change{"/who/a.txt", str("a\n")})
+	for _, id := range []gb.Identity{{}, {Name: "hum"}, {Email: "hum@noreply.example.com"}} {
+		b := gb.New(e.svc, gb.Config{WorkDir: t.TempDir(), Committer: id})
+		_, err := b.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Key: "backup/who.bundle"})
+		if err == nil || !strings.Contains(err.Error(), "Committer") {
+			t.Fatalf("committer %+v: err %v, want a Committer error", id, err)
+		}
+		if ok, _ := e.objects.Exists(ctx, "backup/who.bundle"); ok {
+			t.Fatalf("committer %+v: a bundle was uploaded", id)
+		}
+	}
+	res, clone := e.bundleAndCheck(t, gb.BundleRequest{Repo: name})
+	if res.Committer != "hum <hum@noreply.example.com>" {
+		t.Fatalf("result committer %q", res.Committer)
+	}
+	if got := bgit(t, clone, "", "log", "-1", "--format=%cn <%ce>"); got != res.Committer {
+		t.Fatalf("head committer %q, result says %q", got, res.Committer)
+	}
+}
+
+// gitWrapper writes a git that logs the refspec of every fetch to the
+// returned log file and, with refuseByID, fails a fetch of anything but a
+// refs/ pattern, like a server that does not serve commits by id.
+func gitWrapper(t *testing.T, refuseByID bool) (bin, log string) {
+	t.Helper()
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git binary not installed")
+	}
+	dir := t.TempDir()
+	bin, log = filepath.Join(dir, "git"), filepath.Join(dir, "fetch.log")
+	refuse := ""
+	if refuseByID {
+		refuse = `case "$last" in "+refs/"*) ;; *) echo "fatal: refused by test" >&2; exit 128;; esac`
+	}
+	script := "#!/bin/sh\nfor a; do last=$a; done\n" +
+		"case \" $* \" in *\" fetch \"*)\n  printf '%s\\n' \"$last\" >> '" + log + "'\n  " + refuse + "\n  ;;\nesac\n" +
+		"exec '" + real + "' \"$@\"\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, log
+}
+
+func fetchLog(t *testing.T, log string) []string {
+	t.Helper()
+	b, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Fields(string(b))
+}
+
+// The imported history is fetched by the imported head's id, so branches of
+// the remote the bundle does not need are not downloaded; a server that
+// refuses that is asked for its branches instead.
+func TestBundleFetchesImportedHeadByID(t *testing.T) {
+	e := newBundleEnv(t)
+	ctx := context.Background()
+	src := buildEdgeRepo(t)
+	srcHead := bgit(t, src.dir, "", "rev-parse", "main")
+	remote := filepath.Join(t.TempDir(), "export.git")
+	bgit(t, filepath.Dir(remote), "", "clone", "-q", "--bare", src.dir, remote)
+	const name = "edge"
+	if _, err := e.svc.CreateRepo(ctx, e.admin, core.CreateRepoRequest{Name: name, ExportRemote: remote}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.bridge.Import(ctx, e.admin, gb.ImportRequest{Repo: name, RemoteURL: src.dir}); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	e.mergeChanges(t, "docs: add a note", change{"/edge/docs/note.md", str("written in hum\n")})
+
+	committer := gb.Identity{Name: "hum", Email: "hum@noreply.example.com"}
+	byIDRefspec := "+" + srcHead + ":refs/hum/src/imported-head"
+
+	bin, log := gitWrapper(t, false)
+	e.bridge = gb.New(e.svc, gb.Config{WorkDir: t.TempDir(), Committer: committer, Git: bin})
+	res, _ := e.bundleAndCheck(t, gb.BundleRequest{Repo: name, Key: "backup/edge/by-id.bundle"})
+	if res.SourceHead != srcHead || res.Commits != 1 {
+		t.Fatalf("bundle %+v", res)
+	}
+	if got := fetchLog(t, log); len(got) != 1 || got[0] != byIDRefspec {
+		t.Fatalf("fetches %q, want only %q", got, byIDRefspec)
+	}
+
+	bin2, log2 := gitWrapper(t, true)
+	e.bridge = gb.New(e.svc, gb.Config{WorkDir: t.TempDir(), Committer: committer, Git: bin2})
+	res2, _ := e.bundleAndCheck(t, gb.BundleRequest{Repo: name, Key: "backup/edge/by-branches.bundle"})
+	if res2.Head != res.Head {
+		t.Fatalf("fallback bundle head %s, by-id bundle head %s", res2.Head, res.Head)
+	}
+	if got := fetchLog(t, log2); len(got) != 2 || got[0] != byIDRefspec || got[1] != "+refs/heads/*:refs/hum/src/*" {
+		t.Fatalf("fetches %q, want by id then by branches", got)
+	}
+}
