@@ -211,6 +211,68 @@ func TestCollisionOrder(t *testing.T) {
 	}
 }
 
+// recCore records the Files of every AppendImported call.
+type recCore struct {
+	*fakeCore
+	files [][]core.ImportedFile
+}
+
+func (c *recCore) AppendImported(ctx context.Context, cl core.Caller, req core.ImportedChangeset) (core.ChangesetRef, error) {
+	c.files = append(c.files, append([]core.ImportedFile(nil), req.Files...))
+	return c.fakeCore.AppendImported(ctx, cl, req)
+}
+
+// The order AppendImported gets a commit's files in is the order nameCheck
+// (fileBefore) and tests/importnames (sendBefore) assume core inserts them
+// in: deletes first, then added and changed files segment by segment in
+// name order, so x/q before x-y and x.md, a/b/c before a.md. Neither git's
+// tree order nor a plain string sort gives that; if diff's order changes,
+// this fails before the collision checks silently name the wrong path.
+func TestImportSendOrder(t *testing.T) {
+	src := newTestRepo(t)
+	src.step(caseStep{write: []string{"k.md", "k/z", "m.md", "x.md"}}, "one")
+	src.step(caseStep{del: []string{"k.md", "k/z"}, write: []string{"x.md", "x0", "x/q", "x-y", "ab", "a/b/c", "a.md"}}, "two")
+
+	rc := &recCore{fakeCore: newFakeCore()}
+	rc.addRepo("hum")
+	if _, err := newBridge(t, rc).Import(context.Background(), admin, ImportRequest{Repo: "hum", RemoteURL: src.dir}); err != nil {
+		t.Fatal(err)
+	}
+	type sent struct {
+		op   core.FileOp
+		path string
+	}
+	want := [][]sent{
+		{{core.OpAdd, "k/z"}, {core.OpAdd, "k.md"}, {core.OpAdd, "m.md"}, {core.OpAdd, "x.md"}},
+		{{core.OpDelete, "k/z"}, {core.OpDelete, "k.md"},
+			{core.OpAdd, "a/b/c"}, {core.OpAdd, "a.md"}, {core.OpAdd, "ab"},
+			{core.OpAdd, "x/q"}, {core.OpAdd, "x-y"}, {core.OpModify, "x.md"}, {core.OpAdd, "x0"}},
+	}
+	if len(rc.files) != len(want) {
+		t.Fatalf("%d appends, want %d", len(rc.files), len(want))
+	}
+	for i, files := range rc.files {
+		var got []sent
+		for _, f := range files {
+			got = append(got, sent{f.Op, strings.TrimPrefix(f.Path, "/hum/")})
+		}
+		if len(got) != len(want[i]) {
+			t.Fatalf("commit %d: sent %v, want %v", i, got, want[i])
+		}
+		for j := range got {
+			if got[j] != want[i][j] {
+				t.Fatalf("commit %d: sent %v, want %v", i, got, want[i])
+			}
+		}
+		// and fileBefore agrees, within the deletes and within the rest
+		for j := 1; j < len(got); j++ {
+			if (got[j-1].op == core.OpDelete) == (got[j].op == core.OpDelete) && !fileBefore(got[j-1].path, got[j].path) {
+				t.Fatalf("commit %d: fileBefore(%q, %q) is false", i, got[j-1].path, got[j].path)
+			}
+		}
+	}
+}
+
 func TestNameFoldIsCores(t *testing.T) {
 	nc := (&importer{}).newNameCheck()
 	same := [][2]string{{"README", "readme"}, {jCaron1, jCaron2}, {sharpS, "STRASSE"}, {"ﬀ", "FF"}}

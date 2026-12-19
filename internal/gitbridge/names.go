@@ -403,6 +403,8 @@ func (nc *nameCheck) collide(sides []side) found {
 		case len(ins) > 1:
 			c = &collision{path: ins[1], other: ins[0]}
 		}
+		// Single names of one directory, so plain name order is the send
+		// order here; across directories found.add orders by fileBefore.
 		if c != nil && (f.file == nil || c.path < f.file.path) {
 			f.file = c
 		}

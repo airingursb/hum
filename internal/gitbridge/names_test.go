@@ -225,3 +225,54 @@ func TestImportSameTreeTwoPlaces(t *testing.T) {
 	wantInvalidPath(t, err, bad, long+"/"+strings.Repeat("f", 200)+".md", "too_long")
 	wantNothingWritten(t, fc)
 }
+
+// One new subtree SHA added first at a short place (fine), then inside a
+// directory that already exists at a deep place, where its file goes over
+// 4096 bytes. The second time addedAt gets it straight from the added cache
+// (no addedTree walk above it), so this holds that a cache hit still has
+// its length checked against where it is.
+func TestImportAddedCacheHitRechecksLength(t *testing.T) {
+	file := strings.Repeat("f", 200) + ".md"
+	long := strings.TrimSuffix(strings.Repeat(strings.Repeat("d", 199)+"/", 20), "/")
+	for _, sameCommit := range []bool{false, true} {
+		name := "later commit"
+		if sameCommit {
+			name = "same commit"
+		}
+		t.Run(name, func(t *testing.T) {
+			src := newTestRepo(t)
+			mktree := func(entries ...string) string {
+				return gitIn(t, src.dir, []byte(strings.Join(entries, "")), "", "mktree", "-z")
+			}
+			blob := gitIn(t, src.dir, []byte("x\n"), "", "hash-object", "-w", "--stdin")
+			sub := mktree("100644 blob " + blob + "\t" + file + "\x00")
+			keep := "100644 blob " + blob + "\tk.md\x00"
+			// chain puts leaf at long/, returning the root entry for it
+			chain := func(leaf string) string {
+				segs := strings.Split(long, "/")
+				id := leaf
+				for i := len(segs) - 1; i >= 1; i-- {
+					id = mktree("040000 tree " + id + "\t" + segs[i] + "\x00")
+				}
+				return "040000 tree " + id + "\t" + segs[0] + "\x00"
+			}
+			atA := "040000 tree " + sub + "\ta\x00"
+			deep1 := chain(mktree(keep))
+			deep2 := chain(mktree(keep, atA))
+
+			root1 := mktree(deep1)
+			if !sameCommit {
+				root1 = mktree(atA, deep1)
+			}
+			one := gitIn(t, src.dir, nil, src.date(), "commit-tree", root1, "-m", "one")
+			bad := gitIn(t, src.dir, nil, src.date(), "commit-tree", mktree(atA, deep2), "-p", one, "-m", "two")
+			src.git("update-ref", "refs/heads/main", bad)
+
+			fc := newFakeCore()
+			fc.addRepo("hum")
+			_, err := newBridge(t, fc).Import(context.Background(), admin, ImportRequest{Repo: "hum", RemoteURL: src.dir})
+			wantInvalidPath(t, err, bad, long+"/a/"+file, "too_long")
+			wantNothingWritten(t, fc)
+		})
+	}
+}
