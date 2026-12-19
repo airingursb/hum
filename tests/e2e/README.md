@@ -1,6 +1,6 @@
-# tests/e2e：v0.1 验收清单第 1～17 条
+# tests/e2e：v0.1 验收清单第 1～17 条，v0.2 回收第 21、22 条
 
-设计稿 19.7 的第 1～17 条，一条一个 Go 测试（`TestRow01Deploy` … `TestRow17AuditTamper`），一条命令跑完，每条输出打勾、失败原因或跳过原因。每条用到的接口和表见 [docs/acceptance.md](../../docs/acceptance.md)。第 18 条（自举）靠人看；第 19、20 条（压测）另有命令（issue #32）。
+设计稿 19.7 的第 1～17 条，一条一个 Go 测试（`TestRow01Deploy` … `TestRow17AuditTamper`），一条命令跑完，每条输出打勾、失败原因或跳过原因。每条用到的接口和表见 [docs/acceptance.md](../../docs/acceptance.md)。第 18 条（自举）靠人看；第 19、20 条（压测）另有命令（issue #32）。v0.2 加的第 21、22 条（保留策略回收，#119 R9）见下面「v0.2 回收的两条」。
 
 ## 怎么跑
 
@@ -44,6 +44,13 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 `internal/testserver` 把现有的包按 humd 的样子接起来：`store.Open` + `store.Migrate`（新库）→ `store.FSStore`（临时目录，`/_objects/` 下发签名下载）→ `store.ULIDs` → `merge.Merger` → `events.Dispatcher`（核心层提交后叫醒它，`store.Listener` 听 `hum_events` 也叫醒它；推送前按订阅钥匙的路径过滤，`store.KeyAccess`）→ `store.EventsAPI`（`GET /events`、`/webhooks`）→ `gitbridge.Runner` 加 `store.JobStore`（`/imports`、`/exports`，任务存 `bridge_jobs`）→ `pgcore.Service` → `api.Server` 挂在 `httptest.Server` 上，第一把管理员钥匙用 `Bootstrap` 发。它不是 `cmd/humd`（issue #23）。三处只适合测试：webhook 签名密钥明文存（`store.PlainSecrets`，humd 用 `HUM_MASTER_KEY` 的密钥盒）；webhook 地址允许 http；每次一个新库，关的时候删掉。
 
 第 3、13 条的导入导出在服务端跑（`POST /imports`、`POST /exports`），源仓和导出用的裸仓都在本机临时目录，所以对着外部 humd 跑时，那个 humd 要能读写这台机器的这些目录。第 3、13、16 条没有对应的 `hum` 命令时会记一条 `note:`，直接调接口。
+
+## v0.2 回收的两条（第 21、22 条）
+
+回收作业只在 `cmd/humd` 里跑（R6），`internal/testserver` 不跑它，所以这两条各自现编一个 `./cmd/humd`（`HUM_HUMD_BIN` 用现成的），在 `HUM_TEST_PG_DSN` 上建一个自己的库 `hum_e2e_r2x_<随机>`，`humd migrate`、`humd bootstrap` 之后起 `humd serve`，跑完停掉、删库。只设了 `HUM_E2E_URL` 时这两条跳过（外部 humd 改不了它的 `HUM_RETENTION`）。humd 的日志在临时目录的 `humd-r2x-*/humd.log`。
+
+- **21**：`HUM_RETENTION=on`、`HUM_RETENTION_MIN_AGE=1ms`、`HUM_RETENTION_GRACE=1ms`。合入 `.hum/merge.yaml`（`state/**` 只留 1 版）后把 `state/s.json` 合 4 版、`docs/a.md`（没规则）合 2 版。回收循环启动时跑一轮、之后每分钟一轮（`core.RetentionTick`，不能配），所以这条重启 humd 让它马上跑一轮，最多等 90 秒。核：`pruned_ranges` 记下丢掉的 3 版；最新一版能读；`GET /retention` 的 `oldest_kept` 挪到最新一版；`docs/a.md` 两版都能读。`GET /retention` 的 `pruned_ranges`/`pruned_changes` 和表里一致算过；还是 0/0 算缺口（这两个数归 R3，`Reader.Retention` 还没查 `pruned_ranges`），不是 0 又对不上算失败。读丢掉的旧版本：回 410 `VERSION_PRUNED` 算过，读出来像文件不存在算缺口（R3 还没合）；读出旧内容算失败。`GET /admin/retention`、`hum retention status` 还没有时算缺口（R7）。
+- **22**：不设 `HUM_RETENTION`（默认关），同样的仓，重启后等 3 秒。核：`pruned_ranges`、`retention_queue` 都是空的，没有 `blobs` 被标回收，`leases` 里没有 `retention-prune`；4 版 `state/s.json` 都能按 `main@N` 读出原内容；`GET /retention` 的 `oldest_kept` 还是第一版、回收计数 0。
 
 ## 注意
 
