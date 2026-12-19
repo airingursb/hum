@@ -76,6 +76,7 @@ func TestAccessCountsDoNotGrowWithRepo(t *testing.T) {
 			t.Errorf("%s: %s is over the limit %s", op, l, lim)
 		}
 	}
+	t.Fatal("TEMP: dump counts")
 }
 
 // measure builds a repo of the given shape, then runs and counts each probed
