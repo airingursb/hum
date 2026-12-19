@@ -398,7 +398,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		case r.Method == "GET" && action == "":
 			writeJSON(w, 200, s.draftJSON(d))
 		case r.Method == "GET" && action == "diff":
-			s.draftDiff(w, d)
+			s.draftDiff(w, r, d)
 		case r.Method == "GET" && action == "conflicts":
 			writeJSON(w, 200, s.conflictDetails(d))
 		case r.Method == "POST" && action == "scope":
@@ -443,6 +443,9 @@ func (s *Server) view(ref string) (map[string]string, *draft, error) {
 	if n, ok := strings.CutPrefix(ref, "main@"); ok {
 		seq, err := strconv.ParseInt(n, 10, 64)
 		v, found := s.versions[seq]
+		if seq == 0 && err == nil {
+			v, found = map[string]string{}, true // before the first changeset
+		}
 		if err != nil || !found {
 			return nil, nil, fmt.Errorf("no version %s", ref)
 		}
@@ -908,12 +911,20 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) diff(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	unified, ok := s.diffFormat(w, r)
+	if !ok {
+		return
+	}
 	from, _, err := s.view(q.Get("from"))
 	if err == nil {
 		var to map[string]string
 		if to, _, err = s.view(q.Get("to")); err == nil {
+			entries := diffViews(from, to, q.Get("prefix"))
+			if unified {
+				addUnified(entries, from, to)
+			}
 			writeJSON(w, 200, map[string]any{"from": s.resolved(q.Get("from")), "to": s.resolved(q.Get("to")),
-				"entries": diffViews(from, to, q.Get("prefix"))})
+				"entries": entries})
 			return
 		}
 	}
@@ -1074,10 +1085,18 @@ func (s *Server) writeMergeConflict(w http.ResponseWriter, d *draft) {
 		s.conflictDetails(d))
 }
 
-func (s *Server) draftDiff(w http.ResponseWriter, d *draft) {
+func (s *Server) draftDiff(w http.ResponseWriter, r *http.Request, d *draft) {
+	unified, ok := s.diffFormat(w, r)
+	if !ok {
+		return
+	}
 	view, _, _ := s.view("draft/" + d.id)
+	entries := diffViews(s.versions[d.baseSeq], view, "/")
+	if unified {
+		addUnified(entries, s.versions[d.baseSeq], view)
+	}
 	writeJSON(w, 200, map[string]any{"from": fmt.Sprintf("main@%d", d.baseSeq),
-		"to": fmt.Sprintf("draft/%s@r%d", d.id, d.rev), "entries": diffViews(s.versions[d.baseSeq], view, "/")})
+		"to": fmt.Sprintf("draft/%s@r%d", d.id, d.rev), "entries": entries})
 }
 
 func (s *Server) rebase(w http.ResponseWriter, d *draft, body []byte) {

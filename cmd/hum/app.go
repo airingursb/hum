@@ -23,9 +23,9 @@ Usage:
   hum ls [<dir>] [--ref R] [--depth N] [--limit N] [--cursor C] [--jsonl]
   hum refs
   hum log <path> [--ref LINE] [--limit N] [--cursor C] [--expand] [--jsonl]
-  hum show <line>@<seq>                        (hum show main@1237)
+  hum show <line>@<seq> [--patch]              (hum show main@1237)
   hum diff <from> <to> <prefix> [--patch]
-  hum diff <draft> [--rev N] [--against base|rN]
+  hum diff <draft> [--rev N] [--against base|rN] [--patch]
   hum retention show <path> [--ref R]
   hum resolve-git [<repo>] <git sha> [--repo R]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
@@ -45,6 +45,11 @@ Usage:
   hum auth status                              (also: hum whoami)
   hum key create --paths <p>[,<p>...] [--ops read,write,...|--can-merge=false] [--ttl 12h]
                  [--kind K] [--session S] [--name N] [--out <new file>]
+                 [--principal user:<name>|app:<name>] [--author-name N] [--author-email E]
+      --principal     who the key is for (another principal needs admin); default you
+      --author-name   git author name on its changesets and git exports; default yours
+      --author-email  git author email on its changesets and git exports; default yours
+      (for someone else give all three, or their merges are audited/exported as you)
   hum key list [--principal P] [--include-revoked] [--limit N] [--cursor C]
   hum key show [<key>]
   hum key revoke <key> [--reason R]
@@ -346,6 +351,28 @@ func (a *app) emit(raw json.RawMessage) error {
 	}
 	_, err := fmt.Fprintf(a.stdout, "{\"ok\":true%s%s\n", sep, b[1:])
 	return err
+}
+
+// emitWith is emit with one more member, name: extra, added to the object.
+func (a *app) emitWith(raw json.RawMessage, name string, extra json.RawMessage) error {
+	b, err := compact(raw)
+	if err != nil {
+		return err
+	}
+	x, err := compact(extra)
+	if err != nil {
+		return err
+	}
+	if len(b) < 2 || b[0] != '{' {
+		return localError(apierr.Internal, "server sent a body that is not a JSON object")
+	}
+	key, _ := json.Marshal(name)
+	out := append([]byte(nil), b[:len(b)-1]...)
+	if len(out) > 1 {
+		out = append(out, ',')
+	}
+	out = append(append(append(append(out, key...), ':'), x...), '}')
+	return a.emit(out)
 }
 
 // compact returns raw without insignificant whitespace.

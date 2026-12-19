@@ -186,16 +186,15 @@ func (rc *reqCtx) diffVersions() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	// TODO(api): render unified diffs from the returned hashes (Reader.Diff
-	// says the API layer does this); needs a line diff. Not done yet.
-	if err := diffFormat(q); err != nil {
+	unified, err := diffFormat(q)
+	if err != nil {
 		return 0, nil, err
 	}
 	res, err := rc.s.core.Diff(rc.r.Context(), rc.caller, core.DiffRequest{From: from, To: to, Prefix: prefix})
 	if err != nil {
 		return 0, nil, err
 	}
-	return http.StatusOK, toDiff(res), nil
+	return rc.diffReply(res, unified)
 }
 
 // MaxActivePaths is the paths limit of GET /active-changes (9.2).

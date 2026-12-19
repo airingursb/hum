@@ -67,16 +67,33 @@ type wireDraftList struct {
 	NextCursor *string     `json:"next_cursor"`
 }
 
-// diffFormat checks the DiffFormat parameter. Unified diffs are not rendered
-// yet (see diffVersions).
-func diffFormat(q url.Values) error {
+// diffFormat checks the DiffFormat parameter and reports whether unified
+// text diffs were asked for.
+func diffFormat(q url.Values) (unified bool, err error) {
 	switch q.Get("format") {
 	case "", "files":
-		return nil
+		return false, nil
 	case "unified":
-		return badArg("format=unified is not implemented yet; use format=files")
+		return true, nil
 	}
-	return badArg("format must be files or unified")
+	return false, badArg("format must be files or unified")
+}
+
+// diffReply turns a core diff into the wire shape, with unified text diffs
+// when asked for.
+func (rc *reqCtx) diffReply(res core.DiffResult, unified bool) (int, any, error) {
+	out := toDiff(res)
+	if !unified {
+		return http.StatusOK, out, nil
+	}
+	u, err := addUnified(rc.r.Context(), rc.s.core, rc.caller, res)
+	if err != nil {
+		return 0, nil, err
+	}
+	for i := range out.Entries {
+		out.Entries[i].Unified = u[out.Entries[i].Path]
+	}
+	return http.StatusOK, out, nil
 }
 
 func (rc *reqCtx) draftDiff() (int, any, error) {
@@ -100,14 +117,15 @@ func (rc *reqCtx) draftDiff() (int, any, error) {
 	if rev != 0 && against >= rev {
 		return 0, nil, badArg("against must be an earlier revision than rev")
 	}
-	if err := diffFormat(q); err != nil {
+	unified, err := diffFormat(q)
+	if err != nil {
 		return 0, nil, err
 	}
 	res, err := rc.s.core.DraftDiff(rc.r.Context(), rc.caller, core.DraftDiffRequest{DraftID: rc.r.PathValue("draft_id"), Rev: rev, Against: against})
 	if err != nil {
 		return 0, nil, err
 	}
-	return http.StatusOK, toDiff(res), nil
+	return rc.diffReply(res, unified)
 }
 
 func (rc *reqCtx) draftConflicts() (int, any, error) {
