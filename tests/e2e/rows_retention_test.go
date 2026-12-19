@@ -382,15 +382,42 @@ func contentOf(r *R, x resp) (string, bool) {
 	return *f.Content, true
 }
 
+// adminVerdict is what an answer of GET /admin/retention means for a row.
+type adminVerdict int
+
+const (
+	adminServed  adminVerdict = iota // 200: check the body
+	adminMissing                     // R7 not built yet: a gap
+	adminBroken                      // any other answer: a failure
+)
+
+// judgeAdminStatus sorts an answer of GET /admin/retention. R7 (siyao) is
+// not built while the route is absent (404 "no such endpoint") or while
+// #135's placeholder answers 503 UNAVAILABLE; it is judged by the error
+// code, not the message. Any other non-200 is a failure.
+func judgeAdminStatus(status int, body []byte) adminVerdict {
+	x := resp{status: status, body: body}
+	switch {
+	case status == http.StatusOK:
+		return adminServed
+	case x.routeMissing():
+		return adminMissing
+	case status == http.StatusServiceUnavailable && x.errCode() == string(apierr.Unavailable):
+		return adminMissing
+	default:
+		return adminBroken
+	}
+}
+
 // retentionStatusEntry checks the R7 entry points (GET /admin/retention,
 // `hum retention status`); each one not built yet is a gap.
 func retentionStatusEntry(r *R, he *env, repo string, wantEnabled bool) {
 	r.Helper()
 	x := he.do(r, http.MethodGet, "/api/v1/admin/retention?repo="+url.QueryEscape(repo), he.adminKey, nil, "")
-	switch {
-	case x.routeMissing():
-		r.gap("GET /admin/retention is not served (R7, siyao)")
-	case x.status != http.StatusOK:
+	switch judgeAdminStatus(x.status, x.body) {
+	case adminMissing:
+		r.gap("GET /admin/retention is not served yet: HTTP %d %s (R7, siyao)", x.status, x.errCode())
+	case adminBroken:
 		r.Fatalf("GET /admin/retention: HTTP %d %s", x.status, x.body)
 	default:
 		var st struct {
@@ -581,9 +608,12 @@ func TestRow22RetentionOffByDefault(t *testing.T) {
 	}
 
 	x := he.do(r, http.MethodGet, "/api/v1/admin/retention?repo="+url.QueryEscape(rr.name), he.adminKey, nil, "")
-	if x.routeMissing() {
-		r.note("GET /admin/retention (enabled=false) not checked: route not served yet (R7)")
-	} else if x.status == http.StatusOK {
+	switch judgeAdminStatus(x.status, x.body) {
+	case adminMissing:
+		r.note("GET /admin/retention (enabled=false) not checked: not served yet, HTTP %d %s (R7, siyao)", x.status, x.errCode())
+	case adminBroken:
+		r.Fatalf("GET /admin/retention: HTTP %d %s", x.status, x.body)
+	default:
 		var st struct {
 			Enabled bool `json:"enabled"`
 		}
@@ -592,8 +622,34 @@ func TestRow22RetentionOffByDefault(t *testing.T) {
 			r.Fatalf("GET /admin/retention says enabled with HUM_RETENTION unset: %s", x.body)
 		}
 		r.ok("GET /admin/retention reports enabled=false")
-	} else {
-		r.Fatalf("GET /admin/retention: HTTP %d %s", x.status, x.body)
 	}
 	r.finish()
+}
+
+// TestJudgeAdminStatus covers the answers GET /admin/retention can give
+// before and after R7: this branch has no #135 placeholder, so the 503 case
+// cannot be reached end to end here.
+func TestJudgeAdminStatus(t *testing.T) {
+	errBody := func(code apierr.Code, msg string) []byte {
+		return []byte(fmt.Sprintf(`{"error":{"code":%q,"message":%q}}`, code, msg))
+	}
+	for _, c := range []struct {
+		name   string
+		status int
+		body   []byte
+		want   adminVerdict
+	}{
+		{"route absent", http.StatusNotFound, errBody(apierr.NotFound, "no such endpoint"), adminMissing},
+		{"#135 placeholder", http.StatusServiceUnavailable, errBody(apierr.Unavailable, "retention admin is not enabled on this server"), adminMissing},
+		{"503 UNAVAILABLE, other message", http.StatusServiceUnavailable, errBody(apierr.Unavailable, "try later"), adminMissing},
+		{"503 with another code", http.StatusServiceUnavailable, errBody(apierr.Internal, "retention admin is not enabled on this server"), adminBroken},
+		{"503 without a body", http.StatusServiceUnavailable, nil, adminBroken},
+		{"404 for a missing repo", http.StatusNotFound, errBody(apierr.NotFound, "no such repo"), adminBroken},
+		{"500", http.StatusInternalServerError, errBody(apierr.Internal, "boom"), adminBroken},
+		{"200", http.StatusOK, []byte(`{"enabled":true,"pruned_ranges":0}`), adminServed},
+	} {
+		if got := judgeAdminStatus(c.status, c.body); got != c.want {
+			t.Errorf("%s: judgeAdminStatus(%d, %s) = %d, want %d", c.name, c.status, c.body, got, c.want)
+		}
+	}
 }
