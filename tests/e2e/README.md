@@ -45,6 +45,18 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 
 第 3、13 条的导入导出在服务端跑（`POST /imports`、`POST /exports`），源仓和导出用的裸仓都在本机临时目录，所以对着外部 humd 跑时，那个 humd 要能读写这台机器的这些目录。第 3、13、16 条没有对应的 `hum` 命令时会记一条 `note:`，直接调接口。
 
+## v0.2 级别遮蔽探测（第 27～29 条）
+
+提案 #118 第 7 节 ★2，扩展 #82 的安全探测，在 `rows_levels_probe_test.go`。高权限钥匙先造一个带受限目录的仓（文件、两个版本、变更集说明、没合的草稿、事件）和一个整仓受限的仓，合入 `.hum/policy.yaml`；所有受限名字、内容、内容哈希、说明记成敏感词表，低权限钥匙的每个响应体（含 webhook 投递体）都做子串扫描。
+
+| 条 | 测试 | 验什么 |
+|---|---|---|
+| 27 | `TestRow27ProbePathScopedKey` | 路径范围不含受限目录的钥匙：`/tree`（深度 1、2、8，逐页）、`/history`、`/changesets/{seq}`、`/diff`、`/active-changes`、`/drafts*`、`/repos`、`/resolve`、`/retention`、`/events`、webhook 都不出现敏感词。路径范围是 v0.1 就有的，出现就是 ✗ |
+| 28 | `TestRow28ProbeLowLevelKey` | 路径盖住、`max_level` 1 的钥匙，同样一组接口 |
+| 29 | `TestRow29ProbeSessionAgentRules` | 会话钥匙：`agent_read: deny` 读写都拒；`agent_read: labels` 少一个键就拒；人的钥匙不受影响 |
+
+第 28、29 条要级别实现（#130 的 K-A #157、K-2 #158、K-3 #159、K-4 #160，接入层 I-6）。策略是否生效看一次探测：`max_level` 1 的钥匙读受限文件，404/403 算生效，200 读到内容算没生效。没生效时扫出的敏感词记成缺口（skip `partial:`，写明等哪张 PR）；生效以后任何接口出现敏感词都是 ✗，泄漏不算缺口。缺口只认明确的信号：路由不存在、503 `UNAVAILABLE`、`max_level` 被拒或被丢、上面那次探测。
+
 ## 注意
 
 - 第 17 条会手改一条操作记录，而且不改回去（原值已经没了）。对着外部 humd 跑完以后，那个库的 `hum audit verify` 会一直报这条，所以只对测试用的库跑。
