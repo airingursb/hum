@@ -200,13 +200,84 @@ func (c *retChecks) readPruned(ctx context.Context) Check {
 		}
 	}
 	ch.Detail = fmt.Sprintf("%d pruned versions read: %d 410 VERSION_PRUNED, %d NOT_FOUND or absent", n, gone, len(notGone))
+	var probe prunedProbe
+	if n > 0 && gone == 0 && len(bad) == 0 {
+		probe = c.probePruned(ctx)
+	}
+	return judgePruned(ch, n, gone, bad, notGone, probe)
+}
+
+// prunedProbe says whether the server answers pruned versions as pruned
+// anywhere besides GET /files.
+type prunedProbe struct {
+	supported bool   // some read surface marked a pruned version
+	how       string // which one, or why it could not tell
+}
+
+// probePruned asks the server about the first version expected pruned
+// through the other read surfaces that mark pruned versions (8.6): GET
+// /history lists a kind "pruned" entry for the range, POST /files:batchGet
+// marks the item VERSION_PRUNED. The error code itself proves nothing: it is
+// in api/openapi.yaml and apierr since v0.1, before any server sends it.
+func (c *retChecks) probePruned(ctx context.Context) prunedProbe {
+	var path, at string
+	for _, f := range sortedFiles(c.r.files) {
+		if _, pruned := c.expected(f); len(pruned) > 0 {
+			path, at = f.Path, ref(pruned[0].From)
+			break
+		}
+	}
+	var notes []string
+	var h *client.HistoryResponse
+	_, err := c.r.k.retry(ctx, func() (e error) {
+		h, e = c.r.k.c.History(ctx, client.HistoryRequest{Path: path, Ref: "main", Limit: 1000})
+		return e
+	})
+	if err != nil {
+		notes = append(notes, fmt.Sprintf("GET /history %s: %v", path, err))
+	} else {
+		for _, e := range h.Entries {
+			if e.Kind == "pruned" {
+				return prunedProbe{true, fmt.Sprintf("GET /history %s lists a pruned range", path)}
+			}
+		}
+		notes = append(notes, fmt.Sprintf("GET /history %s lists no pruned range", path))
+	}
+	no := false
+	var b *client.BatchGetResponse
+	_, err = c.r.k.retry(ctx, func() (e error) {
+		b, e = c.r.k.c.BatchGetFiles(ctx, client.BatchGetRequest{Ref: at, Files: []client.BatchFile{{Path: path}}, Hints: &no})
+		return e
+	})
+	if err != nil {
+		notes = append(notes, fmt.Sprintf("POST /files:batchGet %s at %s: %v", path, at, err))
+	} else {
+		for _, x := range b.Files {
+			if x.Error == string(apierr.VersionPruned) || len(x.Pruned) > 0 {
+				return prunedProbe{true, fmt.Sprintf("POST /files:batchGet marks %s at %s VERSION_PRUNED", path, at)}
+			}
+		}
+		notes = append(notes, fmt.Sprintf("POST /files:batchGet %s at %s carries no pruned mark", path, at))
+	}
+	return prunedProbe{false, strings.Join(notes, ", ")}
+}
+
+// judgePruned turns what readPruned saw into the check's status. With no
+// 410 at all the check is SKIPPED (R3 not merged) only when the probe found
+// no other read surface that knows the version is pruned; when one does, the
+// NOT_FOUND answers are a read path that falls back, and fail.
+func judgePruned(ch Check, n, gone int, bad, notGone []string, probe prunedProbe) Check {
 	switch {
 	case len(bad) > 0:
 	case n == 0:
 		ch.Status, ch.Detail = Skipped, "no version was expected to be pruned"
+	case gone == 0 && probe.supported:
+		ch.Detail += "; " + probe.how + ", yet GET /files answers no pruned version 410 VERSION_PRUNED"
+		bad = append(bad, notGone...)
 	case gone == 0:
 		ch.Status = Skipped
-		ch.Detail += "; the server's read path does not answer VERSION_PRUNED yet (R3 not merged)"
+		ch.Detail += "; the server's read path does not answer VERSION_PRUNED yet (R3 not merged); " +
+			"could not probe support otherwise: the code is in the contract since v0.1, and " + probe.how
 	case len(notGone) > 0:
 		bad = append(bad, notGone...)
 	}
@@ -502,59 +573,112 @@ func (c *retChecks) revive(ctx context.Context) Check {
 	}
 	f.Versions = append(f.Versions, retVersion{Seq: seq, Content: content})
 	ch.Detail = fmt.Sprintf("%s: content of %s written again at main@%d", f.Path, ref(pruned[0].From), seq)
-	var bad []string
-	got, ok, err := c.readAt(ctx, f.Path, "main")
-	switch {
-	case err != nil:
-		bad = append(bad, fmt.Sprintf("read at main: %v", err))
-	case !ok || got != content:
-		bad = append(bad, fmt.Sprintf("read at main: exists %v, %q; want %q", ok, got, content))
-	}
+	o := reviveSeen{path: f.Path, seq: seq, want: content}
+	o.readGot, o.readOK, o.readErr = c.readAt(ctx, f.Path, "main")
 	rows, err := c.pool.Query(ctx, `SELECT level, compression, reclaim_after IS NOT NULL, reclaimed_at IS NOT NULL
 		FROM blobs WHERE sha256 = $1 ORDER BY level`, sum(content))
 	if err != nil {
 		ch.Status, ch.Detail = Fail, err.Error()
 		return ch
 	}
-	blobRows, stillReclaimed := 0, 0
 	for rows.Next() {
-		var level, comp int16
-		var after, reclaimed bool
-		if err := rows.Scan(&level, &comp, &after, &reclaimed); err != nil {
-			bad = append(bad, err.Error())
+		var b reviveBlob
+		var comp int16
+		if err := rows.Scan(&b.level, &comp, &b.after, &b.reclaimed); err != nil {
+			o.other = append(o.other, err.Error())
 			break
 		}
-		blobRows++
-		if reclaimed {
-			stillReclaimed++
-		}
-		_, statErr := os.Stat(filepath.Join(c.r.o.fsDir, blobObjectKey(sum(content), level, comp)))
-		if after || reclaimed || statErr != nil {
-			bad = append(bad, fmt.Sprintf("blobs level %d: reclaim_after set %v, reclaimed_at set %v, object there %v; want both clear and the object stored again",
-				level, after, reclaimed, statErr == nil))
-		}
+		_, statErr := os.Stat(filepath.Join(c.r.o.fsDir, blobObjectKey(sum(content), b.level, comp)))
+		b.object = statErr == nil
+		o.blobs = append(o.blobs, b)
 	}
 	rows.Close()
-	inv, err := retinv.Check(ctx, c.pool, 20)
-	if err != nil {
-		bad = append(bad, err.Error())
+	if err := rows.Err(); err != nil {
+		o.other = append(o.other, err.Error())
 	}
-	bad = append(bad, inv...)
-	// TODO(R4): the write path does not revive reclaimed content yet (Q11 is
-	// R4 in the proposal's section 6, Airing's): the write reuses the blobs
-	// row as it is, still reclaimed, so main then answers 503. While every
-	// blobs row of the content is still reclaimed after the write, report
-	// the gap as SKIPPED with what was seen, not as a failure. Once R4 is in
-	// the rows are cleared and this check passes or fails on the problems
-	// above; drop this branch then.
-	if len(bad) > 0 && blobRows > 0 && stillReclaimed == blobRows {
-		sort.Strings(bad)
-		ch.Status, ch.Evidence = Skipped, evidence(bad, 20)
+	o.inv, err = retinv.Check(ctx, c.pool, 20)
+	if err != nil {
+		o.other = append(o.other, err.Error())
+	}
+	return judgeRevive(ch, o)
+}
+
+// reviveSeen is what revive saw after writing reclaimed content again.
+type reviveSeen struct {
+	path    string // the file written again
+	seq     int64  // the version that wrote it
+	want    string // the content written
+	readGot string // read of path at main
+	readOK  bool
+	readErr error
+	blobs   []reviveBlob // the content's blobs rows
+	inv     []string     // retinv.Check over the whole database
+	other   []string     // query errors
+}
+
+type reviveBlob struct {
+	level            int16
+	after, reclaimed bool // reclaim_after, reclaimed_at set
+	object           bool // the object is in the object store
+}
+
+// judgeRevive turns what revive saw into the check's status.
+//
+// TODO(R4): the write path does not revive reclaimed content yet (Q11 is R4
+// in the proposal's section 6, Airing's): the write reuses the blobs rows as
+// they are, still reclaimed, so main answers 503 and retinv reports the new
+// interval as naming reclaimed content. Exactly that signature, and nothing
+// else, is the gap (gapBad): a read at main that fails with HTTP 503, blobs
+// rows untouched by the reclaim (reclaimed_at set, reclaim_after clear,
+// object gone), and blob_reclaimed for the new interval of this file. When
+// every blobs row still has that shape and every problem is a gap problem,
+// the check is SKIPPED with what was seen. Any other problem (a read that
+// returns wrong content or another error, another invariant, another file,
+// a row cleared but left wrong, an object there on a reclaimed row) FAILs
+// the check together with the gap problems. Once R4 is in drop gapBad.
+func judgeRevive(ch Check, o reviveSeen) Check {
+	var bad, gapBad []string
+	bad = append(bad, o.other...)
+	switch e, isAPI := client.AsError(o.readErr); {
+	case o.readErr != nil && isAPI && !e.Local && e.Status == 503:
+		gapBad = append(gapBad, fmt.Sprintf("read at main: %v", o.readErr))
+	case o.readErr != nil:
+		bad = append(bad, fmt.Sprintf("read at main: %v", o.readErr))
+	case !o.readOK || o.readGot != o.want:
+		bad = append(bad, fmt.Sprintf("read at main: exists %v, %q; want %q", o.readOK, o.readGot, o.want))
+	}
+	untouched := 0
+	for _, b := range o.blobs {
+		line := fmt.Sprintf("blobs level %d: reclaim_after set %v, reclaimed_at set %v, object there %v; want both clear and the object stored again",
+			b.level, b.after, b.reclaimed, b.object)
+		switch {
+		case !b.after && !b.reclaimed && b.object:
+		case b.reclaimed && !b.after && !b.object:
+			untouched++
+			gapBad = append(gapBad, line)
+		default:
+			bad = append(bad, line)
+		}
+	}
+	gapInv := "blob_reclaimed: " + o.path + " main@" + strconv.FormatInt(o.seq, 10) + ": "
+	for _, l := range o.inv {
+		if strings.HasPrefix(l, gapInv) {
+			gapBad = append(gapBad, l)
+		} else {
+			bad = append(bad, l)
+		}
+	}
+	if len(o.blobs) == 0 {
+		bad = append(bad, "no blobs row for the content written again")
+	}
+	if len(bad) == 0 && len(gapBad) > 0 && untouched == len(o.blobs) {
+		sort.Strings(gapBad)
+		ch.Status, ch.Evidence = Skipped, evidence(gapBad, 20)
 		ch.Detail += fmt.Sprintf("; gap R4, Airing: the write path does not store reclaimed content again yet (6.13 step 4, D42 Q11), "+
-			"its blobs rows stay reclaimed (%d problem(s): %s)", len(bad), strings.Join(ch.Evidence, " | "))
+			"its blobs rows stay reclaimed (%d problem(s): %s)", len(gapBad), strings.Join(ch.Evidence, " | "))
 		return ch
 	}
-	return failWith(ch, bad)
+	return failWith(ch, append(bad, gapBad...))
 }
 
 // blobObjectKey mirrors pgcore's blobKey (6.5): the object key of content

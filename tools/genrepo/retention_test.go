@@ -11,6 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/client"
 	"github.com/airingursb/hum/tools/genrepo/retinv"
 )
 
@@ -193,5 +195,115 @@ func TestRetentionAgainstRealHumd(t *testing.T) {
 	if len(added) != 2 || !strings.Contains(all, "pruned_change_count: ") || !strings.Contains(all, "blob_reclaimed: ") ||
 		!strings.Contains(all, "/forever/") {
 		t.Fatalf("broken database: want a new pruned_change_count and a new blob_reclaimed under forever/, got:\n%s", all)
+	}
+}
+
+// judgeRevive downgrades only the R4 gap's own signature to SKIPPED; any
+// other problem next to it fails the check.
+func TestJudgeRevive(t *testing.T) {
+	const path, seq, want = "/r/kv/f-000.txt", int64(9), "old content\n"
+	unavailable := &client.Error{Status: 503, Code: apierr.Unavailable, Message: "object storage read failed"}
+	gapRow := reviveBlob{level: 1, reclaimed: true}
+	gapInv := "blob_reclaimed: " + path + " main@9: interval 9 to now: every blobs row of its content is reclaimed"
+	gap := func() reviveSeen { // R4 missing, nothing else wrong
+		return reviveSeen{path: path, seq: seq, want: want, readErr: unavailable,
+			blobs: []reviveBlob{gapRow}, inv: []string{gapInv}}
+	}
+	for _, tc := range []struct {
+		name   string
+		edit   func(o *reviveSeen)
+		status string
+		has    string // in the evidence
+	}{
+		{"R4 in", func(o *reviveSeen) {
+			o.readErr, o.readOK, o.readGot = nil, true, want
+			o.blobs, o.inv = []reviveBlob{{level: 1, object: true}}, nil
+		}, Pass, ""},
+		{"R4 gap only", func(o *reviveSeen) {}, Skipped, "blob_reclaimed: "},
+		{"R4 gap, read back wrong content", func(o *reviveSeen) {
+			o.readErr, o.readOK, o.readGot = nil, true, "something else\n"
+		}, Fail, `"something else\n"`},
+		{"R4 gap, read says absent", func(o *reviveSeen) {
+			o.readErr, o.readOK = nil, false
+		}, Fail, "exists false"},
+		{"R4 gap, read fails with 500", func(o *reviveSeen) {
+			o.readErr = &client.Error{Status: 500, Code: apierr.Internal}
+		}, Fail, "read at main"},
+		{"R4 gap, local 503", func(o *reviveSeen) {
+			o.readErr = &client.Error{Status: 503, Local: true}
+		}, Fail, "read at main"},
+		{"R4 gap, unrelated invariant", func(o *reviveSeen) {
+			o.inv = append(o.inv, "pruned_change_count: /r/kv/f-001.txt main@3: pruned range 3 to 5: change_count 3, change log 2")
+		}, Fail, "pruned_change_count: "},
+		{"R4 gap, reclaimed interval of another file", func(o *reviveSeen) {
+			o.inv = append(o.inv, "blob_reclaimed: /r/forever/f-000.txt main@2: interval 2 to now: every blobs row of its content is reclaimed")
+		}, Fail, "/r/forever/"},
+		{"R4 gap, reclaimed older interval of the same file", func(o *reviveSeen) {
+			o.inv = append(o.inv, "blob_reclaimed: "+path+" main@4: interval 4 to 9: every blobs row of its content is reclaimed")
+		}, Fail, "main@4"},
+		{"R4 gap, a row cleared but its object missing", func(o *reviveSeen) {
+			o.blobs = append(o.blobs, reviveBlob{level: 2})
+		}, Fail, "level 2"},
+		{"row cleared, reclaim_after left set", func(o *reviveSeen) {
+			o.readErr, o.readOK, o.readGot = nil, true, want
+			o.blobs, o.inv = []reviveBlob{{level: 1, after: true, object: true}}, nil
+		}, Fail, "reclaim_after set true"},
+		{"reclaimed row with its object back", func(o *reviveSeen) {
+			o.blobs = []reviveBlob{{level: 1, reclaimed: true, object: true}}
+		}, Fail, "object there true"},
+		{"no blobs row", func(o *reviveSeen) { o.blobs = nil }, Fail, "no blobs row"},
+		{"query error", func(o *reviveSeen) { o.other = []string{"conn closed"} }, Fail, "conn closed"},
+	} {
+		o := gap()
+		tc.edit(&o)
+		ch := judgeRevive(Check{ID: "R.revive", Status: Pass, Detail: "written again"}, o)
+		if ch.Status != tc.status {
+			t.Errorf("%s: %s, want %s: %s %v", tc.name, ch.Status, tc.status, ch.Detail, ch.Evidence)
+			continue
+		}
+		if ev := strings.Join(ch.Evidence, "\n"); !strings.Contains(ev, tc.has) {
+			t.Errorf("%s: evidence lacks %q:\n%s", tc.name, tc.has, ev)
+		}
+		if ch.Status == Skipped && !strings.Contains(ch.Detail, "R4, Airing") {
+			t.Errorf("%s: skipped without naming R4, Airing: %s", tc.name, ch.Detail)
+		}
+		if ch.Status == Fail && o.readErr == unavailable && !strings.Contains(strings.Join(ch.Evidence, "\n"), "read at main") {
+			// The gap problems are kept next to the real ones.
+			t.Errorf("%s: failed without the gap's read problem: %v", tc.name, ch.Evidence)
+		}
+	}
+}
+
+// judgePruned skips on no 410 only when no other read surface knows the
+// version is pruned.
+func TestJudgePruned(t *testing.T) {
+	notGone := []string{"/r/kv/a at main@1: NOT_FOUND", "/r/kv/a at main@2: NOT_FOUND"}
+	for _, tc := range []struct {
+		name     string
+		n, gone  int
+		bad      []string
+		notGone  []string
+		probe    prunedProbe
+		status   string
+		inDetail string
+	}{
+		{"nothing pruned", 0, 0, nil, nil, prunedProbe{}, Skipped, "no version was expected"},
+		{"all 410", 2, 2, nil, nil, prunedProbe{}, Pass, "2 410"},
+		{"some 410, some NOT_FOUND", 2, 1, nil, notGone[:1], prunedProbe{}, Fail, ""},
+		{"no 410, probe cannot tell", 2, 0, nil, notGone,
+			prunedProbe{false, "GET /history /r/kv/a lists no pruned range"}, Skipped, "R3 not merged"},
+		{"no 410, history knows", 2, 0, nil, notGone,
+			prunedProbe{true, "GET /history /r/kv/a lists a pruned range"}, Fail, "yet GET /files"},
+		{"pruned still reads", 2, 0, []string{"/r/kv/a at main@1: pruned but still reads \"x\""}, notGone[1:],
+			prunedProbe{}, Fail, ""},
+	} {
+		ch := judgePruned(Check{ID: "R.read.pruned", Status: Pass,
+			Detail: fmt.Sprintf("%d pruned versions read: %d 410 VERSION_PRUNED", tc.n, tc.gone)}, tc.n, tc.gone, tc.bad, tc.notGone, tc.probe)
+		if ch.Status != tc.status || !strings.Contains(ch.Detail, tc.inDetail) {
+			t.Errorf("%s: %s %q, want %s with %q", tc.name, ch.Status, ch.Detail, tc.status, tc.inDetail)
+		}
+		if tc.status == Skipped && tc.n > 0 && !strings.Contains(ch.Detail, tc.probe.how) {
+			t.Errorf("%s: detail lacks the probe's finding: %s", tc.name, ch.Detail)
+		}
 	}
 }

@@ -38,10 +38,14 @@ package soak
 //   - the job did work: some ranges pruned and some content reclaimed
 //   - every lost call is explained by a humd kill; audit chain verifies
 //
-// HUM_SOAK_DURATION, HUM_SOAK_SEED and HUM_SOAK_KEEP work as for
-// TestSoakKillNine, and so does the cleanup by hand (the child is in the
-// same work directory and runs `soak.test -test.run=TestSoakRetentionChild`:
-// pkill -9 -f TestSoakRetentionChild).
+// HUM_SOAK_DURATION and HUM_SOAK_KEEP work as for TestSoakKillNine, and so
+// does the cleanup by hand (the child is in the same work directory and runs
+// `soak.test -test.run=TestSoakRetentionChild`: pkill -9 -f
+// TestSoakRetentionChild). HUM_SOAK_DURATION is the least time the killing
+// goes on: it goes on until enough kills, one aimed at a merge in flight,
+// and enough kv merges for the job to have work (retMinKills, capped at
+// retMaxFactor times the duration). The seed is fixed unless HUM_SOAK_SEED
+// is a number or random.
 //
 // HUM_SOAK_REVERT=1 also makes every fourth kv write put back the content
 // of an earlier version, whose object the job may have reclaimed already:
@@ -91,6 +95,15 @@ const (
 	retPruneLimit   = 3  // paths per PruneBatch: many small transactions to kill
 	retReclaimLimit = 20 // blobs per ReclaimBlobs
 	retChildEnv     = "HUM_SOAK_RETENTION_CHILD"
+	retDefaultSeed  = 20261219 // HUM_SOAK_SEED unset
+	// The killing goes on past HUM_SOAK_DURATION until at least retMinKills
+	// kills (the first also kills the job), one of them aimed at a merge in
+	// flight, and some kv file has retKeep acknowledged merges on top of
+	// its setup version (so the final round prunes and reclaims), or until
+	// retMaxFactor times the duration, at least retMinCap, has passed.
+	retMinKills  = 2
+	retMaxFactor = 6
+	retMinCap    = 3 * time.Minute
 )
 
 // ---------- the job, in the child and for the final round ----------
@@ -396,11 +409,17 @@ func TestSoakKillNineRetention(t *testing.T) {
 		}
 		dur = d
 	}
-	seed := uint64(time.Now().UnixNano())
-	if v := os.Getenv("HUM_SOAK_SEED"); v != "" {
+	// A fixed seed by default, so CI runs the same kill pattern every time;
+	// HUM_SOAK_SEED=random for a new one, or a number to rerun one.
+	seed := uint64(retDefaultSeed)
+	switch v := os.Getenv("HUM_SOAK_SEED"); v {
+	case "":
+	case "random":
+		seed = uint64(time.Now().UnixNano())
+	default:
 		s, err := strconv.ParseUint(v, 10, 64)
 		if err != nil {
-			t.Fatalf("HUM_SOAK_SEED=%q: want a whole number", v)
+			t.Fatalf("HUM_SOAK_SEED=%q: want a whole number or random", v)
 		}
 		seed = s
 	}
@@ -576,13 +595,34 @@ func TestSoakKillNineRetention(t *testing.T) {
 		slowRestart time.Duration
 		restartErr  error
 	)
-	for time.Since(start) < dur {
+	limit := max(retMaxFactor*dur, retMinCap)
+	kvMerged := func() int { // most acknowledged merges of one kv file
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		per := map[string]int{}
+		most := 0
+		for _, m := range l.merged {
+			if strings.Contains(m.path, "/kv/") {
+				per[m.path]++
+				most = max(most, per[m.path])
+			}
+		}
+		return most
+	}
+	done := func() bool {
+		el := time.Since(start)
+		if el >= limit {
+			return true
+		}
+		return el >= dur && len(killAt) >= retMinKills && childKills >= 1 && aimed >= 1 && kvMerged() >= retKeep
+	}
+	for !done() {
 		wait := time.Second + time.Duration(rng.Int64N(int64(2*time.Second)))
-		if left := dur - time.Since(start); wait > left {
+		if left := dur - time.Since(start); left > 0 && wait > left {
 			wait = left
 		}
 		time.Sleep(wait)
-		if time.Since(start) >= dur {
+		if done() {
 			break
 		}
 		hit := false
@@ -894,11 +934,14 @@ func TestSoakKillNineRetention(t *testing.T) {
 	t.Logf("retention soak: %s, %d kill -9 of humd (%d aimed), %d of them also of the job, %d child rounds logged; %d merges acknowledged, %d hit by a kill (%d late, %d unknown: %d merged, %d not), %d given up, %d lost calls, slowest restart %s, head main@%d; %d pruned ranges, %d blobs reclaimed (final round: %d rows pruned, %d reclaimed); %d forever versions read",
 		elapsed.Round(time.Millisecond), kills, aimed, childKills, rounds, len(l.merged), hits, late, len(l.unknown), unknownMerged, unknownOpen,
 		l.abandoned, len(l.lost), slowRestart.Round(time.Millisecond), head, ranges, reclaimed, last.pruned, last.reclaimed, forever)
-	if kills == 0 || childKills == 0 {
-		t.Errorf("humd killed %d times, the job %d times; HUM_SOAK_DURATION %s is too short", kills, childKills, dur)
+	// The loop above runs until these hold, so they fail only when the cap
+	// was hit: the machine is too slow for the soak, or humd stalls.
+	if kills < retMinKills || childKills == 0 {
+		t.Errorf("humd killed %d times, the job %d times in %s (cap %s); want at least %d and 1",
+			kills, childKills, elapsed.Round(time.Millisecond), limit, retMinKills)
 	}
 	if kills > 0 && aimed < 1 {
-		t.Errorf("no kill of %d was aimed at a merge in flight", kills)
+		t.Errorf("no kill of %d was aimed at a merge in flight in %s (cap %s)", kills, elapsed.Round(time.Millisecond), limit)
 	}
 	if len(l.unknown) > kills*retWorkers {
 		t.Errorf("%d merges unknown, more than kills*workers = %d*%d", len(l.unknown), kills, retWorkers)
