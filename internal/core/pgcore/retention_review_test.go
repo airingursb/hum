@@ -3,6 +3,7 @@ package pgcore
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -211,10 +212,13 @@ func prunable(t *testing.T) *env {
 }
 
 // waitsInHook runs second from inside the first job transaction's hook and
-// reports whether it was still blocked 300ms later. second's result arrives
-// on the returned channel once the first transaction has committed.
-func waitsInHook[R any](e *env, stage string, second func() (R, error)) (*bool, chan R, chan error) {
+// reports whether it was still blocked 300ms later, and on which statement:
+// the query text of the backend of this database that is waiting for a
+// lock (pg_stat_activity), "" if none. second's result arrives on the
+// returned channel once the first transaction has committed.
+func waitsInHook[R any](e *env, stage string, second func() (R, error)) (*bool, *string, chan R, chan error) {
 	blocked := new(bool)
+	waitingOn := new(string)
 	res := make(chan R, 1)
 	errc := make(chan error, 1)
 	e.svc.retentionHook = func(s string) {
@@ -233,25 +237,34 @@ func waitsInHook[R any](e *env, stage string, second func() (R, error)) (*bool, 
 		case <-done:
 		case <-time.After(300 * time.Millisecond):
 			*blocked = true
+			_ = e.pool.QueryRow(e.ctx, `SELECT coalesce(string_agg(query, ' | '), '') FROM pg_stat_activity
+			  WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(waitingOn)
 		}
 	}
-	return blocked, res, errc
+	return blocked, waitingOn, res, errc
 }
 
 // Two PruneBatch calls of the same holder at once: the lease row the first
-// one renewed is locked until it commits, so the second waits on its first
-// statement and, once through, finds the queue already handled. No queue
-// row is handled by two batches, nothing is pruned twice.
+// one renewed is locked until it commits, so the second blocks on its first
+// statement, the lease renewal (checked in pg_stat_activity), and only runs
+// once the first has committed; it then finds the queue already handled.
+// What this proves is that the lease serialises two batches: they never run
+// side by side, so they cannot take the same queue row. It does not
+// exercise FOR UPDATE SKIP LOCKED on the queue (the second batch never gets
+// that far while the first is open); TestRetentionSkipLockedRows does.
 func TestRetentionPruneSecondBatchWaitsOnLease(t *testing.T) {
 	e := prunable(t)
 	ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 	defer cancel()
-	blocked, res, errc := waitsInHook(e, "prune:locked", func() (core.PruneReport, error) {
+	blocked, waitingOn, res, errc := waitsInHook(e, "prune:locked", func() (core.PruneReport, error) {
 		return e.svc.PruneBatch(ctx, e.run(), "kb", 0)
 	})
 	first := e.prune()
 	if !*blocked {
 		t.Fatal("second batch did not wait for the first")
+	}
+	if !strings.HasPrefix(*waitingOn, "UPDATE leases ") {
+		t.Fatalf("second batch waited on %q, want the lease renewal", *waitingOn)
 	}
 	must(t, <-errc)
 	second := <-res
@@ -267,8 +280,10 @@ func TestRetentionPruneSecondBatchWaitsOnLease(t *testing.T) {
 	e.checkInvariants()
 }
 
-// Two ReclaimBlobs calls at once: likewise the second waits on the lease,
-// then finds no due blob; every object is deleted by the first only.
+// Two ReclaimBlobs calls at once: likewise the second blocks on the lease
+// renewal (its first statement) until the first commits, then finds no due
+// blob; every object is deleted by the first only. As above, this proves
+// serialisation by the lease, not SKIP LOCKED on blobs rows.
 func TestRetentionReclaimSecondCallWaitsOnLease(t *testing.T) {
 	e := prunable(t)
 	if rep := e.prune(); rep.Rows != 6 {
@@ -277,12 +292,15 @@ func TestRetentionReclaimSecondCallWaitsOnLease(t *testing.T) {
 	e.advance(7*day + time.Minute)
 	ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 	defer cancel()
-	blocked, res, errc := waitsInHook(e, "reclaim:locked", func() (core.ReclaimReport, error) {
+	blocked, waitingOn, res, errc := waitsInHook(e, "reclaim:locked", func() (core.ReclaimReport, error) {
 		return e.svc.ReclaimBlobs(ctx, e.run(), 0)
 	})
 	first := e.reclaim()
 	if !*blocked {
 		t.Fatal("second reclaim did not wait for the first")
+	}
+	if !strings.HasPrefix(*waitingOn, "UPDATE leases ") {
+		t.Fatalf("second reclaim waited on %q, want the lease renewal", *waitingOn)
 	}
 	must(t, <-errc)
 	second := <-res
@@ -296,8 +314,12 @@ func TestRetentionReclaimSecondCallWaitsOnLease(t *testing.T) {
 }
 
 // SKIP LOCKED: a queue row or a blobs row locked by another transaction
-// (standing in for a second batch) is skipped without waiting; the rest of
-// the batch goes on, and the skipped row is handled once the lock is gone.
+// (standing in for a second batch that got past the lease) is skipped
+// without waiting; the rest of the batch goes on, and the skipped row is
+// handled once the lock is gone. This is what proves that two batches never
+// take the same row (不拿同一行): the locked queue row's path is untouched
+// and its queue row survives the batch, the locked blob's object survives
+// the reclaim, while every other row is handled.
 func TestRetentionSkipLockedRows(t *testing.T) {
 	e := prunable(t)
 	ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
