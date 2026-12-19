@@ -29,6 +29,12 @@ type fakeCore struct {
 	retention map[string][]core.RetentionRuleSet
 	records   []core.ExportRecord
 
+	// levels maps a path prefix to its level (LevelOf); blobLevels records
+	// the levels PutBlob stored each hash at, like blobs.level rows.
+	levels     map[string]core.Level
+	blobLevels map[core.Hash]map[core.Level]bool
+	levelCalls int
+
 	// snapshotSetsAnchor: SnapshotToMain also sets last_exported_seq/sha to
 	// the snapshot and the source head (what this package asks core to do).
 	snapshotSetsAnchor bool
@@ -53,9 +59,10 @@ type fakeLine struct {
 func newFakeCore() *fakeCore {
 	return &fakeCore{
 		repos: map[string]*core.Repo{}, blobs: map[core.Hash][]byte{}, gitmap: map[core.SHA1]core.GitResolution{},
-		sideMeta:           map[core.SHA1]core.GitCommitMeta{},
-		lines:              map[string]*fakeLine{"main": {name: "main", versions: []map[string]fakeFile{{}}}},
-		retention:          map[string][]core.RetentionRuleSet{},
+		sideMeta:  map[core.SHA1]core.GitCommitMeta{},
+		lines:     map[string]*fakeLine{"main": {name: "main", versions: []map[string]fakeFile{{}}}},
+		retention: map[string][]core.RetentionRuleSet{},
+		levels:    map[string]core.Level{}, blobLevels: map[core.Hash]map[core.Level]bool{},
 		snapshotSetsAnchor: true, pageLimit: 3,
 	}
 }
@@ -78,9 +85,22 @@ func (f *fakeCore) put(data []byte) core.Hash {
 	return h
 }
 
-func (f *fakeCore) LevelOf(context.Context, string) (core.Level, error) { return 1, nil }
+// LevelOf: the longest prefix in levels that path starts with, else 1 (the
+// default level of DefaultLevelConfig).
+func (f *fakeCore) LevelOf(_ context.Context, path string) (core.Level, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.levelCalls++
+	best, lv := -1, core.Level(1)
+	for p, l := range f.levels {
+		if strings.HasPrefix(path, p) && len(p) > best {
+			best, lv = len(p), l
+		}
+	}
+	return lv, nil
+}
 
-func (f *fakeCore) PutBlob(_ context.Context, _ core.Level, size int64, body io.Reader) (core.BlobInfo, error) {
+func (f *fakeCore) PutBlob(_ context.Context, level core.Level, size int64, body io.Reader) (core.BlobInfo, error) {
 	data, err := io.ReadAll(io.LimitReader(body, size+1))
 	if err != nil {
 		return core.BlobInfo{}, err
@@ -91,6 +111,10 @@ func (f *fakeCore) PutBlob(_ context.Context, _ core.Level, size int64, body io.
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	h := f.put(data)
+	if f.blobLevels[h] == nil {
+		f.blobLevels[h] = map[core.Level]bool{}
+	}
+	f.blobLevels[h][level] = true
 	return core.BlobInfo{SHA256: h, GitSHA1: HashObject("blob", data), Size: size}, nil
 }
 

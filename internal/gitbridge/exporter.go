@@ -175,6 +175,11 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 		}
 	}
 	model.Hash() // prime: these trees are already in the parent commit
+	// Nothing has been pushed yet: refuse the whole export here rather than
+	// stop halfway (D43 Q10).
+	if err := run.checkLevels(model, startSeq); err != nil {
+		return res, err
+	}
 
 	parent := startSHA
 	expected := remoteHead // lease for the next push
@@ -291,6 +296,70 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 		res.Head = Hex(*parent)
 	}
 	return res, nil
+}
+
+// checkLevels refuses an export while any path it would write is above the
+// repo's export_max_level (22, DECISIONS D43 Q10): every file of the tree at
+// from, and every file a changeset after from adds or changes. Paths are
+// judged at their level under the current policy (core.Bridge.LevelOf), not
+// the level they had when committed. Restricted paths are not skipped: that
+// would make commit ids depend on the current policy (12.4). Files a
+// retention rule keeps out of the export are checked too, which can only
+// refuse more. nil export_max_level means no limit. The error counts the
+// paths and never names them, so it does not leak restricted path names.
+func (r *exportRun) checkLevels(model *Tree, from int64) error {
+	limit := r.repo.ExportMaxLevel
+	if limit == nil {
+		return nil
+	}
+	ctx, cc := r.ctx, r.b.core
+	seen := map[string]bool{}
+	over := 0
+	check := func(abs string) error {
+		if seen[abs] {
+			return nil
+		}
+		seen[abs] = true
+		l, err := cc.LevelOf(ctx, abs)
+		if err != nil {
+			return err
+		}
+		if l > *limit {
+			over++
+		}
+		return nil
+	}
+	for rel := range model.Files() {
+		if err := check(r.prefix + rel); err != nil {
+			return err
+		}
+	}
+	after := from
+	for {
+		css, err := cc.ChangesetsSince(ctx, "main", after, r.prefix, r.b.cfg.BatchSize)
+		if err != nil {
+			return err
+		}
+		for _, cs := range css {
+			after = cs.Seq
+			for _, f := range cs.Files {
+				if !strings.HasPrefix(f.Path, r.prefix) || f.Op == core.OpDelete || f.NewBlob == nil {
+					continue
+				}
+				if err := check(f.Path); err != nil {
+					return err
+				}
+			}
+		}
+		if len(css) < r.b.cfg.BatchSize {
+			break
+		}
+	}
+	if over > 0 {
+		return &core.Error{Code: apierr.PathForbidden,
+			Message: fmt.Sprintf("export refused: %d path(s) in repo %s are above its export_max_level %d", over, r.repo.Name, *limit)}
+	}
+	return nil
 }
 
 func mainAt(seq int64) string { return "main@" + strconv.FormatInt(seq, 10) }

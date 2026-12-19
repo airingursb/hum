@@ -162,7 +162,7 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 	}
 	defer cat.Close()
 
-	im := &importer{ctx: ctx, b: b, c: c, g: g, dir: dir, cat: cat, prefix: repo.Prefix, repo: req.Repo, blobs: map[core.SHA1]core.Hash{}}
+	im := &importer{ctx: ctx, b: b, c: c, g: g, dir: dir, cat: cat, prefix: repo.Prefix, repo: req.Repo, blobs: map[levelBlob]core.Hash{}}
 	start := 0
 	model := NewTree()
 	prevTree := EmptyTreeSHA
@@ -312,7 +312,14 @@ type importer struct {
 	cat    *catFile
 	prefix string
 	repo   string
-	blobs  map[core.SHA1]core.Hash // git blob id -> sha256 already stored
+	blobs  map[levelBlob]core.Hash // (level, git blob id) -> sha256 already stored
+}
+
+// levelBlob keys the importer's cache of stored content: the same git blob
+// under paths of different levels is stored once per level (13.4).
+type levelBlob struct {
+	level core.Level
+	id    core.SHA1
 }
 
 // change is one path changed between two trees (like a line of
@@ -441,7 +448,7 @@ func (im *importer) files(changes []change) ([]core.ImportedFile, error) {
 				op = core.OpChmod
 			}
 		}
-		h, err := im.storeContent(ch.entry)
+		h, err := im.storeContent(abs, ch.entry)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", ch.path, err)
 		}
@@ -450,21 +457,23 @@ func (im *importer) files(changes []change) ([]core.ImportedFile, error) {
 	return append(dels, rest...), nil
 }
 
-// importLevel is the level imports store content at until the importer
-// asks core.Bridge.LevelOf for each path (#130 S-4). 1 is what every import
-// wrote before levels existed.
-const importLevel core.Level = 1
-
 // storeContent stores a blob (streamed from cat-file) or, for a gitlink, the
-// submodule commit id as 40 hex characters.
-func (im *importer) storeContent(e FileEntry) (core.Hash, error) {
+// submodule commit id as 40 hex characters, at the level of path abs under
+// the current policy (core.Bridge.LevelOf, #130 S-4), so restricted content
+// never lands at a lower level first.
+func (im *importer) storeContent(abs string, e FileEntry) (core.Hash, error) {
 	ctx := im.ctx
+	level, err := im.b.core.LevelOf(ctx, abs)
+	if err != nil {
+		return core.Hash{}, err
+	}
 	if e.Mode == ModeGitlink {
 		s := Hex(e.ID)
-		info, err := im.b.core.PutBlob(ctx, importLevel, int64(len(s)), strings.NewReader(s))
+		info, err := im.b.core.PutBlob(ctx, level, int64(len(s)), strings.NewReader(s))
 		return info.SHA256, err
 	}
-	if h, ok := im.blobs[e.ID]; ok {
+	key := levelBlob{level: level, id: e.ID}
+	if h, ok := im.blobs[key]; ok {
 		return h, nil
 	}
 	typ, size, r, err := im.cat.open(e.ID)
@@ -474,7 +483,7 @@ func (im *importer) storeContent(e FileEntry) (core.Hash, error) {
 	if typ != "blob" {
 		return core.Hash{}, fmt.Errorf("object %s is a %s, want blob", Hex(e.ID), typ)
 	}
-	info, err := im.b.core.PutBlob(ctx, importLevel, size, r)
+	info, err := im.b.core.PutBlob(ctx, level, size, r)
 	if ferr := im.cat.finish(); err == nil {
 		err = ferr
 	}
@@ -484,7 +493,7 @@ func (im *importer) storeContent(e FileEntry) (core.Hash, error) {
 	if info.GitSHA1 != e.ID {
 		return core.Hash{}, fmt.Errorf("stored blob has git id %s, source %s", Hex(info.GitSHA1), Hex(e.ID))
 	}
-	im.blobs[e.ID] = info.SHA256
+	im.blobs[key] = info.SHA256
 	return info.SHA256, nil
 }
 
