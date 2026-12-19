@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -48,9 +49,9 @@ func TestJobStore(t *testing.T) {
 	}
 
 	now := t0.Add(time.Hour)
-	claim := func(want string) gitbridge.Job {
+	claim := func(holder, want string) gitbridge.Job {
 		t.Helper()
-		j, ok, err := s.ClaimJob(ctx, now)
+		j, ok, err := s.ClaimJob(ctx, now, holder)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,31 +64,61 @@ func TestJobStore(t *testing.T) {
 		}
 		return j
 	}
-	j1 := claim("j_1")
+	j1 := claim("A", "j_1")
 	if j1.State != gitbridge.JobRunning || j1.StartedAt == nil || !j1.StartedAt.Equal(now) {
 		t.Fatalf("claimed %+v", j1)
 	}
-	claim("j_3") // j_2 waits: alpha has a live running job
-	claim("")
-	if err := s.UpdateProgress(ctx, "j_1", json.RawMessage(`{"done":1,"total":3,"last_git_sha":"ab"}`), now); err != nil {
+	claim("A", "j_3") // j_2 waits: alpha has a live running job
+	claim("B", "")
+	if err := s.UpdateProgress(ctx, "j_1", "A", json.RawMessage(`{"done":1,"total":3,"last_git_sha":"ab"}`), now); err != nil {
 		t.Fatal(err)
 	}
-	// j_1's process dies: after the stale window it is handed out again,
-	// with its progress, ahead of j_2.
+	// Only the holder renews or records progress.
+	if err := s.RenewJob(ctx, "j_1", "B", now); !errors.Is(err, gitbridge.ErrLeaseLost) {
+		t.Fatalf("renew by a non-holder: %v", err)
+	}
+	if err := s.RenewJob(ctx, "j_none", "A", now); !isCode(err, apierr.NotFound) {
+		t.Fatalf("renew unknown: %v", err)
+	}
+	// Renewing keeps the job: just before the first lease would have run
+	// out A renews, so at +90s (past the first lease, inside the renewed
+	// one) nobody can take it.
+	now = now.Add(50 * time.Second)
+	if err := s.RenewJob(ctx, "j_1", "A", now); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(40 * time.Second)
+	claim("B", "j_3") // j_3's lease (never renewed) ran out; j_1's did not
+
+	// A stalls past its lease: B takes j_1 over, with its progress, ahead of j_2.
 	now = now.Add(2 * time.Minute)
-	again := claim("j_1")
+	again := claim("B", "j_1")
 	if string(again.Progress) == "" || !again.StartedAt.Equal(t0.Add(time.Hour)) {
 		t.Fatalf("resumed %+v", again)
 	}
-	if err := s.FinishJob(ctx, "j_1", gitbridge.JobFailed, json.RawMessage(`{"commits_imported":1}`), apierr.Internal, "boom", now); err != nil {
+	// A wakes up: it can neither record progress nor finish the job.
+	if err := s.UpdateProgress(ctx, "j_1", "A", json.RawMessage(`{"done":3}`), now); !errors.Is(err, gitbridge.ErrLeaseLost) {
+		t.Fatalf("progress by the old holder: %v", err)
+	}
+	if err := s.FinishJob(ctx, "j_1", "A", gitbridge.JobSucceeded, json.RawMessage(`{"commits_imported":3}`), "", "", now); !errors.Is(err, gitbridge.ErrLeaseLost) {
+		t.Fatalf("finish by the old holder: %v", err)
+	}
+	if g, _ := s.GetJob(ctx, "j_1"); g.State != gitbridge.JobRunning || g.FinishedAt != nil || string(g.Progress) != string(again.Progress) {
+		t.Fatalf("old holder changed the job: %+v", g)
+	}
+	if err := s.FinishJob(ctx, "j_1", "B", gitbridge.JobFailed, json.RawMessage(`{"commits_imported":1}`), apierr.Internal, "boom", now); err != nil {
 		t.Fatal(err)
+	}
+	var leases int
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM leases WHERE name = 'bridge:j_1'`).Scan(&leases); err != nil || leases != 0 {
+		t.Fatalf("lease after finish: %d %v", leases, err)
 	}
 	f, _ := s.GetJob(ctx, "j_1")
 	if f.State != gitbridge.JobFailed || f.ErrorCode != apierr.Internal || f.Error != "boom" || f.FinishedAt == nil || len(f.Result) == 0 {
 		t.Fatalf("finished %+v", f)
 	}
-	claim("j_2")
-	if err := s.FinishJob(ctx, "j_none", gitbridge.JobSucceeded, nil, "", "", now); !isCode(err, apierr.NotFound) {
+	claim("B", "j_2")
+	if err := s.FinishJob(ctx, "j_none", "B", gitbridge.JobSucceeded, nil, "", "", now); !isCode(err, apierr.NotFound) {
 		t.Fatalf("finish unknown: %v", err)
 	}
 }
