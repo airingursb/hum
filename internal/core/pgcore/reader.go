@@ -727,9 +727,11 @@ func (s *Service) ResolveGit(ctx context.Context, c core.Caller, repo string, gi
 		return res, cerr(apierr.InvalidArgument, "git sha must be 7 to 40 hex characters")
 	}
 	// A prefix is the byte range [prefix 00…, prefix ff…] on the primary key
-	// (repo_id, git_sha); two rows mean it is ambiguous.
+	// (repo_id, git_sha); two rows the caller may see mean it is ambiguous.
+	// All rows are read (a 7+ hex prefix matches few): a commit the caller
+	// may not see must not make the prefix ambiguous either.
 	rows, err := s.pool.Query(ctx, `SELECT r.prefix, g.git_sha, g.ref_id, g.seq, g.relation FROM repos r JOIN git_map g ON g.repo_id = r.repo_id
-	 WHERE r.name = $1 AND g.git_sha BETWEEN $2 AND $3 ORDER BY g.git_sha LIMIT 2`, name, lo, hi)
+	 WHERE r.name = $1 AND g.git_sha BETWEEN $2 AND $3 ORDER BY g.git_sha`, name, lo, hi)
 	if err != nil {
 		return res, internal(err, "resolve git")
 	}
@@ -765,10 +767,26 @@ func (s *Service) ResolveGit(ctx context.Context, c core.Caller, repo string, gi
 	if !ra.repoVisible(hits[0].prefix) {
 		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
 	}
-	if len(hits) > 1 {
-		return res, cerrf(apierr.InvalidArgument, "git sha %s matches more than one commit in repo %s; give more characters", gitSHA, name)
+	// A commit whose changeset touched only files on concealed levels the
+	// caller may not read is not known to it either: its seq and relation
+	// would place a hidden change (D43).
+	var seen []hit
+	for _, h := range hits {
+		hidden, err := s.changesetConcealed(ctx, ra, h.refID, h.seq)
+		if err != nil {
+			return res, err
+		}
+		if hidden {
+			continue
+		}
+		if seen = append(seen, h); len(seen) > 1 {
+			return res, cerrf(apierr.InvalidArgument, "git sha %s matches more than one commit in repo %s; give more characters", gitSHA, name)
+		}
 	}
-	h := hits[0]
+	if len(seen) == 0 {
+		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
+	}
+	h := seen[0]
 	raw, refID, seq, rel := h.sha, h.refID, h.seq, h.relation
 	ref, err := s.refName(ctx, s.pool, refID)
 	if err != nil {
@@ -777,6 +795,32 @@ func (s *Service) ResolveGit(ctx context.Context, c core.Caller, repo string, gi
 	copy(res.GitSHA[:], raw)
 	res.Repo, res.Ref, res.Seq, res.Relation = name, ref, seq, core.GitRelation(rel)
 	return res, nil
+}
+
+// changesetConcealed reports whether ref_id@seq touched files and every one
+// of them is on a concealed level the caller may not read. A changeset with
+// no files, or with a file the caller is denied for another reason, is not
+// concealed: GET /changesets answers it (in full, in part or as the Hidden
+// placeholder).
+func (s *Service) changesetConcealed(ctx context.Context, ra readAuth, refID int16, seq int64) (bool, error) {
+	rows, err := s.pool.Query(ctx, `SELECT p.path FROM changeset_files f JOIN paths p ON p.path_id = f.path_id
+	 WHERE f.ref_id = $1 AND f.seq = $2`, refID, seq)
+	if err != nil {
+		return false, internal(err, "read changeset files")
+	}
+	defer rows.Close()
+	touched := false
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return false, internal(err, "scan changeset file")
+		}
+		if d := ra.file(p); d.OK || !d.Conceal {
+			return false, nil
+		}
+		touched = true
+	}
+	return touched, internal(rows.Err(), "read changeset files")
 }
 
 // ---------- active changes (7.9, Q7a/Q7b) ----------

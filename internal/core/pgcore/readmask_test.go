@@ -760,3 +760,51 @@ func TestChangesetCountsByLevel(t *testing.T) {
 		}
 	}
 }
+
+// git:<sha> of a commit whose files are all concealed from the caller is not
+// known to it, and such a commit does not make a short sha ambiguous
+// (#159 review).
+func TestResolveGitConcealedCommit(t *testing.T) {
+	e := newEnv(t)
+	e.importChain() // legacy/kb@1..3
+	// amb20553 and amb27785 share the sha1 prefix ba617e3
+	for i, st := range []core.ImportedChangeset{
+		e.imported("amb20553", []string{"c3"}, addFile("/kb/vault/x.md", e.blob("x\n"), core.ModeFile)),
+		e.imported("amb27785", []string{"amb20553"}, addFile("/kb/pub/y.md", e.blob("y\n"), core.ModeFile)),
+	} {
+		r, err := e.svc.AppendImported(e.ctx, e.admin, st)
+		must(t, err)
+		if r.Seq != int64(4+i) {
+			t.Fatalf("append %+v", r)
+		}
+	}
+	e.setPolicy("kb", 1, true, lv(0), core.PolicyRule{Prefix: "/kb/vault/", Level: lv(2)})
+	all1 := e.leveled(1, core.IssueKeyRequest{Paths: []string{"/"}, Ops: []core.Op{core.OpRead}})
+	all2 := e.leveled(2, core.IssueKeyRequest{Paths: []string{"/"}, Ops: []core.Op{core.OpRead}})
+	hidden, public := shaHex(fakeSHA("amb20553")), shaHex(fakeSHA("amb27785"))
+	if hidden[:7] != "ba617e3" || public[:7] != "ba617e3" {
+		t.Fatalf("fixture shas %s %s", hidden, public)
+	}
+
+	_, err := e.svc.ResolveGit(e.ctx, all1, "kb", hidden)
+	wantNotFound(t, err)
+	_, err = e.svc.ResolveGit(e.ctx, e.admin, "kb", hidden) // admin does not raise the level
+	wantNotFound(t, err)
+	r, err := e.svc.ResolveGit(e.ctx, all2, "kb", hidden)
+	must(t, err)
+	if r.Seq != 4 {
+		t.Fatalf("level 2 resolves %+v", r)
+	}
+	// the short sha: one visible commit for level 1, ambiguous for level 2
+	r, err = e.svc.ResolveGit(e.ctx, all1, "kb", "ba617e3")
+	must(t, err)
+	if r.Seq != 5 || shaHex(r.GitSHA) != public {
+		t.Fatalf("level 1 resolves the short sha to %+v", r)
+	}
+	_, err = e.svc.ResolveGit(e.ctx, all2, "kb", "ba617e3")
+	wantCode(t, err, apierr.InvalidArgument)
+	// a commit with a readable file still resolves
+	if _, err := e.svc.ResolveGit(e.ctx, all1, "kb", shaHex(fakeSHA("c2"))); err != nil {
+		t.Fatal(err)
+	}
+}
