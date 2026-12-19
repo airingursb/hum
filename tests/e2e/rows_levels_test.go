@@ -122,13 +122,27 @@ func probeConceal(r *R, lv *lvLive, x resp, path, want string) {
 			r.Fatalf("level probe: the low key reads restricted %s as 200 without its content: %s", path, x.body)
 		}
 		r.Logf("level probe: the low key reads restricted %s (200): concealment not enforced", path)
-	case x.status == http.StatusNotFound && x.errCode() == string(apierr.NotFound),
-		x.status == http.StatusForbidden && x.errCode() == string(apierr.PathForbidden):
+	case levelDenied(x):
 		lv.enforced = true
 		r.Logf("level probe: the low key gets HTTP %d %s for restricted %s: levels enforced", x.status, x.errCode(), path)
 	default:
 		r.Fatalf("level probe: the low key reads restricted %s: HTTP %d %s", path, x.status, x.body)
 	}
+}
+
+// levelDenied says whether x is how a read of a path above the key's
+// max_level is turned down: 404 NOT_FOUND (the level is concealed) or 403
+// PATH_FORBIDDEN (it is not). Callers only ask it about a restricted file
+// that exists, so the 404 is not a missing path; any other 404 or 403 (a
+// missing route, OP_FORBIDDEN, ...) is not a level signal.
+func levelDenied(x resp) bool {
+	switch x.status {
+	case http.StatusNotFound:
+		return x.errCode() == string(apierr.NotFound)
+	case http.StatusForbidden:
+		return x.errCode() == string(apierr.PathForbidden)
+	}
+	return false
 }
 
 func contentOf(b []byte) (string, bool) {
@@ -144,18 +158,21 @@ func contentOf(b []byte) (string, bool) {
 const gapHighKey = "a key that asked for the restricted max_level has none on the wire and cannot read restricted paths (K-4 #160 Airing: IssueKey; I-6 siyao: max_level on the wire)"
 
 // readHigh reads path at ref with a key that asked for the restricted
-// level and wants content. While max_level is not on the wire (lv.keys
-// false) the key may be level 1, so a 404/403 is a gap, and readHigh says
-// false; anything else than the content is a failure.
-func readHigh(r *R, lv *lvLive, key, path, ref, want string) bool {
+// level and wants content; level is the level of path at ref. While
+// max_level is not on the wire (lv.keys false) the key may be level 1, so
+// for a path above the default level a 404 NOT_FOUND or 403 PATH_FORBIDDEN
+// is a gap, and readHigh says false; anything else than the content
+// (another code, or any error for a path at the default level) is a
+// failure.
+func readHigh(r *R, lv *lvLive, key, path, ref string, level int, want string) bool {
 	r.Helper()
 	x := readFileAt(r, key, path, ref)
-	if !lv.keys && (x.status == http.StatusNotFound || x.status == http.StatusForbidden) {
+	if !lv.keys && level > lv.internal && levelDenied(x) {
 		lv.enforced = true
 		if !containsStr(r.gaps, gapHighKey) {
 			r.gap("%s", gapHighKey)
 		}
-		r.Logf("the restricted-level key reads %s at %q: HTTP %d (no max_level on the key)", path, ref, x.status)
+		r.Logf("the restricted-level key reads %s at %q: HTTP %d %s (no max_level on the key)", path, ref, x.status, x.errCode())
 		return false
 	}
 	if x.status != http.StatusOK {
@@ -230,16 +247,18 @@ func issueLevelKey(r *R, lv *lvLive, name string, paths, ops []string, level int
 // checkPathLevel reads path with key and checks its level. A reply
 // without level is a gap; any other level than want is a failure. key
 // asked for a max_level that covers path; while that did not reach the
-// wire (lv.keys false) a 404/403 is the same gap, not a failure.
+// wire (lv.keys false) a 404 NOT_FOUND or 403 PATH_FORBIDDEN for a path
+// above the default level is the same gap, not a failure. Any other error
+// (a 404 with another code, OP_FORBIDDEN, ...) is a failure.
 func checkPathLevel(r *R, lv *lvLive, key, path string, want int) {
 	r.Helper()
 	x := readFileAt(r, key, path, "")
-	if !lv.keys && want > lv.internal && (x.status == http.StatusNotFound || x.status == http.StatusForbidden) {
+	if !lv.keys && want > lv.internal && levelDenied(x) {
 		lv.enforced = true
 		if !containsStr(r.gaps, gapHighKey) {
 			r.gap("%s", gapHighKey)
 		}
-		r.Logf("level of %s not checked: the key reading it gets HTTP %d", path, x.status)
+		r.Logf("level of %s not checked: the key reading it gets HTTP %d %s", path, x.status, x.errCode())
 		return
 	}
 	if x.status != http.StatusOK {
@@ -780,7 +799,7 @@ func TestRow25Reclassify(t *testing.T) {
 	// Right after the merge.
 	lowOld := []resp{readFileAt(r, low, file, old), readFileAt(r, low, file, fmt.Sprintf("main@%d", s2)), readFileAt(r, low, file, "")}
 	jobState := reclassJob(r, admin2, notes, lc)
-	highReads := readHigh(r, &lv, high, file, old, "notes v1\n")
+	highReads := readHigh(r, &lv, high, file, old, lc.restricted, "notes v1\n")
 	if lv.on() {
 		for i, x := range lowOld {
 			if x.status != http.StatusNotFound || x.errCode() != string(apierr.NotFound) {
@@ -812,7 +831,7 @@ func TestRow25Reclassify(t *testing.T) {
 	if x := readFileAt(r, low, file, old); x.status != http.StatusNotFound || x.errCode() != string(apierr.NotFound) {
 		r.Fatalf("after the job the max_level %d key reads %s at %s: want 404 NOT_FOUND, got HTTP %d %s", lc.internal, file, old, x.status, x.body)
 	}
-	if readHigh(r, &lv, high, file, old, "notes v1\n") {
+	if readHigh(r, &lv, high, file, old, lc.restricted, "notes v1\n") {
 		r.ok("after the job: max_level %d still reads the old version, max_level %d still gets 404", lc.restricted, lc.internal)
 	} else {
 		r.ok("after the job: max_level %d still gets 404 (the max_level %d read waits for the key's level)", lc.internal, lc.restricted)
