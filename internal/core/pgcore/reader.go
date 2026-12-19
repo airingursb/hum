@@ -774,7 +774,14 @@ func (s *Service) activeChanges(ctx context.Context, tx q, c core.Caller, paths 
 			if err := rows.Scan(&a.DraftID, &a.Title, &a.Owner, &a.AgentSession, &a.Ticket, &a.Rev, &state, &a.LastActiveAt, &a.Path, &a.Scope); err != nil {
 				return internal(err, "scan active change")
 			}
-			if !auth.Covers(c.Paths, a.Path) && !dirVisible(c, a.Path) {
+			// Only drafts working inside what the caller can read (7.9): a
+			// changed file the key covers, or a declared scope that overlaps
+			// the key's paths. The requested path alone isn't enough: asking
+			// for "/" must not reveal scopes elsewhere.
+			if how == "modified" && !auth.Covers(c.Paths, a.Path) {
+				continue
+			}
+			if how == "declared" && !auth.Covers(c.Paths, a.Scope) && !(strings.HasSuffix(a.Scope, "/") && dirVisible(c, a.Scope)) {
 				continue
 			}
 			k := a.DraftID + "\x00" + a.Path

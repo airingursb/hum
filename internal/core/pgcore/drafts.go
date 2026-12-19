@@ -158,8 +158,10 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 		var stackedRev *int
 		switch {
 		case req.StackedOn != "":
-			// 7.6: the base is the draft below; Base is ignored.
-			p, err := s.loadDraft(ctx, tx, req.StackedOn, false)
+			// 7.6: the base is the draft below; Base is ignored. Lock it so
+			// it can't be merged or abandoned before the new draft is in;
+			// otherwise the new draft would sit on a closed one for good.
+			p, err := s.loadDraft(ctx, tx, req.StackedOn, true)
 			if err != nil {
 				return err
 			}
@@ -492,7 +494,9 @@ func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID strin
 	if err != nil {
 		return nil, err
 	}
-	if d.owner != c.Principal {
+	if ok, err := s.ownsDraft(ctx, s.pool, c, d); err != nil {
+		return nil, err
+	} else if !ok {
 		return nil, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 	}
 	var hs []core.Hash
@@ -555,7 +559,9 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	if err != nil {
 		return res, err
 	}
-	if d.owner != c.Principal {
+	if ok, err := s.ownsDraft(ctx, s.pool, c, d); err != nil {
+		return res, err
+	} else if !ok {
 		return res, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 	}
 	if !live(d.state) {
@@ -717,7 +723,9 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		if err != nil {
 			return err
 		}
-		if d.owner != c.Principal {
+		if ok, err := s.ownsDraft(ctx, tx, c, d); err != nil {
+			return err
+		} else if !ok {
 			return cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 		}
 		if !live(d.state) {
@@ -1176,7 +1184,9 @@ func (s *Service) SetScope(ctx context.Context, c core.Caller, req core.ScopeReq
 		if err != nil {
 			return err
 		}
-		if d.owner != c.Principal {
+		if ok, err := s.ownsDraft(ctx, tx, c, d); err != nil {
+			return err
+		} else if !ok {
 			return cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 		}
 		if !live(d.state) {
@@ -1236,7 +1246,11 @@ func (s *Service) SetScope(ctx context.Context, c core.Caller, req core.ScopeReq
 
 func (s *Service) Abandon(ctx context.Context, c core.Caller, draftID string, idem *core.Idempotency) (core.Draft, error) {
 	return s.setState(ctx, c, draftID, idem, "draft.abandon", func(d draftRow) (core.DraftState, error) {
-		if d.owner != c.Principal && !hasOp(c, core.OpAdmin) {
+		if hasOp(c, core.OpAdmin) {
+			// admins may abandon or restore anyone's draft
+		} else if ok, err := s.ownsDraft(ctx, s.pool, c, d); err != nil {
+			return 0, err
+		} else if !ok {
 			return 0, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 		}
 		if !live(d.state) {
@@ -1248,7 +1262,11 @@ func (s *Service) Abandon(ctx context.Context, c core.Caller, draftID string, id
 
 func (s *Service) Restore(ctx context.Context, c core.Caller, draftID string, idem *core.Idempotency) (core.Draft, error) {
 	return s.setState(ctx, c, draftID, idem, "draft.restore", func(d draftRow) (core.DraftState, error) {
-		if d.owner != c.Principal && !hasOp(c, core.OpAdmin) {
+		if hasOp(c, core.OpAdmin) {
+			// admins may abandon or restore anyone's draft
+		} else if ok, err := s.ownsDraft(ctx, s.pool, c, d); err != nil {
+			return 0, err
+		} else if !ok {
 			return 0, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 		}
 		if (d.state != core.DraftAbandoned && d.state != core.DraftExpired) || d.closedAt == nil || s.now().After(d.closedAt.Add(core.DraftRestoreWindow)) {
@@ -1318,11 +1336,15 @@ func (s *Service) setState(ctx context.Context, c core.Caller, draftID string, i
 // systemCaller is the actor of background jobs (audit, events).
 var systemCaller = core.Caller{Principal: "app:humd", ActorKind: core.ActorService}
 
+// ExpireDrafts closes drafts past their expiry. Drafts another transaction
+// holds (a write, merge, abandon or stacking on top) are skipped, not waited
+// for: waiting on them while holding other expired rows could deadlock, and
+// the next run picks them up.
 func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) {
 	now = now.UTC().Truncate(time.Microsecond)
 	n := 0
 	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
-		rows, err := tx.Query(ctx, `WITH x AS (SELECT draft_id, state FROM drafts WHERE state IN (1, 4) AND expires_at < $1 FOR UPDATE)
+		rows, err := tx.Query(ctx, `WITH x AS (SELECT draft_id, state FROM drafts WHERE state IN (1, 4) AND expires_at < $1 ORDER BY draft_id FOR UPDATE SKIP LOCKED)
 		  UPDATE drafts d SET state = 7, closed_at = $1, updated_at = $1 FROM x
 		  WHERE d.draft_id = x.draft_id RETURNING d.draft_id, d.ref_id, x.state`, now)
 		if err != nil {
