@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/text/unicode/norm"
-
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 )
@@ -159,6 +157,7 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 	defer cat.Close()
 
 	im := &importer{ctx: ctx, b: b, c: c, g: g, dir: dir, cat: cat, prefix: repo.Prefix, repo: req.Repo, blobs: map[core.SHA1]core.Hash{}}
+	names := im.newNameCheck()
 	start := 0
 	model := NewTree()
 	prevTree := EmptyTreeSHA
@@ -184,13 +183,19 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		if err := im.loadTree(pc.Tree, "", model); err != nil {
 			return res, err
 		}
+		// The resume commit's files are checked too (from the tree just
+		// loaded, no second read): they are the base the next commits are
+		// diffed against.
+		if err := names.files(chain[idx], model); err != nil {
+			return res, err
+		}
 		prevTree = pc.Tree
 		start = idx + 1
 	}
 
 	// Every name is checked before the first write (EnsureLegacyRef), so a
 	// rejected source leaves nothing behind in core.
-	if err := im.checkNames(chain[start:]); err != nil {
+	if err := names.commits(chain[start:]); err != nil {
 		return res, err
 	}
 
@@ -354,57 +359,6 @@ func (im *importer) treeEntries(id core.SHA1) (map[string]TreeEntry, error) {
 		m[e.Name] = e
 	}
 	return m, nil
-}
-
-// checkNames rejects the first path in the trees of commits whose name (any
-// segment, directories included) is not Unicode NFC. Core stores paths NFC
-// (6.2), so such a commit would otherwise only show up as a tree mismatch
-// after part of the history was written. Each tree object is read once.
-func (im *importer) checkNames(commits []core.SHA1) error {
-	seen := map[core.SHA1]bool{}
-	for _, id := range commits {
-		raw, err := im.cat.read(id, "commit")
-		if err != nil {
-			return err
-		}
-		pc, err := ParseCommit(raw)
-		if err != nil {
-			return fmt.Errorf("gitbridge: commit %s: %w", Hex(id), err)
-		}
-		if err := im.checkTreeNames(id, pc.Tree, "", seen); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (im *importer) checkTreeNames(commit, tree core.SHA1, prefix string, seen map[core.SHA1]bool) error {
-	if tree == EmptyTreeSHA || seen[tree] {
-		return nil
-	}
-	seen[tree] = true
-	data, err := im.cat.read(tree, "tree")
-	if err != nil {
-		return err
-	}
-	es, err := ParseTree(data)
-	if err != nil {
-		return fmt.Errorf("gitbridge: commit %s: %w", Hex(commit), err)
-	}
-	for _, e := range es {
-		p := prefix + e.Name
-		if !norm.NFC.IsNormalString(e.Name) {
-			return &core.Error{Code: apierr.InvalidPath,
-				Message: fmt.Sprintf("commit %s: path %+q is not NFC (not_nfc); rename it in the source repo", Hex(commit), p),
-				Details: &core.InvalidPathDetails{Path: im.prefix + p, Reason: "not_nfc"}}
-		}
-		if e.Mode == ModeTree {
-			if err := im.checkTreeNames(commit, e.ID, p+"/", seen); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // diff compares two trees recursively, skipping identical subtrees.

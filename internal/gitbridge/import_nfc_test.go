@@ -94,7 +94,8 @@ func TestImportRejectsNFDFileName(t *testing.T) {
 	wantNothingWritten(t, fc)
 }
 
-// 2. NFD only in a directory name: the file name itself is ASCII.
+// 2. NFD only in a directory name: the file name itself is ASCII. Like core,
+// the error names the file path, the one AppendImported would refuse.
 func TestImportRejectsNFDDirName(t *testing.T) {
 	src := newTestRepo(t)
 	src.write("README.md", "hi\n")
@@ -104,7 +105,7 @@ func TestImportRejectsNFDDirName(t *testing.T) {
 	fc := newFakeCore()
 	fc.addRepo("hum")
 	_, err := newBridge(t, &nfcCore{fc}).Import(context.Background(), admin, ImportRequest{Repo: "hum", RemoteURL: src.dir})
-	wantNotNFC(t, err, bad, "docs/"+cafeNFD)
+	wantNotNFC(t, err, bad, "docs/"+cafeNFD+"/menu.md")
 	wantNothingWritten(t, fc)
 }
 
