@@ -116,7 +116,15 @@ func featureOff(name string) error {
 
 // eventTypes are the EventType values of api/openapi.yaml.
 var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConflict, core.EventDraftCreated,
-	core.EventDraftRevised, core.EventDraftStateChanged}
+	core.EventDraftRevised, core.EventDraftStateChanged, core.EventRetentionPruned}
+
+// retentionOff and retentionWriteOff answer the retention admin routes
+// until R7 implements them (#119): the job and its admin surface are off.
+func (rc *reqCtx) retentionOff() (int, any, error) { return 0, nil, featureOff("retention admin") }
+
+func (rc *reqCtx) retentionWriteOff() (writeOp, error) {
+	return writeOp{}, featureOff("retention admin")
+}
 
 func parseEventTypes(field string, in []string) ([]core.EventType, error) {
 	out := make([]core.EventType, 0, len(in))
