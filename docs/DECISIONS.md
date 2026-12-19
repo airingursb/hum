@@ -325,6 +325,13 @@
 - 推送签名密钥：注册时生成 32 字节随机数，返回它的 base64url（不补 `=`，43 个字符）；HMAC 的密钥就是这串字符本身的字节，接收方照原样用返回的字符串。库里存的是 `HUM_MASTER_KEY` 加密后的字节。
 - webhook 地址默认只许 https；部署可以打开 http（本地测试用）。禁止内网地址的配置还没做。
 
+### D39. docker compose 里的对象存储用 SeaweedFS，不用 MinIO
+
+- 原定：第 16 节、第 19 节和验收第 1 条写的是「humd + PG + MinIO」。
+- 变化：MinIO 社区版 2025 年 10 月起不再发安装包和镜像，2026 年仓库归档，安全修复只给商业版。官方下载地址现在回 `410 Gone`（12-19 实测）。
+- **决定：`deploy/docker-compose.yml` 默认用 SeaweedFS**（Apache-2.0，单容器带 S3 接口，项目从 2012 年起一直在维护）。humd 只用标准 S3 接口，换成 Garage、RustFS、Ceph RGW 或云厂商的对象存储只改 `HUM_S3_*` 几个变量。
+- 影响：humd 新增 `HUM_S3_CREATE_BUCKET=true`（启动时桶不存在就建，给 compose 和测试用）和 `humd health`（容器健康检查，运行镜像里没有 curl）。
+
 ### D40. 带明文的创建接口，幂等记录里不存明文（#48，Airing 定）
 
 - 分歧：D21 和第 9.6 节要求重放回「和第一次逐字节相同」的响应；`POST /keys` 的响应里有钥匙明文，`POST /webhooks` 的响应里有签名密钥。照原样存，`idempotency_keys.response` 里就有 14 天能用的明文，和 D4「库里只存 sha256」、D38「签名密钥加密存」相抵。

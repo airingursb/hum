@@ -33,7 +33,7 @@ hum/
 │   ├── gitbridge/            git 导入、导出
 │   ├── audit/                操作记录哈希链
 │   └── testserver/         ✓ 进程内把各层接起来的测试用服务端（不是 humd）
-├── deploy/                   docker compose：humd + PostgreSQL + MinIO
+├── deploy/                 ✓ docker compose：humd + PostgreSQL + SeaweedFS（S3 兼容）
 ├── testdata/golden/        ✓ 三方合并标准用例（保留原许可声明）
 ├── tests/e2e/              ✓ 验收清单第 1～17 条，一条命令跑完（见 tests/e2e/README.md）
 ├── tools/genrepo/            造数脚本：造一份大知识库仓那样的假数据，模拟多个写入方同时写
