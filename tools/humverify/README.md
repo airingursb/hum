@@ -25,7 +25,7 @@ or no connection.
 |---|---|---|
 | `content` | `--ratio` (1%) of the live `blobs` rows: object length, sha256, git blob sha1 | every live `blobs` row |
 | `audit` | the whole audit chain and every line's changeset chain | same |
-| `tree` | `--versions` (5, head included) versions of `--ref` rebuilt from `changeset_files` and compared file by file and directory by directory with `path_versions` / `dir_versions` | same rebuilt versions, **plus** every interval row of the line checked against the change log (each interval starts at a change writing it and ends at a change replacing it; overlaps; bounds) |
+| `tree` | `--versions` (5, head included) versions of `--ref` rebuilt from `changeset_files` and compared file by file and directory by directory with `path_versions` / `dir_versions` | same rebuilt versions, **plus** every interval row of the line checked against the change log (each interval starts at a change writing it and ends at a change replacing it; overlaps; bounds), **plus** the retention invariants over every line (see [Retention](#retention)) |
 
 So `--full` means: **all content + the whole-table interval checks**. It does
 *not* rebuild more directory trees: that is still `--versions`. The interval
@@ -80,3 +80,25 @@ a version that lies in one of its `pruned_ranges` rows, and the full interval
 checks do not ask for intervals opened or closed by changes inside such a
 range. `blobs` rows with `reclaimed_at` set are left out of the content
 sample and still count as registered for `blob_not_registered`.
+
+The retention tables themselves are checked too (all part of the `tree`
+check):
+
+| problem kind | when | what is wrong |
+|---|---|---|
+| `blob_reclaimed` | every run, at the rebuilt versions of `--ref`; with `--full` for every `path_versions` row of **every line** | the row names content whose every `blobs` row (any level) has `reclaimed_at` set: a version still shows content that was deleted. A purged row (`purged_at`) is not a retention problem and still counts as not reclaimed; content no row names can be reclaimed freely and is not reported |
+| `interval_in_pruned_range` | `--full`, every line | a `path_versions` row of a file overlaps one of its `pruned_ranges` rows (both `[from_seq, to_seq)`, a live row's NULL `to_seq` counts as infinity) |
+| `bad_pruned_range` | `--full`, every line | `from_seq >= to_seq` |
+| `pruned_range_overlap` | `--full`, every line | two ranges of one file overlap (adjacent ones are fine) |
+| `pruned_change_count` | `--full`, every line | `change_count` is not the number of `changeset_files` rows of the file with `seq` in `[from_seq, to_seq)` |
+| `pruned_range_has_delete` | `--full`, every line | the file is deleted (`op = 3`) inside the range; a delete at `to_seq` is fine |
+
+The `--full` ones are not limited to `--ref`: their problems name the line in
+`chain` (summary: `kind line@seq path`). `seq` is the offending row's
+`from_seq`, or the delete's version. Cost: the `pruned_ranges` checks read
+that table in full and, per range, can probe `path_versions` by its primary
+key (`ref_id, path_id, from_seq`) and `changeset_files` by `cf_path_hist`
+(`path_id, ref_id, seq`); with many ranges the planner may hash-join
+`path_versions` instead. `blob_reclaimed` scans `blobs` in full (there is no
+index on `reclaimed_at IS NOT NULL`) for content with only reclaimed rows,
+then looks each one up in `path_versions` through `pv_blob`.

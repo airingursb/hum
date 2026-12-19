@@ -92,7 +92,8 @@ const (
 
 // Problem kinds. Content: the blob is named by Blob. Audit: AuditID, or
 // Chain + Seq for a line's changeset chain (the VerifyProblem values of
-// core). Tree: Seq + Path.
+// core). Tree: Seq + Path on Report.Ref, or Chain + Seq + Path for the
+// retention checks that cover every line.
 const (
 	ProblemObjectMissing  = "object_missing"      // no object at the blob's key
 	ProblemObjectRead     = "object_read_error"   // the object store failed reading it
@@ -117,6 +118,20 @@ const (
 	ProblemDirOverlap     = "dir_interval_overlap"    // (Full)
 	ProblemRefMissing     = "ref_missing"
 	ProblemContentChanged = string(core.VerifyContentChanged)
+)
+
+// Retention problem kinds (6.13), part of the tree check. blob_reclaimed is
+// reported at every rebuilt version of Options.Ref (Seq + Path) and, with
+// Full, for every path_versions row of any line; the others only with Full,
+// over every line. The Full ones carry the line name in Chain, Seq + Path
+// on that line. See retentionChecks for what each one means.
+const (
+	ProblemInPrunedRange  = "interval_in_pruned_range" // a path_versions row overlaps a pruned_ranges row of the file (Full)
+	ProblemBadPrunedRange = "bad_pruned_range"         // pruned_ranges from_seq >= to_seq (Full)
+	ProblemPrunedOverlap  = "pruned_range_overlap"     // two pruned_ranges rows of one file overlap (Full)
+	ProblemPrunedCount    = "pruned_change_count"      // change_count != changes of the file in the range (Full)
+	ProblemPrunedDelete   = "pruned_range_has_delete"  // the change log deletes the file inside the range (Full)
+	ProblemBlobReclaimed  = "blob_reclaimed"           // path_versions names a blob whose every blobs row is reclaimed
 )
 
 // Problem is one thing that did not match.
@@ -349,12 +364,16 @@ func summary(r Report) string {
 func where(p Problem) string {
 	loc := p.Kind
 	switch {
+	case p.Chain != "" && p.AuditID == 0:
+		// a line's changeset chain, or a retention problem on some line
+		loc += fmt.Sprintf(" %s@%d", p.Chain, p.Seq)
+		if p.Path != "" {
+			loc += " " + p.Path
+		}
 	case p.Blob != "":
 		loc += " " + p.Blob
 	case p.AuditID != 0:
 		loc += fmt.Sprintf(" audit id %d", p.AuditID)
-	case p.Chain != "":
-		loc += fmt.Sprintf(" %s@%d", p.Chain, p.Seq)
 	case p.Path != "" || p.Seq != 0:
 		loc += fmt.Sprintf(" @%d %s", p.Seq, p.Path)
 	}

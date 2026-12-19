@@ -37,9 +37,23 @@ type treeCheck struct {
 //
 // Files in a pruned_ranges row at a version are not expected in
 // path_versions there (retention removed those rows, 6.13); blobs reclaimed
-// by retention keep their blobs row and so are still registered.
+// by retention keep their blobs row and so are still registered, but a file
+// whose blob has only reclaimed rows is blob_reclaimed. With Full it also
+// runs retentionChecks over every line.
 func checkTree(ctx context.Context, pool *pgxpool.Pool, opts Options, c *checker) error {
 	t := &treeCheck{pool: pool, c: c, names: map[int64]string{}}
+	if err := t.line(ctx, opts); err != nil {
+		return err
+	}
+	if opts.Full {
+		return t.retention(ctx)
+	}
+	return nil
+}
+
+// line is the part of checkTree on opts.Ref.
+func (t *treeCheck) line(ctx context.Context, opts Options) error {
+	pool, c := t.pool, t.c
 	var head int64
 	err := pool.QueryRow(ctx, `SELECT ref_id, head_seq FROM refs WHERE name = $1`, opts.Ref).Scan(&t.refID, &head)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -133,7 +147,8 @@ func (t *treeCheck) replay(ctx context.Context, state map[int64]fileState, from,
 // actualFile is a path_versions row covering the compared version.
 type actualFile struct {
 	fileState
-	registered bool
+	registered bool // the blob has a blobs row
+	live       bool // ... and one of them has reclaimed_at NULL
 }
 
 // compare checks the interval tables at version v against the replayed state.
@@ -180,8 +195,12 @@ func (t *treeCheck) compare(ctx context.Context, v int64, expected map[int64]fil
 	}
 
 	for id, a := range actual {
-		if !a.registered {
+		switch {
+		case !a.registered:
 			probs = append(probs, Problem{Kind: ProblemBlobUnknown, Seq: v, Path: t.name(id), Blob: hashText(a.blob)})
+		case !a.live:
+			probs = append(probs, Problem{Kind: ProblemBlobReclaimed, Seq: v, Path: t.name(id), Blob: hashText(a.blob),
+				Detail: "every blobs row of its content is reclaimed"})
 		}
 		e, ok := expected[id]
 		if pruned[id] {
@@ -221,7 +240,10 @@ func (t *treeCheck) compare(ctx context.Context, v int64, expected map[int64]fil
 // markRegistered sets registered on the files whose blob has a blobs row,
 // looking the distinct hashes up batchSize at a time. Every row counts,
 // including purged and reclaimed ones: the content may be gone on purpose,
-// but the blob was registered.
+// but the blob was registered. live is set when one of the rows (any level)
+// has reclaimed_at NULL: retention must not reclaim content a version still
+// shows. A purged row still counts as live (an admin hard delete is not a
+// retention problem).
 func (t *treeCheck) markRegistered(ctx context.Context, files map[int64]actualFile) error {
 	var hashes [][]byte
 	seen := map[string]bool{}
@@ -231,22 +253,24 @@ func (t *treeCheck) markRegistered(ctx context.Context, files map[int64]actualFi
 			hashes = append(hashes, a.blob)
 		}
 	}
-	known := map[string]bool{}
+	known := map[string]bool{} // hash -> has a row with reclaimed_at NULL
 	for len(hashes) > 0 {
 		n := min(len(hashes), batchSize)
 		batch := hashes[:n]
 		hashes = hashes[n:]
-		rows, err := t.pool.Query(ctx, `SELECT DISTINCT sha256 FROM blobs WHERE sha256 = ANY($1)`, batch)
+		rows, err := t.pool.Query(ctx, `SELECT sha256, bool_or(reclaimed_at IS NULL) FROM blobs
+		 WHERE sha256 = ANY($1) GROUP BY sha256`, batch)
 		if err != nil {
 			return fmt.Errorf("look up blobs: %w", err)
 		}
 		for rows.Next() {
 			var sum []byte
-			if err := rows.Scan(&sum); err != nil {
+			var live bool
+			if err := rows.Scan(&sum, &live); err != nil {
 				rows.Close()
 				return fmt.Errorf("scan blobs: %w", err)
 			}
-			known[string(sum)] = true
+			known[string(sum)] = live
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -254,7 +278,7 @@ func (t *treeCheck) markRegistered(ctx context.Context, files map[int64]actualFi
 		}
 	}
 	for id, a := range files {
-		a.registered = known[string(a.blob)]
+		a.live, a.registered = known[string(a.blob)]
 		files[id] = a
 	}
 	return nil
