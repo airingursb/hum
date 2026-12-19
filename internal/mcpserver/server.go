@@ -499,7 +499,10 @@ func (s *session) abandon(ctx context.Context, _ *mcp.CallToolRequest, in abando
 
 // toolError turns a backend error into a tool result with IsError set, so the
 // agent sees the 9.7 object (and its "next" commands) instead of a protocol
-// error. The object is humd's, byte for byte, when humd sent one.
+// error. The object is humd's, byte for byte, when humd sent one, and is
+// also the structuredContent. Handlers return it with a nil output: the SDK
+// writes any non-nil output into structuredContent, so a zero value there
+// would replace the error with an empty success.
 func toolError(err error) *mcp.CallToolResult {
 	var e *Error
 	if !errors.As(err, &e) {

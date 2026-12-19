@@ -328,8 +328,15 @@ func (s *Service) VerifyAudit(ctx context.Context, c core.Caller, opts core.Veri
 	if err := requireAdmin(c); err != nil {
 		return core.VerifyReport{}, err
 	}
+	// One snapshot for the rows, the chain head and the refs: read
+	// separately, a write landing mid-check looks like tampering.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return core.VerifyReport{}, internal(err, "begin verify")
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
 	rep := core.VerifyReport{OK: true}
-	fail, checked, err := s.verifyAuditChain(ctx, opts.FromID)
+	fail, checked, err := s.verifyAuditChain(ctx, tx, opts.FromID)
 	if err != nil {
 		return core.VerifyReport{}, err
 	}
@@ -342,7 +349,7 @@ func (s *Service) VerifyAudit(ctx context.Context, c core.Caller, opts core.Veri
 	if opts.AuditOnly {
 		return rep, nil
 	}
-	refs, err := s.pool.Query(ctx, `SELECT ref_id, name, head_seq, head_hash FROM refs ORDER BY ref_id`)
+	refs, err := tx.Query(ctx, `SELECT ref_id, name, head_seq, head_hash FROM refs ORDER BY ref_id`)
 	if err != nil {
 		return core.VerifyReport{}, internal(err, "list refs")
 	}
@@ -363,7 +370,7 @@ func (s *Service) VerifyAudit(ctx context.Context, c core.Caller, opts core.Veri
 	}
 	refs.Close()
 	for _, r := range all {
-		lv, fail, err := s.verifyLine(ctx, r.id, r.name, r.head, r.hash)
+		lv, fail, err := s.verifyLine(ctx, tx, r.id, r.name, r.head, r.hash)
 		if err != nil {
 			return core.VerifyReport{}, err
 		}
@@ -377,11 +384,11 @@ func (s *Service) VerifyAudit(ctx context.Context, c core.Caller, opts core.Veri
 	return rep, nil
 }
 
-func (s *Service) verifyAuditChain(ctx context.Context, fromID int64) (*core.VerifyFailure, int64, error) {
+func (s *Service) verifyAuditChain(ctx context.Context, tx q, fromID int64) (*core.VerifyFailure, int64, error) {
 	if fromID < 1 {
 		fromID = 1
 	}
-	rows, err := s.pool.Query(ctx, `SELECT id, at, principal, key_id, on_behalf_of, agent_session, action, target,
+	rows, err := tx.Query(ctx, `SELECT id, at, principal, key_id, on_behalf_of, agent_session, action, target,
 	       result, error_code, idem_key, detail::text, prev_hash, hash
 	  FROM audit_log WHERE id >= $1 ORDER BY id`, fromID)
 	if err != nil {
@@ -439,7 +446,7 @@ func (s *Service) verifyAuditChain(ctx context.Context, fromID int64) (*core.Ver
 	}
 	var headID int64
 	var headHash []byte
-	if err := s.pool.QueryRow(ctx, `SELECT id, hash FROM audit_chain_head WHERE one`).Scan(&headID, &headHash); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT id, hash FROM audit_chain_head WHERE one`).Scan(&headID, &headHash); err != nil {
 		return nil, checked, internal(err, "read audit head")
 	}
 	if first {
@@ -456,13 +463,13 @@ func (s *Service) verifyAuditChain(ctx context.Context, fromID int64) (*core.Ver
 }
 
 // verifyLine recomputes one line's changeset chain ("hum-changeset-v1").
-func (s *Service) verifyLine(ctx context.Context, refID int16, name string, headSeq int64, headHash []byte) (core.LineVerify, *core.VerifyFailure, error) {
+func (s *Service) verifyLine(ctx context.Context, tx q, refID int16, name string, headSeq int64, headHash []byte) (core.LineVerify, *core.VerifyFailure, error) {
 	lv := core.LineVerify{Ref: name, OK: true}
 	prev := make([]byte, 32)
 	var prevSeq int64
 	const batch = 500
 	for {
-		css, err := s.loadChangesets(ctx, s.pool, refID, name, prevSeq, batch)
+		css, err := s.loadChangesets(ctx, tx, refID, name, prevSeq, batch)
 		if err != nil {
 			return lv, nil, err
 		}

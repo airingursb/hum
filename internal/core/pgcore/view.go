@@ -138,11 +138,42 @@ func (s *Service) draftPaths(ctx context.Context, tx q, id string) ([]string, er
 	return out, internal(rows.Err(), "read draft files")
 }
 
-// canSeeDraft: the owner, or a key with merge on every path of the draft
-// (declared scope and changed files), or an admin.
-func (s *Service) canSeeDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
-	if c.Principal == d.owner || hasOp(c, core.OpAdmin) {
+// ownsDraft reports whether the draft is the caller's to read, write,
+// merge, abandon or restore as its owner: the same principal, for a session
+// key the same agent session (13.1), and a key whose paths cover every path
+// of the draft (declared scope and changed files). Child keys keep their
+// parent's principal, so the principal alone would let a narrower key see
+// or act on the same person's drafts outside its paths.
+func (s *Service) ownsDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
+	if c.Principal != d.owner {
+		return false, nil
+	}
+	if c.Kind == core.KeySession && d.session != c.AgentSession {
+		return false, nil
+	}
+	if auth.Covers(c.Paths, "/") {
 		return true, nil
+	}
+	files, err := s.draftPaths(ctx, tx, d.id)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range append(slices.Clone(d.scope), files...) {
+		if !auth.Covers(c.Paths, p) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// canSeeDraft: the owner (ownsDraft), or a key with merge on every path of
+// the draft (declared scope and changed files), or an admin.
+func (s *Service) canSeeDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
+	if hasOp(c, core.OpAdmin) {
+		return true, nil
+	}
+	if ok, err := s.ownsDraft(ctx, tx, c, d); err != nil || ok {
+		return ok, err
 	}
 	if !hasOp(c, core.OpMerge) {
 		return false, nil

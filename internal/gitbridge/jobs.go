@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
 )
 
@@ -164,11 +166,33 @@ func requireAdmin(c core.Caller) error {
 		Details: &core.PathForbiddenDetails{Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops}}
 }
 
+// requireRepoScope refuses an import or export unless the caller's paths
+// cover the whole repo root "/<repo>/" (12.12). Both read the repo through
+// core as the caller: a key limited to part of it (say /hum/docs/) would see
+// a partial tree, and an export would then delete everything else from the
+// mirror and push that as a fast-forward.
+func requireRepoScope(c core.Caller, repo core.Repo) error {
+	root := repo.Prefix
+	if !strings.HasSuffix(root, "/") {
+		root += "/"
+	}
+	if auth.Covers(c.Paths, root) {
+		return nil
+	}
+	return &core.Error{Code: apierr.PathForbidden,
+		Message: "imports and exports need a key whose paths cover the whole repo " + root,
+		Details: &core.PathForbiddenDetails{Path: root, Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops}}
+}
+
 func (r *Runner) create(ctx context.Context, c core.Caller, kind JobKind, repo string, params any, rep IdemReply) (Job, error) {
 	if err := requireAdmin(c); err != nil {
 		return Job{}, err
 	}
-	if _, err := findRepo(ctx, r.bridge.core, c, repo); err != nil {
+	rp, err := findRepo(ctx, r.bridge.core, c, repo)
+	if err != nil {
+		return Job{}, err
+	}
+	if err := requireRepoScope(c, rp); err != nil {
 		return Job{}, err
 	}
 	raw, err := json.Marshal(params)
@@ -205,6 +229,7 @@ func (r *Runner) StartImport(ctx context.Context, c core.Caller, repo string, p 
 // StartImportIdem is StartImport that also stores the request's reply with
 // the job (see IdemJobStore).
 func (r *Runner) StartImportIdem(ctx context.Context, c core.Caller, repo string, p ImportParams, rep IdemReply) (Job, error) {
+	p.RemoteURL = NormalizeRemote(p.RemoteURL)
 	if err := ValidateRemote(p.RemoteURL, false); err != nil {
 		return Job{}, err
 	}
@@ -225,6 +250,7 @@ func (r *Runner) StartExport(ctx context.Context, c core.Caller, repo string, p 
 // the job (see IdemJobStore).
 func (r *Runner) StartExportIdem(ctx context.Context, c core.Caller, repo string, p ExportParams, rep IdemReply) (Job, error) {
 	if p.Remote != "" {
+		p.Remote = NormalizeRemote(p.Remote)
 		if err := ValidateRemote(p.Remote, true); err != nil {
 			return Job{}, err
 		}

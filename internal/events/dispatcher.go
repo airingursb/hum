@@ -497,16 +497,19 @@ func (d *Dispatcher) post(ctx context.Context, h Webhook, ev OutboxEvent, attemp
 	resp, err := d.cfg.Client.Do(req)
 	if err != nil {
 		// Only these generic texts reach last_error (shown by GET /webhooks),
-		// so it cannot be used to probe which hosts and ports answer.
-		switch {
-		case errors.Is(err, errRefused):
+		// so it cannot be used to probe which hosts and ports answer: a
+		// timeout and a refused connection read the same, and the detail
+		// goes to the log only.
+		if errors.Is(err, errRefused) {
 			d.logf(slog.LevelWarn, "webhook address refused by policy", "hook", h.HookID, "err", err)
 			return 0, errRefused
-		case errors.Is(err, context.DeadlineExceeded):
-			return 0, fmt.Errorf("timeout after %s", d.cfg.Timeout)
 		}
-		d.logf(slog.LevelInfo, "webhook connection failed", "hook", h.HookID, "err", err)
-		return 0, errConnect
+		if errors.Is(err, context.DeadlineExceeded) {
+			d.logf(slog.LevelInfo, "webhook delivery timed out", "hook", h.HookID, "timeout", d.cfg.Timeout, "err", err)
+		} else {
+			d.logf(slog.LevelInfo, "webhook connection failed", "hook", h.HookID, "err", err)
+		}
+		return 0, errDelivery
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseRead))
 	resp.Body.Close()
