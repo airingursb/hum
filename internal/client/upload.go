@@ -62,6 +62,10 @@ type FileUpload struct {
 	// Skipped is true when uploads:check answered that the draft already
 	// has the content, so nothing was sent.
 	Skipped bool
+	// Reuploaded is true when uploads:check said so but the changes then
+	// answered BLOB_MISSING, so WriteChangesAfterUpload sent the content
+	// after all (Skipped is then false).
+	Reuploaded bool
 	// Upload is the PUT's answer; nil when Skipped.
 	Upload *Upload
 }
@@ -106,16 +110,83 @@ func (c *Client) UploadFile(ctx context.Context, draftID, path string, r io.Read
 		out.Skipped = true
 		return out, nil
 	}
-	up, err := c.putContent(ctx, draftID, blob, r, size)
-	if err != nil {
+	if err := c.sendFile(ctx, draftID, out, r); err != nil {
 		return nil, err
 	}
-	if up.SHA256 != "" && up.SHA256 != blob {
-		return nil, &Error{Code: apierr.Internal, Local: true,
-			Message: fmt.Sprintf("server staged %s for an upload of %s", up.SHA256, blob)}
-	}
-	out.Upload = up
 	return out, nil
+}
+
+// sendFile PUTs the content up describes and records the answer in up.
+func (c *Client) sendFile(ctx context.Context, draftID string, up *FileUpload, r io.ReaderAt) error {
+	res, err := c.putContent(ctx, draftID, up.SHA256, r, up.Size)
+	if err != nil {
+		return err
+	}
+	if res.SHA256 != "" && res.SHA256 != up.SHA256 {
+		return &Error{Code: apierr.Internal, Local: true,
+			Message: fmt.Sprintf("server staged %s for an upload of %s", res.SHA256, up.SHA256)}
+	}
+	up.Upload = res
+	return nil
+}
+
+// WriteChangesAfterUpload posts req, whose changes name up's content by
+// NewBlob, after UploadFile made it available to the draft (7.3 step 3).
+//
+// uploads:check is only advice: when it said the draft already had the
+// content (up.Skipped) but the changes answer BLOB_MISSING for it, the
+// content is not available to this draft after all. That is the answer
+// once new_blob accepts only this draft's own uploads (#94), or when the
+// content was reclaimed between the check and the changes (7.3). Then the
+// content is uploaded once, from r as UploadFile read it, and the changes
+// are posted once more. The second post carries a key derived from the
+// first: the first key's BLOB_MISSING is a stored idempotent result (D21)
+// and would only be replayed, and deriving it keeps a rerun of the same
+// command with the same --idempotency-key idempotent.
+func (c *Client) WriteChangesAfterUpload(ctx context.Context, draftID string, req ChangesRequest, idemKey string, up *FileUpload, r io.ReaderAt) (*RevisionResult, error) {
+	key := c.idemKey(idemKey)
+	res, err := c.WriteChanges(ctx, draftID, req, key)
+	if err == nil || up == nil || !up.Skipped || !blobMissingFor(err, up.SHA256) {
+		return res, err
+	}
+	c.logf("hum: changes: BLOB_MISSING for %s although uploads:check said draft %s has it; uploading it", up.SHA256, draftID)
+	if err := c.sendFile(ctx, draftID, up, r); err != nil {
+		return nil, err
+	}
+	up.Skipped, up.Reuploaded = false, true
+	return c.WriteChanges(ctx, draftID, req, RetryKey(key))
+}
+
+// blobMissingFor reports whether err is humd's BLOB_MISSING for blob: its
+// details list blob as missing, or list nothing.
+func blobMissingFor(err error, blob string) bool {
+	ce, ok := AsError(err)
+	if !ok || ce.Local || ce.Code != apierr.BlobMissing {
+		return false
+	}
+	var det struct {
+		Missing []struct {
+			SHA256 string `json:"sha256"`
+		} `json:"missing"`
+	}
+	if len(ce.Details) == 0 || json.Unmarshal(ce.Details, &det) != nil || len(det.Missing) == 0 {
+		return true
+	}
+	for _, m := range det.Missing {
+		if m.SHA256 == blob {
+			return true
+		}
+	}
+	return false
+}
+
+// RetryKey derives the Idempotency-Key of a request sent again after the
+// first one under key got a stored answer that no longer holds (see
+// WriteChangesAfterUpload). The same key always gives the same result,
+// within the API's 200 characters.
+func RetryKey(key string) string {
+	sum := sha256.Sum256([]byte("hum retry\n" + key))
+	return "retry-" + hex.EncodeToString(sum[:16])
 }
 
 // TooLargeForUpload is the local TOO_LARGE error for content of size bytes

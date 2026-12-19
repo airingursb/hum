@@ -484,3 +484,27 @@ func TestMCPNoServer(t *testing.T) {
 		t.Fatalf("stderr = %s", r.stderr)
 	}
 }
+
+// uploads:check says the draft has content that is on main, the write then
+// says BLOB_MISSING (#94 fixed in new_blob only): hum write uploads it and
+// writes again, instead of failing.
+func TestWriteUploadsAfterBlobMissing(t *testing.T) {
+	data := strings.Repeat("on main ", client.InlineContentLimit/8+50)
+	srv := clienttest.New(map[string]string{"/hum/old.txt": data})
+	defer srv.Close()
+	srv.SetBlobRule(clienttest.BlobsCheckArchived)
+	id := run(t, srv, nil, "", "draft", "new", "again", "--paths", "/hum/").out(t)["draft_id"].(string)
+	file := filepath.Join(t.TempDir(), "same.txt")
+	if err := os.WriteFile(file, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	blob := clienttest.Blob(data)
+	r := run(t, srv, env{"HUM_DRAFT": id}, "", "write", "/hum/same.txt", "--from", file, "-H")
+	if r.code != 0 || !strings.Contains(r.stdout, "uploaded "+fmt.Sprint(len(data))+" bytes as "+blob+" (uploads:check said") ||
+		!strings.Contains(r.stdout, "now rev 1") {
+		t.Fatalf("write: exit %d: %s", r.code, r.stdout)
+	}
+	if got := run(t, srv, nil, "", "cat", "/hum/same.txt", "--ref", "draft/"+id, "-H"); got.stdout != data {
+		t.Fatalf("read back %d bytes", len(got.stdout))
+	}
+}

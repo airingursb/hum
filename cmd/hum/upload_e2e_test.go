@@ -97,14 +97,20 @@ func TestWriteUploadE2E(t *testing.T) {
 		}
 	}
 
-	// A new draft: the content is on main now, so it is not sent again
-	// either.
+	// A new draft, content now on main. Whether it is sent again depends
+	// on what humd makes available to a new draft (#94: archived content
+	// by hash, or only this draft's own uploads), so this asserts only
+	// that the write works and the content reads back; hum write uploads
+	// once more if the write answers BLOB_MISSING.
 	id2 := hum("draft", "new", "same again", "--paths", "/up/").out(t)["draft_id"].(string)
 	r = hum("write", "/up/third.bin", "--from", file, "--draft", id2, "-v")
-	if puts(r.stderr) != 0 || uploads(id2) != 0 {
-		t.Fatalf("write in a new draft: %d PUTs, %d uploads rows\n%s", puts(r.stderr), uploads(id2), r.stderr)
+	if puts(r.stderr) > 1 {
+		t.Fatalf("write in a new draft: %d PUTs\n%s", puts(r.stderr), r.stderr)
 	}
 	if got := hum("cat", "/up/third.bin", "--ref", "draft/"+id2, "-H").stdout; got != string(data) {
-		t.Fatalf("third read back: %d bytes", len(got))
+		t.Fatalf("third read back: %d bytes, want %d", len(got), len(data))
+	}
+	if f := hum("cat", "/up/third.bin", "--ref", "draft/"+id2).out(t); f["blob"] != blob {
+		t.Fatalf("third blob %v, want %s", f["blob"], blob)
 	}
 }

@@ -158,3 +158,117 @@ func TestUploadFileTooLarge(t *testing.T) {
 		t.Fatalf("sent %d requests after opening the draft", n-1)
 	}
 }
+
+// bigOnMain is a fake with content over 1 MB already on main, under rule.
+func bigOnMain(t *testing.T, rule clienttest.BlobRule) (*clienttest.Server, *client.Client, string, []byte) {
+	t.Helper()
+	data := bytes.Repeat([]byte("main content "), (2<<20)/13)
+	srv := clienttest.New(map[string]string{"/hum/old.bin": string(data)})
+	t.Cleanup(srv.Close)
+	srv.SetBlobRule(rule)
+	c := client.New(srv.URL, clienttest.Key)
+	c.Sleep = func(context.Context, time.Duration) error { return nil }
+	d, err := c.OpenDraft(context.Background(), client.OpenDraftRequest{Title: "again", Paths: []string{"/hum/"}}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv, c, d.DraftID, data
+}
+
+func routesOf(srv *clienttest.Server, id string) []string {
+	var out []string
+	for _, r := range srv.Requests() {
+		out = append(out, r.Method+" "+strings.TrimPrefix(r.Path, "/drafts/"+id))
+	}
+	return out
+}
+
+// uploads:check said the draft has the content, the changes said
+// BLOB_MISSING (#94 fixed in changes only): upload once, post once more,
+// under a key derived from the first.
+func TestWriteChangesAfterUploadReuploadsOnBlobMissing(t *testing.T) {
+	for _, given := range []string{"", "my-key"} {
+		t.Run("key="+given, func(t *testing.T) {
+			srv, c, id, data := bigOnMain(t, clienttest.BlobsCheckArchived)
+			ctx := context.Background()
+			blob := client.BlobOf(data)
+			up, err := c.UploadFile(ctx, id, "/hum/new.bin", bytes.NewReader(data), int64(len(data)))
+			if err != nil || !up.Skipped {
+				t.Fatalf("upload: %+v %v (want skipped on check's word)", up, err)
+			}
+			req := client.ChangesRequest{ExpectedRev: 0, Changes: []client.Change{{Path: "/hum/new.bin", Op: "add", NewBlob: blob}}}
+			res, err := c.WriteChangesAfterUpload(ctx, id, req, given, up, bytes.NewReader(data))
+			if err != nil || res.Rev != 1 {
+				t.Fatalf("write: %+v %v", res, err)
+			}
+			if up.Skipped || !up.Reuploaded || up.Upload == nil {
+				t.Fatalf("after: %+v", up)
+			}
+			got := strings.Join(routesOf(srv, id)[1:], ", ")
+			if want := "POST /uploads:check, POST /changes, PUT /uploads/" + url.PathEscape(blob) + ", POST /changes"; got != want {
+				t.Fatalf("requests:\n%s\nwant\n%s", got, want)
+			}
+			reqs := srv.Requests()
+			first, second := reqs[2].IdempotencyKey, reqs[4].IdempotencyKey
+			if first == "" || second != client.RetryKey(first) || (given != "" && first != given) {
+				t.Fatalf("keys %q then %q", first, second)
+			}
+			if srv.Staged(id)[blob] != string(data) {
+				t.Fatal("content not staged")
+			}
+		})
+	}
+}
+
+// Under the old permissive rule nothing is sent; under the strict one
+// uploads:check already asks for it. Either way one post of the changes.
+func TestWriteChangesAfterUploadOtherRules(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rule clienttest.BlobRule
+		puts int
+	}{{"archived", clienttest.BlobsArchived, 0}, {"own draft", clienttest.BlobsOwnDraft, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, c, id, data := bigOnMain(t, tc.rule)
+			ctx := context.Background()
+			blob := client.BlobOf(data)
+			up, err := c.UploadFile(ctx, id, "/hum/new.bin", bytes.NewReader(data), int64(len(data)))
+			if err != nil || up.Skipped != (tc.puts == 0) {
+				t.Fatalf("upload: %+v %v", up, err)
+			}
+			req := client.ChangesRequest{Changes: []client.Change{{Path: "/hum/new.bin", Op: "add", NewBlob: blob}}}
+			if _, err := c.WriteChangesAfterUpload(ctx, id, req, "", up, bytes.NewReader(data)); err != nil || up.Reuploaded {
+				t.Fatalf("write: %v, %+v", err, up)
+			}
+			var puts, posts int
+			for _, r := range routesOf(srv, id) {
+				puts += strings.Count(r, "PUT ")
+				posts += strings.Count(r, "POST /changes")
+			}
+			if puts != tc.puts || posts != 1 {
+				t.Fatalf("%d PUTs, %d posts: %v", puts, posts, routesOf(srv, id))
+			}
+		})
+	}
+}
+
+// A BLOB_MISSING that names other content is not this upload's to fix.
+func TestWriteChangesAfterUploadOtherBlobMissing(t *testing.T) {
+	srv, c, id, data := bigOnMain(t, clienttest.BlobsCheckArchived)
+	ctx := context.Background()
+	up, err := c.UploadFile(ctx, id, "/hum/new.bin", bytes.NewReader(data), int64(len(data)))
+	if err != nil || !up.Skipped {
+		t.Fatalf("upload: %+v %v", up, err)
+	}
+	other := client.BlobOf([]byte("other"))
+	req := client.ChangesRequest{Changes: []client.Change{{Path: "/hum/x.bin", Op: "add", NewBlob: other}}}
+	_, err = c.WriteChangesAfterUpload(ctx, id, req, "", up, bytes.NewReader(data))
+	if ce, ok := client.AsError(err); !ok || ce.Code != apierr.BlobMissing || up.Reuploaded {
+		t.Fatalf("want the BLOB_MISSING as is: %v %+v", err, up)
+	}
+	for _, r := range routesOf(srv, id) {
+		if strings.HasPrefix(r, "PUT ") {
+			t.Fatalf("uploaded for another blob's BLOB_MISSING: %v", routesOf(srv, id))
+		}
+	}
+}

@@ -137,6 +137,8 @@ type Server struct {
 	hookOrder []string
 	// staged is each draft's upload area: draft id -> blob -> content.
 	staged map[string]map[string]string
+	// blobRule is which content counts as available to a draft.
+	blobRule BlobRule
 }
 
 // New starts a fake humd with the given files on main at seq 1.
@@ -729,7 +731,7 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 			continue
 		}
 		if c.NewBlob != "" {
-			data, ok := s.blobContent(d, c.NewBlob)
+			data, ok := s.blobContent(d, c.NewBlob, false)
 			if !ok {
 				s.writeErrorDetails(w, 422, apierr.BlobMissing, "content "+c.NewBlob+" was not uploaded to this draft",
 					[]string{"hum write " + c.Path + " --draft " + d.id},

@@ -430,8 +430,15 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 		}
 	}
 
-	res, err := c.WriteChanges(ctx, id, client.ChangesRequest{ExpectedRev: expected, Message: *msg,
-		Changes: []client.Change{change}}, g.idemKey)
+	req := client.ChangesRequest{ExpectedRev: expected, Message: *msg, Changes: []client.Change{change}}
+	var res *client.RevisionResult
+	if up != nil {
+		// uploads:check is advice: BLOB_MISSING after a skipped upload
+		// uploads once and posts again (WriteChangesAfterUpload).
+		res, err = c.WriteChangesAfterUpload(ctx, id, req, g.idemKey, up, src.file)
+	} else {
+		res, err = c.WriteChanges(ctx, id, req, g.idemKey)
+	}
 	if err != nil {
 		return err
 	}
@@ -441,6 +448,8 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 	switch {
 	case up != nil && up.Skipped:
 		fmt.Fprintf(a.stdout, "%s (%d bytes) is already in %s, not uploaded again\n", up.SHA256, up.Size, res.DraftID)
+	case up != nil && up.Reuploaded:
+		fmt.Fprintf(a.stdout, "uploaded %d bytes as %s (uploads:check said %s had it, the write said not)\n", up.Size, up.SHA256, res.DraftID)
 	case up != nil:
 		fmt.Fprintf(a.stdout, "uploaded %d bytes as %s\n", up.Size, up.SHA256)
 	}

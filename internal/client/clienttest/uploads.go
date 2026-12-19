@@ -20,15 +20,52 @@ func (s *Server) Staged(draftID string) map[string]string {
 	return copyFiles(s.staged[draftID])
 }
 
-// blobContent finds content by hash: uploaded to this draft, or on main
-// (the fake's stand-in for "archived").
-func (s *Server) blobContent(d *draft, blob string) (string, bool) {
+// BlobRule says which content a draft may name by new_blob, and what
+// uploads:check answers about it.
+type BlobRule int
+
+const (
+	// BlobsOwnDraft, the default: content is available to a draft only
+	// when it was uploaded to that draft or is written in it, for
+	// uploads:check and changes alike (openapi Change.new_blob, "uploaded
+	// to this draft"; the fix #94 asks for).
+	BlobsOwnDraft BlobRule = iota
+	// BlobsArchived emulates humd before #94: content on main (the fake's
+	// stand-in for archived) is available to every draft, for
+	// uploads:check and changes alike.
+	BlobsArchived
+	// BlobsCheckArchived is #94 fixed in changes only: uploads:check still
+	// says content on main need not be uploaded (D12: check answers
+	// truthfully in v0.1), but changes refuse it with BLOB_MISSING unless
+	// this draft has it.
+	BlobsCheckArchived
+)
+
+// SetBlobRule sets which content counts as available to a draft.
+func (s *Server) SetBlobRule(r BlobRule) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.blobRule = r
+}
+
+// blobContent finds content by hash that draft d may name by new_blob:
+// uploaded to d or written in d's view, and under BlobsArchived also on
+// main. forCheck is true for uploads:check, which BlobsCheckArchived
+// answers as BlobsArchived does.
+func (s *Server) blobContent(d *draft, blob string, forCheck bool) (string, bool) {
 	if c, ok := s.staged[d.id][blob]; ok {
 		return c, true
 	}
-	for _, c := range s.main {
+	for _, c := range d.files {
 		if Blob(c) == blob {
 			return c, true
+		}
+	}
+	if s.blobRule == BlobsArchived || (forCheck && s.blobRule == BlobsCheckArchived) {
+		for _, c := range s.main {
+			if Blob(c) == blob {
+				return c, true
+			}
 		}
 	}
 	return "", false
@@ -57,7 +94,7 @@ func (s *Server) checkUploads(w http.ResponseWriter, d *draft, body []byte) {
 			s.writeError(w, 403, apierr.PathForbidden, "key cannot write "+it.Path, nil)
 			return
 		}
-		_, have := s.blobContent(d, it.SHA256)
+		_, have := s.blobContent(d, it.SHA256, true)
 		items = append(items, map[string]any{"path": it.Path, "sha256": it.SHA256, "need": !have})
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
