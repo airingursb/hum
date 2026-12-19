@@ -37,6 +37,7 @@ hum/
 ├── testdata/golden/        ✓ 三方合并标准用例（保留原许可声明）
 ├── tests/e2e/              ✓ 验收清单第 1～17 条，一条命令跑完（见 tests/e2e/README.md）
 ├── tools/genrepo/          ✓ 造数和压测脚本：验收第 19、20 条（平铺大目录、多个写入方同时写）
+├── scripts/                ✓ hum-write-changed.sh：把 git 克隆里改了的文件写进草稿（#58）
 └── docs/
     ├── design/               设计稿，一节一个文件
     ├── DECISIONS.md        ✓ 已定和待定的取舍
