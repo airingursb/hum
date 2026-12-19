@@ -518,15 +518,15 @@ func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID strin
 	return out, nil
 }
 
-// availableBlobs says which content a write may reference by new_blob at
-// the level of the path it goes to (13.4, 13.5): this draft's own verified
-// uploads (state 3 or 4), or a live blobs row (h, L) at exactly that level
-// when L is not constant_time_archive. A row at another level never counts,
-// so a write to a low-level path cannot pull content stored only at a
-// higher level, nor learn that it exists; on a constant_time_archive level
-// only an upload counts.
+// availableBlobs says which content a write may reference by new_blob
+// (D41, design 7.3, 13.5): only this draft's own verified uploads (state 3
+// or 4), the same rule at every level. Archived content never counts, at
+// the path's level or any other: otherwise a write that succeeds without
+// an upload would say the content exists, and new_blob could pull content
+// stored at another level into the path's. Reusing content the caller can
+// read is copy_from. The answer is per pair so promoteUploads archives at
+// the path's level; the level does not change it.
 func (s *Service) availableBlobs(ctx context.Context, tx q, draftID string, ats []blobAt) (map[blobAt]bool, error) {
-	out := map[blobAt]bool{}
 	hs := make([]core.Hash, len(ats))
 	for i, at := range ats {
 		hs[i] = at.h
@@ -535,20 +535,11 @@ func (s *Service) availableBlobs(ctx context.Context, tx q, draftID string, ats 
 	if err != nil {
 		return nil, err
 	}
-	var rest []blobAt
+	out := make(map[blobAt]bool, len(ats))
 	for _, at := range ats {
 		if up[at.h] {
 			out[at] = true
-		} else if d, ok := s.levelDef(at.lv); ok && !d.ConstantTimeArchive {
-			rest = append(rest, at)
 		}
-	}
-	rows, err := liveBlobsAt(ctx, tx, rest)
-	if err != nil {
-		return nil, err
-	}
-	for at := range rows {
-		out[at] = true
 	}
 	return out, nil
 }
@@ -647,12 +638,13 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 
 // promoteUploads archives this draft's verified uploads at the level of the
 // path each is written to (4.3 of #130), where that level does not hold the
-// content yet (blobs are registered at write time, not at merge). Content
-// that availableBlobs accepted without an upload is held at that very
-// level already; nothing is ever copied from another level, so content
-// stored only at a higher level cannot reach a lower level's prefix by
-// naming its hash (13.4, 13.5). On a ConstantTimeArchive level an upload
-// is copied even when the level holds the content already (13.5 item 5).
+// content yet (blobs are registered at write time; the merge archives
+// again at the level current then). availableBlobs accepts only content
+// with such an upload, and the object is copied from the upload's staging
+// key, never from another level, so content stored only at a higher level
+// cannot reach a lower level's prefix by naming its hash (13.4, 13.5). On
+// a ConstantTimeArchive level an upload is copied even when the level
+// holds the content already (13.5 item 5).
 func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, ats []blobAt) error {
 	exact, err := liveBlobsAt(ctx, tx, ats)
 	if err != nil {

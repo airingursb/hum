@@ -390,9 +390,10 @@ func TestUploadCheckDoesNotProbeOtherLevels(t *testing.T) {
 
 // Counter-example 2 of the K-2 review: new_blob naming content stored only
 // at another level, without uploading it, must not pull that content into
-// the path's level (13.4: no dedup across levels). Content at the very
-// level of the path counts, except on a constant-time level.
-func TestNewBlobOnlyFromSameLevel(t *testing.T) {
+// the path's level (13.4: no dedup across levels). Content already stored
+// at the path's own level does not count either (D41, design 7.3): only
+// this draft's own uploads do, on every level.
+func TestNewBlobOnlyFromOwnUploads(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
@@ -413,15 +414,31 @@ func TestNewBlobOnlyFromSameLevel(t *testing.T) {
 	e.wantStored(h(secret), secret, 2)
 	e.wantStored(h(vault), vault, 3)
 
-	// the same content at the path's own level needs no upload
+	// e2e row 23: content another key merged at the path's own level, never
+	// uploaded to this draft, is missing too; after an upload it goes in
 	sum := h(internal)
+	_, err := e.svc.WriteChanges(e.ctx, low, core.WriteChangesRequest{DraftID: d.Draft.ID, ExpectedRev: 0,
+		Changes: []core.Change{{Path: "/kb/docs/copy.md", Op: core.OpAdd, NewBlob: &sum}}})
+	if ce := wantCode(t, err, apierr.BlobMissing); ce != nil {
+		md, ok := ce.Details.(*core.BlobMissingDetails)
+		if !ok || len(md.Missing) != 1 || md.Missing[0].Path != "/kb/docs/copy.md" || md.Missing[0].SHA256 != sum {
+			t.Fatalf("details %+v", ce.Details)
+		}
+	}
+	// the key that merged it is held to the same rule in a new draft
+	ad := e.open(a, "again", "/kb/docs/")
+	_, err = e.svc.WriteChanges(e.ctx, a, core.WriteChangesRequest{DraftID: ad.Draft.ID, ExpectedRev: 0,
+		Changes: []core.Change{{Path: "/kb/docs/copy.md", Op: core.OpAdd, NewBlob: &sum}}})
+	wantCode(t, err, apierr.BlobMissing)
+	_, err = e.svc.Upload(e.ctx, low, d.Draft.ID, sum, int64(len(internal)), strings.NewReader(internal))
+	must(t, err)
 	e.write(low, d.Draft.ID, 0, core.Change{Path: "/kb/docs/copy.md", Op: core.OpAdd, NewBlob: &sum})
 	e.wantStored(h(internal), internal, 1)
 
 	// on a constant-time level the level's own content does not count either
 	sd := e.open(a, "restricted", "/kb/secret/")
 	sum = h(secret)
-	_, err := e.svc.WriteChanges(e.ctx, a, core.WriteChangesRequest{DraftID: sd.Draft.ID, ExpectedRev: 0,
+	_, err = e.svc.WriteChanges(e.ctx, a, core.WriteChangesRequest{DraftID: sd.Draft.ID, ExpectedRev: 0,
 		Changes: []core.Change{{Path: "/kb/secret/again.md", Op: core.OpAdd, NewBlob: &sum}}})
 	wantCode(t, err, apierr.BlobMissing)
 
@@ -442,6 +459,14 @@ func TestNewBlobOnlyFromSameLevel(t *testing.T) {
 		Resolutions: []core.Resolution{{Path: "/kb/docs/r.md", Take: core.TakeContent, NewBlob: &sum}}})
 	wantCode(t, err, apierr.BlobMissing)
 	e.wantStored(h(secret), secret, 2)
+	sum = h(vault + internal) // never stored anywhere
+	_, err = e.svc.Resolve(e.ctx, low, core.ResolveRequest{DraftID: rd.Draft.ID, ExpectedRev: cur.Rev,
+		Resolutions: []core.Resolution{{Path: "/kb/docs/r.md", Take: core.TakeContent, NewBlob: &sum}}})
+	wantCode(t, err, apierr.BlobMissing)
+	sum = h("theirs\n") // merged at this very path and level, not uploaded here
+	_, err = e.svc.Resolve(e.ctx, low, core.ResolveRequest{DraftID: rd.Draft.ID, ExpectedRev: cur.Rev,
+		Resolutions: []core.Resolution{{Path: "/kb/docs/r.md", Take: core.TakeContent, NewBlob: &sum}}})
+	wantCode(t, err, apierr.BlobMissing)
 }
 
 // levels_used is written in the transaction that registers the level's
