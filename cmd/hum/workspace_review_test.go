@@ -1,7 +1,7 @@
 package main
 
 // Workspace cases from the #86 review: unreadable paths are not deletes,
-// files outside the
+// nothing is written through symlinked directories, files outside the
 // index are not overwritten by hum sync, and the index is read again under the lock.
 
 import (
@@ -121,6 +121,70 @@ func TestWorkspaceIndexedPathReplaced(t *testing.T) {
 	got := statusPaths(t, run(t, srv, env{wdKey: dir}, "", "status").out(t))
 	if !sameMap(got, map[string]string{"/hum/d.md": "deleted", "/hum/d.md/x.md": "added"}) {
 		t.Fatalf("status = %v", got)
+	}
+}
+
+func TestCheckRel(t *testing.T) {
+	for _, bad := range []string{"", "/etc/passwd", "../x", "a/../../x", "a/./b", "a//b", ".git/config", "a/.GIT/x",
+		".hum/local/state.json", "sub/.hum/local/x", `a\b`} {
+		if err := checkRel(bad); err == nil {
+			t.Errorf("checkRel(%q) = nil", bad)
+		}
+	}
+	for _, ok := range []string{"a", "a/b.go", ".hum/merge.yaml", ".gitignore", "x/.hum/review.yaml"} {
+		if err := checkRel(ok); err != nil {
+			t.Errorf("checkRel(%q) = %v", ok, err)
+		}
+	}
+}
+
+// Nothing is written or removed through a symlinked directory, or outside
+// the root by a path the server sent.
+func TestWorkspaceNoWriteThroughSymlink(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a/x.md": "x\n", "/hum/b.md": "b\n"})
+	defer srv.Close()
+	dir := fakeWS(t, srv)
+	outside := t.TempDir()
+	writeFileT(t, filepath.Join(outside, "x.md"), "outside\n")
+	if err := os.RemoveAll(filepath.Join(dir, "a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "a")); err != nil {
+		t.Fatal(err)
+	}
+	w, err := findWorkspace(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"a/x.md", "a/new.md", "../escape.md"} {
+		if _, _, err := w.placeFile(rel, []byte("evil\n"), "file"); err == nil {
+			t.Errorf("placeFile(%s) went through", rel)
+		}
+	}
+	if err := w.removeFile("a/x.md"); err == nil {
+		t.Error("removeFile through a symlink went through")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(dir), "escape.md")); err == nil {
+		t.Error("escape.md was written outside the root")
+	}
+
+	// upstream changes a/x.md: the sync must not write it into the
+	// symlinked directory
+	fakeCommit(t, srv, map[string]string{"/hum/a/x.md": "x upstream\n"})
+	r := run(t, srv, env{wdKey: dir}, "", "sync")
+	if r.code == 0 || !strings.Contains(r.stdout, "symlink") {
+		t.Fatalf("sync through a symlinked dir: %d %s", r.code, r.stdout)
+	}
+	if got := readFileT(t, filepath.Join(outside, "x.md")); got != "outside\n" {
+		t.Fatalf("file behind the symlink = %q", got)
+	}
+	// once the link is gone the sync goes on
+	if err := os.Remove(filepath.Join(dir, "a")); err != nil {
+		t.Fatal(err)
+	}
+	r = run(t, srv, env{wdKey: dir}, "", "sync")
+	if got := readFileT(t, filepath.Join(dir, "a", "x.md")); r.code != apierr.ExitReread || got != "x upstream\n" {
+		t.Fatalf("sync after removing the link: %d %s / %q", r.code, r.stdout, got)
 	}
 }
 

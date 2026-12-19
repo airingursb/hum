@@ -528,6 +528,29 @@ func hasMarkers(data []byte) bool {
 
 // ---------- placing files ----------
 
+// errNotInside: a path from the server, or a directory on the way to it,
+// would put a file somewhere other than inside the workspace.
+var errNotInside = errors.New("not inside the workspace")
+
+// checkRel refuses a root-relative path that is not a plain path inside
+// the workspace: absolute, "." or ".." or empty segments, a backslash,
+// .git at any depth, or the workspace's own .hum/local/. The server
+// refuses these too (10.4); the client does not trust that.
+func checkRel(rel string) error {
+	if rel == "" || strings.HasPrefix(rel, "/") || filepath.IsAbs(filepath.FromSlash(rel)) {
+		return fmt.Errorf("%q: %w", rel, errNotInside)
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.ContainsRune(seg, '\\') || strings.EqualFold(seg, ".git") {
+			return fmt.Errorf("%q: %w", rel, errNotInside)
+		}
+	}
+	if rel == wsLocalDir || strings.HasPrefix(rel, wsLocalDir+"/") || strings.Contains(rel, "/"+wsLocalDir+"/") {
+		return fmt.Errorf("%q is in the reserved %s/: %w", rel, wsLocalDir, errNotInside)
+	}
+	return nil
+}
+
 // lstatInside is os.Lstat of rel that never goes through a symlink: every
 // directory on the way must be a real directory. A missing directory, or
 // one replaced by a file or a symlink, means rel does not exist in the
@@ -551,24 +574,65 @@ func (w *workspace) lstatInside(rel string) (fs.FileInfo, error) {
 	return nil, fs.ErrNotExist
 }
 
+// parentInside makes the directories that rel goes in, one level at a
+// time, and refuses when one of them is a symlink or not a directory, so
+// a file is never written or removed through a link that leaves the
+// workspace (or that points at another place in it). It returns rel's
+// path on disk.
+func (w *workspace) parentInside(rel string, create bool) (string, error) {
+	if err := checkRel(rel); err != nil {
+		return "", err
+	}
+	segs := strings.Split(rel, "/")
+	p := w.root
+	for _, seg := range segs[:len(segs)-1] {
+		p = filepath.Join(p, seg)
+		info, err := os.Lstat(p)
+		switch {
+		case err == nil && info.IsDir():
+			continue
+		case err == nil && info.Mode()&fs.ModeSymlink != 0:
+			return "", fmt.Errorf("%s is a symlink; hum does not write through it: %w", filepath.ToSlash(strings.TrimPrefix(p, w.root+string(filepath.Separator))), errNotInside)
+		case err == nil:
+			return "", fmt.Errorf("%s is a file where a directory should be", filepath.ToSlash(strings.TrimPrefix(p, w.root+string(filepath.Separator))))
+		case errors.Is(err, fs.ErrNotExist) && create:
+			if err := os.Mkdir(p, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+				return "", err
+			}
+			// made, or made by someone else just now: look again
+			if info, err := os.Lstat(p); err != nil || !info.IsDir() {
+				return "", fmt.Errorf("%s: could not make the directory", p)
+			}
+		default:
+			return "", err
+		}
+	}
+	return filepath.Join(w.root, filepath.FromSlash(rel)), nil
+}
+
 // placeFile writes data at rel with mode, replacing what is there, and
-// returns what is now on disk. Symlinks whose target leaves the workspace
-// are not placed (10.4): skipped says why.
+// returns what is now on disk.
+// Symlinks whose target leaves the workspace are not placed (10.4):
+// skipped says why.
 func (w *workspace) placeFile(rel string, data []byte, mode string) (seen *wsSeen, skipped string, err error) {
-	p := w.diskPath(rel)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if mode == "gitlink" {
+		return nil, "gitlink (submodule) entries are not checked out", nil
+	}
+	if mode == "symlink" && !symlinkInside(rel, string(data)) {
+		return nil, "symlink target " + string(data) + " is outside the workspace", nil
+	}
+	p, err := w.parentInside(rel, true)
+	if err != nil {
 		return nil, "", err
 	}
+	// a symlink or a directory in the way goes first (a file too, for a
+	// symlink)
+	if info, err := os.Lstat(p); err == nil && (!info.Mode().IsRegular() || mode == "symlink") {
+		_ = os.RemoveAll(p)
+	}
 	switch mode {
-	case "gitlink":
-		return nil, "gitlink (submodule) entries are not checked out", nil
 	case "symlink":
-		target := string(data)
-		if !symlinkInside(rel, target) {
-			return nil, "symlink target " + target + " is outside the workspace", nil
-		}
-		_ = os.Remove(p)
-		if err := os.Symlink(target, p); err != nil {
+		if err := os.Symlink(string(data), p); err != nil {
 			return nil, "", err
 		}
 	default:
@@ -588,10 +652,6 @@ func (w *workspace) placeFile(rel string, data []byte, mode string) (seen *wsSee
 			werr = cerr
 		}
 		if werr == nil {
-			// a symlink or a directory in the way goes first
-			if info, err := os.Lstat(p); err == nil && !info.Mode().IsRegular() {
-				_ = os.RemoveAll(p)
-			}
 			werr = os.Rename(tmp.Name(), p)
 		}
 		if werr != nil {
@@ -613,9 +673,16 @@ func (w *workspace) placeFile(rel string, data []byte, mode string) (seen *wsSee
 	return &wsSeen{Size: info.Size(), MTime: info.ModTime().UnixNano(), Blob: client.BlobOf(data), Mode: lm}, "", nil
 }
 
-// removeFile deletes rel and the directories it leaves empty.
+// removeFile deletes rel and the directories it leaves empty; it never
+// removes through a symlinked directory.
 func (w *workspace) removeFile(rel string) error {
-	p := w.diskPath(rel)
+	p, err := w.parentInside(rel, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // a directory on the way is gone: so is the file
+	}
+	if err != nil {
+		return err
+	}
 	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
