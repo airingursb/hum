@@ -504,7 +504,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | webhooks.attempts, next_attempt_at, last_status, last_error | — | — | 当前这一条推了几次、下次什么时候再推（指数退避，最长 10 分钟）、上次的结果 |
 | webhooks.created_at | timestamptz | 非空 |  |
 
-`outbox` 和业务写入在同一个事务里写，所以「合入成功但事件没发」不会发生。每个推送地址按事件编号顺序推，推不出去就不往前挪，接收方恢复后从断点补推（验收清单第 16 条）；每个推送地址同一时刻只有一个实例在推（拿租约 `webhook:<hook_id>`）。事务里顺带 `pg_notify('hum_events', event_id)`，各实例收到通知马上推、刷新缓存，不用干等轮询。签名头 `Hum-Signature: t=<时间戳>,v1=<HMAC-SHA256>`，投递细节在第十五节。
+`outbox` 和业务写入在同一个事务里写，所以「合入成功但事件没发」不会发生。每个推送地址按事件编号顺序推，推不出去就不往前挪，接收方恢复后从断点补推（验收清单第 16 条）；每个推送地址同一时刻只有一个实例在推（拿租约 `webhook:<hook_id>`）。事务里顺带 `pg_notify('hum_events', event_id)`，各实例收到通知马上推、刷新缓存，不用干等轮询。`event_id` 是自增列，两个事务可能分到 10 和 11、11 先提交，读的一方先看到 11 就会把游标挪过 10、再也推不到它；所以写 outbox 的事务在分编号之前先拿同一把事务级咨询锁（键是 "humoutbx" 的 ASCII），从拿锁起一个一个分号、一个一个提交，看得见的编号以下都已经定了。这把锁放在事务最后拿（草稿行锁、`audit_chain_head` 之后，pgcore 在提交前统一写 outbox），免得拿着它再去等别的行锁而死锁。签名头 `Hum-Signature: t=<时间戳>,v1=<HMAC-SHA256>`，投递细节在第十五节。
 
 ## 6.8 规则、仓和派生数据
 

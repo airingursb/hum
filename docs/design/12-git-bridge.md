@@ -333,6 +333,7 @@ v0.1 就做第 1～3 条（导出时跳过）：导出规则一旦用过就冻�
 | 作者、时间、说明 | `author` = `import:<邮箱>`（邮箱空就用名字），`author_name`、`author_email` 照抄，`actor_kind = 4`，没有钥匙号。变更集时间用提交者时间（没有就用作者时间）。说明按合入时同样的规则规范化存进 `changesets.message`；原始字节存进 `git_commits.message` | 部署配置里还没有"邮箱 → hum 身份"的对照，先都记成 `import:<邮箱>`；按尾注猜是不是 agent 写的也还没做 |
 | `git_map`、`git_commits` | 同一个事务里写提交本身（关系 1）、旁支提交（关系 2，已经有的不覆盖），提交本身的原始元数据进 `git_commits` | 第 12.2 节第 3 步 |
 | 旁支提交的原始元数据（12.12 第 3 条） | `ImportedChangeset` 加了可选的 `SideCommitMeta`，给了就同时写进 `git_commits`；不给的旁支提交只有 `git_map` 那一行。git 桥还没填这个字段 | 不改原来的字段，git 桥那边补上就行 |
+| 变更集的 `git_commits`（12.12 第 5 条） | `Changeset` 按 `git_map (ref_id, seq)` 查出关系 1、2、3 的提交号，按提交号的字节排好填进 `GitCommits`；没有就是空列表（跳过导出的变更集也是空，D31）。草稿预览（关系 4，预留）不列 | 一个变更集对哪些提交，`git_map` 里已经全有，不另存 |
 | 名字只差大小写 | git 允许同一个目录里有 `README` 和 `readme`，hum 不允许（6.2），这种提交回 `CASE_COLLISION`，说出是哪个提交 | 区间表的"同目录活名字"唯一索引挡住；要导这种仓得先在源仓改名 |
 | 存不下的字节 | `git_commits` 的名字和邮箱是 text 列：不是 UTF-8 的字节换成替换字符，`\0` 也换掉，这两列这时不再逐字节一样（说明和额外提交头是 bytea，逐字节一样） | 表结构就是 text；真碰到再加迁移改成 bytea |
 | 事件、操作记录 | 导入的每个提交不发事件、不写操作记录（`EnsureLegacyRef` 写一条 `import.start`） | 一个仓几万个提交，逐个记没有用 |
