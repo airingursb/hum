@@ -61,7 +61,9 @@ func TestMain(m *testing.M) {
 	code := func() int {
 		cleanup := E.setup()
 		defer cleanup()
-		return m.Run()
+		code := m.Run()
+		runSuiteCleanups()
+		return code
 	}()
 	writeReport()
 	os.Exit(code)
@@ -117,6 +119,30 @@ func (e *env) setup() func() {
 	e.srv, e.url, e.adminKey = srv, srv.URL, srv.AdminKey
 	e.mode = "in-process (internal/testserver), database " + srv.Database
 	return func() { srv.Close(); done() }
+}
+
+var (
+	suiteMu       sync.Mutex
+	suiteCleanups []func()
+)
+
+// atSuiteEnd registers f to run after every row, before the server stops:
+// for data several rows share, which no single row's Cleanup may remove.
+// Functions run last-registered first; they must not use an R.
+func atSuiteEnd(f func()) {
+	suiteMu.Lock()
+	defer suiteMu.Unlock()
+	suiteCleanups = append(suiteCleanups, f)
+}
+
+func runSuiteCleanups() {
+	suiteMu.Lock()
+	fs := suiteCleanups
+	suiteCleanups = nil
+	suiteMu.Unlock()
+	for i := len(fs) - 1; i >= 0; i-- {
+		fs[i]()
+	}
 }
 
 func (e *env) setupGap(s string) {
