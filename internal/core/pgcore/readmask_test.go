@@ -853,3 +853,36 @@ func TestListDraftsPagingSkipsHidden(t *testing.T) {
 		}
 	}
 }
+
+// GET /diff decides its prefix like GET /tree and GET /files: concealed is
+// missing (no entries), anything else the caller may not read is 403
+// (#159 review).
+func TestDiffPrefixByLevel(t *testing.T) {
+	f := newMaskFix(t)
+	diff := func(c core.Caller, prefix string) (core.DiffResult, error) {
+		return f.svc.Diff(f.ctx, c, core.DiffRequest{From: "main@0", To: "main@3", Prefix: prefix})
+	}
+	_, err := diff(f.r0, "/kb/int/")
+	wantForbidden(t, err, "/kb/int/", lv(1))
+	_, err = diff(f.r0, "/kb/int/b.md")
+	wantForbidden(t, err, "/kb/int/b.md", lv(1))
+	_, err = diff(f.sess, "/kb/agent/")
+	wantForbidden(t, err, "/kb/agent/", nil)
+	_, err = diff(f.other, "/kb/pub/")
+	wantForbidden(t, err, "/kb/pub/", nil)
+
+	for _, p := range []string{"/kb/secret/", "/kb/secret/s.md"} {
+		hidden, err := diff(f.r1, p)
+		must(t, err)
+		missing, err := diff(f.r1, strings.Replace(p, "secret", "nothere", 1))
+		must(t, err)
+		if len(hidden.Entries) != 0 || !reflect.DeepEqual(hidden, missing) {
+			t.Fatalf("%s: concealed %+v, missing %+v", p, hidden, missing)
+		}
+	}
+	d, err := diff(f.r1, "/kb/int/")
+	must(t, err)
+	if !slices.Equal(diffPaths(d), []string{"/kb/int/b.md"}) {
+		t.Fatalf("level 1 diff of /kb/int/: %v", diffPaths(d))
+	}
+}

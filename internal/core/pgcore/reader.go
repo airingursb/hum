@@ -611,6 +611,18 @@ func (s *Service) Diff(ctx context.Context, c core.Caller, req core.DiffRequest)
 			return res, err
 		}
 	}
+	// The prefix is decided like GET /tree or GET /files (D43): one the
+	// caller may not read on a concealed level diffs like a missing one
+	// (no entries); any other denial is 403, with the levels when the level
+	// is the reason.
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return res, err
+	}
+	d := ra.path(prefix)
+	if !d.OK && !d.Conceal {
+		return res, ra.deny(prefix, d)
+	}
 	from, err := s.openView(ctx, s.pool, c, req.From)
 	if err != nil {
 		return res, err
@@ -623,6 +635,10 @@ func (s *Service) Diff(ctx context.Context, c core.Caller, req core.DiffRequest)
 		return res, cerr(apierr.InvalidArgument, "diff between different lines is not supported")
 	}
 	res.From, res.To = from.rv, to.rv
+	if !d.OK {
+		res.Entries = []core.DiffEntry{}
+		return res, nil
+	}
 	res.Entries, err = s.diffViews(ctx, c, from, to, prefix)
 	return res, err
 }
