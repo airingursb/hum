@@ -531,3 +531,39 @@ func TestRateLimitBeforeBody(t *testing.T) {
 		t.Fatalf("batchGet read %d of %d body bytes", n, len(three))
 	}
 }
+
+// TestRateLimitEmptyUpload: an upload with no bytes to count costs one
+// write, so empty uploads are not free; a duplicate upload of content the
+// draft already has is charged like a new one.
+func TestRateLimitEmptyUpload(t *testing.T) {
+	cfg := DefaultRateLimit()
+	cfg.Session.WritePerMin = 2
+	cfg.Session.UploadBytesPerHour = 100
+	h := rlHarness(t, cfg)
+	staged := false
+	h.core.upload = func(_ core.Caller, _ string, sha core.Hash, size int64, body io.Reader) (core.UploadResult, error) {
+		_, _ = io.Copy(io.Discard, body)
+		res := core.UploadResult{UploadID: "u_1", SHA256: sha, Size: size, AlreadyStaged: staged}
+		staged = true
+		return res, nil
+	}
+	empty := "/api/v1/drafts/" + draftID + "/uploads/sha256:" + strings.Repeat("e3", 32)
+	r := h.do("PUT", empty, secretS1, "", "")
+	if r.status != 201 {
+		t.Fatalf("empty upload: %d %s", r.status, r.body)
+	}
+	checkRL(t, r, 2, 1, 30)
+	if r := h.do("PUT", empty, secretS1, "", ""); r.status != 200 {
+		t.Fatalf("empty upload again: %d %s", r.status, r.body)
+	}
+	checkLimited(t, h.do("PUT", empty, secretS1, "", ""), ClassWrite, SubjectSession, 2, time.Minute)
+
+	full := "/api/v1/drafts/" + draftID + "/uploads/sha256:" + strings.Repeat("ab", 32)
+	staged = false
+	checkRL(t, h.do("PUT", full, secretS1, "", strings.Repeat("x", 30)), 100, 70, 1080)
+	r = h.do("PUT", full, secretS1, "", strings.Repeat("x", 30))
+	if r.status != 200 {
+		t.Fatalf("duplicate upload: %d %s", r.status, r.body)
+	}
+	checkRL(t, r, 100, 40, 2160)
+}

@@ -459,6 +459,10 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 
 超限回 429 `RATE_LIMITED`，带 `Retry-After`；每个响应带 `RateLimit-Limit`、`RateLimit-Remaining`、`RateLimit-Reset` 头，客户端可以提前放慢。同一会话一小时内超限 10 次，暂停这个会话的写入并推一条事件通知钥匙主人（v0.1 只做到 429，暂停和 `SESSION_PAUSED` 后面做）。v0.1 按钥匙计数，计数放在单个 humd 进程的内存里；多实例以后改成放 PG 或 Redis，或按钥匙固定落到一个实例（待定，见 D26）。
 
+怎么计：
+
+- 上传（`PUT .../uploads/{sha256}`）按 `Content-Length` 计进上传额度。没有字节可计的上传（空文件、没带长度、长度超过上限，后两种会回 400 或 413）记 1 次写请求，不白送。计数在服务端看内容之前，所以这个草稿已经有的内容再传一遍（回 200）照样计。
+
 ### 接口版本
 
 - 大版本写在路径里（`/api/v1`）。v1 里只加不改：可以加接口、加可选参数、加返回字段、加错误码、加枚举值；不能改名、删字段、改字段意思。

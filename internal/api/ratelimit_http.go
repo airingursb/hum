@@ -369,12 +369,15 @@ func costBatchGet(rc *reqCtx) []cost {
 	return []cost{{ClassReadFiles, n}}
 }
 
-// costUpload counts Content-Length. A missing or oversized length costs
-// nothing here: the handler rejects it with 400 or 413.
+// costUpload counts Content-Length against upload_bytes. A request with no
+// bytes to count (an empty upload, or a missing or oversized length, which
+// the handler rejects with 400 or 413) costs one write instead, so it is
+// never free. The charge is made before core runs, so an upload this draft
+// already had (200, AlreadyStaged) is charged like a new one (9.8).
 func costUpload(rc *reqCtx) []cost {
 	n := rc.r.ContentLength
 	if n <= 0 || n > core.MaxUploadSize {
-		return []cost{{ClassUploadBytes, 0}}
+		return []cost{{ClassWrite, 1}}
 	}
 	return []cost{{ClassUploadBytes, n}}
 }
