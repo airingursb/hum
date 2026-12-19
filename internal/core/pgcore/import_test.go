@@ -198,11 +198,11 @@ func TestImportSnapshotToMain(t *testing.T) {
 	a := e.agent("/kb/")
 	e.commit(a, put("/kb/a.md", "other\n"), put("/kb/old.md", "old\n"))
 
-	_, err = e.svc.SnapshotToMain(e.ctx, a, "kb", fakeSHA("c4"))
+	_, err = e.svc.SnapshotToMain(e.ctx, a, "kb", fakeSHA("c4"), core.ImportSource{})
 	wantCode(t, err, apierr.OpForbidden)
-	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"))
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"), core.ImportSource{})
 	wantCode(t, err, apierr.InvalidArgument)
-	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"))
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"), core.ImportSource{})
 	must(t, err)
 	if snap.Ref != "main" || snap.Seq != 2 {
 		t.Fatalf("snapshot %+v", snap)
@@ -261,12 +261,12 @@ func TestImportSnapshotToMain(t *testing.T) {
 		t.Fatalf("resolve head %+v", got)
 	}
 	// idempotent for the same head; a different head is refused
-	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"))
+	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"), core.ImportSource{})
 	must(t, err)
 	if again != snap {
 		t.Fatalf("again %+v", again)
 	}
-	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
 	wantCode(t, err, apierr.AlreadyExists)
 	// EnsureLegacyRef after the cutover does not freeze again
 	ref, err := e.svc.EnsureLegacyRef(e.ctx, e.admin, "kb")
@@ -293,8 +293,8 @@ func TestSnapshotRecordsImportSource(t *testing.T) {
 		return repos[0].RemoteURL, repos[0].DefaultBranch
 	}
 
-	// Old callers (no source) leave both columns NULL.
-	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	// The zero source (the old behaviour) leaves both columns NULL.
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
 	must(t, err)
 	if u, b := source(); u != "" || b != "" {
 		t.Fatalf("no source given, got %q %q", u, b)
@@ -309,10 +309,8 @@ func TestSnapshotRecordsImportSource(t *testing.T) {
 	if u, b := source(); u != "/srv/git/kb.git" || b != "master" {
 		t.Fatalf("recorded %q %q", u, b)
 	}
-	// Empty fields keep the stored values.
+	// The zero source keeps the stored values.
 	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
-	must(t, err)
-	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
 	must(t, err)
 	if u, b := source(); u != "/srv/git/kb.git" || b != "master" {
 		t.Fatalf("empty source overwrote: %q %q", u, b)
@@ -333,7 +331,4 @@ func TestSnapshotRecordsImportSource(t *testing.T) {
 	if u, b := source(); u != "https://git.example.com/kb.git" || b != "trunk" {
 		t.Fatalf("refused snapshot wrote %q %q", u, b)
 	}
-	// At most one source.
-	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{}, core.ImportSource{})
-	wantCode(t, err, apierr.InvalidArgument)
 }

@@ -188,7 +188,7 @@ type sourceRecorder struct {
 	got []core.ImportSource
 }
 
-func (s *sourceRecorder) SnapshotToMain(ctx context.Context, c core.Caller, repo string, head core.SHA1, src ...core.ImportSource) (core.ChangesetRef, error) {
-	s.got = append(s.got, src...)
-	return s.fakeCore.SnapshotToMain(ctx, c, repo, head, src...)
+func (s *sourceRecorder) SnapshotToMain(ctx context.Context, c core.Caller, repo string, head core.SHA1, src core.ImportSource) (core.ChangesetRef, error) {
+	s.got = append(s.got, src)
+	return s.fakeCore.SnapshotToMain(ctx, c, repo, head, src)
 }

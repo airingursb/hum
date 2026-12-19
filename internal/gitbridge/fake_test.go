@@ -210,17 +210,15 @@ func (f *fakeCore) AppendImported(_ context.Context, _ core.Caller, req core.Imp
 	return core.ChangesetRef{Ref: l.name, Seq: cs.Seq}, nil
 }
 
-func (f *fakeCore) SnapshotToMain(_ context.Context, _ core.Caller, repo string, head core.SHA1, source ...core.ImportSource) (core.ChangesetRef, error) {
+func (f *fakeCore) SnapshotToMain(_ context.Context, _ core.Caller, repo string, head core.SHA1, source core.ImportSource) (core.ChangesetRef, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	r := f.repos[repo]
-	for _, s := range source {
-		if s.RemoteURL != "" {
-			r.RemoteURL = s.RemoteURL
-		}
-		if s.SourceBranch != "" {
-			r.DefaultBranch = s.SourceBranch
-		}
+	if source.RemoteURL != "" {
+		r.RemoteURL = source.RemoteURL
+	}
+	if source.SourceBranch != "" {
+		r.DefaultBranch = source.SourceBranch
 	}
 	legacy := f.lines["legacy/"+repo]
 	main := f.lines["main"]

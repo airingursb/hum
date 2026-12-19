@@ -348,7 +348,7 @@ v0.1 就做第 1～3 条（导出时跳过）：导出规则一旦用过就冻�
 | 头提交 | 传进来的提交号必须是旧历史线头对应的提交（`git_map` 关系 1），不对回 `INVALID_ARGUMENT`；主线冻结时回 `FROZEN` | 快照只能对着导完的头打 |
 | 重复调 | 已经打过快照：旧历史线的头和主线这个前缀下一样，直接返回那个变更集；旧历史线又导进了新提交（第 12.8 节第 3 步的最后一次同步）、而且快照之后主线没动过，就再打一个快照，`cutover_seq` 和导出起点改成新的；主线动过了回 `ALREADY_EXISTS`（再打会盖掉 hum 里写的东西）；传进来的不是旧历史线的头也回 `ALREADY_EXISTS` | 导入任务重启后可以重调；切换前最后一次同步要能进主线 |
 | 导出起点（12.12 第 1 条） | 同一个事务里写 `repos.cutover_seq`，同时把 `last_exported_seq`、`last_exported_sha` 设成快照的版本号和源仓头提交。导出从快照之后开始，第一个导出提交的父提交就是源仓头提交 | 第 12.4 节"第一次导出的父提交 = 导入快照对应的源仓头提交"；`core.Bridge` 里没有别的地方能拿到它 |
-| 记下导入源（#104） | `SnapshotToMain` 多收一个可选的 `core.ImportSource{RemoteURL, SourceBranch}`，同一个事务里写 `repos.remote_url`、`default_branch`；字段为空就不改已有的值，不传等于老行为。重复调返回已有快照时也写 | 导出要推回导入的那个分支，不能猜 `main` |
+| 记下导入源（#104） | `SnapshotToMain` 多收一个 `core.ImportSource{RemoteURL, SourceBranch}`，同一个事务里写 `repos.remote_url`、`default_branch`；字段为空就不改已有的值，零值等于老行为（什么都不记）。重复调返回已有快照时也写（resync 时换了分支或地址要生效），被拒的调用随事务回滚、不写 | 导出要推回导入的那个分支，不能猜 `main` |
 | `git_map` 主键冲突（12.12 第 2 条） | **主线快照不记 `git_map`**。源仓头提交只有旧历史线上那一行（关系 1），`/resolve` 和 `git:<提交号>` 落到 `legacy/<仓>@N`；主线这一版对应哪个提交，看 `repos.cutover_seq` 和第一次导出前的 `last_exported_sha`。不加迁移 | 一个提交号只对一个版本，主键不用改；快照的内容和旧历史线头一模一样，落到旧历史线不丢信息。第 12.2 节第 7 步"`git_map` 里记它和源仓头提交一一对应"按这个改 |
 | `.hum/merge.yaml` | 快照带进来的这个文件当场编译（合并规则、保留规则集，规则集的 `source_seq` = 快照版本号），和合入一样；文件写错了回 `INVALID_ARGUMENT`（`ConfigInvalidDetails`），快照不写 | 主线上的规则只从主线上的文件来（6.13）；导入不绕过 D30 之外的检查 |
 | 解冻 | 旧历史线解除冻结（快照写完 = 导入完成）。之后再调 `EnsureLegacyRef` 不会再冻结 | 第 12.2 节、第 12.8 节"导入中"只到快照为止 |
