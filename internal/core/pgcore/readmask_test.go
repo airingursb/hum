@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -658,4 +659,71 @@ func TestDamagedPolicyFailsClosed(t *testing.T) {
 	wantCode(t, err, apierr.Internal)
 	_, err = e.svc.ListTree(e.ctx, e.admin, core.ListTreeRequest{Path: "/kb/"})
 	wantCode(t, err, apierr.Internal)
+}
+
+// copy_from reads its source like GET /files: a concealed source is a
+// missing one (and nothing is copied), another level is 403 with the
+// levels. Both writes and conflict resolutions take it (#159 review).
+func TestCopyFromByLevel(t *testing.T) {
+	f := newMaskFix(t)
+	merge := []core.Op{core.OpRead, core.OpWrite, core.OpMerge}
+	m0 := f.leveled(0, core.IssueKeyRequest{Paths: []string{"/kb/"}, Ops: merge})
+	copyTo := func(c core.Caller, id string, rev int, dst, src string) (core.WriteChangesResult, error) {
+		return f.svc.WriteChanges(f.ctx, c, core.WriteChangesRequest{DraftID: id, ExpectedRev: rev, Changes: []core.Change{
+			{Path: dst, Op: core.OpAdd, CopyFrom: &core.CopySource{Path: src, Version: "main"}}}})
+	}
+	d1 := f.open(f.m1, "copies")
+	_, errHidden := copyTo(f.m1, d1.Draft.ID, 0, "/kb/pub/c.md", "/kb/secret/s.md")
+	wantNotFound(t, errHidden)
+	_, errMissing := copyTo(f.m1, d1.Draft.ID, 0, "/kb/pub/c.md", "/kb/secret/none.md")
+	wantNotFound(t, errMissing)
+	if got, want := errHidden.Error(), strings.ReplaceAll(errMissing.Error(), "none.md", "s.md"); got != want {
+		t.Fatalf("concealed source %q, missing source %q", got, want)
+	}
+	// nothing was written
+	g, err := f.svc.GetDraft(f.ctx, f.m1, d1.Draft.ID)
+	must(t, err)
+	if g.Rev != 0 {
+		t.Fatalf("draft at rev %d after refused copies", g.Rev)
+	}
+	// a draft version as the source is decided the same way
+	_, err = f.svc.WriteChanges(f.ctx, f.m1, core.WriteChangesRequest{DraftID: d1.Draft.ID, Changes: []core.Change{
+		{Path: "/kb/pub/c.md", Op: core.OpAdd, CopyFrom: &core.CopySource{Path: "/kb/pub/a.md", Version: "draft/" + f.secretD}}}})
+	wantNotFound(t, err)
+
+	// not concealed: 403 with the levels
+	d0 := f.open(m0, "copies")
+	_, err = copyTo(m0, d0.Draft.ID, 0, "/kb/pub/c.md", "/kb/int/b.md")
+	wantForbidden(t, err, "/kb/int/b.md", lv(1))
+	// allowed at the key's level
+	_, err = copyTo(f.m1, d1.Draft.ID, 0, "/kb/pub/c.md", "/kb/int/b.md")
+	must(t, err)
+	if r := f.read(f.m1, "draft/"+d1.Draft.ID, "/kb/pub/c.md"); string(r.Content) != "b2\n" {
+		t.Fatalf("copied %q", r.Content)
+	}
+	d2 := f.open(f.m2, "copies")
+	if _, err := copyTo(f.m2, d2.Draft.ID, 0, "/kb/pub/c.md", "/kb/secret/s.md"); err != nil {
+		t.Fatal(err)
+	}
+
+	// resolve take=content with copy_from goes through the same check
+	conflicted := func(c core.Caller, path, base string) (string, int) {
+		t.Helper()
+		d := f.open(c, "conflict on "+path)
+		w := f.write(c, d.Draft.ID, 0, modify(path, h(base), "mine\n"))
+		f.commit(f.admin, modify(path, h(base), "theirs\n"))
+		_, err := f.svc.Merge(f.ctx, c, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+		wantCode(t, err, apierr.MergeConflict)
+		return d.Draft.ID, w.Rev
+	}
+	resolveCopy := func(c core.Caller, id string, rev int, path, src string) error {
+		_, err := f.svc.Resolve(f.ctx, c, core.ResolveRequest{DraftID: id, ExpectedRev: rev, Resolutions: []core.Resolution{
+			{Path: path, Take: core.TakeContent, CopyFrom: &core.CopySource{Path: src, Version: "main"}}}})
+		return err
+	}
+	id1, rev1 := conflicted(f.m1, "/kb/pub/a.md", "a\n")
+	wantNotFound(t, resolveCopy(f.m1, id1, rev1, "/kb/pub/a.md", "/kb/secret/s.md"))
+	id0, rev0 := conflicted(m0, "/kb/README.md", "readme\n")
+	wantForbidden(t, resolveCopy(m0, id0, rev0, "/kb/README.md", "/kb/int/b.md"), "/kb/int/b.md", lv(1))
+	must(t, resolveCopy(f.m1, id1, rev1, "/kb/pub/a.md", "/kb/int/b.md"))
 }

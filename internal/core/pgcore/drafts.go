@@ -905,6 +905,21 @@ func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.
 	if d := auth.CheckPaths(scopeOf(c), auth.OpRead, p); d != nil {
 		return fileState{}, denied(d)
 	}
+	// The source is read like GET /files (D43, #118 4.5): on a concealed
+	// level it is answered exactly like a missing path and nothing about it
+	// is looked up; on another level the write fails with 403 and the
+	// levels. Without this a copy would both reveal that a hidden path
+	// exists and carry its content into a path the caller can read.
+	ra, err := s.readAuthOn(ctx, tx, c)
+	if err != nil {
+		return fileState{}, err
+	}
+	if d := ra.file(p); !d.OK {
+		if d.Conceal {
+			return fileState{}, cerrf(apierr.NotFound, "copy source %s not found", p)
+		}
+		return fileState{}, ra.deny(p, d)
+	}
 	v, err := s.openView(ctx, tx, c, src.Version)
 	if err != nil {
 		return fileState{}, err
