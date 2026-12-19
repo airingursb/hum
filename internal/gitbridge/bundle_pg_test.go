@@ -643,3 +643,95 @@ func TestBundleLevelRequired(t *testing.T) {
 		}
 	}
 }
+
+// The level is decided again right before the upload (Recheck): content of a
+// higher level merged after the build started refuses the upload
+// (ErrBundleLevelRaised), so the bundle is not put at the old, lower level.
+// A recheck that gives the same or a lower level keeps the given level; a
+// recheck that fails uploads nothing.
+func TestBundleRecheckLevelRaised(t *testing.T) {
+	e := newBundleEnv(t)
+	ctx := context.Background()
+	const name = "race"
+	if _, err := e.svc.CreateRepo(ctx, e.admin, core.CreateRepoRequest{Name: name}); err != nil {
+		t.Fatal(err)
+	}
+	e.mergeChanges(t, "feat: start", change{"/race/a.txt", str("a\n")})
+	day := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	noBundles := func(when string) {
+		t.Helper()
+		for _, p := range []string{filepath.Join(e.dirs.main, "backup"), filepath.Join(e.dirs.l2, "restricted", "backup")} {
+			if _, err := os.Stat(p); err == nil {
+				t.Fatalf("%s: a bundle was uploaded: %s exists", when, p)
+			}
+		}
+	}
+
+	// Built at level 1; between the build and the upload a merge brings in
+	// a file the hook reports as level 2.
+	calls := 0
+	_, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1), Now: day,
+		Recheck: func(ctx context.Context) (core.Level, error) {
+			calls++
+			e.mergeChanges(t, "feat: secret", change{"/race/secret.txt", str("s\n")})
+			return 2, nil
+		}})
+	if !errors.Is(err, gb.ErrBundleLevelRaised) || calls != 1 {
+		t.Fatalf("level raised before upload: err %v, %d rechecks", err, calls)
+	}
+	noBundles("level raised")
+
+	if _, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1), Now: day,
+		Recheck: func(context.Context) (core.Level, error) { return 0, errors.New("db down") }}); err == nil || !strings.Contains(err.Error(), "db down") {
+		t.Fatalf("recheck error: %v", err)
+	}
+	noBundles("recheck error")
+
+	// The caller runs again at the new level: the bundle (with the secret
+	// file) goes to level 2's storage only.
+	res, clone := e.bundleAndCheck(t, gb.BundleRequest{Repo: name, Level: lv(2), Now: day,
+		Recheck: func(context.Context) (core.Level, error) { return 2, nil }})
+	if res.Level != 2 || res.Key != gb.BundleKey(2, name, day) {
+		t.Fatalf("rerun %+v", res)
+	}
+	if _, ok := fileAt(t, filepath.Join(clone, "secret.txt")); !ok {
+		t.Fatal("secret.txt not in the level 2 bundle")
+	}
+	if _, ok := fileAt(t, filepath.Join(e.dirs.main, filepath.FromSlash(gb.BundleKey(1, name, day)))); ok {
+		t.Fatal("level 1 bundle in the main directory")
+	}
+	// A lower level at the recheck keeps the given one.
+	res, _ = e.bundleAndCheck(t, gb.BundleRequest{Repo: name, Level: lv(2), Key: "backup/bundles/l2/race/lower.bundle",
+		Recheck: func(context.Context) (core.Level, error) { return 1, nil }})
+	if res.Level != 2 {
+		t.Fatalf("recheck lower: level %d", res.Level)
+	}
+}
+
+// A key given by the caller must name this repo after the level: not another
+// repo's directory, not a repo whose name only starts like it, and not the
+// directory itself.
+func TestBundleKeyNamesRepo(t *testing.T) {
+	e := newBundleEnv(t)
+	ctx := context.Background()
+	const name = "kr"
+	for _, r := range []string{name, "other"} {
+		if _, err := e.svc.CreateRepo(ctx, e.admin, core.CreateRepoRequest{Name: r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.mergeChanges(t, "feat: start", change{"/kr/a.txt", str("a\n")})
+	for _, key := range []string{"backup/bundles/l1/other/x.bundle", "backup/bundles/l1/krx/x.bundle", "backup/bundles/l1/k/r/x.bundle", "backup/bundles/l1/kr/"} {
+		if _, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1), Key: key}); err == nil ||
+			!strings.Contains(err.Error(), "backup/bundles/l1/kr/") {
+			t.Fatalf("key %s for repo %s: %v", key, name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(e.dirs.main, "backup")); err == nil {
+		t.Fatal("a refused bundle was uploaded")
+	}
+	res, _ := e.bundleAndCheck(t, gb.BundleRequest{Repo: name, Level: lv(1), Key: "backup/bundles/l1/kr/extra/copy.bundle"})
+	if res.Key != "backup/bundles/l1/kr/extra/copy.bundle" {
+		t.Fatalf("key %s", res.Key)
+	}
+}
