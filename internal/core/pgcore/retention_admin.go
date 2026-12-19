@@ -2,6 +2,7 @@ package pgcore
 
 import (
 	"context"
+	"strconv"
 	"time"
 	"unicode/utf8"
 
@@ -96,6 +97,11 @@ func (s *Service) holdRetention(ctx context.Context, c core.Caller, req core.Ret
 	if !until.After(now) {
 		return core.RetentionStatus{}, cerrf(apierr.InvalidArgument, "until %s must be later than now (%s)", until.Format(time.RFC3339), now.Format(time.RFC3339))
 	}
+	// until == now + MaxHold is allowed; one microsecond later is not.
+	if limit := now.Add(s.ret.MaxHold); until.After(limit) {
+		return core.RetentionStatus{}, cerrf(apierr.InvalidArgument, "until %s is beyond the maximum hold of %s (HUM_RETENTION_MAX_HOLD): it must be at most %s",
+			until.Format(time.RFC3339Nano), holdDuration(s.ret.MaxHold), limit.Format(time.RFC3339Nano))
+	}
 	if utf8.RuneCountInString(req.Reason) > maxHoldReason {
 		return core.RetentionStatus{}, cerrf(apierr.InvalidArgument, "reason must be at most %d characters", maxHoldReason)
 	}
@@ -173,4 +179,17 @@ func (s *Service) releaseRetention(ctx context.Context, c core.Caller, req core.
 		return core.RetentionStatus{}, err
 	}
 	return out, nil
+}
+
+// holdDuration writes d in whole days when it is one ("30 days"), else as
+// time.Duration does ("36h0m0s").
+func holdDuration(d time.Duration) string {
+	const day = 24 * time.Hour
+	switch {
+	case d == day:
+		return "1 day"
+	case d > 0 && d%day == 0:
+		return strconv.FormatInt(int64(d/day), 10) + " days"
+	}
+	return d.String()
 }

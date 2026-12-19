@@ -54,11 +54,22 @@ type RetentionConfig struct {
 	// SweepPaths caps the paths one EnqueueRetention call reads for the rule
 	// change sweep; <= 0 means core.RetentionSweepPaths.
 	SweepPaths int
+	// MaxHold is HUM_RETENTION_MAX_HOLD: HoldRetention refuses an until
+	// later than now + MaxHold with INVALID_ARGUMENT. A hold on any repo
+	// stops ReclaimBlobs for the whole deployment (D42, Q15), so it must
+	// end. Zero means RetentionMaxHold.
+	MaxHold time.Duration
 }
+
+// RetentionMaxHold is the default of RetentionConfig.MaxHold
+// (HUM_RETENTION_MAX_HOLD, Airing in #135): the longest a repo can be put on
+// hold, measured from the time of the HoldRetention call.
+const RetentionMaxHold = 30 * 24 * time.Hour
 
 // DefaultRetentionConfig is the D26/D42 default: off, initial values.
 func DefaultRetentionConfig() RetentionConfig {
-	return RetentionConfig{MinAge: core.RetentionMinAge, Grace: core.RetentionGracePeriod, SweepPaths: core.RetentionSweepPaths}
+	return RetentionConfig{MinAge: core.RetentionMinAge, Grace: core.RetentionGracePeriod, SweepPaths: core.RetentionSweepPaths,
+		MaxHold: RetentionMaxHold}
 }
 
 // withRetentionDefaults fills the zero fields of c with the D26 initial
@@ -73,6 +84,9 @@ func withRetentionDefaults(c RetentionConfig) RetentionConfig {
 	}
 	if c.SweepPaths <= 0 {
 		c.SweepPaths = d.SweepPaths
+	}
+	if c.MaxHold == 0 {
+		c.MaxHold = d.MaxHold
 	}
 	return c
 }
