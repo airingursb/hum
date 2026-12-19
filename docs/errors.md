@@ -47,7 +47,7 @@
 | 6 | 可以原样重发 | 命令行已经自动重试过 3 次（初值）；再跑同一条命令，幂等键不变 |
 | 7 | 在等人或等状态变化 | 别重试，等别人动作 |
 
-## 三、v0.1 会返回的码（31 个）
+## 三、v0.1 会返回的码（32 个）
 
 另外提一句：**合入时内容和主线完全一样不是错误**。草稿里每个文件都和主线当前版本一样时，不出新版本，回 200，响应里 `unchanged: true`、`seq` 是当前版本号（方案第 7.14 节，见 DECISIONS D29）。
 
@@ -75,6 +75,7 @@
 | `DRAFT_CLOSED` | 409 | 5 | 草稿已合入、已放弃或已过期，不能再写 | `hum draft show <草稿>`；`hum draft restore <草稿>`；`hum draft new …` | `DraftClosedDetails`：`state`、`merged_seq`、`restore_until` | 是 |
 | `STACK_NOT_READY` | 409 | 7 | 叠在下面的草稿还没合入，上面的不能合；或下面的有更新还没跟上 | `hum draft show <下层草稿>`；`hum submit <下层草稿>` | `StackDetails`：`draft_id`、`stacked_on`（下层草稿）、`below`（下层草稿的状态） | 是 |
 | `IDEM_IN_PROGRESS` | 409 | 6 | 同一个幂等键的上一个请求还在处理，响应头带 `Retry-After` | 等 `Retry-After` 秒后原样重发 | `{}` | 是 |
+| `SECRET_NOT_REPLAYABLE` | 409 | 2 | 建钥匙（`POST /keys`）或建推送地址（`POST /webhooks`）的请求已经成功过一次，又用同一个幂等键、同样的请求体重发。明文（钥匙明文、签名密钥）只在第一次的响应里给，幂等记录里不存，重放拿不回来，所以不回当时的 201，回这个码；不会再建第二个（见 DECISIONS D40） | 钥匙：`hum key revoke <key_id>`；推送地址：`hum webhook rm <webhook_id>`；然后重新创建（命令行会换新的幂等键） | 钥匙：`{key_id}`；推送地址：`{webhook_id}`。是第一次建出来的那一个 | 是（新加） |
 | `REV_MISMATCH` | 412 | 4 | 请求里的 `expected_rev` 不是草稿当前版本：另一个进程先写了 | `hum draft show <草稿>` | `RevMismatchDetails`：`expected`、`current` | 是 |
 | `TOO_LARGE` | 413 | 2 | 一次写入超过上限：内联内容超 1 MB、单个上传超 100 MB、一批超 1000 个文件（都是初值） | 拆小再写 | `{limit, actual}` | 是 |
 | `IDEM_KEY_REUSED` | 422 | 2 | 同一个幂等键配了不同的请求体，是客户端的毛病 | 换一个新键（并报问题） | `{}` | 是 |
@@ -92,6 +93,7 @@
 - `hum resolve --take file` 是命令行的写法，意思是「用我本地这个文件的内容」，到接口上是 `take: content`。接口里冲突的三方一律叫 `base`（共同祖先）、`target`（要合进去的那一边）、`draft`（草稿自己），不用 ours/theirs，见 D9。
 - `RATE_LIMITED`、`UNAVAILABLE`、`REF_MOVED`、`IDEM_IN_PROGRESS`、`HASH_MISMATCH`、`INTERNAL` 标了可以原样重发；其中 `INTERNAL` 只建议重发一次。
 - `MERGE_NOT_ALLOWED` 在 v0.1 只是拒绝，草稿不变；第 7.1 节写的「转成待评审」要等 v0.2 做评审时再加，见 D11。
+- `SECRET_NOT_REPLAYABLE` 是「同一个键、同样的请求体回当时的结果」的例外（第 9.6 节）：响应里带明文的两个创建接口，幂等记录只存去掉明文的结果，重放回 409 和第一次建出来的编号，好让调用方吊销或删掉它再重新建。重放时响应头一样带 `Idempotent-Replayed: true`。
 
 ## 四、现在就定、v0.2 才会返回的码
 
