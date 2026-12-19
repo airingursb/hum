@@ -1,0 +1,372 @@
+// Package api is humd's HTTP layer (plan section 9, api/openapi.yaml): routing
+// under /api/v1, request ids, key authentication, op checks, the 9.7 error
+// object, idempotency (9.6, D1, D5, D21) and the JSON shapes of each
+// endpoint. Business rules live in internal/core; this package only parses,
+// checks the key's ops (x-hum-ops) and renders.
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/auth"
+	"github.com/airingursb/hum/internal/core"
+)
+
+// Core is the part of core.Service the HTTP layer uses.
+type Core interface {
+	core.Reader
+	core.Drafts
+	core.Merger
+	core.Keys
+	core.Repos
+	core.Audit
+}
+
+// Config wires a Server.
+type Config struct {
+	Core Core
+	// Idem stores idempotency records. nil means an in-memory store, which
+	// is only correct for a single humd process (tests, local runs).
+	Idem IdemStore
+	// Version is sent as Hum-Server-Version and in /healthz.
+	Version string
+	// Ready backs /readyz: each probe returns nil when its dependency is
+	// reachable. nil probes count as ok.
+	PingDB          func(ctx context.Context) error
+	PingObjectStore func(ctx context.Context) error
+	// MaxBodyBytes caps request bodies; larger ones get 413 TOO_LARGE.
+	// 0 means DefaultMaxBodyBytes.
+	MaxBodyBytes int64
+	// Events, Webhooks and Jobs are optional features served outside core
+	// (internal/events, internal/gitbridge). nil means the server was built
+	// without them: their routes answer 503 UNAVAILABLE.
+	Events   Events
+	Webhooks Webhooks
+	Jobs     Jobs
+	Now      func() time.Time
+	Rand     io.Reader
+	// Logger receives every 5xx with its request_id and internal cause, and
+	// panics. nil means slog.Default().
+	Logger *slog.Logger
+}
+
+// DefaultMaxBodyBytes allows a large write of inline content (each item is
+// at most core.InlineContentLimit decoded). Assumed; not fixed in 9.x.
+const DefaultMaxBodyBytes = 32 << 20
+
+// Server is the HTTP layer. Create it with New and serve Handler().
+type Server struct {
+	core    Core
+	idem    IdemStore
+	version string
+	pingDB  func(ctx context.Context) error
+	pingObj func(ctx context.Context) error
+	maxBody int64
+	now     func() time.Time
+	rand    io.Reader
+	log     *slog.Logger
+	handler http.Handler
+
+	events   Events
+	webhooks Webhooks
+	jobs     Jobs
+}
+
+// New builds a Server.
+func New(cfg Config) *Server {
+	s := &Server{
+		core:    cfg.Core,
+		idem:    cfg.Idem,
+		version: cfg.Version,
+		pingDB:  cfg.PingDB,
+		pingObj: cfg.PingObjectStore,
+		maxBody: cfg.MaxBodyBytes,
+		now:     cfg.Now,
+		rand:    cfg.Rand,
+		log:     cfg.Logger,
+
+		events:   cfg.Events,
+		webhooks: cfg.Webhooks,
+		jobs:     cfg.Jobs,
+	}
+	if s.now == nil {
+		s.now = time.Now
+	}
+	if s.idem == nil {
+		s.idem = NewMemIdemStore(s.now)
+	}
+	if s.maxBody <= 0 {
+		s.maxBody = DefaultMaxBodyBytes
+	}
+	if s.rand == nil {
+		s.rand = rand.Reader
+	}
+	if s.log == nil {
+		s.log = slog.Default()
+	}
+	if s.version == "" {
+		s.version = "dev"
+	}
+	s.handler = s.base(s.routes())
+	return s
+}
+
+// Handler returns the root handler: /healthz, /readyz and /api/v1/*.
+func (s *Server) Handler() http.Handler { return s.handler }
+
+// route is one endpoint of api/openapi.yaml.
+type route struct {
+	method string
+	path   string    // under /api/v1, as a ServeMux pattern
+	ops    []core.Op // x-hum-ops, checked before core is called
+	read   func(rc *reqCtx) (int, any, error)
+	write  func(rc *reqCtx) (writeOp, error) // needs Idempotency-Key
+	body   bool                              // read the request body (read-only POSTs); false leaves r.Body to the handler
+}
+
+// writeOp is a parsed write: run calls core, wire maps its result to JSON.
+type writeOp struct {
+	status int
+	run    func(ctx context.Context, idem *core.Idempotency) (any, error)
+	wire   func(result any) (any, error)
+	// secret is set on creates whose reply carries a secret shown once
+	// (D40): the idempotency record keeps the reply without it.
+	secret *secretReply
+}
+
+// reqCtx carries one authenticated request through a handler.
+type reqCtx struct {
+	s      *Server
+	w      http.ResponseWriter
+	r      *http.Request
+	caller core.Caller
+	ec     errorContext
+	body   []byte
+}
+
+const apiPrefix = "/api/v1"
+
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.healthz)
+	mux.HandleFunc("GET /readyz", s.readyz)
+	for _, rt := range s.table() {
+		mux.Handle(rt.method+" "+apiPrefix+rt.path, s.endpoint(rt))
+	}
+	// Anything else under /api/v1 (or a method the path does not take) is
+	// NOT_FOUND after authentication, so unauthenticated callers cannot probe
+	// which routes exist.
+	mux.Handle(apiPrefix+"/", s.endpoint(route{read: func(rc *reqCtx) (int, any, error) {
+		return 0, nil, &core.Error{Code: apierr.NotFound, Message: "no such endpoint: " + rc.r.Method + " " + rc.r.URL.Path}
+	}}))
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, &core.Error{Code: apierr.NotFound, Message: "no such endpoint: " + r.Method + " " + r.URL.Path}, errorContext{requestID: requestID(r.Context())})
+	})
+	return mux
+}
+
+func (s *Server) table() []route {
+	R := []core.Op{core.OpRead}
+	W := []core.Op{core.OpWrite}
+	M := []core.Op{core.OpMerge}
+	I := []core.Op{core.OpIssue}
+	A := []core.Op{core.OpAdmin}
+	return []route{
+		{method: "GET", path: "/refs", ops: R, read: (*reqCtx).listRefs},
+		{method: "GET", path: "/tree", ops: R, read: (*reqCtx).listTree},
+		{method: "GET", path: "/files", ops: R, read: (*reqCtx).readFile},
+		{method: "POST", path: "/files:batchGet", ops: R, read: (*reqCtx).batchGetFiles, body: true},
+		{method: "GET", path: "/changesets/{seq}", ops: R, read: (*reqCtx).getChangeset},
+		{method: "GET", path: "/history", ops: R, read: (*reqCtx).fileHistory},
+		{method: "GET", path: "/resolve", ops: R, read: (*reqCtx).resolveGitCommit},
+		{method: "GET", path: "/diff", ops: R, read: (*reqCtx).diffVersions},
+		{method: "GET", path: "/active-changes", ops: R, read: (*reqCtx).activeChanges},
+		{method: "GET", path: "/retention", ops: R, read: (*reqCtx).getRetention},
+
+		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
+		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},
+		{method: "GET", path: "/drafts/{draft_id}", ops: R, read: (*reqCtx).getDraft},
+		{method: "GET", path: "/drafts/{draft_id}/diff", ops: R, read: (*reqCtx).draftDiff},
+		{method: "GET", path: "/drafts/{draft_id}/conflicts", ops: R, read: (*reqCtx).draftConflicts},
+		{method: "POST", path: "/drafts/{draft_id}/uploads:check", ops: W, read: (*reqCtx).checkUploads, body: true},
+		{method: "PUT", path: "/drafts/{draft_id}/uploads/{sha256}", ops: W, read: (*reqCtx).uploadContent},
+		{method: "POST", path: "/drafts/{draft_id}/changes", ops: W, write: (*reqCtx).writeChanges},
+		{method: "POST", path: "/drafts/{draft_id}/scope", ops: W, write: (*reqCtx).changeDraftScope},
+		{method: "POST", path: "/drafts/{draft_id}/rebase", ops: W, write: (*reqCtx).rebaseDraft},
+		{method: "POST", path: "/drafts/{draft_id}/resolve", ops: W, write: (*reqCtx).resolveConflicts},
+		{method: "POST", path: "/drafts/{draft_id}/merge", ops: M, write: (*reqCtx).mergeDraft},
+		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
+		{method: "POST", path: "/drafts/{draft_id}/restore", ops: W, write: (*reqCtx).restoreDraft},
+
+		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
+		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
+
+		{method: "POST", path: "/imports", ops: A, write: (*reqCtx).startImport},
+		{method: "GET", path: "/imports/{job_id}", ops: A, read: (*reqCtx).getImport},
+		{method: "POST", path: "/exports", ops: A, write: (*reqCtx).startExport},
+		{method: "GET", path: "/exports/{job_id}", ops: A, read: (*reqCtx).getExport},
+
+		{method: "GET", path: "/audit", ops: A, read: (*reqCtx).listAudit},
+		{method: "POST", path: "/audit:verify", ops: A, read: (*reqCtx).verifyAudit, body: true},
+
+		{method: "GET", path: "/events", ops: R, read: (*reqCtx).listEvents},
+		{method: "POST", path: "/webhooks", ops: A, write: (*reqCtx).createWebhook},
+		{method: "GET", path: "/webhooks", ops: A, read: (*reqCtx).listWebhooks},
+		{method: "DELETE", path: "/webhooks/{hook_id}", ops: A, write: (*reqCtx).deleteWebhook},
+
+		{method: "GET", path: "/whoami", read: (*reqCtx).whoami},
+		{method: "POST", path: "/keys", ops: I, write: (*reqCtx).issueKey},
+		{method: "GET", path: "/keys", ops: I, read: (*reqCtx).listKeys},
+		{method: "GET", path: "/keys/{key_id}", read: (*reqCtx).getKey},
+		{method: "DELETE", path: "/keys/{key_id}", ops: I, write: (*reqCtx).revokeKey},
+	}
+}
+
+// endpoint authenticates, checks x-hum-ops, then serves a read or a write.
+func (s *Server) endpoint(rt route) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := &reqCtx{s: s, w: w, r: r, ec: errorContext{requestID: requestID(r.Context()), draftID: r.PathValue("draft_id"), log: s.log}}
+		c, err := s.authenticate(r)
+		if err != nil {
+			writeError(w, err, rc.ec)
+			return
+		}
+		rc.caller = c
+		if err := checkOps(c, rt.ops); err != nil {
+			writeError(w, err, rc.ec)
+			return
+		}
+		if rt.write != nil || rt.body {
+			b, err := s.readBody(w, r)
+			if err != nil {
+				writeError(w, err, rc.ec)
+				return
+			}
+			rc.body = b
+		}
+		if rt.write != nil {
+			s.serveWrite(rc, rt)
+			return
+		}
+		status, v, err := rt.read(rc)
+		if err != nil {
+			writeError(w, err, rc.ec)
+			return
+		}
+		writeJSON(w, status, v, rc.ec)
+	})
+}
+
+func (s *Server) authenticate(r *http.Request) (core.Caller, error) {
+	secret, err := auth.ParseBearer(r.Header.Get("Authorization"))
+	if err != nil {
+		return core.Caller{}, &core.Error{Code: apierr.Unauthenticated, Message: err.Error()}
+	}
+	if !auth.ValidSecret(secret) {
+		// Malformed keys are UNAUTHENTICATED either way (keys.go); skip the
+		// lookup.
+		return core.Caller{}, &core.Error{Code: apierr.Unauthenticated, Message: "access key is malformed"}
+	}
+	c, err := s.core.Authenticate(r.Context(), secret)
+	if err != nil {
+		return core.Caller{}, err
+	}
+	return c, nil
+}
+
+func checkOps(c core.Caller, ops []core.Op) error {
+	if len(ops) == 0 {
+		return nil
+	}
+	sc := auth.Scope{KeyID: c.KeyID, Paths: c.Paths, Ops: opsStr(c.Ops)}
+	for _, op := range ops {
+		if d := auth.CheckOp(sc, string(op)); d != nil {
+			return deniedError(d)
+		}
+	}
+	return nil
+}
+
+func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	if r.Body == nil {
+		return nil, nil
+	}
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBody))
+	if err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			return nil, &core.Error{Code: apierr.TooLarge, Message: "request body too large",
+				Details: map[string]any{"limit": mbe.Limit}}
+		}
+		return nil, badArg("cannot read request body")
+	}
+	return b, nil
+}
+
+// ---------- health ----------
+
+type wireHealth struct {
+	Status      string `json:"status"`
+	Version     string `json:"version,omitempty"`
+	PG          string `json:"pg,omitempty"`
+	ObjectStore string `json:"object_store,omitempty"`
+}
+
+func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, wireHealth{Status: "ok", Version: s.version}, errorContext{requestID: requestID(r.Context())})
+}
+
+func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
+	ec := errorContext{requestID: requestID(r.Context()), log: s.log}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	h := wireHealth{Status: "ok", Version: s.version, PG: "ok", ObjectStore: "ok"}
+	var causes []error
+	if s.pingDB != nil {
+		if err := s.pingDB(ctx); err != nil {
+			h.PG, h.Status = "down", "degraded"
+			causes = append(causes, fmt.Errorf("pg: %w", err))
+		}
+	}
+	if s.pingObj != nil {
+		if err := s.pingObj(ctx); err != nil {
+			h.ObjectStore, h.Status = "down", "degraded"
+			causes = append(causes, fmt.Errorf("object store: %w", err))
+		}
+	}
+	if h.Status != "ok" {
+		writeError(w, &core.Error{Code: apierr.Unavailable, Message: "not ready: pg " + h.PG + ", object store " + h.ObjectStore, Cause: errors.Join(causes...)}, ec)
+		return
+	}
+	writeJSON(w, http.StatusOK, h, ec)
+}
+
+// decodeBody decodes a required JSON body into v.
+func (rc *reqCtx) decodeBody(v any) error {
+	if len(rc.body) == 0 {
+		return badArg("request body is required")
+	}
+	return unmarshal(rc.body, v)
+}
+
+// unmarshal decodes JSON and words errors without Go type names.
+func unmarshal(b []byte, v any) error {
+	err := json.Unmarshal(b, v)
+	if err == nil {
+		return nil
+	}
+	var ute *json.UnmarshalTypeError
+	if errors.As(err, &ute) && ute.Field != "" {
+		return badArg("field " + ute.Field + " has the wrong type")
+	}
+	return badArg("request body is not valid JSON")
+}
