@@ -68,7 +68,11 @@ gofmt -l .                                   # 没有输出才对
 npx @redocly/cli lint api/openapi.yaml       # 校验接口定义
 npx @redocly/cli preview-docs api/openapi.yaml
 
-goose -dir migrations postgres "$HUM_PG_DSN" up     # 建表
+# 存储层测试要连真的 PostgreSQL：起一个临时库，把连接串交给测试；不设 HUM_TEST_PG_DSN 这些测试就跳过
+HUM_TEST_PG_DSN="$(scripts/dev-pg.sh start)" go test ./...
+scripts/dev-pg.sh clean                      # 用完停掉并删数据目录
+
+goose -dir migrations postgres "$HUM_PG_DSN" up     # 建表（humd 也能在启动时调 internal/store.Migrate 自己跑）
 goose -dir migrations postgres "$HUM_PG_DSN" down   # 删光，只在开发时用
 ```
 
