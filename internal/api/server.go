@@ -34,9 +34,15 @@ type Core interface {
 // Config wires a Server.
 type Config struct {
 	Core Core
-	// Idem stores idempotency records. nil means an in-memory store, which
-	// is only correct for a single humd process (tests, local runs).
+	// Idem stores idempotency records. It must be shared by every humd
+	// process (store.NewIdemStore on PG), because core writes final replies
+	// to PG in the write's transaction: a per-process store would let a
+	// retry on another instance run again. New panics when it is nil unless
+	// MemoryIdem is set.
 	Idem IdemStore
+	// MemoryIdem allows a nil Idem and uses an in-memory store instead. It is
+	// only correct for a single process (tests, local runs).
+	MemoryIdem bool
 	// Version is sent as Hum-Server-Version and in /healthz.
 	Version string
 	// Ready backs /readyz: each probe returns nil when its dependency is
@@ -81,8 +87,13 @@ type Server struct {
 	jobs     Jobs
 }
 
-// New builds a Server.
+// New builds a Server. It panics when cfg.Idem is nil and cfg.MemoryIdem is
+// not set: that is a wiring mistake that would otherwise only show up as
+// writes running twice across instances.
 func New(cfg Config) *Server {
+	if cfg.Idem == nil && !cfg.MemoryIdem {
+		panic("api.New: Config.Idem is nil; pass a store shared by all instances (store.NewIdemStore), or set MemoryIdem for a single-process server")
+	}
 	s := &Server{
 		core:    cfg.Core,
 		idem:    cfg.Idem,
