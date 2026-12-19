@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -70,7 +71,8 @@ func TestMergeIsAtomicUnderStatementFaults(t *testing.T) {
 		}
 		fired++
 		if err == nil {
-			t.Fatalf("n=%d: statement %d failed but Merge reported success", n, n)
+			t.Fatalf("n=%d: statement %d failed but Merge reported success\nfailed: %s\nall statements while armed:\n  %s",
+				n, n, e.pg.sql, strings.Join(e.pg.trail, "\n  "))
 		}
 
 		// Atomic: all or nothing.
@@ -315,11 +317,13 @@ type faultTracer struct {
 	target int
 	seen   int
 	fired  bool
+	sql    string   // the statement that was failed
+	trail  []string // statements seen while armed, for diagnosis
 }
 
 func (f *faultTracer) arm(n int) {
 	f.mu.Lock()
-	f.armed, f.target, f.seen, f.fired = true, n, 0, false
+	f.armed, f.target, f.seen, f.fired, f.sql, f.trail = true, n, 0, false, "", nil
 	f.mu.Unlock()
 }
 
@@ -331,10 +335,14 @@ func (f *faultTracer) disarm() bool {
 	return f.fired
 }
 
-func (f *faultTracer) next(ctx context.Context) context.Context {
+func (f *faultTracer) next(ctx context.Context, sql string) context.Context {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if !f.armed || f.fired {
+	if !f.armed {
+		return ctx
+	}
+	f.trail = append(f.trail, oneLine(sql))
+	if f.fired {
 		return ctx
 	}
 	f.seen++
@@ -342,13 +350,22 @@ func (f *faultTracer) next(ctx context.Context) context.Context {
 		return ctx
 	}
 	f.fired = true
+	f.sql = oneLine(sql)
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
 	return cctx
 }
 
-func (f *faultTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
-	return f.next(ctx)
+func (f *faultTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	return f.next(ctx, d.SQL)
+}
+
+func oneLine(sql string) string {
+	s := strings.Join(strings.Fields(sql), " ")
+	if len(s) > 160 {
+		s = s[:160] + "…"
+	}
+	return s
 }
 func (f *faultTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
