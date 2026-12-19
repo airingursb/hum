@@ -100,7 +100,9 @@ func (allowAll) Visible(_ context.Context, _ Webhook, ev OutboxEvent) (OutboxEve
 
 func newDispatcher(t *testing.T, st Store, clk *clock, tweak func(*Config)) *Dispatcher {
 	t.Helper()
-	cfg := Config{Store: st, OpenSecret: identity, Access: allowAll{}, Now: clk.Now, Holder: "test"}
+	// The receivers are httptest servers on http://127.0.0.1.
+	cfg := Config{Store: st, OpenSecret: identity, Access: allowAll{}, Now: clk.Now, Holder: "test",
+		AllowHTTP: true, AllowInternal: true}
 	if tweak != nil {
 		tweak(&cfg)
 	}
@@ -550,6 +552,7 @@ func TestRun(t *testing.T) {
 	hookRow(m, "wh_1", rcv.URL)
 	d, err := New(Config{
 		Store: m, OpenSecret: identity, Access: allowAll{}, Holder: "test",
+		AllowHTTP: true, AllowInternal: true,
 		PollInterval: time.Hour, BackoffBase: 20 * time.Millisecond,
 	})
 	if err != nil {

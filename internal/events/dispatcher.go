@@ -11,7 +11,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,9 +59,19 @@ type Config struct {
 	// Access applies the hook key's rights to every event before it is sent.
 	Access Access
 
-	// Client sends deliveries. The default does not follow redirects: a 3xx
-	// is a failed attempt.
-	Client       *http.Client
+	// Client sends deliveries. The default does not follow redirects (a 3xx
+	// is a failed attempt), ignores proxy settings, and refuses loopback,
+	// link-local, private, unspecified and multicast addresses at dial time
+	// unless AllowInternal is set. A Client given here replaces all of that:
+	// it must do its own address checks.
+	Client *http.Client
+	// AllowHTTP lets deliveries go to http:// URLs. By default only https://
+	// is sent (15.4); the scheme is checked on every attempt.
+	AllowHTTP bool
+	// AllowInternal lets the default Client connect to the refused address
+	// ranges, for deployments whose receivers are on a private network.
+	AllowInternal bool
+
 	Timeout      time.Duration // per POST
 	BackoffBase  time.Duration // first retry delay
 	BackoffMax   time.Duration // cap on the retry delay
@@ -151,9 +160,7 @@ func New(cfg Config) (*Dispatcher, error) {
 		cfg.Now = time.Now
 	}
 	if cfg.Client == nil {
-		cfg.Client = &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
+		cfg.Client = newClient(cfg.AllowInternal)
 	}
 	return &Dispatcher{
 		cfg:      cfg,
@@ -467,6 +474,9 @@ func (d *Dispatcher) fail(h Webhook, ev OutboxEvent, cursor *int64, attempts *in
 // post sends one signed delivery and returns the HTTP status (0 when there
 // was no response) and an error unless the receiver answered 2xx.
 func (d *Dispatcher) post(ctx context.Context, h Webhook, ev OutboxEvent, attempt int, secret []byte) (int, error) {
+	if err := checkScheme(h.URL, d.cfg.AllowHTTP); err != nil {
+		return 0, err
+	}
 	body, err := MarshalEvent(ev)
 	if err != nil {
 		return 0, err
@@ -486,14 +496,17 @@ func (d *Dispatcher) post(ctx context.Context, h Webhook, ev OutboxEvent, attemp
 
 	resp, err := d.cfg.Client.Do(req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		// Only these generic texts reach last_error (shown by GET /webhooks),
+		// so it cannot be used to probe which hosts and ports answer.
+		switch {
+		case errors.Is(err, errRefused):
+			d.logf(slog.LevelWarn, "webhook address refused by policy", "hook", h.HookID, "err", err)
+			return 0, errRefused
+		case errors.Is(err, context.DeadlineExceeded):
 			return 0, fmt.Errorf("timeout after %s", d.cfg.Timeout)
 		}
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err // drop the URL from what lands in last_error
-		}
-		return 0, err
+		d.logf(slog.LevelInfo, "webhook connection failed", "hook", h.HookID, "err", err)
+		return 0, errConnect
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxResponseRead))
 	resp.Body.Close()

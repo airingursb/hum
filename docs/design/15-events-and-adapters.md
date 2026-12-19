@@ -169,6 +169,12 @@ CREATE TABLE subscriptions (
 
 订阅密钥在注册订阅时生成、只返回一次；库里加密存（因为 hum 要用它算签名，不能只存哈希）。谁能注册订阅：钥匙带"订阅"权才行；webhook 地址默认只许 https，部署的人可以配置禁止内网地址，防止有人借 hum 去探内网。
 
+v0.1 的做法（`internal/events`）比上面再紧一步，默认就禁内网：
+
+- **协议**：默认只推 `https://`，每次发送前都查，库里早先存下的 `http://` 地址也推不出去；部署时打开「允许 http」（`Config.AllowHTTP`）才推 `http://`。
+- **地址**：默认的 HTTP 客户端在连接时、按域名解析出来的那个 IP 检查，拒绝回环、链路本地（含云厂商元数据地址 169.254.169.254）、私有网段（10/8、172.16/12、192.168/16、fc00::/7）、未指定地址（0.0.0.0/8、::）和组播；域名解析到内网、或者换着解析也一样拦。接收方在内网的部署打开「允许内网」（`Config.AllowInternal`）。默认客户端不走代理，代理会替 hum 去连、检查看不到；换成自己的客户端就要自己做这层检查。
+- **报错**：`GET /webhooks` 会把 `last_status`、`last_error` 给订阅的人看，所以 `last_error` 只写「refused by policy」「connection failed」「timeout after …」「receiver answered 5xx」这几种，不写「connection refused」「no route to host」这类能看出端口开没开的原文；原文只进服务端日志。
+
 ## 15.5 对接件是什么、怎么写
 
 对接件 = 部署 hum 的组织自己写、自己部署的一个程序，用什么语言都行。它和 hum 之间**只走三样东西**：HTTP 接口、事件（webhook 或拉）、MCP。hum 里不留插件口子，不加载外部代码。为什么：hum 要能独立部署、独立开源，不能因为某个组织的登录系统改了就要改 hum；对接件挂了也不会把 hum 拖垮。
