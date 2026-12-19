@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,12 +27,17 @@ var (
 	jCaron1 = string(rune(0x01f0))              // precomposed j with caron, NFC
 	jCaron2 = "J" + string(rune(0x030c))        // J + combining caron, NFC too (no precomposed form)
 	sharpS  = "Stra" + string(rune(0xdf)) + "e" // folds to strasse
+	fullA   = string(rune(0xff41))              // fullwidth a: no case fold to a
+	longS   = string(rune(0x017f))              // long s: folds to s, NFC as it is
 )
 
-// step is one commit of a source repo: files to write and files to delete.
+// step is one commit of a source repo: files to write, symlinks and
+// gitlinks to add, and files to delete.
 type step struct {
-	write []string
-	del   []string
+	write   []string
+	del     []string
+	link    []string
+	gitlink []string
 }
 
 var collisionCases = []struct {
@@ -64,26 +70,68 @@ var collisionCases = []struct {
 	{"sharp s and SS", []step{{write: []string{"a.md"}}, {write: []string{sharpS + ".md", "STRASSE.md"}}}, 1, sharpS + ".md"},
 	{"file README, directory readme", []step{{write: []string{"README"}}, {write: []string{"readme/x.md"}}}, -1, ""},
 	{"same name in different directories", []step{{write: []string{"a/README", "b/readme"}}}, -1, ""},
+
+	// Several collisions in one commit: core reports the first it meets.
+	// Files go in in the order gitbridge sends them (segment by segment, in
+	// name order), all before any directory.
+	{"A and a at the root, z/Q and z/q", []step{{write: []string{"m.md"}}, {write: []string{"A", "a", "z/Q", "z/q"}}}, 1, "a"},
+	{"send order puts x/q before x.md", []step{{write: []string{"m.md"}}, {write: []string{"X.md", "x.md", "x/Q", "x/q"}}}, 1, "x/q"},
+	{"file wins over an earlier, deeper directory", []step{{write: []string{"m.md"}}, {write: []string{"a/x/Docs/1", "a/x/docs/2", "z/README", "z/readme"}}}, 1, "z/readme"},
+	// Directories: deepest first, then path order.
+	{"deeper directory first", []step{{write: []string{"m.md"}}, {write: []string{"Docs/1", "docs/2", "x/y/Q/1", "x/y/q/2"}}}, 1, "x/y/q/"},
+	{"same depth, path order", []step{{write: []string{"m.md"}}, {write: []string{"b/Q/1", "b/q/2", "a/Z/1", "a/z/2"}}}, 1, "a/z/"},
+	// Three names: whatever pgcore folds alike is one group.
+	{"a, A and fullwidth a", []step{{write: []string{"m.md"}}, {write: []string{"a.md", "A.md", fullA + ".md"}}}, 1, "a.md"},
+	{"fullwidth a stays, a added", []step{{write: []string{fullA + ".md"}}, {write: []string{"a.md"}}}, -1, ""},
+	{"S, s and long s", []step{{write: []string{"m.md"}}, {write: []string{"s.md", "S.md", longS + ".md"}}}, 1, "s.md"},
+	{"long s stays, S and s added", []step{{write: []string{longS + ".md"}}, {write: []string{"S.md", "s.md"}}}, 1, "S.md"},
+	{"three directories", []step{{write: []string{"m.md"}}, {write: []string{"S/1", "s/2", longS + "/3"}}}, 1, "s/"},
+	{"long s directory stays, S and s added", []step{{write: []string{longS + "/3"}}, {write: []string{"S/1", "s/2"}}}, 1, "S/"},
+
+	// A symlink or a gitlink is a file to core: alone it keeps a directory
+	// live.
+	{"symlink keeps Docs live", []step{{link: []string{"Docs/link"}}, {write: []string{"docs/x.md"}}}, 1, "docs/"},
+	{"gitlink keeps Docs live", []step{{gitlink: []string{"Docs/sub"}}, {write: []string{"docs/x.md"}}}, 1, "docs/"},
+	{"symlink added next to docs", []step{{write: []string{"docs/x.md"}}, {link: []string{"Docs/link"}}}, 1, "Docs/"},
+
+	// A directory emptied by the commit keeps its live row until core
+	// reaches it in path order: Docs comes first and meets docs, still
+	// live; docs comes after Docs is gone.
+	{"docs emptied, Docs added", []step{{write: []string{"docs/x.md"}}, {del: []string{"docs/x.md"}, write: []string{"Docs/y.md"}}}, 1, "Docs/"},
+	{"Docs emptied, docs added", []step{{write: []string{"Docs/x.md"}}, {del: []string{"Docs/x.md"}, write: []string{"docs/y.md"}}}, -1, ""},
 }
 
 func (r *srcRepo) apply(s step, msg string) string {
 	r.t.Helper()
-	for _, p := range s.del {
-		if err := os.Remove(filepath.Join(r.dir, p)); err != nil {
-			r.t.Fatal(err)
-		}
+	if len(s.del) > 0 {
+		r.git(nil, append([]string{"rm", "-q", "--"}, s.del...)...)
 	}
-	for _, p := range s.write {
+	var add []string
+	for _, p := range append(append([]string{}, s.write...), s.link...) {
 		full := filepath.Join(r.dir, p)
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 			r.t.Fatal(err)
 		}
-		if err := os.WriteFile(full, []byte(p+" "+msg+"\n"), 0o644); err != nil {
+		add = append(add, p)
+	}
+	for _, p := range s.write {
+		if err := os.WriteFile(filepath.Join(r.dir, p), []byte(p+" "+msg+"\n"), 0o644); err != nil {
 			r.t.Fatal(err)
 		}
 	}
-	r.git(nil, "add", "-A")
-	r.git(nil, "commit", "-q", "-m", msg)
+	for _, p := range s.link {
+		if err := os.Symlink("target-"+msg, filepath.Join(r.dir, p)); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	if len(add) > 0 {
+		r.git(nil, append([]string{"add", "--"}, add...)...)
+	}
+	// A gitlink goes into the index only: nothing is checked out for it.
+	for _, p := range s.gitlink {
+		r.git(nil, "update-index", "--add", "--cacheinfo", "160000,"+strings.Repeat("1", 40)+","+p)
+	}
+	r.git(nil, "commit", "-q", "--allow-empty", "-m", msg)
 	return r.git(nil, "rev-parse", "HEAD")
 }
 
@@ -97,10 +145,19 @@ func mustSHA(t *testing.T, s string) core.SHA1 {
 }
 
 // pgImport appends the source commits to repo's legacy line straight
-// through pgcore, each commit's diff-tree as its file list (deletes first,
-// then path order, as gitbridge sends them). It returns the index of the
-// commit core refused and its error, or -1, nil.
+// through pgcore, each commit's diff-tree as its file list in the order
+// gitbridge sends it: deletes first, then the rest segment by segment in
+// name order (git's own order sorts a directory as if its name ended in
+// "/", so a.md would come before a/x). It returns the index of the commit
+// core refused and its error, or -1, nil.
 func (e *env) pgImport(t *testing.T, repo string, src *srcRepo, commits []string) (int, error) {
+	t.Helper()
+	return e.pgImportFrom(t, repo, src, "", commits)
+}
+
+// pgImportFrom is pgImport for commits whose first one has parent from,
+// already on the line ("" for a root commit).
+func (e *env) pgImportFrom(t *testing.T, repo string, src *srcRepo, from string, commits []string) (int, error) {
 	t.Helper()
 	if _, err := e.svc.EnsureLegacyRef(e.ctx, e.admin, repo); err != nil {
 		t.Fatal(err)
@@ -122,7 +179,10 @@ func (e *env) pgImport(t *testing.T, repo string, src *srcRepo, commits []string
 			if err != nil {
 				t.Fatal(err)
 			}
-			body := src.git(nil, "cat-file", "blob", meta[3]) + "\n"
+			body := meta[3] // a gitlink: the submodule commit, as gitbridge stores it
+			if mode != 0o160000 {
+				body = src.git(nil, "cat-file", "blob", meta[3]) + "\n"
+			}
 			info, err := e.svc.PutBlob(e.ctx, int64(len(body)), strings.NewReader(body))
 			if err != nil {
 				t.Fatal(err)
@@ -134,18 +194,33 @@ func (e *env) pgImport(t *testing.T, repo string, src *srcRepo, commits []string
 			h := info.SHA256
 			rest = append(rest, core.ImportedFile{Path: prefix + path, Op: op, Blob: &h, Mode: cm})
 		}
+		sort.SliceStable(rest, func(a, b int) bool { return sendBefore(rest[a].Path, rest[b].Path) })
 		req := core.ImportedChangeset{Repo: repo, GitSHA: mustSHA(t, c),
 			TreeSHA:    mustSHA(t, src.git(nil, "rev-parse", c+"^{tree}")),
 			AuthorName: "Ada Example", AuthorEmail: "ada@example.com",
 			RawMessage: []byte("m\n"), Files: append(dels, rest...)}
 		if i > 0 {
 			req.Parents = []core.SHA1{mustSHA(t, commits[i-1])}
+		} else if from != "" {
+			req.Parents = []core.SHA1{mustSHA(t, from)}
 		}
 		if _, err := e.svc.AppendImported(e.ctx, e.admin, req); err != nil {
 			return i, err
 		}
 	}
 	return -1, nil
+}
+
+// sendBefore is gitbridge's send order of two file paths: segment by
+// segment, in name order.
+func sendBefore(a, b string) bool {
+	sa, sb := strings.Split(a, "/"), strings.Split(b, "/")
+	for i := 0; i < len(sa) && i < len(sb); i++ {
+		if sa[i] != sb[i] {
+			return sa[i] < sb[i]
+		}
+	}
+	return len(sa) < len(sb)
 }
 
 func TestImportCaseCollisionsAgreeWithPgcore(t *testing.T) {
@@ -248,5 +323,65 @@ func TestImportBadNameWinsOverCaseCollision(t *testing.T) {
 	}
 	if d, _ := ce.Details.(*core.InvalidPathDetails); d == nil || d.Reason != "backslash" {
 		t.Fatalf("details %#v", ce.Details)
+	}
+}
+
+// A collision after a resume point: the resumed run must find it against
+// the resume commit's tree (which it does not append again) and stop
+// before it writes anything more. pgcore gets the same commits on top of
+// the same first run.
+func TestImportResumeCaseCollisionAgreesWithPgcore(t *testing.T) {
+	e := newEnv(t)
+	variants := []struct {
+		name string
+		bad  step
+		path string
+	}{
+		// docs was live before the resume point and stays: Docs is named.
+		{"directory", step{write: []string{"Docs/a.md"}}, "Docs/"},
+		// readme stays, README is inserted; a file wins over a directory.
+		{"file", step{write: []string{"Docs/a.md", "README"}}, "README"},
+	}
+	for i, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			probe, repo := "rp"+strconv.Itoa(i), "rr"+strconv.Itoa(i)
+			src := newSrc(t)
+			src.apply(step{write: []string{"docs/b.md", "readme"}}, "c0")
+			c1 := src.apply(step{write: []string{"m.md"}}, "c1")
+			for _, n := range []string{probe, repo} {
+				if _, err := e.svc.CreateRepo(e.ctx, e.admin, core.CreateRepoRequest{Name: n}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := e.bridge.Import(e.ctx, e.admin, gitbridge.ImportRequest{Repo: n, RemoteURL: src.dir}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bad := src.apply(v.bad, "c2")
+			c3 := src.apply(step{write: []string{"z.md"}}, "c3")
+
+			at, pgErr := e.pgImportFrom(t, probe, src, c1, []string{bad, c3})
+			var ce *core.Error
+			if at != 0 || !errors.As(pgErr, &ce) || ce.Code != apierr.CaseCollision {
+				t.Fatalf("pgcore: commit %d, %v; want CASE_COLLISION at %s", at, pgErr, bad)
+			}
+			if d, _ := ce.Details.(*core.CollisionDetails); d == nil || d.Path != "/"+probe+"/"+v.path {
+				t.Fatalf("pgcore details %#v, table says %+q", ce.Details, v.path)
+			}
+			t.Logf("pgcore: %s", ce.Message)
+
+			before := e.tableCounts(t, repo)
+			id := mustSHA(t, c1)
+			_, err := e.bridge.Import(e.ctx, e.admin, gitbridge.ImportRequest{Repo: repo, RemoteURL: src.dir, Resume: &id})
+			if !errors.As(err, &ce) || ce.Code != apierr.CaseCollision || !strings.Contains(ce.Message, bad) {
+				t.Fatalf("import: want CASE_COLLISION naming %s, got %v", bad, err)
+			}
+			if d, _ := ce.Details.(*core.CollisionDetails); d == nil || d.Path != "/"+repo+"/"+v.path {
+				t.Fatalf("import details %#v, pgcore named %+q", ce.Details, v.path)
+			}
+			t.Logf("import: %s", ce.Message)
+			if after := e.tableCounts(t, repo); after != before || after[2] != 2 {
+				t.Fatalf("changesets, path_versions, git_map: %v before, %v after", before, after)
+			}
+		})
 	}
 }

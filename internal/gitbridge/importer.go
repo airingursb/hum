@@ -183,20 +183,20 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		if err := im.loadTree(pc.Tree, "", model); err != nil {
 			return res, err
 		}
-		// The resume commit's files are checked too (from the tree just
-		// loaded, no second read): they are the base the next commits are
-		// diffed against.
-		if err := names.files(chain[idx], model); err != nil {
-			return res, err
-		}
 		prevTree = pc.Tree
 		start = idx + 1
 	}
 
 	// Every name, and every pair of names core would take for one
 	// (CASE_COLLISION), is checked before the first write (EnsureLegacyRef), so a
-	// rejected source leaves nothing behind in core.
-	if err := names.commits(prevTree, chain[start:]); err != nil {
+	// rejected source leaves nothing behind in core. On a resume the resume
+	// commit's whole tree is checked first: it is the base the next commits
+	// are diffed against.
+	checkFrom := start
+	if req.Resume != nil {
+		checkFrom = start - 1
+	}
+	if err := names.commits(EmptyTreeSHA, chain[checkFrom:]); err != nil {
 		return res, err
 	}
 

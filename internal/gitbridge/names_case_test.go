@@ -78,6 +78,14 @@ func TestImportCaseCollisions(t *testing.T) {
 		{"one after the other", []caseStep{{write: []string{"README"}}, {write: []string{"b.md"}}, {del: []string{"README"}, write: []string{"readme"}}}, -1, "", ""},
 		{"file and directory", []caseStep{{write: []string{"README"}}, {write: []string{"readme/x.md"}}}, -1, "", ""},
 		{"different directories", []caseStep{{write: []string{"a/README", "b/readme"}}}, -1, "", ""},
+		// several in one commit: the first core meets
+		{"root files before a subdirectory's", []caseStep{{write: []string{"m.md"}}, {write: []string{"A", "a", "z/Q", "z/q"}}}, 1, "a", "A"},
+		{"x/q is sent before x.md", []caseStep{{write: []string{"m.md"}}, {write: []string{"X.md", "x.md", "x/Q", "x/q"}}}, 1, "x/q", "x/Q"},
+		{"deeper directory first", []caseStep{{write: []string{"m.md"}}, {write: []string{"Docs/1", "docs/2", "x/y/Q/1", "x/y/q/2"}}}, 1, "x/y/q/", "x/y/Q/"},
+		{"one name left alone, two added", []caseStep{{write: []string{"s.md"}}, {write: []string{"S.md", "ſ.md"}}}, 1, "S.md", "s.md"},
+		// an emptied directory keeps its live row until core reaches it
+		{"docs emptied, Docs added", []caseStep{{write: []string{"docs/x.md"}}, {del: []string{"docs/x.md"}, write: []string{"Docs/y.md"}}}, 1, "Docs/", "docs/"},
+		{"Docs emptied, docs added", []caseStep{{write: []string{"Docs/x.md"}}, {del: []string{"Docs/x.md"}, write: []string{"docs/y.md"}}}, -1, "", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -182,6 +190,25 @@ func TestImportCaseCollisionFirstCommit(t *testing.T) {
 	_, err := newBridge(t, fc).Import(context.Background(), admin, ImportRequest{Repo: "hum", RemoteURL: src.dir})
 	wantCaseCollision(t, err, bad, "x/readme", "x/README")
 	wantNothingWritten(t, fc)
+}
+
+func TestCollisionOrder(t *testing.T) {
+	files := []string{"A", "a", "a/b", "a.md", "ab/c", "z/Q", "z/q"} // in send order
+	for i := range files {
+		for j := range files {
+			if got := fileBefore(files[i], files[j]); got != (i < j) {
+				t.Errorf("fileBefore(%q, %q) = %v", files[i], files[j], got)
+			}
+		}
+	}
+	dirs := []string{"x/y/q", "a/Z", "a/z", "b/q", "Docs"} // deepest first, then path
+	for i := range dirs {
+		for j := range dirs {
+			if got := dirBefore(dirs[i], dirs[j]); got != (i < j) {
+				t.Errorf("dirBefore(%q, %q) = %v", dirs[i], dirs[j], got)
+			}
+		}
+	}
 }
 
 func TestNameFoldIsCores(t *testing.T) {

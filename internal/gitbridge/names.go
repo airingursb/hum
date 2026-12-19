@@ -71,55 +71,128 @@ func checkName(prefix, path string) string {
 }
 
 // nameCheck finds, before the import writes anything (12.2), the first
-// commit of the chain core would refuse for its names:
+// commit of the chain core would refuse for its names, and the error
+// AppendImported would give for it:
 //
-//   - a file path core refuses (checkName, INVALID_PATH). A file's full path
-//     decides, as in core: a directory is checked only through the paths of
-//     the files under it, so the reason is the one AppendImported would give.
+//   - a changed file whose path core refuses (checkName, INVALID_PATH). Core
+//     normalises every path of a commit before it writes, so this wins over
+//     a collision in the same commit, and the first such file in the order
+//     gitbridge sends them is the one named.
 //   - two names of one directory that fold alike (CASE_COLLISION). Core keeps
 //     the live names of a line unique per (directory, nameFold) in two
 //     indexes, pv_live_name for files and dv_live_name for directories with
-//     a live file below them, and AppendImported fails on them. A file and a
-//     directory never collide with each other, nor do names in different
-//     directories: Docs/a.md next to docs/b.md collides as the directories
-//     Docs and docs, not as files.
+//     a live file below them. A file and a directory never collide with each
+//     other, nor do names in different directories: Docs/a.md next to
+//     docs/b.md collides as the directories Docs and docs, not as files.
 //
-// Since every commit's whole tree is the line's state after that commit, a
-// collision in a commit's tree is exactly a collision core would hit when
-// appending it. Within one commit an INVALID_PATH wins, as core normalises
-// every path before it writes.
+// Which collision core meets first, and so which name it reports, follows
+// the order writeLineFiles writes a commit in (internal/core/pgcore):
 //
-// Both rules only look at one tree object and its location, so each
-// (tree, location) pair is read and checked once over the whole chain; the
-// location is part of the key because the total path length depends on it.
-// Over a chain that is O(entries of the distinct (tree, location) pairs),
-// the same reads #122's check already did.
+//  1. It closes the rows of every changed or deleted file, then inserts the
+//     new rows of the added and changed files in the order gitbridge sent
+//     them (diff: name order, depth first). A file collides when a sibling
+//     of the same fold is live at that point: one the commit leaves alone,
+//     or one inserted before it.
+//  2. Then the directories whose count of live children changed, deepest
+//     first, siblings in path order. Each is closed and, if still live,
+//     re-inserted on its own; it collides with a sibling of the same fold
+//     that is already re-inserted, that the commit leaves alone, or that is
+//     still waiting with its old live row. So a directory emptied by the
+//     commit still collides with a later-sorting new sibling of the same
+//     fold.
+//
+// Only the directories a commit changes are walked (identical subtrees are
+// skipped, as in diff). A subtree that is new as a whole is location-free
+// except for its total path length, so its live count, its collisions and
+// a summary of its names are kept per tree SHA (addedTree) and reused at
+// any place and in any later commit it appears in.
 type nameCheck struct {
 	im   *importer
 	fold cases.Caser
-	// seen maps a checked (tree, location) to whether a file is below it,
-	// i.e. whether core would count it as a live directory.
-	seen map[nameCheckKey]bool
-	// first collisions met in the commit being checked, and its root tree
-	fileColl, dirColl *collision
-	curRoot           core.SHA1
+	// live is core's live_children per tree: files plus subdirectories
+	// with a file below them.
+	live map[core.SHA1]int
+	// added is per tree what it holds when it is new as a whole.
+	added map[core.SHA1]*addedInfo
 }
 
-type nameCheckKey struct {
-	tree   core.SHA1
-	prefix string
+// addedInfo is a tree taken as wholly new to the line: every file in it is
+// inserted, nothing was live before. Paths in it are relative to the tree.
+type addedInfo struct {
+	found
+	live int
+	// namesOK: every relative file path passes checkName("/", rel), so
+	// only the location (its segments and the total length) can make one
+	// of them bad. maxLen is the longest relative file path in bytes,
+	// sample one of them ("" when the tree has no file).
+	namesOK bool
+	maxLen  int
+	sample  string
 }
 
-// collision is two names of directory dir (source path with a trailing
-// slash, "" for the root) that fold alike; a < b in byte order.
+// collision is the name core reports (path) and the live name it meets
+// (other); source paths without a trailing slash.
 type collision struct {
-	dir   string
-	a, b  string
-	isDir bool
+	path, other string
+	isDir       bool
+}
+
+// found is the first file collision and the first directory collision of
+// a walk, in the order core would meet them.
+type found struct {
+	file, dir *collision
+}
+
+func (f *found) add(g found, prefix string) {
+	if c := g.file.at(prefix); c != nil && (f.file == nil || fileBefore(c.path, f.file.path)) {
+		f.file = c
+	}
+	if c := g.dir.at(prefix); c != nil && (f.dir == nil || dirBefore(c.path, f.dir.path)) {
+		f.dir = c
+	}
+}
+
+func (c *collision) at(prefix string) *collision {
+	if c == nil || prefix == "" {
+		return c
+	}
+	return &collision{path: prefix + c.path, other: prefix + c.other, isDir: c.isDir}
+}
+
+// fileBefore is the order gitbridge sends files in: segment by segment, in
+// name order.
+func fileBefore(a, b string) bool {
+	for {
+		i, j := strings.IndexByte(a, '/'), strings.IndexByte(b, '/')
+		sa, sb := a, b
+		if i >= 0 {
+			sa = a[:i]
+		}
+		if j >= 0 {
+			sb = b[:j]
+		}
+		if sa != sb || i < 0 || j < 0 {
+			if sa != sb {
+				return sa < sb
+			}
+			return i < 0 && j >= 0
+		}
+		a, b = a[i+1:], b[j+1:]
+	}
+}
+
+// dirBefore is the order core updates directories in (applyDirDeltas):
+// deepest first, then by path.
+func dirBefore(a, b string) bool {
+	da, db := strings.Count(a, "/"), strings.Count(b, "/")
+	if da != db {
+		return da > db
+	}
+	return a < b
 }
 
 func (im *importer) newNameCheck() *nameCheck {
-	return &nameCheck{im: im, fold: cases.Fold(), seen: map[nameCheckKey]bool{}}
+	return &nameCheck{im: im, fold: cases.Fold(), live: map[core.SHA1]int{}, added: map[core.SHA1]*addedInfo{}}
 }
 
 // nameFold is pgcore's nameFold (internal/core/pgcore/paths.go, 6.2):
@@ -128,70 +201,9 @@ func (nc *nameCheck) nameFold(name string) string {
 	return norm.NFC.String(nc.fold.String(norm.NFC.String(name)))
 }
 
-// siblings records the first pair among names (the files, or the live
-// directories, of directory dir) that fold alike.
-func (nc *nameCheck) siblings(dir string, names []string, isDir bool) {
-	if len(names) < 2 || (isDir && nc.dirColl != nil) || (!isDir && nc.fileColl != nil) {
-		return
-	}
-	byFold := make(map[string]string, len(names))
-	for _, n := range names {
-		f := nc.nameFold(n)
-		o, ok := byFold[f]
-		if !ok {
-			byFold[f] = n
-			continue
-		}
-		c := &collision{dir: dir, a: o, b: n, isDir: isDir}
-		if c.b < c.a {
-			c.a, c.b = c.b, c.a
-		}
-		if isDir {
-			nc.dirColl = c
-		} else {
-			nc.fileColl = c
-		}
-		return
-	}
-}
-
-// files checks a tree already loaded into t (the resume commit, which
-// loadTree has just read), without reading any tree again.
-func (nc *nameCheck) files(commit core.SHA1, t *Tree) error {
-	var err error
-	t.Walk(func(p string, _ FileEntry) {
-		if err == nil {
-			err = nc.im.nameError(commit, p)
-		}
-	})
-	if err != nil {
-		return err
-	}
-	nc.fileColl, nc.dirColl = nil, nil
-	var walk func(prefix string, d *dirNode)
-	walk = func(prefix string, d *dirNode) {
-		files := make([]string, 0, len(d.files))
-		for n := range d.files {
-			files = append(files, n)
-		}
-		dirs := make([]string, 0, len(d.dirs))
-		for n := range d.dirs {
-			dirs = append(dirs, n)
-		}
-		sort.Strings(files)
-		sort.Strings(dirs)
-		for _, n := range dirs {
-			walk(prefix+n+"/", d.dirs[n])
-		}
-		nc.siblings(prefix, files, false)
-		nc.siblings(prefix, dirs, true) // the model keeps no empty directory
-	}
-	walk("", t.root)
-	return nc.collisionError(commit, EmptyTreeSHA)
-}
-
-// commits checks every tree of the given commits; prev is the root tree of
-// the commit before the first one (EmptyTreeSHA for a root commit).
+// commits checks the given commits in order; prev is the root tree of the
+// commit before the first one (EmptyTreeSHA for a root commit, or to check
+// a commit's whole tree, as for the resume commit).
 func (nc *nameCheck) commits(prev core.SHA1, ids []core.SHA1) error {
 	for _, id := range ids {
 		raw, err := nc.im.cat.read(id, "commit")
@@ -202,159 +214,19 @@ func (nc *nameCheck) commits(prev core.SHA1, ids []core.SHA1) error {
 		if err != nil {
 			return fmt.Errorf("gitbridge: commit %s: %w", Hex(id), err)
 		}
-		nc.fileColl, nc.dirColl, nc.curRoot = nil, nil, pc.Tree
-		if _, err := nc.tree(id, pc.Tree, ""); err != nil {
+		f, err := nc.changed(id, prev, pc.Tree, "")
+		if err != nil {
 			return err
 		}
-		if err := nc.collisionError(id, prev); err != nil {
-			return err
+		if c := f.file; c != nil {
+			return nc.collisionError(id, c)
+		}
+		if c := f.dir; c != nil {
+			return nc.collisionError(id, c)
 		}
 		prev = pc.Tree
 	}
 	return nil
-}
-
-// tree checks a tree at location prefix and reports whether a file is below
-// it.
-func (nc *nameCheck) tree(commit, tree core.SHA1, prefix string) (bool, error) {
-	k := nameCheckKey{tree, prefix}
-	if tree == EmptyTreeSHA {
-		return false, nil
-	}
-	if live, ok := nc.seen[k]; ok {
-		return live, nil
-	}
-	data, err := nc.im.cat.read(tree, "tree")
-	if err != nil {
-		return false, err
-	}
-	es, err := ParseTree(data)
-	if err != nil {
-		return false, fmt.Errorf("gitbridge: commit %s: %w", Hex(commit), err)
-	}
-	var files, dirs []string
-	for _, e := range es {
-		p := prefix + e.Name
-		if e.Mode == ModeTree {
-			live, err := nc.tree(commit, e.ID, p+"/")
-			if err != nil {
-				return false, err
-			}
-			if live {
-				dirs = append(dirs, e.Name)
-			}
-			continue
-		}
-		if err := nc.im.nameError(commit, p); err != nil {
-			return false, err
-		}
-		files = append(files, e.Name)
-	}
-	nc.siblings(prefix, files, false)
-	nc.siblings(prefix, dirs, true)
-	live := len(files) > 0 || len(dirs) > 0
-	nc.seen[k] = live
-	return live, nil
-}
-
-// collisionError is CASE_COLLISION for the collision met in commit (if
-// any), built as AppendImported builds it: core writes a commit's files
-// before its directories, so a file collision wins over a directory one.
-//
-// Details.Path is the name core reports, the one whose new row meets the
-// other's live row. Core re-inserts a file the commit adds or changes and a
-// directory whose count of live children changes; one that stays as it was
-// in prev (the parent's root tree) keeps its live row. So when one of the
-// two stayed, the other is reported. When both are re-inserted:
-//
-//   - files: core first closes the old rows of all changed files, then
-//     inserts in path order, so the later name in byte order is reported;
-//   - directories: core closes and re-inserts one directory at a time,
-//     siblings in path order, so the earlier name a is reported when the
-//     later b was already live in prev (a meets b's old row), else b.
-//
-// OtherPath is the other name (core's import leaves it empty; its drafts
-// fill it). Only this error path reads prev.
-func (nc *nameCheck) collisionError(commit, prev core.SHA1) error {
-	c := nc.fileColl
-	if c == nil {
-		c = nc.dirColl
-	}
-	if c == nil {
-		return nil
-	}
-	path, other := c.b, c.a
-	a, b, err := nc.before(prev, c)
-	if err != nil {
-		return err
-	}
-	switch {
-	case b.stayed && !a.stayed:
-		path, other = c.a, c.b
-	case c.isDir && !a.stayed && !b.stayed && b.live:
-		// Directories are closed and re-opened one at a time: a goes
-		// first and meets b's old row, still live.
-		path, other = c.a, c.b
-	}
-	src, srcOther := c.dir+path, c.dir+other
-	full, fullOther := nc.im.prefix+src, nc.im.prefix+srcOther
-	what := "path"
-	if c.isDir {
-		what = "directory"
-		full, fullOther = full+"/", fullOther+"/"
-	}
-	return &core.Error{Code: apierr.CaseCollision,
-		Message: fmt.Sprintf("commit %s: %s %+q differs from %+q only by case (case_collision); rename one of them in the source repo",
-			Hex(commit), what, src, srcOther),
-		Details: &core.CollisionDetails{Path: full, OtherPath: fullOther}}
-}
-
-// prior is what prev held under one name of a collision.
-type prior struct {
-	live   bool // a file, or a directory with a file below it
-	stayed bool // live and core leaves its row alone in this commit
-}
-
-// before reports, for each name of c, what prev held under it: whether it
-// was live, and whether it stayed as it is now (the same file entry, or a
-// directory with the same number of live children).
-func (nc *nameCheck) before(prev core.SHA1, c *collision) (prior, prior, error) {
-	if prev == EmptyTreeSHA {
-		return prior{}, prior{}, nil
-	}
-	cur, err := nc.dirAt(nc.curRoot, c.dir)
-	if err != nil || cur == nil {
-		return prior{}, prior{}, err
-	}
-	old, err := nc.dirAt(prev, c.dir)
-	if err != nil || old == nil {
-		return prior{}, prior{}, err
-	}
-	get := func(name string) (prior, error) {
-		y, ok := old[name]
-		if !ok || (y.Mode == ModeTree) != c.isDir {
-			return prior{}, nil
-		}
-		x := cur[name]
-		if !c.isDir {
-			return prior{live: true, stayed: x == y}, nil
-		}
-		ny, err := nc.liveChildren(y.ID)
-		if err != nil || ny == 0 {
-			return prior{}, err
-		}
-		if x.ID == y.ID {
-			return prior{live: true, stayed: true}, nil
-		}
-		nx, err := nc.liveChildren(x.ID)
-		return prior{live: true, stayed: nx == ny}, err
-	}
-	a, err := get(c.a)
-	if err != nil {
-		return prior{}, prior{}, err
-	}
-	b, err := get(c.b)
-	return a, b, err
 }
 
 func (nc *nameCheck) entries(tree core.SHA1) ([]TreeEntry, error) {
@@ -365,45 +237,24 @@ func (nc *nameCheck) entries(tree core.SHA1) ([]TreeEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ParseTree(data)
-}
-
-// dirAt is the entries of directory dir (source path with a trailing slash,
-// "" for the root) under root, nil when root has no such directory.
-func (nc *nameCheck) dirAt(root core.SHA1, dir string) (map[string]TreeEntry, error) {
-	id := root
-	if dir != "" {
-		for _, seg := range strings.Split(strings.TrimSuffix(dir, "/"), "/") {
-			es, err := nc.entries(id)
-			if err != nil {
-				return nil, err
-			}
-			found := false
-			for _, e := range es {
-				if e.Name == seg && e.Mode == ModeTree {
-					id, found = e.ID, true
-					break
-				}
-			}
-			if !found {
-				return nil, nil
-			}
-		}
-	}
-	es, err := nc.entries(id)
+	es, err := ParseTree(data)
 	if err != nil {
 		return nil, err
 	}
-	m := make(map[string]TreeEntry, len(es))
-	for _, e := range es {
-		m[e.Name] = e
-	}
-	return m, nil
+	// name order, the order diff sends files in (git's own order sorts a
+	// tree as if its name ended in "/")
+	sort.Slice(es, func(i, j int) bool { return es[i].Name < es[j].Name })
+	return es, nil
 }
 
-// liveChildren is core's dir_versions.live_children of a directory: its
-// files and its subdirectories with a file below them.
-func (nc *nameCheck) liveChildren(tree core.SHA1) (int, error) {
+// liveCount is core's live_children of a tree.
+func (nc *nameCheck) liveCount(tree core.SHA1) (int, error) {
+	if tree == EmptyTreeSHA {
+		return 0, nil
+	}
+	if n, ok := nc.live[tree]; ok {
+		return n, nil
+	}
 	es, err := nc.entries(tree)
 	if err != nil {
 		return 0, err
@@ -414,7 +265,7 @@ func (nc *nameCheck) liveChildren(tree core.SHA1) (int, error) {
 			n++
 			continue
 		}
-		k, err := nc.liveChildren(e.ID)
+		k, err := nc.liveCount(e.ID)
 		if err != nil {
 			return 0, err
 		}
@@ -422,7 +273,296 @@ func (nc *nameCheck) liveChildren(tree core.SHA1) (int, error) {
 			n++
 		}
 	}
+	nc.live[tree] = n
 	return n, nil
+}
+
+// side is one name of a directory before and after a commit.
+type side struct {
+	name             string
+	oldLive, newLive int  // live_children when a directory, else 0
+	file, changed    bool // a file after the commit; core inserts it anew
+}
+
+// changed walks directory dir (source path ending in "/", "" for the root)
+// from tree old to tree cur within commit. It returns INVALID_PATH for the
+// first changed file core refuses, else the first collisions core meets.
+func (nc *nameCheck) changed(commit, old, cur core.SHA1, dir string) (found, error) {
+	if old == cur {
+		return found{}, nil
+	}
+	if old == EmptyTreeSHA {
+		a, err := nc.addedAt(commit, cur, dir)
+		if err != nil {
+			return found{}, err
+		}
+		var f found
+		f.add(a.found, dir)
+		return f, nil
+	}
+	eo, err := nc.entries(old)
+	if err != nil {
+		return found{}, fmt.Errorf("gitbridge: commit %s: %w", Hex(commit), err)
+	}
+	en, err := nc.entries(cur)
+	if err != nil {
+		return found{}, fmt.Errorf("gitbridge: commit %s: %w", Hex(commit), err)
+	}
+	var f found
+	var sides []side
+	live := 0
+	// merge the two name-ordered lists
+	for i, j := 0, 0; i < len(eo) || j < len(en); {
+		var x, y *TreeEntry
+		switch {
+		case j == len(en) || (i < len(eo) && eo[i].Name < en[j].Name):
+			x, i = &eo[i], i+1
+		case i == len(eo) || en[j].Name < eo[i].Name:
+			y, j = &en[j], j+1
+		default:
+			x, y, i, j = &eo[i], &en[j], i+1, j+1
+		}
+		s := side{name: y.nameOr(x)}
+		xTree, yTree := x != nil && x.Mode == ModeTree, y != nil && y.Mode == ModeTree
+		if xTree {
+			if s.oldLive, err = nc.liveCount(x.ID); err != nil {
+				return found{}, err
+			}
+		}
+		switch {
+		case yTree && xTree:
+			sub, err := nc.changed(commit, x.ID, y.ID, dir+s.name+"/")
+			if err != nil {
+				return found{}, err
+			}
+			f.add(sub, "")
+			if s.newLive, err = nc.liveCount(y.ID); err != nil {
+				return found{}, err
+			}
+		case yTree:
+			a, err := nc.addedAt(commit, y.ID, dir+s.name+"/")
+			if err != nil {
+				return found{}, err
+			}
+			f.add(a.found, dir+s.name+"/")
+			s.newLive = a.live
+		case y != nil:
+			s.file, s.changed = true, x == nil || *x != *y
+			if s.changed {
+				if err := nc.im.nameError(commit, dir+s.name); err != nil {
+					return found{}, err
+				}
+			}
+		}
+		if s.file || s.newLive > 0 {
+			live++
+		}
+		sides = append(sides, s)
+	}
+	nc.live[cur] = live
+	f.add(nc.collide(sides), dir)
+	return f, nil
+}
+
+func (e *TreeEntry) nameOr(o *TreeEntry) string {
+	if e != nil {
+		return e.Name
+	}
+	return o.Name
+}
+
+// collide finds, among the names of one directory in name order, the first
+// file and the first directory core would refuse (see nameCheck), as names
+// relative to the directory.
+func (nc *nameCheck) collide(sides []side) found {
+	var files, dirs []side
+	for _, s := range sides {
+		if s.file {
+			files = append(files, s)
+		}
+		if s.oldLive > 0 || s.newLive > 0 {
+			dirs = append(dirs, s)
+		}
+	}
+	var f found
+	for _, g := range nc.groups(files) {
+		// the first inserted name meets a name left alone; failing that,
+		// the second inserted one meets the first
+		var stayed, ins []string
+		for _, s := range g {
+			if s.changed {
+				ins = append(ins, s.name)
+			} else {
+				stayed = append(stayed, s.name)
+			}
+		}
+		var c *collision
+		switch {
+		case len(ins) > 0 && len(stayed) > 0:
+			c = &collision{path: ins[0], other: stayed[0]}
+		case len(ins) > 1:
+			c = &collision{path: ins[1], other: ins[0]}
+		}
+		if c != nil && (f.file == nil || c.path < f.file.path) {
+			f.file = c
+		}
+	}
+	for _, g := range nc.groups(dirs) {
+	group:
+		for k, s := range g {
+			if s.newLive == 0 || s.newLive == s.oldLive {
+				continue // not re-inserted
+			}
+			for l, o := range g {
+				if (l < k && o.newLive > 0) || (l > k && o.oldLive > 0) {
+					c := &collision{path: s.name, other: o.name, isDir: true}
+					if f.dir == nil || c.path < f.dir.path {
+						f.dir = c
+					}
+					break group
+				}
+			}
+		}
+	}
+	return f
+}
+
+// groups is the runs of two or more sides whose names fold alike, each in
+// name order.
+func (nc *nameCheck) groups(ss []side) [][]side {
+	if len(ss) < 2 {
+		return nil
+	}
+	byFold := map[string][]side{}
+	var order []string
+	for _, s := range ss {
+		k := nc.nameFold(s.name)
+		if _, ok := byFold[k]; !ok {
+			order = append(order, k)
+		}
+		byFold[k] = append(byFold[k], s)
+	}
+	var out [][]side
+	for _, k := range order {
+		if len(byFold[k]) > 1 {
+			out = append(out, byFold[k])
+		}
+	}
+	return out
+}
+
+// addedAt is tree as wholly new at directory dir of commit: the files core
+// would refuse there are found first (INVALID_PATH), then its cached
+// collisions apply as they are, relative to dir.
+func (nc *nameCheck) addedAt(commit, tree core.SHA1, dir string) (*addedInfo, error) {
+	a, err := nc.addedTree(commit, tree)
+	if err != nil {
+		return nil, err
+	}
+	if a.sample == "" {
+		return a, nil
+	}
+	// Every relative path is fine on its own, so only the place matters:
+	// the segments of dir (checked with one file below it) and the length.
+	if a.namesOK && checkName(nc.im.prefix, dir+a.sample) == "" && len(nc.im.prefix)+len(dir)+a.maxLen <= maxPathBytes {
+		return a, nil
+	}
+	if err := nc.namesAt(commit, tree, dir); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// namesAt checks every file of tree at dir in order, for a tree whose
+// summary cannot rule out a bad name there.
+func (nc *nameCheck) namesAt(commit, tree core.SHA1, dir string) error {
+	es, err := nc.entries(tree)
+	if err != nil {
+		return err
+	}
+	for _, e := range es {
+		if e.Mode == ModeTree {
+			if err := nc.namesAt(commit, e.ID, dir+e.Name+"/"); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := nc.im.nameError(commit, dir+e.Name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addedTree is addedInfo for tree, read once per tree SHA over the chain.
+func (nc *nameCheck) addedTree(commit, tree core.SHA1) (*addedInfo, error) {
+	if a, ok := nc.added[tree]; ok {
+		return a, nil
+	}
+	es, err := nc.entries(tree)
+	if err != nil {
+		return nil, fmt.Errorf("gitbridge: commit %s: %w", Hex(commit), err)
+	}
+	a := &addedInfo{namesOK: true}
+	sides := make([]side, 0, len(es))
+	for _, e := range es {
+		s := side{name: e.Name}
+		rel := e.Name
+		if e.Mode == ModeTree {
+			sub, err := nc.addedTree(commit, e.ID)
+			if err != nil {
+				return nil, err
+			}
+			s.newLive = sub.live
+			a.add(sub.found, e.Name+"/")
+			if sub.sample == "" {
+				sides = append(sides, s)
+				continue
+			}
+			a.namesOK = a.namesOK && sub.namesOK
+			rel = e.Name + "/" + sub.sample
+			if n := len(e.Name) + 1 + sub.maxLen; n > a.maxLen {
+				a.maxLen = n
+			}
+		} else {
+			s.file, s.changed = true, true
+			if len(e.Name) > a.maxLen {
+				a.maxLen = len(e.Name)
+			}
+		}
+		// the name as one segment; a directory only counts with a file below
+		if checkName("/", e.Name) != "" {
+			a.namesOK = false
+		}
+		if a.sample == "" {
+			a.sample = rel
+		}
+		if s.file || s.newLive > 0 {
+			a.live++
+		}
+		sides = append(sides, s)
+	}
+	a.add(nc.collide(sides), "")
+	nc.added[tree] = a
+	nc.live[tree] = a.live
+	return a, nil
+}
+
+// collisionError is CASE_COLLISION for collision c met in commit, as
+// AppendImported reports it: Path is the name whose new row met the other's
+// live row. OtherPath is that other name (core's import leaves it empty;
+// its drafts fill it).
+func (nc *nameCheck) collisionError(commit core.SHA1, c *collision) error {
+	full, fullOther := nc.im.prefix+c.path, nc.im.prefix+c.other
+	what := "path"
+	if c.isDir {
+		what = "directory"
+		full, fullOther = full+"/", fullOther+"/"
+	}
+	return &core.Error{Code: apierr.CaseCollision,
+		Message: fmt.Sprintf("commit %s: %s %+q differs from %+q only by case (case_collision); rename one of them in the source repo",
+			Hex(commit), what, c.path, c.other),
+		Details: &core.CollisionDetails{Path: full, OtherPath: fullOther}}
 }
 
 // nameError is INVALID_PATH for file p of commit when core would refuse it,
