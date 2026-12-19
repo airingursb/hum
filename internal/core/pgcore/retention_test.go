@@ -29,7 +29,7 @@ func newRetEnv(t *testing.T) *env {
 	e := newEnv(t)
 	e.clock.t = retT0
 	e.svc.clock = e.clock
-	e.svc.ret = RetentionConfig{Enabled: true, MinAge: day, Grace: 7 * day, SweepPaths: core.RetentionSweepPaths}
+	e.svc.ret = RetentionConfig{Enabled: true, MinAge: day, Grace: 7 * day, SweepPaths: core.RetentionSweepPaths, MaxHold: RetentionMaxHold}
 	_, err := e.pool.Exec(e.ctx, `INSERT INTO leases (name, holder, until) VALUES ($1, 'h1', $2)`, RetentionLeaseName, retT0.Add(time.Minute))
 	must(t, err)
 	e.repo("kb")
