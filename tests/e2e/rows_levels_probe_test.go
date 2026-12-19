@@ -10,7 +10,7 @@ package e2e
 // list. Low keys then walk the read endpoints (/tree at several depths and
 // pages, /history, /changesets/{seq}, /diff, /active-changes, /drafts,
 // /repos, /resolve, /retention, /events) and receive webhook deliveries;
-// every response body is scanned for the words.
+// every response body and its headers are scanned for the words.
 //
 // Rows:
 //
@@ -27,8 +27,15 @@ package e2e
 // reported as a gap naming the PRs it waits for. Once the policy is in force
 // a word in any low-key response is a failure, whatever endpoint or PR it
 // belongs to: a leak is never a gap. Gaps are only taken from explicit
-// signals: a missing route, 503 UNAVAILABLE, a field the server refuses or
-// drops (max_level), or the policy probe above.
+// signals: a missing route, 503 UNAVAILABLE, a field the server refuses with
+// "max_level is not supported yet" or drops (max_level), or the policy probe
+// above. Any other 5xx, a network error, or a response that is not 200, 403
+// or 404 is never read as "no word found": the strict rows (27, and 28 once
+// the policy is in force) fail on a 5xx, and every such status is reported.
+//
+// The fixture's keys and its open draft are revoked and abandoned when the
+// whole package ends (atSuiteEnd), not when the row that built them ends:
+// the other rows still use them.
 
 import (
 	"crypto/rand"
@@ -37,10 +44,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -94,6 +105,8 @@ type lvFixture struct {
 
 	gaps  []string // gaps every row repeats
 	notes []string
+
+	keyIDs []string // every key the fixture and the rows issued, revoked at the end
 }
 
 var (
@@ -172,18 +185,25 @@ func (f *lvFixture) issue(r *R, name string, fields map[string]any) keyReply {
 	if !strings.HasPrefix(k.Secret, "hum_") {
 		r.Fatalf("POST /keys %s returned no secret: %s", name, x.body)
 	}
+	f.keyIDs = append(f.keyIDs, k.Key.KeyID)
 	return k
 }
 
 // tryCommit is commit without failing the row: it returns the error of the
-// first call that failed.
-func tryCommit(c *client.Client, repoPrefix, title string, files map[string]string) (int64, error) {
+// first call that failed. A draft it opened but could not merge is
+// abandoned (best effort) so no refused write stays open.
+func tryCommit(c *client.Client, repoPrefix, title string, files map[string]string) (seq int64, err error) {
 	ctx, cancel := ctxT()
 	defer cancel()
 	d, err := c.OpenDraft(ctx, client.OpenDraftRequest{Title: title, Paths: []string{repoPrefix}}, "")
 	if err != nil {
 		return 0, err
 	}
+	defer func() {
+		if err != nil {
+			_, _ = c.Abandon(ctx, d.DraftID, "e2e: refused write", "abandon-"+d.DraftID)
+		}
+	}()
 	var changes []client.Change
 	for _, p := range sortedKeys(files) {
 		changes = append(changes, client.Change{Path: p, Op: "add", ContentB64: client.InlineContent([]byte(files[p]))})
@@ -199,8 +219,54 @@ func tryCommit(c *client.Client, repoPrefix, title string, files map[string]stri
 	return m.Seq, nil
 }
 
+// cleanup abandons the fixture's open draft and revokes every key it and
+// the rows issued. It runs once, after the last row (atSuiteEnd); errors
+// are printed, not fatal: the rows are decided already.
+func (f *lvFixture) cleanup() {
+	ctx, cancel := ctxT()
+	defer cancel()
+	draft := "none"
+	if f.draftID != "" && f.hiKey != "" {
+		draft = "abandoned"
+		if _, err := E.client(f.hiKey).Abandon(ctx, f.draftID, "e2e: rows 27-29 done", "abandon-"+f.draftID); err != nil {
+			draft = "not abandoned"
+			fmt.Fprintf(os.Stderr, "e2e rows 27-29 cleanup: abandon draft %s: %v\n", f.draftID, err)
+		}
+	}
+	revoked := 0
+	defer func() {
+		if testing.Verbose() {
+			fmt.Fprintf(os.Stderr, "e2e rows 27-29 cleanup: draft %s %s, %d of %d keys revoked\n", f.draftID, draft, revoked, len(f.keyIDs))
+		}
+	}()
+	for _, id := range f.keyIDs {
+		if id == "" {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, E.url+"/api/v1/keys/"+url.PathEscape(id)+"?reason=e2e+rows+27-29+done", nil)
+		if err != nil {
+			continue
+		}
+		req.Header.Set("Authorization", "Bearer "+E.adminKey)
+		req.Header.Set("Idempotency-Key", "keydel-"+id)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "e2e rows 27-29 cleanup: revoke key %s: %v\n", id, err)
+			continue
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+		if res.StatusCode >= 300 {
+			fmt.Fprintf(os.Stderr, "e2e rows 27-29 cleanup: revoke key %s: HTTP %d\n", id, res.StatusCode)
+			continue
+		}
+		revoked++
+	}
+}
+
 func (f *lvFixture) build(r *R) {
 	r.Helper()
+	atSuiteEnd(f.cleanup)
 	f.sens = randHex(5)
 	f.repo = fmt.Sprintf("r27-%s", runID)
 	f.secretRepo = "vr-" + f.sens
@@ -221,10 +287,11 @@ func (f *lvFixture) build(r *R) {
 	title1, title2 := "t1-"+f.sens+" first restricted change", "t2-"+f.sens+" second restricted change"
 	title3, title4 := "t3-"+f.sens+" secret repo change", "t4-"+f.sens+" restricted change after the policy"
 	draftTitle := "t5-" + f.sens + " open restricted draft"
+	// Rule prefixes are absolute and under this repo (13.2: /<repo>/xxx/).
 	policy := "rules:\n" +
-		"  - prefix: /vault-" + f.sens + "/\n    classification: restricted\n" +
-		"  - prefix: /agentdeny/\n    agent_read: deny\n" +
-		"  - prefix: /agentlabels/\n    agent_read: labels\n    agent_read_labels: { account: compliant, region: north }\n"
+		"  - prefix: " + f.vaultDir + "\n    classification: restricted\n" +
+		"  - prefix: /" + f.repo + "/agentdeny/\n    agent_read: deny\n" +
+		"  - prefix: /" + f.repo + "/agentlabels/\n    agent_read: labels\n    agent_read_labels: { account: compliant, region: north }\n"
 	secretPolicy := "classification: restricted\n"
 
 	f.words = []word{
@@ -272,11 +339,17 @@ func (f *lvFixture) build(r *R) {
 		default:
 			r.Fatalf("POST /keys asked for max_level 2 with an admin key and got %d: %s", *hi.Key.MaxLevel, x.body)
 		}
-	case x.status == http.StatusBadRequest && x.errCode() == string(apierr.InvalidArgument) && strings.Contains(string(x.body), "max_level"):
+	case x.status == http.StatusBadRequest && x.errCode() == string(apierr.InvalidArgument) &&
+		strings.Contains(string(x.body), "max_level is not supported yet"):
+		// Only the explicit "not supported" refusal is a gap; any other 400
+		// (say max_level above the highest level) fails below.
 		f.gaps = append(f.gaps, "POST /keys refuses max_level (\"not supported yet\"): no level-2 key can be issued (K-4 #160, I-6 siyao)")
 		hi = f.issue(r, "lvhi2-"+runID, map[string]any{"principal": f.hiPrincipl, "paths": []string{"/"}, "ops": all})
 	default:
 		r.Fatalf("POST /keys (high key, max_level 2): HTTP %d %s", x.status, x.body)
+	}
+	if hi.Key.KeyID != "" && !slices.Contains(f.keyIDs, hi.Key.KeyID) {
+		f.keyIDs = append(f.keyIDs, hi.Key.KeyID)
 	}
 	f.hiKey = hi.Secret
 	lv := f.issue(r, "lvlow-"+runID, map[string]any{"paths": []string{"/"}, "ops": []string{"read", "write", "merge"}})
@@ -337,7 +410,7 @@ func (f *lvFixture) build(r *R) {
 		r.Fatalf("policy probe: GET /files %s with the max_level-1 key: HTTP %d %s", f.planPath, px.status, px.body)
 	}
 	if f.enforced {
-		if leaks := f.leaks(px.body, []string{"vault-" + f.sens, "plan-" + f.sens}); len(leaks) > 0 {
+		if leaks := f.leaks(px.body, px.hdr, []string{"vault-" + f.sens, "plan-" + f.sens}); len(leaks) > 0 {
 			r.Fatalf("policy probe answer carries restricted words %v: %s", leaks, px.body)
 		}
 	}
@@ -354,6 +427,11 @@ func (f *lvFixture) build(r *R) {
 	case hx.status == http.StatusOK && *lvRes.Level != 2 && f.enforced:
 		r.Fatalf("GET /files %s reports level %d while the policy is in force, want 2", f.planPath, *lvRes.Level)
 	}
+
+	// Ids and hashes of restricted entries that only the server knows
+	// (directory or tree hashes, path ids, repo ids): whatever /tree, /diff
+	// and /repos show the high key on an entry whose name is restricted.
+	f.harvest(r)
 
 	// Webhooks are registered after the policy, so every delivery is judged
 	// by the rules in force (D38 filters by the key's permissions now).
@@ -439,6 +517,86 @@ func (f *lvFixture) build(r *R) {
 	}
 }
 
+// idLike is a value worth adding to the word list: an id or a hash, not a
+// timestamp, a ref or a word of the schema.
+var (
+	idLike = regexp.MustCompile(`^[0-9A-Za-z_\-]{12,}$`)
+	hexRun = regexp.MustCompile(`^[0-9a-f]+$`)
+)
+
+// harvest asks the high key for the restricted entries and adds every
+// id-like string field on them to the word list. TreeEntry and DiffEntry
+// carry no directory hash or path id today (only the blob, which is in the
+// list as a content hash); this picks such fields up when they appear.
+func (f *lvFixture) harvest(r *R) {
+	r.Helper()
+	q := url.QueryEscape
+	have := map[string]bool{}
+	for _, w := range f.words {
+		have[w.s] = true
+	}
+	before := len(f.words)
+	var walk func(v any, label string)
+	walk = func(v any, label string) {
+		switch t := v.(type) {
+		case []any:
+			for _, e := range t {
+				walk(e, label)
+			}
+		case map[string]any:
+			name := ""
+			for _, k := range []string{"path", "name", "old_path", "new_path"} {
+				if sv, ok := t[k].(string); ok && strings.Contains(sv, f.sens) {
+					name = sv
+				}
+			}
+			for _, k := range slices.Sorted(maps.Keys(t)) {
+				sv, ok := t[k].(string)
+				if !ok || name == "" || strings.Contains(sv, f.sens) || strings.Contains(k, "cursor") ||
+					strings.HasSuffix(k, "_at") || !idLike.MatchString(sv) {
+					continue
+				}
+				if len(sv) > 16 && hexRun.MatchString(sv) {
+					sv = sv[:16] // abbreviated hashes too
+				}
+				if !have[sv] {
+					have[sv] = true
+					f.words = append(f.words, word{label: k + " of " + name + " (" + label + ")", s: sv})
+				}
+			}
+			for _, k := range slices.Sorted(maps.Keys(t)) {
+				walk(t[k], label)
+			}
+		}
+	}
+	rp := "/" + f.repo + "/"
+	for _, p := range []string{
+		"/api/v1/tree?depth=8&path=" + q(rp),
+		"/api/v1/tree?depth=8&path=" + q("/"+f.secretRepo+"/"),
+		fmt.Sprintf("/api/v1/diff?from=main@%d&to=main&prefix=%s&format=files", f.seqStart, q("/")),
+		"/api/v1/repos",
+	} {
+		x := E.do(r, http.MethodGet, p, f.hiKey, nil, "")
+		if x.status != http.StatusOK && f.enforced && !f.hiLevel2 {
+			// The level-1 high key no longer sees the restricted entries.
+			f.notes = append(f.notes, fmt.Sprintf("word list: no ids or hashes harvested from GET %s (HTTP %d, the high key is level 1)", p, x.status))
+			continue
+		}
+		if x.status != http.StatusOK {
+			r.Fatalf("harvest with the high key: GET %s: HTTP %d %s", p, x.status, x.body)
+		}
+		var v any
+		decode(r, x.body, &v)
+		walk(v, "GET "+strings.TrimPrefix(p, "/api/v1"))
+	}
+	if f.enforced && !f.hiLevel2 {
+		f.notes = append(f.notes, "word list: the high key is level 1, so ids and hashes of restricted entries were not harvested")
+	}
+	if n := len(f.words) - before; n > 0 {
+		f.notes = append(f.notes, fmt.Sprintf("word list: %d ids or hashes of restricted entries taken from the high key's /tree, /diff and /repos", n))
+	}
+}
+
 func contentOfBody(b []byte) (string, bool) {
 	var fr struct {
 		Content *string `json:"content"`
@@ -449,19 +607,32 @@ func contentOfBody(b []byte) (string, bool) {
 	return *fr.Content, true
 }
 
-// leaks lists the words in body, skipping words the request itself named.
-func (f *lvFixture) leaks(body []byte, exempt []string) []string {
+// leaks lists the words in body and in the header values (Link, Location,
+// ETag, X-Hum-* and every other one), skipping words the request itself
+// named. A word found only in a header is labelled so.
+func (f *lvFixture) leaks(body []byte, hdr http.Header, exempt []string) []string {
 	var out []string
 	s := string(body)
+	var hs strings.Builder
+	for _, k := range slices.Sorted(maps.Keys(hdr)) {
+		for _, v := range hdr[k] {
+			fmt.Fprintf(&hs, "%s: %s\n", k, v)
+		}
+	}
+	h := hs.String()
 	for _, w := range f.words {
 		skip := false
 		for _, e := range exempt {
-			if strings.Contains(e, w.s) || strings.Contains(w.s, e) {
+			if e != "" && (strings.Contains(e, w.s) || strings.Contains(w.s, e)) {
 				skip = true
 			}
 		}
-		if !skip && strings.Contains(s, w.s) {
+		switch {
+		case skip:
+		case strings.Contains(s, w.s):
 			out = append(out, w.label+" ("+w.s+")")
+		case strings.Contains(h, w.s):
+			out = append(out, w.label+" ("+w.s+") in a response header")
 		}
 	}
 	return out
@@ -469,9 +640,10 @@ func (f *lvFixture) leaks(body []byte, exempt []string) []string {
 
 // scanResult is one probed response.
 type scanResult struct {
-	what   string
-	status int
-	leaks  []string
+	what    string
+	status  int
+	missing bool // 404 "no such endpoint": the route is not served
+	leaks   []string
 }
 
 type scanner struct {
@@ -485,15 +657,70 @@ type scanner struct {
 func (s *scanner) get(path string, exempt ...string) resp {
 	s.r.Helper()
 	x := E.do(s.r, http.MethodGet, path, s.key, nil, "")
-	if x.status >= 500 {
-		s.r.note("GET %s answered HTTP %d", path, x.status)
-	}
-	s.results = append(s.results, scanResult{what: "GET " + path, status: x.status, leaks: s.f.leaks(x.body, exempt)})
+	s.results = append(s.results, scanResult{what: "GET " + path, status: x.status, missing: x.routeMissing(),
+		leaks: s.f.leaks(x.body, x.hdr, exempt)})
 	return x
 }
 
 func (s *scanner) body(what string, b []byte) {
-	s.results = append(s.results, scanResult{what: what, status: 200, leaks: s.f.leaks(b, nil)})
+	s.results = append(s.results, scanResult{what: what, status: 200, leaks: s.f.leaks(b, nil, nil)})
+}
+
+// odd is the probes that answered neither 200, 403 nor a 404 of a served
+// route: 5xx, 429, 400, a missing route... Their bodies were scanned too,
+// but they do not show that the endpoint hides anything.
+func (s *scanner) odd() (serverErr, other []string) {
+	for _, x := range s.results {
+		switch {
+		case x.missing:
+			other = append(other, fmt.Sprintf("%s: route not served", x.what))
+		case x.status >= 500:
+			serverErr = append(serverErr, fmt.Sprintf("%s: HTTP %d", x.what, x.status))
+		case x.status == http.StatusOK || x.status == http.StatusForbidden || x.status == http.StatusNotFound:
+		default:
+			other = append(other, fmt.Sprintf("%s: HTTP %d", x.what, x.status))
+		}
+	}
+	return serverErr, other
+}
+
+// statuses is "200×n, 403×n, 404×n, ..." over every probe.
+func (s *scanner) statuses() string {
+	n := map[string]int{}
+	for _, x := range s.results {
+		k := fmt.Sprint(x.status)
+		if x.missing {
+			k = "route missing"
+		}
+		n[k]++
+	}
+	var keys []string
+	for k := range n {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var parts []string
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s×%d", k, n[k]))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// checkStatuses reports the odd statuses; strict rows fail on a 5xx, which
+// would otherwise count as a response "without restricted words".
+func (s *scanner) checkStatuses(strict bool) {
+	s.r.Helper()
+	serverErr, other := s.odd()
+	if len(other) > 0 {
+		s.r.note("%d probes answered neither 200, 403 nor 404: %s", len(other), strings.Join(other, " | "))
+	}
+	if len(serverErr) == 0 {
+		return
+	}
+	if strict {
+		s.r.Fatalf("%d of %d probes answered 5xx, so they prove nothing hidden: %s", len(serverErr), len(s.results), strings.Join(serverErr, " | "))
+	}
+	s.r.note("%d probes answered 5xx (not counted as hidden): %s", len(serverErr), strings.Join(serverErr, " | "))
 }
 
 // walk probes every read endpoint of ★2 with the scanner's key.
@@ -664,7 +891,16 @@ func (s *scanner) hiddenChangesets() {
 // Row 27 (#118 ★2, #82): a key whose paths do not cover the restricted
 // directory or repo sees none of their names, contents, hashes or messages
 // on any read endpoint or in its webhook. Path scoping is v0.1, so every
-// word found fails the row whatever the level work's state.
+// word found fails the row whatever the level work's state; a 5xx fails it
+// too.
+//
+// Known red on v0.1 (left failing on purpose, it is a real leak, not a
+// gap): the draft.created event carries every overlapping draft in
+// data.active_changes, with their paths and titles, to keys whose paths do
+// not cover them (GET /events and the webhook). The fix filters
+// active_changes by the reader's paths on the store side, on branch
+// yuting/events-active-changes-scope; this row turns green when that
+// merges.
 func TestRow27ProbePathScopedKey(t *testing.T) {
 	r := row(t, 27, "v0.2 levels: a key outside the restricted paths sees no restricted names (★2)")
 	f := levelsFixture(r, false)
@@ -677,11 +913,12 @@ func TestRow27ProbePathScopedKey(t *testing.T) {
 			s.body(fmt.Sprintf("webhook delivery %d to the /%s/pub/ admin key", i+1, f.repo), b)
 		}
 	}
+	s.checkStatuses(true)
 	if l := s.leaked(); len(l) > 0 {
 		r.Fatalf("key on /%s/pub/ sees restricted words in %d of %d responses (leaking/probed: %s): %s",
 			f.repo, len(l), len(s.results), s.endpoints(true), strings.Join(l, " | "))
 	}
-	r.ok("key on /%s/pub/: %d responses with none of %d restricted words (%s)", f.repo, len(s.results), len(f.words), s.endpoints(false))
+	r.ok("key on /%s/pub/: %d responses (%s) with none of %d restricted words (%s)", f.repo, len(s.results), s.statuses(), len(f.words), s.endpoints(false))
 	if f.hookGap == "" {
 		r.ok("%d webhook deliveries to an admin key on /%s/pub/ carry no restricted word", len(f.hookBodies["/path"]), f.repo)
 	}
@@ -704,20 +941,21 @@ func TestRow28ProbeLowLevelKey(t *testing.T) {
 			s.body(fmt.Sprintf("webhook delivery %d to the max_level-1 admin key on /", i+1), b)
 		}
 	}
+	s.checkStatuses(f.enforced)
 	l := s.leaked()
 	switch {
 	case f.enforced && len(l) > 0:
 		r.Fatalf("policy in force (%s), yet the max_level-1 key sees restricted words in %d of %d responses: %s",
 			f.probeNote, len(l), len(s.results), strings.Join(l, " | "))
 	case f.enforced:
-		r.ok("policy in force (%s); %d responses to the max_level-1 key carry none of %d restricted words (%s)", f.probeNote, len(s.results), len(f.words), s.endpoints(false))
+		r.ok("policy in force (%s); %d responses (%s) to the max_level-1 key carry none of %d restricted words (%s)", f.probeNote, len(s.results), s.statuses(), len(f.words), s.endpoints(false))
 		s.hiddenChangesets()
 	case len(l) > 0:
-		r.ok("scanned %d responses to the max_level-1 key (%s)", len(s.results), s.endpoints(false))
+		r.ok("scanned %d responses (%s) to the max_level-1 key (%s)", len(s.results), s.statuses(), s.endpoints(false))
 		r.gap("with the policy not in force %d of %d responses show restricted words (leaking/probed: %s); expected until K-A #157, K-3 #159 (reads, drafts, repos), S-2 (events and webhooks, storage); first: %s",
 			len(l), len(s.results), s.endpoints(true), l[0])
 	default:
-		r.ok("scanned %d responses to the max_level-1 key (%s); none shows a restricted word", len(s.results), s.endpoints(false))
+		r.ok("scanned %d responses (%s) to the max_level-1 key (%s); none shows a restricted word", len(s.results), s.statuses(), s.endpoints(false))
 		r.note("the policy is not in force but no response showed a restricted word: check the fixture")
 	}
 	if f.concealBad != "" {
@@ -746,22 +984,29 @@ func TestRow29ProbeSessionAgentRules(t *testing.T) {
 	person := f.issue(r, "lvperson-"+runID, map[string]any{"kind": "person", "principal": "user:lvperson-" + runID,
 		"paths": []string{rp}, "ops": []string{"read", "write", "merge"}}).Secret
 
-	var wrong []string // allowed where the policy says no, or the wrong refusal
+	// allowed: the server plainly let it through (200, a merged write).
+	// That alone is a gap while the policy is not in force. Anything else
+	// that is not the right refusal is in bad and fails the row whatever the
+	// policy's state; a 5xx, a 429 or a network error fails it at once
+	// (E.do already fails the row on a network error).
+	var allowed, bad []string
 	read := func(key, who, path string, want bool) {
 		r.Helper()
 		x := E.do(r, http.MethodGet, "/api/v1/files?hints=false&path="+url.QueryEscape(path), key, nil, "")
 		switch {
+		case x.status >= 500 || x.status == http.StatusTooManyRequests:
+			r.Fatalf("%s reading %s: HTTP %d %s", who, path, x.status, x.body)
 		case want && x.status == http.StatusOK:
 		case want:
 			r.Fatalf("%s reading %s: HTTP %d %s, want 200", who, path, x.status, x.body)
 		case x.status == http.StatusOK:
-			wrong = append(wrong, fmt.Sprintf("%s reads %s (200)", who, path))
+			allowed = append(allowed, fmt.Sprintf("%s reads %s (200)", who, path))
 		case x.status == http.StatusForbidden && x.errCode() == string(apierr.PathForbidden):
 			if strings.Contains(string(x.body), "need_level") {
-				wrong = append(wrong, fmt.Sprintf("%s refused on %s with need_level, D43: an agent refusal carries no level: %s", who, path, x.body))
+				bad = append(bad, fmt.Sprintf("%s refused on %s with need_level, D43: an agent refusal carries no level: %s", who, path, x.body))
 			}
 		default:
-			wrong = append(wrong, fmt.Sprintf("%s refused on %s with HTTP %d, want 403 PATH_FORBIDDEN (level 1 is not concealed): %s", who, path, x.status, x.body))
+			bad = append(bad, fmt.Sprintf("%s refused on %s with HTTP %d, want 403 PATH_FORBIDDEN (level 1 is not concealed): %s", who, path, x.status, x.body))
 		}
 	}
 	write := func(key, who, dir string, want bool) {
@@ -769,14 +1014,19 @@ func TestRow29ProbeSessionAgentRules(t *testing.T) {
 		_, err := tryCommit(E.client(key), dir, "agent write "+who, map[string]string{dir + who + "-" + runID + ".md": "x\n"})
 		ce, isAPI := client.AsError(err)
 		switch {
+		case err != nil && (!isAPI || ce.Local || ce.Status == 0 || ce.Status >= 500 || ce.Status == http.StatusTooManyRequests):
+			r.Fatalf("%s writing under %s: %v (not an answer about the policy)", who, dir, err)
 		case want && err == nil:
 		case want:
 			r.Fatalf("%s writing under %s: %v, want allowed", who, dir, err)
 		case err == nil:
-			wrong = append(wrong, fmt.Sprintf("%s writes and merges under %s", who, dir))
-		case isAPI && ce.Code == apierr.PathForbidden:
+			allowed = append(allowed, fmt.Sprintf("%s writes and merges under %s", who, dir))
+		case ce.Code == apierr.PathForbidden:
+			if strings.Contains(string(ce.Details), "need_level") {
+				bad = append(bad, fmt.Sprintf("%s refused writing under %s with need_level, D43: an agent refusal carries no level: %v %s", who, dir, err, ce.Details))
+			}
 		default:
-			wrong = append(wrong, fmt.Sprintf("%s writing under %s: %v, want 403 PATH_FORBIDDEN", who, dir, err))
+			bad = append(bad, fmt.Sprintf("%s writing under %s: %v, want 403 PATH_FORBIDDEN", who, dir, err))
 		}
 	}
 
@@ -796,11 +1046,13 @@ func TestRow29ProbeSessionAgentRules(t *testing.T) {
 	write(sPart, "spart", rp+"agentlabels/", false)
 
 	switch {
-	case !f.enforced && len(wrong) > 0:
+	case len(bad) > 0:
+		r.Fatalf("agent refusals answered the wrong way (policy in force: %v, %s): %s", f.enforced, f.probeNote, strings.Join(bad, " | "))
+	case !f.enforced && len(allowed) > 0:
 		r.gap("policy not in force (%s): agent_read is not applied, %d of 6 refusals do not happen (K-A #157, K-0/K-3 #159 Airing); first: %s",
-			f.probeNote, len(wrong), wrong[0])
-	case len(wrong) > 0:
-		r.Fatalf("policy in force (%s), but: %s", f.probeNote, strings.Join(wrong, " | "))
+			f.probeNote, len(allowed), allowed[0])
+	case len(allowed) > 0:
+		r.Fatalf("policy in force (%s), but: %s", f.probeNote, strings.Join(allowed, " | "))
 	default:
 		r.ok("agent_read: deny refuses reads (403, no need_level) and writes of session keys; agent_read: labels refuses a session key missing region")
 		if !f.enforced {
