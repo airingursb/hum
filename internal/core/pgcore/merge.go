@@ -135,7 +135,11 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 			}
 			return conflict(core.ConflictBothModified, hunks, allTakes())
 		}
-		h, _, err := s.putBlob(ctx, s.pool, merged)
+		lv, err := s.pathLevels(ctx, []string{d.path})
+		if err != nil {
+			return d, err
+		}
+		h, _, err := s.putBlob(ctx, s.pool, merged, lv[0])
 		if err != nil {
 			return d, err
 		}
@@ -1120,10 +1124,15 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 	if err := needWrite(c, paths...); err != nil {
 		return res, err
 	}
+	// Content is archived at the level of its path (13.4, 4.3 of #130).
+	levels, err := s.pathLevels(ctx, paths)
+	if err != nil {
+		return res, err
+	}
 	inline := map[int]core.Hash{}
 	for i, r := range req.Resolutions {
 		if r.Take == core.TakeContent && r.Content != nil {
-			h, _, err := s.putBlob(ctx, s.pool, r.Content)
+			h, _, err := s.putBlob(ctx, s.pool, r.Content, levels[i])
 			if err != nil {
 				return res, err
 			}
@@ -1131,7 +1140,7 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 		}
 	}
 	now := s.now()
-	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
+	err = s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
 		d, err := s.loadDraft(ctx, tx, req.DraftID, true)
 		if err != nil {
 			return err
@@ -1206,7 +1215,7 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 						return withDetails(cerrf(apierr.BlobMissing, "content for %s has not been uploaded", p),
 							&core.BlobMissingDetails{Missing: []core.UploadProbe{{Path: p, SHA256: *r.NewBlob}}})
 					}
-					if err := s.promoteUploads(ctx, tx, d.id, []core.Hash{*r.NewBlob}); err != nil {
+					if err := s.promoteUploads(ctx, tx, d.id, []blobAt{{*r.NewBlob, levels[i]}}); err != nil {
 						return err
 					}
 					nw = fileState{exists: true, blob: *r.NewBlob, mode: mode}
