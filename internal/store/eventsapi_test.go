@@ -38,7 +38,8 @@ func newEventsAPI(t *testing.T, allowHTTP bool) (*store.EventsAPI, *store.EventS
 	t.Helper()
 	db := pgtest.New(t)
 	es := store.NewEventStore(db.Pool)
-	a, err := store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: xorBox{}, AllowHTTP: allowHTTP, Poll: 50 * time.Millisecond})
+	a, err := store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: xorBox{}, AllowHTTP: allowHTTP, Poll: 50 * time.Millisecond,
+		Policy: store.TestNoPolicy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +153,7 @@ func TestEventsAPIWaitWakesOnNotify(t *testing.T) {
 	ctx := context.Background()
 	_, es, _ := newEventsAPI(t, true)
 	// Poll an hour: only Notify can end the second wait early.
-	a2, err := store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: xorBox{}, Poll: time.Hour})
+	a2, err := store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: xorBox{}, Poll: time.Hour, Policy: store.TestNoPolicy})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +204,7 @@ func TestKeyAccess(t *testing.T) {
 	insertKey("k_ok", []string{"/a/"}, nil, false)
 	insertKey("k_revoked", []string{"/"}, nil, true)
 	insertKey("k_expired", []string{"/"}, &past, false)
-	acc := store.NewKeyAccess(db.Pool, store.WithClock(func() time.Time { return now }))
+	acc := store.NewKeyAccess(db.Pool, store.WithClock(func() time.Time { return now }), store.WithPolicy(store.TestNoPolicy))
 	ev := events.OutboxEvent{EventID: 1, Type: core.EventChangesetMerged, Paths: []string{"/a/x", "/b/y"},
 		Payload: json.RawMessage(`{"files":[{"path":"/a/x"},{"path":"/b/y"}]}`)}
 	out, ok, err := acc.Visible(ctx, events.Webhook{KeyID: "k_ok"}, ev)

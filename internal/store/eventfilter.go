@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 	"sync"
 
@@ -20,47 +22,93 @@ import (
 // (D38), now judged with internal/core/policy (13.3, 13.4; #130 S-2).
 
 // WithPolicy gives KeyAccess the current policy and level config. Only
-// KeyAccess reads it; other stores ignore it. Without it KeyAccess judges
-// with no policy file (every path at core.DefaultLevelConfig().Default),
-// which is what a deployment without policies has; humd passes its
-// core.Service so policy files take effect.
+// KeyAccess reads it; other stores ignore it. KeyAccess has no fallback:
+// without it every delivery fails with errNoPolicy and is retried, never
+// sent unfiltered. humd passes its core.Service (through a LatePolicy).
 func WithPolicy(p core.PolicyReader) PGOption {
 	return func(o *pgOptions) { o.policy = p }
 }
 
-// noPolicy is the PolicyReader used when none is injected: no policy file,
-// the built-in level config.
-type noPolicy struct{}
-
-var (
-	noPolicyOnce sync.Once
-	noPolicySnap core.PolicySnapshot
-	errNoPolicy  error
-)
-
-func (noPolicy) Policy(context.Context) (core.PolicySnapshot, error) {
-	noPolicyOnce.Do(func() { noPolicySnap, errNoPolicy = policy.Compile(core.DefaultLevelConfig(), 0, nil) })
-	return noPolicySnap, errNoPolicy
+// WithLogger gives KeyAccess a logger for events it drops because their
+// payload is not valid JSON; unset means slog.Default().
+func WithLogger(l *slog.Logger) PGOption {
+	return func(o *pgOptions) { o.log = l }
 }
 
-func (noPolicy) Levels() core.LevelConfig { return core.DefaultLevelConfig() }
+// errNoPolicy is what event filtering answers when no PolicyReader was
+// injected, or a LatePolicy was never set: fail closed.
+var errNoPolicy = errors.New("store: event filter has no policy reader")
 
-func policyOrDefault(p core.PolicyReader) core.PolicyReader {
+// LatePolicy is a core.PolicyReader whose target is set after it is handed
+// out: humd builds the event API and the webhook dispatcher before core
+// (core needs them as its Notifier), then sets core here. Until Set is
+// called Policy fails with errNoPolicy, so nothing is shown or delivered
+// unfiltered. The zero value is ready to use.
+type LatePolicy struct {
+	mu sync.RWMutex
+	p  core.PolicyReader
+}
+
+var _ core.PolicyReader = (*LatePolicy)(nil)
+
+// Set points l at p. Calling it again replaces the target.
+func (l *LatePolicy) Set(p core.PolicyReader) {
+	l.mu.Lock()
+	l.p = p
+	l.mu.Unlock()
+}
+
+func (l *LatePolicy) get() core.PolicyReader {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.p
+}
+
+// Policy is the target's policy; errNoPolicy before Set.
+func (l *LatePolicy) Policy(ctx context.Context) (core.PolicySnapshot, error) {
+	p := l.get()
 	if p == nil {
-		return noPolicy{}
+		return nil, errNoPolicy
+	}
+	return p.Policy(ctx)
+}
+
+// Levels is the target's config; before Set an empty one, in which no
+// level is known, so every path fails closed.
+func (l *LatePolicy) Levels() core.LevelConfig {
+	p := l.get()
+	if p == nil {
+		return core.LevelConfig{}
+	}
+	return p.Levels()
+}
+
+// policyOrNone keeps an injected reader; nil becomes a LatePolicy that is
+// never set, so every use fails closed instead of judging every path at the
+// default level.
+func policyOrNone(p core.PolicyReader) core.PolicyReader {
+	if p == nil {
+		return &LatePolicy{}
 	}
 	return p
+}
+
+func logOrDefault(l *slog.Logger) *slog.Logger {
+	if l == nil {
+		return slog.Default()
+	}
+	return l
 }
 
 // readerFor takes the current policy for one key. A policy that cannot be
 // read is an error, never "allow": callers fail the request or retry the
 // delivery.
-func readerFor(ctx context.Context, p core.PolicyReader, c core.Caller) (eventReader, error) {
+func readerFor(ctx context.Context, p core.PolicyReader, c core.Caller, log *slog.Logger) (eventReader, error) {
 	snap, err := p.Policy(ctx)
 	if err != nil {
 		return eventReader{}, fmt.Errorf("store: event filter policy: %w", err)
 	}
-	return eventReader{c: c, snap: snap, lc: p.Levels()}, nil
+	return eventReader{c: c, snap: snap, lc: p.Levels(), log: log}, nil
 }
 
 // KeyAccess is events.Access on access_keys: at delivery time it applies the
@@ -70,20 +118,22 @@ func readerFor(ctx context.Context, p core.PolicyReader, c core.Caller) (eventRe
 type KeyAccess struct {
 	keys   *KeyCaller
 	policy core.PolicyReader
+	log    *slog.Logger
 }
 
 var _ events.Access = (*KeyAccess)(nil)
 
-// NewKeyAccess returns the access check. Pass WithPolicy to judge levels and
-// agent conditions with the live policy.
+// NewKeyAccess returns the access check. Pass WithPolicy: without it every
+// Visible call fails (the dispatcher retries) instead of guessing levels.
 func NewKeyAccess(pool Querier, opts ...PGOption) *KeyAccess {
 	o := newPGOptions(opts)
-	return &KeyAccess{keys: &KeyCaller{pool: pool, o: o}, policy: policyOrDefault(o.policy)}
+	return &KeyAccess{keys: &KeyCaller{pool: pool, o: o}, policy: policyOrNone(o.policy), log: logOrDefault(o.log)}
 }
 
 // Visible: see events.Access. The key and the policy are read on every
 // event, so a revocation, a lowered max_level or a policy change applies
-// from the next event on.
+// from the next event on. Any error other than ErrKeyInactive (database,
+// policy) makes the dispatcher retry the event, not skip it.
 func (k *KeyAccess) Visible(ctx context.Context, h events.Webhook, ev events.OutboxEvent) (events.OutboxEvent, bool, error) {
 	c, err := k.keys.Caller(ctx, h.KeyID)
 	var ce *core.Error
@@ -93,7 +143,7 @@ func (k *KeyAccess) Visible(ctx context.Context, h events.Webhook, ev events.Out
 	if err != nil {
 		return ev, false, fmt.Errorf("store: webhook key: %w", err)
 	}
-	r, err := readerFor(ctx, k.policy, c)
+	r, err := readerFor(ctx, k.policy, c, k.log)
 	if err != nil {
 		return ev, false, err
 	}
@@ -106,18 +156,26 @@ type eventReader struct {
 	c    core.Caller
 	snap core.PolicySnapshot
 	lc   core.LevelConfig
+	log  *slog.Logger
 }
 
 // canRead is policy.CanRead for a file, policy.CanReadDir for a directory
 // ("/a/": readable itself, or something below it is). A level the config
 // does not know fails closed, whatever the key's max_level.
 func (r eventReader) canRead(p string) bool {
-	var d core.Decision
 	if strings.HasSuffix(p, "/") {
-		d = policy.CanReadDir(r.c, r.snap, r.lc, p)
-	} else {
-		d = policy.CanRead(r.c, r.snap, r.lc, p)
+		return r.ok(policy.CanReadDir(r.c, r.snap, r.lc, p))
 	}
+	return r.canReadExact(p)
+}
+
+// canReadExact is policy.CanRead on p itself, directory or not: a key that
+// reads only /a/b/ cannot read /a/.
+func (r eventReader) canReadExact(p string) bool {
+	return r.ok(policy.CanRead(r.c, r.snap, r.lc, p))
+}
+
+func (r eventReader) ok(d core.Decision) bool {
 	return d.OK && knownLevel(r.lc, d.PathLevel)
 }
 
@@ -136,10 +194,17 @@ func knownLevel(lc core.LevelConfig, l core.Level) bool {
 // policy.CanRead / CanReadDir, so level and agent condition count too, and
 // a path the key cannot read never appears, concealed level or not.
 //
+//   - A payload that is not valid JSON is not delivered (a warning with the
+//     event id is logged): the filter cannot see what it names.
 //   - The event's subject is, for policy.changed, data.changed_prefixes;
 //     for reclassify.done, data.prefix; for retention.pruned, the paths in
-//     data.files. Other types, or when those are empty: outbox.paths, or
-//     outbox.prefixes when paths is empty.
+//     data.files. These three types never fall back to outbox.paths or
+//     outbox.prefixes: no subject in data, no delivery. Other types:
+//     outbox.paths, or outbox.prefixes when paths is empty.
+//   - The subject directories of policy.changed and reclassify.done must be
+//     readable themselves (policy.CanRead): a key that reads only
+//     /kb/conf/pub/ does not hear that /kb/conf/ changed level. Directories
+//     elsewhere (ancestors in a file list, outbox.prefixes) use CanReadDir.
 //   - An event with no subject at all (a draft expiring) names no path; as
 //     in D38 only keys covering "/" see it.
 //   - No subject readable: the event is not shown at all.
@@ -149,37 +214,53 @@ func knownLevel(lc core.LevelConfig, l core.Level) bool {
 //     something unreadable under it changed. In data every array element
 //     that is an absolute path, or an object whose "path" is one, is
 //     dropped when it is not kept, and an unreadable "other_path" field is
-//     removed. Counts and other scalars are left as they are (retention.pruned
-//     counts stay the batch's).
-//   - When nothing was dropped from data the payload is passed on byte for
-//     byte.
+//     removed.
+//   - When anything was dropped, values that would count what was dropped
+//     go too (scrubCounts): retention.pruned keeps only its string and
+//     array fields; changeset.merged gets files_truncated false.
+//   - When nothing was dropped the payload is passed on byte for byte.
 //
 // There is no "covers / sees everything" shortcut any more: a key covering
 // "/" can still be below a path's level or fail its agent condition.
 func visibleTo(r eventReader, ev events.OutboxEvent) (events.OutboxEvent, bool) {
 	var data any
 	if len(ev.Payload) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(ev.Payload))
-		dec.UseNumber()
-		if dec.Decode(&data) != nil {
+		if err := decodeJSON(ev.Payload, &data); err != nil {
+			logOrDefault(r.log).Warn("event payload is not valid JSON; not delivered",
+				"event", ev.EventID, "type", string(ev.Type), "key", r.c.KeyID, "err", err)
 			return ev, false // cannot see what it names: fail closed
 		}
 	}
-	touched := subjectPaths(ev.Type, data)
-	if len(touched) == 0 {
+	subjects, fromData := subjectPaths(ev.Type, data)
+	touched := subjects
+	if fromData {
+		if len(subjects) == 0 {
+			return ev, false
+		}
+	} else {
 		touched = ev.Paths
-	}
-	if len(touched) == 0 {
-		touched = ev.Prefixes
+		if len(touched) == 0 {
+			touched = ev.Prefixes
+		}
 	}
 	if len(touched) == 0 {
 		return ev, auth.Covers(r.c.Paths, "/")
+	}
+	exact := map[string]bool{}
+	if ev.Type == core.EventPolicyChanged || ev.Type == core.EventReclassifyDone {
+		for _, p := range subjects {
+			exact[p] = true
+		}
 	}
 	memo := map[string]bool{}
 	can := func(p string) bool {
 		ok, seen := memo[p]
 		if !seen {
-			ok = r.canRead(p)
+			if exact[p] {
+				ok = r.canReadExact(p)
+			} else {
+				ok = r.canRead(p)
+			}
 			memo[p] = ok
 		}
 		return ok
@@ -202,7 +283,7 @@ func visibleTo(r eventReader, ev events.OutboxEvent) (events.OutboxEvent, bool) 
 		if !can(p) {
 			return false
 		}
-		if !strings.HasSuffix(p, "/") {
+		if !strings.HasSuffix(p, "/") || exact[p] {
 			return true
 		}
 		for _, k := range kept {
@@ -212,10 +293,17 @@ func visibleTo(r eventReader, ev events.OutboxEvent) (events.OutboxEvent, bool) 
 		}
 		return false
 	}
+	np, nx := len(ev.Paths), len(ev.Prefixes)
 	ev.Paths = filterKept(ev.Paths, can)
 	ev.Prefixes = filterKept(ev.Prefixes, keep)
+	dropped := len(ev.Paths) != np || len(ev.Prefixes) != nx
 	if data != nil {
-		if out, changed := redact(data, keep, can); changed {
+		out, changed := redact(data, keep, can)
+		dropped = dropped || changed
+		if dropped && scrubCounts(ev.Type, out) {
+			changed = true
+		}
+		if changed {
 			b, err := json.Marshal(out)
 			if err != nil {
 				return ev, false // cannot redact: do not send it
@@ -226,35 +314,89 @@ func visibleTo(r eventReader, ev events.OutboxEvent) (events.OutboxEvent, bool) 
 	return ev, true
 }
 
-// subjectPaths is what the new v0.2 event types are about, from their data
-// (openapi PolicyChangedData, ReclassifyDoneData; 6.13 for retention.pruned).
-func subjectPaths(t core.EventType, data any) []string {
-	m, _ := data.(map[string]any)
-	if m == nil {
-		return nil
+// decodeJSON decodes exactly one JSON value, keeping numbers as written.
+func decodeJSON(b []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if err := dec.Decode(v); err != nil {
+		return err
 	}
-	var out []string
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("trailing data after the JSON value")
+	}
+	return nil
+}
+
+// subjectPaths is what the v0.2 event types are about, from their data
+// (openapi PolicyChangedData, ReclassifyDoneData; 6.13 for retention.pruned,
+// which has no data schema on this branch yet). fromData reports that t is
+// one of them, so the caller does not fall back to the outbox columns.
+func subjectPaths(t core.EventType, data any) (out []string, fromData bool) {
+	var field string
 	switch t {
 	case core.EventPolicyChanged:
-		arr, _ := m["changed_prefixes"].([]any)
-		for _, e := range arr {
+		field = "changed_prefixes"
+	case core.EventReclassifyDone:
+		field = "prefix"
+	case core.EventRetentionPruned:
+		field = "files"
+	default:
+		return nil, false
+	}
+	m, _ := data.(map[string]any)
+	if m == nil {
+		return nil, true
+	}
+	switch v := m[field].(type) {
+	case []any:
+		for _, e := range v {
 			if p, ok := elemPath(e); ok {
 				out = append(out, p)
 			}
 		}
-	case core.EventReclassifyDone:
-		if p, ok := elemPath(m["prefix"]); ok {
+	default:
+		if p, ok := elemPath(v); ok {
 			out = append(out, p)
 		}
+	}
+	return out, true
+}
+
+// scrubCounts removes from data, after something was dropped for this key,
+// the values from which the dropped part could be inferred. It reports
+// whether it changed data.
+//
+//   - retention.pruned (6.13: prefixes, version range, counts; no data
+//     schema in openapi yet): every top-level field that is not a string or
+//     an array goes (paths, rows, bytes, path_count, version_count, the
+//     version range, ...). They are the batch's numbers, not the key's.
+//   - changeset.merged: files_truncated is required by openapi, so it is
+//     recomputed from what is left: at most EventFilesLimit files remain,
+//     hence false. A reader that needs the full list asks
+//     GET /changesets/{seq}, which filters by the key itself.
+func scrubCounts(t core.EventType, data any) bool {
+	m, _ := data.(map[string]any)
+	if m == nil {
+		return false
+	}
+	changed := false
+	switch t {
 	case core.EventRetentionPruned:
-		arr, _ := m["files"].([]any)
-		for _, e := range arr {
-			if p, ok := elemPath(e); ok {
-				out = append(out, p)
+		for k, v := range m {
+			switch v.(type) {
+			case string, []any:
+			default:
+				delete(m, k)
+				changed = true
 			}
 		}
+	case core.EventChangesetMerged:
+		if v, ok := m["files_truncated"]; ok && v != false {
+			m["files_truncated"] = false
+			changed = true
+		}
 	}
-	return out
+	return changed
 }
 
 func filterKept(in []string, keep func(string) bool) []string {

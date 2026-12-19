@@ -285,17 +285,19 @@ func TestEventsFilterPrefixAndNewTypes(t *testing.T) {
 	if p := dataField(t, l1[mixed], "paths"); !sameStrings(p, "/kb/") {
 		t.Errorf("internal draft.created paths %v", p)
 	}
-	var pruned struct {
-		Prefixes []string
-		Files    []string
-		Paths    int
-		Rows     int
-	}
+	var pruned map[string]json.RawMessage
 	if err := json.Unmarshal(l1[rp].Data, &pruned); err != nil {
 		t.Fatal(err)
 	}
-	if !sameStrings(pruned.Files, "/kb/a.md") || !sameStrings(pruned.Prefixes, "/kb/") || pruned.Paths != 2 || pruned.Rows != 5 {
-		t.Errorf("internal retention.pruned %s: files cut, counts are the batch's", l1[rp].Data)
+	if !sameStrings(dataField(t, l1[rp], "files"), "/kb/a.md") || !sameStrings(dataField(t, l1[rp], "prefixes"), "/kb/") {
+		t.Errorf("internal retention.pruned %s: files and prefixes not cut", l1[rp].Data)
+	}
+	// The batch's counts would tell how much unreadable was pruned: gone.
+	if _, ok := pruned["paths"]; ok {
+		t.Errorf("internal retention.pruned %s keeps the batch's paths count", l1[rp].Data)
+	}
+	if _, ok := pruned["rows"]; ok {
+		t.Errorf("internal retention.pruned %s keeps the batch's rows count", l1[rp].Data)
 	}
 
 	l2 := seen(t, a, keyAt([]string{"/"}, lvConfidential))

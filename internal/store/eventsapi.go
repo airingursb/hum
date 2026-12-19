@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
 	"slices"
 	"sync"
@@ -59,9 +60,12 @@ type EventsAPIConfig struct {
 	Now func() time.Time
 	// Policy gives the current policy and level config for filtering
 	// GET /events by level and agent condition (13.3, #130 S-2). humd
-	// passes its core.Service. nil means no policy file: every path at
-	// core.DefaultLevelConfig().Default.
+	// passes its core.Service (through a LatePolicy). There is no default:
+	// with nil, every ListEvents fails rather than show unfiltered events.
 	Policy core.PolicyReader
+	// Logger gets a warning for each event dropped because its payload is
+	// not valid JSON; nil means slog.Default().
+	Logger *slog.Logger
 }
 
 // EventsAPI serves GET /events and the webhook routes (api.Events,
@@ -101,7 +105,8 @@ func NewEventsAPI(cfg EventsAPIConfig) (*EventsAPI, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	cfg.Policy = policyOrDefault(cfg.Policy)
+	cfg.Policy = policyOrNone(cfg.Policy)
+	cfg.Logger = logOrDefault(cfg.Logger)
 	return &EventsAPI{cfg: cfg, wake: make(chan struct{})}, nil
 }
 
@@ -165,7 +170,7 @@ func (a *EventsAPI) ListEvents(ctx context.Context, c core.Caller, q api.EventQu
 // reaches the end, or has read maxScanFactor*limit rows. last is the id of
 // the last row it looked at (0 when none).
 func (a *EventsAPI) scan(ctx context.Context, c core.Caller, cursor int64, limit int, filter events.Webhook) ([]api.Event, int64, error) {
-	r, err := readerFor(ctx, a.cfg.Policy, c)
+	r, err := readerFor(ctx, a.cfg.Policy, c, a.cfg.Logger)
 	if err != nil {
 		return nil, 0, err
 	}
