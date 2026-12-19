@@ -14,8 +14,9 @@
 //	<prefix>/<export id>/manifest.json    tables, row counts, sha256, watermarks
 //	<prefix>/<export id>/<table>.jsonl    header line + one row_to_json per row
 //
-// One writer per prefix at a time: Export reads, extends and rewrites
-// index.json without a lock.
+// One writer at a time: Export reads, extends and rewrites index.json, so
+// it holds the session-level advisory lock exportLock on the database for
+// its whole run and refuses to start when another export holds it.
 package backup
 
 import (
@@ -175,6 +176,23 @@ type Index struct {
 	Exports []IndexEntry `json:"exports"`
 }
 
+// exportLock is the first key of the session-level advisory lock Export
+// holds while it runs: pg_try_advisory_lock(exportLock,
+// hashtext(current_schema())). The constant is "hbak" in ASCII; the second
+// key scopes the lock to the schema hum's tables live in, so two hum
+// databases sharing one PostgreSQL database (the tests do) do not block
+// each other. The two-int4 key space does not overlap the bigint keys used
+// elsewhere ("humoutbx", "humbrjob", goose's). The lock is taken on a
+// connection of its own, separate from the export's snapshot transaction,
+// and goes away with that session if the exporter dies.
+const exportLock int32 = 0x6862616b
+
+// exportLockSQL is the lock key as SQL arguments: $1 is exportLock.
+const exportLockSQL = `$1::int4, hashtext(current_schema())`
+
+// ErrExportRunning: another Export holds exportLock on this database.
+var ErrExportRunning = errors.New("backup: another export is running against this database")
+
 // ErrNotContiguous: an incremental export's since is not the last
 // export's watermark, so rows in between would be missing.
 var ErrNotContiguous = errors.New("backup: since does not continue the last export in the index")
@@ -270,6 +288,11 @@ func columns(ctx context.Context, tx pgx.Tx, table string) ([]string, error) {
 // append-only tables, the rest are dumped whole. Everything is read in one
 // REPEATABLE READ snapshot, so the files agree with each other.
 func Export(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, prefix string, since Watermark) (Watermark, error) {
+	unlock, err := lockExport(ctx, pool)
+	if err != nil {
+		return Watermark{}, err
+	}
+	defer unlock()
 	idx, err := ReadIndex(ctx, objects, prefix)
 	if err != nil {
 		return Watermark{}, err
@@ -315,6 +338,33 @@ func Export(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, p
 		return Watermark{}, err
 	}
 	return upto, nil
+}
+
+// lockExport takes exportLock on a dedicated pool connection and returns
+// the function that releases it; ErrExportRunning when someone else has it.
+func lockExport(ctx context.Context, pool *pgxpool.Pool) (func(), error) {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("backup: acquire lock connection: %w", err)
+	}
+	var ok bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(`+exportLockSQL+`)`, exportLock).Scan(&ok); err != nil {
+		conn.Release()
+		return nil, fmt.Errorf("backup: take export lock: %w", err)
+	}
+	if !ok {
+		conn.Release()
+		return nil, ErrExportRunning
+	}
+	return func() {
+		uctx := context.WithoutCancel(ctx)
+		if _, err := conn.Exec(uctx, `SELECT pg_advisory_unlock(`+exportLockSQL+`)`, exportLock); err != nil {
+			// Closing the session drops the lock; the pool discards the
+			// closed connection.
+			_ = conn.Conn().Close(uctx)
+		}
+		conn.Release()
+	}, nil
 }
 
 func currentWatermark(ctx context.Context, tx pgx.Tx) (Watermark, error) {

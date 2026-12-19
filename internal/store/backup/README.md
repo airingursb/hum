@@ -27,9 +27,12 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 <prefix>/<id>/<table>.jsonl           第一行是表头（格式、表名、模式、schema 版本、导出时间、列名），之后每行一个 row_to_json
 ```
 
-- 对象存储接口没有「列目录」，所以用 `index.json` 记链；它最后写，导出中途失败不会进链。同一前缀同一时间只能有一个导出在跑。
+- 对象存储接口没有「列目录」，所以用 `index.json` 记链；它最后写，导出中途失败不会进链。
+- 同一时间只能有一个导出在跑：`Export` 开头在一条独立连接上 `pg_try_advisory_lock(0x6862616b /* "hbak" */, hashtext(current_schema()))`，拿不到直接返回 `ErrExportRunning`，结束时释放（导出进程死了，会话断开锁也就没了）。锁按库里 hum 表所在的 schema 区分，同一个 PG 库里的不同 hum（比如测试）互不影响。
 - 行用 PostgreSQL 的 `row_to_json` 导出、`json_populate_recordset` 导入：bytea 是 `\x` 十六进制，时间带微秒和时区，jsonb 原样嵌套。往返后审计链、变更集链的哈希不变（测试里 `VerifyAudit` 在新库通过）。
 - 导入时核对：表头的表名、模式、schema 版本和清单一致；列名和目标库的列完全一致；文件 sha256、行数和清单一致。任何一处不对，整个恢复回滚。
+- 清单里的 sha256 只防**损坏**，不防**篡改**：能写桶的人可以把 `.jsonl` 和清单里对应的 sha256、行数一起改掉。所以恢复在同一个事务里、提交之前，还会重算每条线的变更集哈希链（`hum-changeset-v1`）和操作记录哈希链（`hum-audit-v1`），逐条核 `parent_hash`/`prev_hash`、内容哈希、编号连续，并和 `refs.head_hash`、`audit_chain_head` 对上；不一致就回滚报错（`verify.go`，算法和 pgcore `VerifyAudit` 相同；pgcore 那份不导出、且自开只读事务看不到未提交的行，所以在这里重写了一份，测试里两者互相印证）。
+- 哈希链能发现改了中间某行；但能写桶的人如果把某条线从被改那行起往后**整条链连同链头一起重算**，链本身是自洽的，恢复发现不了，只能靠和别处留的哈希（git 导出、审计副本、上一次导出的链头）比对。所以**桶的写权限要和数据库、`HUM_MASTER_KEY` 分开管**：备份桶只给导出任务写、恢复任务读，不给 humd 和日常运维账号写权限，最好开对象锁定（WORM）或版本保留。
 - schema 版本必须相同：目标库要跑到导出时的迁移版本（`--migrate` 跑到最新；若导出之后又加了迁移，要先用旧版本恢复、再迁移）。
 
 ## 导哪些表、为什么
@@ -41,7 +44,7 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 | `changesets` | 每条线 `seq > 上次水位` | 变更日志本体；按线加 refs 行锁顺序提交，`seq` 不会晚到 |
 | `changeset_files` | 同上 | 重算区间表的唯一来源 |
 | `audit_log` | `id > 上次水位` | 操作记录链；`id` 在 `audit_chain_head` 行锁下分配，不会晚到 |
-| `paths` | `path_id > 上次水位`，**外加**新变更集和所有草稿用到的路径及其所有上级目录 | 区间表和草稿都按 `path_id` 引用；`paths` 在合入事务外插入，小号可能晚提交，所以补上被引用的那些，恢复时 `ON CONFLICT DO NOTHING` 去重 |
+| `paths` | `path_id > 上次水位`，**外加**新变更集和所有草稿用到的路径及其所有上级目录 | 区间表和草稿都按 `path_id` 引用；`paths` 在合入事务外插入，小号可能晚提交，所以补上被引用的那些，恢复时 `ON CONFLICT (path_id) DO NOTHING` 去重 |
 
 每次**整表**导出的（会改动的状态，或量不大）：
 
@@ -55,7 +58,7 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 | `access_keys` | 钥匙（只有 `secret_sha256`，没有明文）；吊销状态随表带过去 |
 | `idempotency_keys` | 16.3 恢复顺序 E「按幂等记录核对事故后成功的合入」；客户端带同一个幂等键重试恢复后照常生效 |
 | `audit_chain_head` | 操作记录链头（和 `audit_log` 同一快照） |
-| `webhooks` | 订阅和投递游标 |
+| `webhooks` | 订阅和投递游标；`secret_enc` 是用 `HUM_MASTER_KEY` 加密的签名密钥密文，原样导出（见下面「恢复到新机器」） |
 | `merge_rules`、`retention_rule_sets`、`retention_rules` | 由 `.hum/merge.yaml` 编译来的规则；能从内容重算但要读对象存储、跑解析器，量小，直接导 |
 | `git_map`、`git_commits` | git 提交到变更集的映射、导入提交的原始元数据（12.2，要永久保留，按 sha 重建旧提交）；`git_map` 的导出行会补旧 seq，没有单调列，所以整表 |
 | `pruned_ranges`、`retention_progress` | 保留策略回收过的范围（重算区间表后要据此删掉已回收的区间）和进度 |
@@ -85,12 +88,18 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 
 ## 恢复做了什么
 
-在一个事务里：核 schema 版本、核目标库是空的（只允许 0001 的三行种子：main、根目录、空审计链头，会被换掉）→ 按依赖顺序导入（整表的取链上最后一次，增量的取链上每一次）→ `Rebuild` → 把 `paths`、`outbox` 的 identity 序列推到已有最大值之后 → 提交。出错整体回滚。
+在一个事务里：核 schema 版本、核目标库是空的（只允许 0001 的三行种子：main、根目录、空审计链头，会被换掉）→ 按依赖顺序导入（整表的取链上最后一次，增量的取链上每一次）→ 重算并核对变更集链和操作记录链 → `Rebuild` → 把 `paths`、`outbox` 的 identity 序列推到已有最大值之后 → 提交。出错整体回滚。
+
+## 恢复到新机器
+
+- `webhooks.secret_enc` 是 `HUM_MASTER_KEY` 加密的密文，导出、恢复都不解密。新机器上的 humd **必须用同一个 `HUM_MASTER_KEY`**，否则解不开密钥，webhook 投递签不出名（订阅方验签全失败）。master key 丢了，只能让每个订阅方重新建 webhook、换新密钥。
+- 所以 master key 要和备份分开保管（不进备份桶），但要保证恢复时拿得到。
+- 钥匙（`access_keys`）只存 `secret_sha256`，和 master key 无关，恢复后原来的钥匙照常能用。
 
 ## 已知限制
 
 - 整表导出的表每次都全量，`blobs`、`draft_file_revs`、`git_commits` 大了以后增量导出也不小；要再省就得给它们加单调列（要改表，归 contract）。
 - 导出在一个 REPEATABLE READ 只读事务里读完所有表，表很大时这个事务会开得久（16.7 说的长事务问题）；建议在只读副本上跑。
 - 重算在内存里放 `paths` 全表、`blobs` 的大小和每条线的活区间，千万级路径要几 GB 内存。
-- 同一前缀不支持多个导出并发写 `index.json`。
+- 并发导出的锁在数据库上：两个指向**不同库**却写**同一前缀**的导出不会互斥，仍会互相覆盖 `index.json`；一个前缀只给一个库用。
 - 冷备 git bundle（16.3 表里第四行）和每月演练里「和 bundle 头比树哈希」不在这里做。

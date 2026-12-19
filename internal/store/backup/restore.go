@@ -26,8 +26,10 @@ const restoreBatch = 1000
 // pool must point at an empty database that already ran the migrations of
 // the exports' schema version (only the seed rows of 0001 may be there; they
 // are replaced). Everything runs in one transaction: the tables are loaded,
-// then path_versions and dir_versions are recomputed from changeset_files
-// (Rebuild), pruned_ranges are applied, and the identity sequences of paths
+// the changeset chain of every line and the audit chain are recomputed
+// and checked against refs and audit_chain_head (a bucket writer can forge
+// a file and its manifest entry, not the chains), then path_versions and
+// dir_versions are recomputed from changeset_files (Rebuild), pruned_ranges are applied, and the identity sequences of paths
 // and outbox are moved past the restored ids. On error nothing is written.
 func Restore(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, prefix string) error {
 	idx, err := ReadIndex(ctx, objects, prefix)
@@ -99,6 +101,12 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, 
 				return err
 			}
 		}
+	}
+	// The manifest sha256 only catches damage; recompute both hash chains
+	// so rows rewritten together with their manifest entry are refused
+	// (verify.go).
+	if err := verifyChains(ctx, tx); err != nil {
+		return err
 	}
 	if err := Rebuild(ctx, tx); err != nil {
 		return err
@@ -205,7 +213,7 @@ func loadTable(ctx context.Context, tx pgx.Tx, objects core.ObjectStore, m Manif
 	if tf.Table == "paths" {
 		// paths.path_id is an identity column; incremental exports may
 		// repeat rows (see selectFor).
-		ins = `INSERT INTO paths OVERRIDING SYSTEM VALUE SELECT * FROM json_populate_recordset(NULL::paths, $1::json) ON CONFLICT DO NOTHING`
+		ins = `INSERT INTO paths OVERRIDING SYSTEM VALUE SELECT * FROM json_populate_recordset(NULL::paths, $1::json) ON CONFLICT (path_id) DO NOTHING`
 	}
 	var batch strings.Builder
 	n, rows := 0, int64(0)
