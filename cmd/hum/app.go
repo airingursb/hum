@@ -369,8 +369,12 @@ func (a *app) fail(human bool, err error) int {
 		ce = localError(apierr.Internal, err.Error(), "hum help")
 	}
 	code := ce.ExitCode()
+	hint := errorHint(ce)
 	if human {
 		fmt.Fprintf(a.stdout, "error: %s: %s\n", ce.Code, ce.Message)
+		if hint != "" {
+			fmt.Fprintln(a.stdout, "hint: "+hint)
+		}
 		if len(ce.Next) > 0 {
 			fmt.Fprintln(a.stdout, "next:")
 			for _, n := range ce.Next {
@@ -391,7 +395,36 @@ func (a *app) fail(human bool, err error) int {
 		fmt.Fprintf(a.stderr, "hum: cannot print error: %v\n", err)
 		return apierr.ExitOther
 	}
+	if hint != "" {
+		// stdout stays one JSON object; the hint is for a person reading.
+		fmt.Fprintln(a.stderr, "hum: "+hint)
+	}
 	return code
+}
+
+// codeSecretNotReplayable is apierr.SecretNotReplayable (D40), spelled out
+// here so this command set builds before the contract change (#57) lands.
+const codeSecretNotReplayable apierr.Code = "SECRET_NOT_REPLAYABLE"
+
+// errorHint says in plain words what to do about errors whose next commands
+// alone are easy to misread; "" for the rest.
+func errorHint(ce *client.Error) string {
+	if ce.Code != codeSecretNotReplayable {
+		return ""
+	}
+	var d struct {
+		KeyID     string `json:"key_id"`
+		WebhookID string `json:"webhook_id"`
+	}
+	_ = json.Unmarshal(ce.Details, &d)
+	switch {
+	case d.KeyID != "":
+		return "key " + d.KeyID + " was already created by an earlier try of this command, and its secret is shown only once; revoke it (hum key revoke " + d.KeyID + ") and run hum key create again"
+	case d.WebhookID != "":
+		return "webhook " + d.WebhookID + " was already registered by an earlier try of this command, and its signing secret is shown only once; delete it (hum webhook rm " + d.WebhookID + ") and run hum webhook add again"
+	default:
+		return "this was already created by an earlier try, and its secret is shown only once; remove it and run the command again"
+	}
 }
 
 // absPath checks that p is an absolute namespace path. Relative paths need a
