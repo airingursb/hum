@@ -106,6 +106,11 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 	if err != nil {
 		return res, err
 	}
+	// Checked again here, not only when the job was queued: the job runs as
+	// its key re-authenticated, whose paths may have changed since.
+	if err := requireRepoScope(c, repo); err != nil {
+		return res, err
+	}
 	work, err := os.MkdirTemp(b.cfg.WorkDir, "hum-import-")
 	if err != nil {
 		return res, err

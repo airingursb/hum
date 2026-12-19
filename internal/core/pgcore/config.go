@@ -237,27 +237,32 @@ func globMatch(pattern, rel string) bool {
 }
 
 func matchSegs(p, s []string) bool {
-	for len(p) > 0 {
-		if p[0] == "**" {
-			if len(p) == 1 {
-				return true
-			}
-			for i := 0; i <= len(s); i++ {
-				if matchSegs(p[1:], s[i:]) {
-					return true
-				}
-			}
-			return false
+	// Each (pattern index, path index) pair is tried once, so a pattern
+	// full of ** stays linear in its length times the path depth; plain
+	// backtracking was exponential in the number of **.
+	seen := make(map[[2]int]bool)
+	var match func(i, j int) bool
+	match = func(i, j int) bool {
+		k := [2]int{i, j}
+		if v, ok := seen[k]; ok {
+			return v
 		}
-		if len(s) == 0 {
-			return false
+		var ok bool
+		switch {
+		case i == len(p):
+			ok = j == len(s)
+		case p[i] == "**":
+			ok = match(i+1, j) || (j < len(s) && match(i, j+1))
+		case j == len(s):
+			ok = false
+		default:
+			m, _ := path.Match(p[i], s[j])
+			ok = m && match(i+1, j+1)
 		}
-		if ok, _ := path.Match(p[0], s[0]); !ok {
-			return false
-		}
-		p, s = p[1:], s[1:]
+		seen[k] = ok
+		return ok
 	}
-	return len(s) == 0
+	return match(0, 0)
 }
 
 // RetentionMatcher implements core.RetentionMatcher with globMatch.

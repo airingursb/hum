@@ -912,7 +912,9 @@ func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequ
 	if err != nil {
 		return res, err
 	}
-	if d.owner != c.Principal {
+	if ok, err := s.ownsDraft(ctx, s.pool, c, d); err != nil {
+		return res, err
+	} else if !ok {
 		return res, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 	}
 	if !live(d.state) {
@@ -1134,7 +1136,9 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 		if err != nil {
 			return err
 		}
-		if d.owner != c.Principal {
+		if ok, err := s.ownsDraft(ctx, tx, c, d); err != nil {
+			return err
+		} else if !ok {
 			return cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 		}
 		if !live(d.state) {

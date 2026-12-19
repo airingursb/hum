@@ -240,6 +240,12 @@ func finalOutcome(status int, err error) bool {
 // bridge, tests) does nothing. A row that is missing or already done is left
 // alone. The body is stored as the exact bytes Encode returned: the column is
 // bytea since migration 0002, so a replay sends what the first call sent.
+//
+// The update must hit exactly one row. Zero rows means another request with
+// the same key already finished (it outlived its lease and the retry was
+// handed the same placeholder), or the row is gone: the business change of
+// this transaction must not commit a second time, so it rolls back with
+// IDEM_IN_PROGRESS and the client's retry gets the stored result.
 func saveIdem(ctx context.Context, tx q, idem *core.Idempotency, result any, callErr error) error {
 	if idem == nil || idem.Encode == nil || len(idem.ScopeHash) == 0 {
 		return nil
@@ -251,10 +257,16 @@ func saveIdem(ctx context.Context, tx q, idem *core.Idempotency, result any, cal
 	if !finalOutcome(status, callErr) {
 		return nil
 	}
-	_, err = tx.Exec(ctx, `UPDATE idempotency_keys
+	tag, err := tx.Exec(ctx, `UPDATE idempotency_keys
 	   SET state = 2, status_code = $2, response = $3, locked_until = NULL
 	 WHERE scope_hash = $1 AND state = 1`, idem.ScopeHash, int16(status), body)
-	return internal(err, "store idempotent result")
+	if err != nil {
+		return internal(err, "store idempotent result")
+	}
+	if tag.RowsAffected() != 1 {
+		return cerr(apierr.IdemInProgress, "another request with this idempotency key already finished; retry to get its result")
+	}
+	return nil
 }
 
 func idemKey(idem *core.Idempotency) string {
