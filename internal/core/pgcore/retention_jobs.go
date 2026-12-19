@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -245,9 +246,8 @@ func (s *Service) enqueueRepo(ctx context.Context, tx pgx.Tx, run core.Retention
 		return 0, internal(err, "start retention progress")
 	}
 	var last, swept int64
-	var target *int64
-	var after *string
-	if err := tx.QueryRow(ctx, `SELECT last_seq, swept_rule_set_seq, sweep_target_seq, sweep_after
+	var target, after *int64
+	if err := tx.QueryRow(ctx, `SELECT last_seq, swept_rule_set_seq, sweep_target_seq, sweep_after_id
 	  FROM retention_progress WHERE repo_id = $1 FOR UPDATE`, r.id).Scan(&last, &swept, &target, &after); err != nil {
 		return 0, internal(err, "read retention progress")
 	}
@@ -286,8 +286,15 @@ func (s *Service) enqueueRepo(ctx context.Context, tx pgx.Tx, run core.Retention
 		last = upper
 	}
 
-	// Rule change sweep (Q4): one slice of at most budget paths, cursor
-	// compared and ordered with COLLATE "C" (D42, #132).
+	// Rule change sweep (Q4): one slice of at most budget file paths of the
+	// repo, in path_id order after the cursor sweep_after_id (#132). The sweep
+	// only has to visit every path of the repo once; the order carries no
+	// meaning, so it follows the paths primary key (an integer compare: no
+	// collation can make the ORDER BY and the cursor compare disagree, and
+	// no slice sorts the repo's paths). A path whose row commits behind the
+	// cursor (paths rows are inserted outside the merge transaction) is
+	// missed by this sweep, which is harmless: it can only get a version
+	// through a changeset, and the incremental pass above enqueues that.
 	used := 0
 	newest := sets[len(sets)-1].SourceSeq
 	if target == nil && newest > swept {
@@ -299,22 +306,22 @@ func (s *Service) enqueueRepo(ctx context.Context, tx pgx.Tx, run core.Retention
 		done := len(tset.Rules) == 0 // section removed: nothing can match
 		if !done {
 			rows, err := tx.Query(ctx, `SELECT path_id, path FROM paths
-			 WHERE NOT is_dir AND starts_with(path, $1) AND ($2::text IS NULL OR path COLLATE "C" > $2::text COLLATE "C")
-			 ORDER BY path COLLATE "C" LIMIT $3`, r.prefix, after, budget)
+			 WHERE path_id > coalesce($2::bigint, 0) AND NOT is_dir AND starts_with(path, $1)
+			 ORDER BY path_id LIMIT $3`, r.prefix, after, budget)
 			if err != nil {
 				return 0, internal(err, "sweep paths")
 			}
 			var ids []int64
-			var lastPath string
+			var lastID int64
 			for rows.Next() {
-				var id int64
-				if err := rows.Scan(&id, &lastPath); err != nil {
+				var path string
+				if err := rows.Scan(&lastID, &path); err != nil {
 					rows.Close()
 					return 0, internal(err, "scan swept path")
 				}
 				used++
-				if retentionMatcher.Match(tset, strings.TrimPrefix(lastPath, r.prefix)) != nil {
-					ids = append(ids, id)
+				if retentionMatcher.Match(tset, strings.TrimPrefix(path, r.prefix)) != nil {
+					ids = append(ids, lastID)
 				}
 			}
 			rows.Close()
@@ -330,14 +337,14 @@ func (s *Service) enqueueRepo(ctx context.Context, tx pgx.Tx, run core.Retention
 			if used < budget {
 				done = true
 			} else {
-				after = &lastPath
+				after = &lastID
 			}
 		}
 		if done {
 			swept, target, after = *target, nil, nil
 		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE retention_progress SET last_seq = $2, swept_rule_set_seq = $3, sweep_target_seq = $4, sweep_after = $5
+	if _, err := tx.Exec(ctx, `UPDATE retention_progress SET last_seq = $2, swept_rule_set_seq = $3, sweep_target_seq = $4, sweep_after_id = $5
 	  WHERE repo_id = $1`, r.id, last, swept, target, after); err != nil {
 		return 0, internal(err, "write retention progress")
 	}
@@ -567,17 +574,40 @@ func (s *Service) pruneBatch(ctx context.Context, tx pgx.Tx, st *txState, run co
 	for _, id := range ids {
 		pvs := byPath[id]
 		sort.Slice(pvs, func(i, j int) bool { return pvs[i].from < pvs[j].from })
-		for i := range pvs {
-			pvs[i].versionAt = times[pvs[i].from]
-			if pvs[i].to != 0 {
-				pvs[i].replaced = times[pvs[i].to]
-			}
-		}
 		path, ok := paths[id]
 		if !ok || !strings.HasPrefix(path, r.prefix) || len(pvs) == 0 {
 			if err := dropQueue(ctx, tx, r.id, id); err != nil {
 				return err
 			}
+			continue
+		}
+		// Every interval end needs its changeset time: a missing one would
+		// read as the zero time, i.e. "replaced long ago", and the row would
+		// pass the minimum age and keep_days (fail-open). Should a changesets
+		// row be missing, the path is left alone and looked at again in an
+		// hour, like an overlap below; it counts in Requeued.
+		var missing int64
+		for i := range pvs {
+			at, ok := times[pvs[i].from]
+			if !ok {
+				missing = pvs[i].from
+				break
+			}
+			pvs[i].versionAt = at
+			if pvs[i].to != 0 {
+				if pvs[i].replaced, ok = times[pvs[i].to]; !ok {
+					missing = pvs[i].to
+					break
+				}
+			}
+		}
+		if missing != 0 {
+			slog.Warn("retention: changeset time missing, path skipped", "repo", r.name, "path_id", id, "seq", missing)
+			if _, err := tx.Exec(ctx, `UPDATE retention_queue SET due_at = $3, reason = $4 WHERE repo_id = $1 AND path_id = $2`,
+				r.id, id, run.Now.Add(time.Hour), queueTimer); err != nil {
+				return internal(err, "requeue path")
+			}
+			rep.Requeued++
 			continue
 		}
 		plan := planPath(planInput{rel: strings.TrimPrefix(path, r.prefix), rows: pvs, head: headSet, sets: sets,
@@ -874,22 +904,56 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 		if len(cands) == 0 {
 			return nil
 		}
-		hs := make([][]byte, len(cands))
-		for i, c := range cands {
-			hs[i] = c.sha
+		if s.retentionHook != nil {
+			s.retentionHook("reclaim:locked")
 		}
-		// By sha256 across levels: content still used at any level keeps
-		// every level (4.4 "保密级别").
-		rows, err = tx.Query(ctx, `WITH h AS (SELECT DISTINCT unnest($1::bytea[]) AS sha),
-		  live AS (SELECT draft_id FROM drafts WHERE state IN (1, 2, 3, 4) OR (state IN (6, 7) AND closed_at > $2))
-		SELECT h.sha FROM h WHERE
-		     EXISTS (SELECT 1 FROM path_versions pv WHERE pv.blob = h.sha)
-		  OR EXISTS (SELECT 1 FROM draft_files f JOIN live USING (draft_id) WHERE f.base_blob = h.sha OR f.new_blob = h.sha)
-		  OR EXISTS (SELECT 1 FROM draft_file_revs f JOIN live USING (draft_id) WHERE f.base_blob = h.sha OR f.new_blob = h.sha)
-		  OR EXISTS (SELECT 1 FROM draft_conflicts f JOIN live USING (draft_id)
-		              WHERE f.base_blob = h.sha OR f.target_blob = h.sha OR f.draft_blob = h.sha)
-		  OR EXISTS (SELECT 1 FROM uploads u JOIN live USING (draft_id)
-		              WHERE u.sha256 = h.sha AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3)`,
+		hs := make([][]byte, 0, len(cands))
+		seen := make(map[string]bool, len(cands))
+		for _, c := range cands {
+			if !seen[string(c.sha)] {
+				seen[string(c.sha)] = true
+				hs = append(hs, c.sha)
+			}
+		}
+		// Reference re-check, after the blobs rows are locked, by sha256
+		// across levels: content still used at any level keeps every level
+		// (4.4 "保密级别"). One statement, one set query per table over the
+		// whole batch (no per-hash subplan); the inUse filter is done in Go.
+		//
+		//   - path_versions: pv_blob index. A semi-join over the batch, so
+		//     each hash is one index probe that stops at the first row: a
+		//     hash used by many rows (an empty file) costs one probe, where
+		//     "blob = ANY($1)" would read every row using it.
+		//   - Drafts that count (Q1): open, or abandoned/expired within the
+		//     restore window. state IN (1, 2, 3, 4) and IN (6, 7) are ranges
+		//     of drafts_expiry (state, expires_at); closed_at is a filter, so
+		//     the closed part reads every abandoned/expired draft ever (small
+		//     rows, one per draft).
+		//   - draft_files, draft_file_revs, draft_conflicts: no index on the
+		//     content columns (0003 header, proposal 3c). The join starts
+		//     from the drafts above and reaches each table through its
+		//     primary key (draft_id, ...); the hash test is a filter on those
+		//     rows only. That is the working set of open drafts plus 30 days
+		//     of closed ones (a draft touches tens of paths, a few revisions
+		//     each), not the tables' history, which keeps every merged
+		//     draft's rows for a year.
+		//   - uploads: uploads_draft (draft_id, sha256) answers both columns.
+		rows, err = tx.Query(ctx, `WITH live AS (SELECT draft_id FROM drafts
+		    WHERE state IN (1, 2, 3, 4) OR (state IN (6, 7) AND closed_at > $2))
+		SELECT h.sha FROM unnest($1::bytea[]) AS h(sha)
+		 WHERE EXISTS (SELECT 1 FROM path_versions pv WHERE pv.blob = h.sha)
+		UNION
+		SELECT unnest(ARRAY[f.base_blob, f.new_blob]) FROM draft_files f JOIN live USING (draft_id)
+		 WHERE f.base_blob = ANY($1) OR f.new_blob = ANY($1)
+		UNION
+		SELECT unnest(ARRAY[f.base_blob, f.new_blob]) FROM draft_file_revs f JOIN live USING (draft_id)
+		 WHERE f.base_blob = ANY($1) OR f.new_blob = ANY($1)
+		UNION
+		SELECT unnest(ARRAY[f.base_blob, f.target_blob, f.draft_blob]) FROM draft_conflicts f JOIN live USING (draft_id)
+		 WHERE f.base_blob = ANY($1) OR f.target_blob = ANY($1) OR f.draft_blob = ANY($1)
+		UNION
+		SELECT u.sha256 FROM uploads u JOIN live USING (draft_id)
+		 WHERE u.sha256 = ANY($1) AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3`,
 			hs, run.Now.Add(-core.DraftRestoreWindow), run.Now)
 		if err != nil {
 			return internal(err, "check blob references")
@@ -898,9 +962,13 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 		if err != nil {
 			return internal(err, "check blob references")
 		}
+		// A row can carry other hashes next to the one that matched (and
+		// NULLs); only the candidates' entries are looked up.
 		inUse := make(map[string]bool, len(used))
 		for _, u := range used {
-			inUse[string(u)] = true
+			if u != nil && seen[string(u)] {
+				inUse[string(u)] = true
+			}
 		}
 		for _, c := range cands {
 			if inUse[string(c.sha)] {

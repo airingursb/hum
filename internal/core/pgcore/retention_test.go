@@ -423,12 +423,14 @@ func TestRetentionVersionsBeforeRuleKept(t *testing.T) {
 }
 
 // Incremental pass reads at most maxSeqs seqs per call and resumes; the rule
-// change sweep runs in slices of SweepPaths with a COLLATE "C" cursor, moves
-// swept_rule_set_seq only at the end, and runs again for a rule set merged
-// mid-sweep. Enqueue is idempotent.
+// change sweep runs in slices of SweepPaths with a path_id cursor
+// (sweep_after_id, rising from slice to slice), moves swept_rule_set_seq
+// only at the end, and runs again for a rule set merged mid-sweep. Enqueue
+// is idempotent.
 func TestRetentionEnqueueIncrementalAndSweep(t *testing.T) {
 	e := newRetEnv(t)
-	// Paths whose byte order differs from most locales' order.
+	// Names whose byte order differs from most locales' order: the path_id
+	// cursor must visit each of them once whatever the collation.
 	names := []string{"/kb/s/B", "/kb/s/a", "/kb/s/_x", "/kb/s/Z", "/kb/s/é"}
 	for _, n := range names {
 		e.upsert(n, "1")
@@ -455,12 +457,20 @@ func TestRetentionEnqueueIncrementalAndSweep(t *testing.T) {
 	}
 	swept := r1.SweptPaths
 	calls := 1
+	var prevCursor int64
 	for {
-		var target *int64
-		must(t, e.pool.QueryRow(e.ctx, `SELECT sweep_target_seq FROM retention_progress WHERE repo_id = 1`).Scan(&target))
+		var target, cursor *int64
+		must(t, e.pool.QueryRow(e.ctx, `SELECT sweep_target_seq, sweep_after_id FROM retention_progress WHERE repo_id = 1`).Scan(&target, &cursor))
 		if target == nil {
+			if cursor != nil {
+				t.Fatalf("sweep ended with cursor %d", *cursor)
+			}
 			break
 		}
+		if cursor == nil || *cursor <= prevCursor {
+			t.Fatalf("mid-sweep cursor %v after %d", cursor, prevCursor)
+		}
+		prevCursor = *cursor
 		var sweptSeq int64
 		must(t, e.pool.QueryRow(e.ctx, `SELECT swept_rule_set_seq FROM retention_progress WHERE repo_id = 1`).Scan(&sweptSeq))
 		if sweptSeq != 0 {

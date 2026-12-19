@@ -74,7 +74,8 @@ type Service struct {
 	clock   core.Clock
 	rand    io.Reader
 	ret     RetentionConfig
-	// retentionHook runs inside PruneBatch after its locking reads (tests).
+	// retentionHook runs inside PruneBatch ("prune:locked") and ReclaimBlobs
+	// ("reclaim:locked") after their locking reads (tests).
 	retentionHook func(stage string)
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
