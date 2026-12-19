@@ -44,7 +44,7 @@ func TestKeyCaller(t *testing.T) {
 	}
 	if c.KeyID != "k_child" || c.Principal != "user:x" || c.Kind != core.KeySession || c.ActorKind != core.ActorAgent ||
 		len(c.Paths) != 1 || c.Paths[0] != "/r/" || len(c.Ops) != 2 || c.Ops[1] != core.OpAdmin ||
-		c.AgentSession != "s_1" || c.Labels["account"] != "compliant" {
+		c.AgentSession != "s_1" || c.Labels["account"] != "compliant" || c.MaxLevel != 1 {
 		t.Fatalf("caller %+v", c)
 	}
 	for id, code := range map[string]apierr.Code{"k_gone": apierr.KeyExpired, "k_orphan": apierr.KeyExpired, "k_none": apierr.Unauthenticated} {

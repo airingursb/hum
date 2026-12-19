@@ -32,7 +32,7 @@ func xor(b []byte) []byte {
 }
 
 var adminCaller = core.Caller{KeyID: "k_admin", Principal: "user:admin", Paths: []string{"/"},
-	Ops: []core.Op{core.OpRead, core.OpAdmin}}
+	Ops: []core.Op{core.OpRead, core.OpAdmin}, MaxLevel: 1}
 
 func newEventsAPI(t *testing.T, allowHTTP bool) (*store.EventsAPI, *store.EventStore, *pgtest.DB) {
 	t.Helper()
@@ -111,7 +111,7 @@ func TestEventsAPIListFiltersByKeyPaths(t *testing.T) {
 	e4 := appendEv(t, es, core.EventDraftCreated, `{"paths":["/a/"]}`, "/a/")
 	e5 := appendEv(t, es, core.EventDraftStateChanged, `{"draft_id":"d_1"}`)
 
-	aKey := core.Caller{KeyID: "k_a", Paths: []string{"/a/"}, Ops: []core.Op{core.OpRead}}
+	aKey := core.Caller{KeyID: "k_a", Paths: []string{"/a/"}, Ops: []core.Op{core.OpRead}, MaxLevel: 1}
 	page, err := a.ListEvents(ctx, aKey, api.EventQuery{Limit: 100})
 	if err != nil {
 		t.Fatal(err)

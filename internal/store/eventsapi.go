@@ -5,13 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -59,6 +57,11 @@ type EventsAPIConfig struct {
 	Poll time.Duration
 	// Now stamps created_at of new webhooks; nil means time.Now.
 	Now func() time.Time
+	// Policy gives the current policy and level config for filtering
+	// GET /events by level and agent condition (13.3, #130 S-2). humd
+	// passes its core.Service. nil means no policy file: every path at
+	// core.DefaultLevelConfig().Default.
+	Policy core.PolicyReader
 }
 
 // EventsAPI serves GET /events and the webhook routes (api.Events,
@@ -98,6 +101,7 @@ func NewEventsAPI(cfg EventsAPIConfig) (*EventsAPI, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	cfg.Policy = policyOrDefault(cfg.Policy)
 	return &EventsAPI{cfg: cfg, wake: make(chan struct{})}, nil
 }
 
@@ -121,8 +125,8 @@ func (a *EventsAPI) wakeCh() <-chan struct{} {
 const maxScanFactor = 10
 
 // ListEvents: see api.Events. Rows are filtered by q.Types and q.Prefix
-// (events.Matches, the same rule as webhook prefixes) and by the caller's
-// paths (visibleTo).
+// (events.Matches, the same rule as webhook prefixes) and by what the
+// caller may read now: paths, level and agent condition (visibleTo).
 func (a *EventsAPI) ListEvents(ctx context.Context, c core.Caller, q api.EventQuery) (api.EventPage, error) {
 	limit := q.Limit
 	if limit <= 0 {
@@ -161,6 +165,10 @@ func (a *EventsAPI) ListEvents(ctx context.Context, c core.Caller, q api.EventQu
 // reaches the end, or has read maxScanFactor*limit rows. last is the id of
 // the last row it looked at (0 when none).
 func (a *EventsAPI) scan(ctx context.Context, c core.Caller, cursor int64, limit int, filter events.Webhook) ([]api.Event, int64, error) {
+	r, err := readerFor(ctx, a.cfg.Policy, c)
+	if err != nil {
+		return nil, 0, err
+	}
 	var out []api.Event
 	var last int64
 	budget := maxScanFactor * limit
@@ -174,7 +182,7 @@ func (a *EventsAPI) scan(ctx context.Context, c core.Caller, cursor int64, limit
 			if !events.Matches(filter, ev) {
 				continue
 			}
-			vis, ok := visibleTo(c.Paths, ev)
+			vis, ok := visibleTo(r, ev)
 			if !ok {
 				continue
 			}
@@ -309,148 +317,4 @@ func needAdmin(c core.Caller, what string) error {
 	}
 	return &core.Error{Code: apierr.OpForbidden, Message: what + " need the admin op",
 		Details: &core.PathForbiddenDetails{Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops}}
-}
-
-// KeyAccess is events.Access on access_keys: at delivery time it applies the
-// hook key's current paths (15.4 step 3) and pauses the hook when the key is
-// gone, revoked or expired.
-type KeyAccess struct {
-	pool Querier
-	o    pgOptions
-}
-
-var _ events.Access = (*KeyAccess)(nil)
-
-// NewKeyAccess returns the access check.
-func NewKeyAccess(pool Querier, opts ...PGOption) *KeyAccess {
-	return &KeyAccess{pool: pool, o: newPGOptions(opts)}
-}
-
-// Visible: see events.Access. The key is read on every event, so a
-// revocation stops delivery at the next event.
-func (k *KeyAccess) Visible(ctx context.Context, h events.Webhook, ev events.OutboxEvent) (events.OutboxEvent, bool, error) {
-	var paths []string
-	var inactive bool
-	err := k.pool.QueryRow(ctx, `
-		SELECT paths, revoked_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= coalesce($2::timestamptz, now()))
-		FROM access_keys WHERE key_id = $1`, h.KeyID, k.o.at()).Scan(&paths, &inactive)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && inactive) {
-		return ev, false, events.ErrKeyInactive
-	}
-	if err != nil {
-		return ev, false, fmt.Errorf("store: webhook key: %w", err)
-	}
-	out, ok := visibleTo(paths, ev)
-	return out, ok, nil
-}
-
-// visibleTo applies a key's paths to an event (9.x GET /events: only events
-// on paths the key can read; 15.3: paths it can't read are left out).
-//
-//   - A key covering "/" sees every event unchanged.
-//   - The event's touched paths are outbox.paths, or outbox.prefixes when
-//     paths is empty. An event that touches nothing (a draft expiring) is
-//     seen only by keys covering "/".
-//   - None of the touched paths readable: the event is not shown at all.
-//   - Some readable: paths and prefixes are cut to the readable ones, and
-//     in the data object every array element that is an absolute path, or
-//     an object whose "path" is one, is dropped when the key can't read it.
-func visibleTo(keyPaths []string, ev events.OutboxEvent) (events.OutboxEvent, bool) {
-	if slices.Contains(keyPaths, "/") {
-		return ev, true
-	}
-	touched := ev.Paths
-	if len(touched) == 0 {
-		touched = ev.Prefixes
-	}
-	if len(touched) == 0 {
-		return ev, false
-	}
-	n := 0
-	for _, p := range touched {
-		if pathVisible(keyPaths, p) {
-			n++
-		}
-	}
-	switch n {
-	case 0:
-		return ev, false
-	case len(touched):
-		return ev, true
-	}
-	ev.Paths = filterPaths(keyPaths, ev.Paths)
-	ev.Prefixes = filterPaths(keyPaths, ev.Prefixes)
-	if len(ev.Payload) > 0 {
-		dec := json.NewDecoder(bytes.NewReader(ev.Payload))
-		dec.UseNumber()
-		var v any
-		if dec.Decode(&v) == nil {
-			if b, err := json.Marshal(redact(v, keyPaths)); err == nil {
-				ev.Payload = b
-			}
-		}
-	}
-	return ev, true
-}
-
-// pathVisible reports whether a key with keyPaths can read p, or, for a
-// directory p ("/a/"), something below it.
-func pathVisible(keyPaths []string, p string) bool {
-	for _, k := range keyPaths {
-		switch {
-		case strings.HasSuffix(k, "/") && strings.HasPrefix(p, k):
-			return true
-		case k == p:
-			return true
-		case strings.HasSuffix(p, "/") && strings.HasPrefix(k, p):
-			return true
-		}
-	}
-	return false
-}
-
-func filterPaths(keyPaths, in []string) []string {
-	if in == nil {
-		return nil
-	}
-	out := make([]string, 0, len(in))
-	for _, p := range in {
-		if pathVisible(keyPaths, p) {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func redact(v any, keyPaths []string) any {
-	switch x := v.(type) {
-	case map[string]any:
-		for k, e := range x {
-			x[k] = redact(e, keyPaths)
-		}
-		return x
-	case []any:
-		out := make([]any, 0, len(x))
-		for _, e := range x {
-			if p, ok := elemPath(e); ok && !pathVisible(keyPaths, p) {
-				continue
-			}
-			out = append(out, redact(e, keyPaths))
-		}
-		return out
-	}
-	return v
-}
-
-// elemPath is the absolute path an array element stands for, if any.
-func elemPath(e any) (string, bool) {
-	switch x := e.(type) {
-	case string:
-		return x, strings.HasPrefix(x, "/")
-	case map[string]any:
-		if p, ok := x["path"].(string); ok && strings.HasPrefix(p, "/") {
-			return p, true
-		}
-	}
-	return "", false
 }
