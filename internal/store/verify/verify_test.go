@@ -470,9 +470,11 @@ func TestCorruptChangeset(t *testing.T) {
 }
 
 // zstd blobs (none written in v0.1) cannot be decoded here: only the stored
-// length is checked and they are counted as skipped, not as problems.
+// length is checked and they are counted as skipped. A run with skipped
+// blobs fails unless AllowSkip, and says so first.
 func TestCompressedBlobSkipped(t *testing.T) {
 	e := newEnv(t)
+	e.history()
 	sum := h("compressed\n")
 	stored := []byte("pretend-zstd")
 	if err := e.objs.Put(e.ctx, store.BlobKey(1, sum, true), int64(len(stored)), strings.NewReader(string(stored))); err != nil {
@@ -480,16 +482,41 @@ func TestCompressedBlobSkipped(t *testing.T) {
 	}
 	e.exec(`INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, created_at)
 	  VALUES ($1, 1, 11, $2, 1, $3, true, now())`, sum[:], len(stored), make([]byte, 20))
+
 	rep := e.run(verify.Options{Full: true, Checks: []string{verify.CheckContent}})
 	c := rep.Check(verify.CheckContent)
-	if c.Status != verify.StatusOK || c.Skipped != 1 || c.Checked != 0 || c.Note == "" {
-		t.Fatalf("compressed blob:\n%s", dump(t, rep))
+	if rep.OK || c.Status != verify.StatusFailed || c.Skipped != 1 || c.Checked != c.Total-1 || len(c.Problems) != 0 || c.Note == "" {
+		t.Fatalf("compressed blob must fail by default:\n%s", dump(t, rep))
 	}
+	if rep.Skipped != 1 || !strings.HasPrefix(rep.Summary, "hum verify FAILED (1 blob(s) could not be decoded and were not hash-checked") {
+		t.Fatalf("summary must lead with the skipped count: %q", rep.Summary)
+	}
+
+	rep = e.run(verify.Options{Full: true, AllowSkip: true, Checks: []string{verify.CheckContent}})
+	c = rep.Check(verify.CheckContent)
+	if !rep.OK || c.Status != verify.StatusOK || c.Skipped != 1 {
+		t.Fatalf("AllowSkip should pass:\n%s", dump(t, rep))
+	}
+	if !strings.HasPrefix(rep.Summary, "hum verify OK (1 blob(s) could not be decoded") || !strings.Contains(rep.Summary, "allow-skip") {
+		t.Fatalf("summary %q", rep.Summary)
+	}
+	// AllowSkip does not hide real problems.
+	if err := os.WriteFile(e.objectFile("a2\n"), []byte("XX\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rep = e.run(verify.Options{Full: true, AllowSkip: true, Checks: []string{verify.CheckContent}})
+	if rep.OK || len(findProblem(rep, verify.CheckContent, verify.ProblemHashMismatch, nil)) != 1 {
+		t.Fatalf("AllowSkip hid a corrupt object:\n%s", dump(t, rep))
+	}
+	if err := os.WriteFile(e.objectFile("a2\n"), []byte("a2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	// A truncated compressed object is still caught by its stored length.
 	if err := e.objs.Put(e.ctx, store.BlobKey(1, sum, true), 3, strings.NewReader("pre")); err != nil {
 		t.Fatal(err)
 	}
-	rep = e.run(verify.Options{Full: true, Checks: []string{verify.CheckContent}})
+	rep = e.run(verify.Options{Full: true, AllowSkip: true, Checks: []string{verify.CheckContent}})
 	if ps := findProblem(rep, verify.CheckContent, verify.ProblemSizeMismatch, nil); len(ps) != 1 || ps[0].Blob != blobText("compressed\n") {
 		t.Fatalf("truncated compressed blob:\n%s", dump(t, rep))
 	}

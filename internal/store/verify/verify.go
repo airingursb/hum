@@ -49,14 +49,24 @@ type Options struct {
 	// DefaultRatio. At least one row is read when the table is not empty.
 	Ratio float64
 	// Full re-reads every blob and, for the tree check, also checks every
-	// interval row against the change log (the monthly run of 16.4).
+	// interval row of the line against the change log (the monthly run of
+	// 16.4). It does not change how many versions are rebuilt into a full
+	// directory tree: that is still Versions.
 	Full bool
+	// AllowSkip lets a run pass when some picked blobs could not be
+	// hash-checked (Check.Skipped: a compression this build cannot decode,
+	// only their stored length was checked). Without it such a run fails, so
+	// a green report always means every picked blob was hashed.
+	AllowSkip bool
 	// Seed drives every random choice; the same seed over the same data picks
 	// the same blobs and versions. 0 picks a random seed, which the report
 	// records so the run can be repeated.
 	Seed int64
 	// Versions is how many versions of the line the tree check rebuilds; the
-	// head is always one of them. 0 means DefaultVersions, < 0 every version.
+	// head is always one of them. 0 means DefaultVersions, < 0 every version
+	// (one interval-table read and compare per version: O(versions × files),
+	// hours on a long line; Full's interval checks already cover every
+	// version's files and are much cheaper).
 	Versions int
 	// Ref is the line whose versions are rebuilt; "" means main.
 	Ref string
@@ -95,7 +105,7 @@ const (
 	ProblemBlobMismatch   = "blob_mismatch"       // both have it with different content
 	ProblemModeMismatch   = "mode_mismatch"       // both have it with different mode
 	ProblemOverlap        = "interval_overlap"    // two intervals of one path cover the same version
-	ProblemBlobUnknown    = "blob_not_registered" // path_versions names a blob with no blobs row
+	ProblemBlobUnknown    = "blob_not_registered" // path_versions names a blob with no blobs row (a reclaimed row still counts)
 	ProblemDirMissing     = "dir_missing"         // files exist under it but it has no dir_versions row
 	ProblemDirExtra       = "dir_extra"           // dir_versions row for a directory with nothing under it
 	ProblemDirCount       = "dir_children_mismatch"
@@ -129,8 +139,9 @@ type Check struct {
 	Total int64 `json:"total"`
 	// Checked is how many of them were actually checked.
 	Checked int64 `json:"checked"`
-	// Skipped were picked but could not be checked (e.g. a compression this
-	// build cannot decode); see Note.
+	// Skipped were picked but their content could not be hash-checked (a
+	// compression this build cannot decode; only the stored length was
+	// checked); see Note. They fail the check unless Options.AllowSkip.
 	Skipped   int64     `json:"skipped,omitempty"`
 	Versions  []int64   `json:"versions,omitempty"` // tree: the versions rebuilt
 	Problems  []Problem `json:"problems,omitempty"`
@@ -141,11 +152,15 @@ type Check struct {
 
 // Report is the outcome of Run.
 type Report struct {
-	OK        bool      `json:"ok"`
-	Mode      string    `json:"mode"` // "sample" or "full"
-	Ratio     float64   `json:"ratio"`
-	Seed      int64     `json:"seed"`
-	Ref       string    `json:"ref"`
+	OK    bool    `json:"ok"`
+	Mode  string  `json:"mode"` // "sample" or "full"
+	Ratio float64 `json:"ratio"`
+	Seed  int64   `json:"seed"`
+	Ref   string  `json:"ref"`
+	// Skipped is the number of picked blobs whose content was not
+	// hash-checked (sum of Check.Skipped). Unless AllowSkip it fails the run.
+	Skipped   int64     `json:"skipped,omitempty"`
+	AllowSkip bool      `json:"allow_skip,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 	Duration  string    `json:"duration"`
 	Checks    []Check   `json:"checks"`
@@ -214,12 +229,12 @@ func Run(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, opts
 		return Report{}, err
 	}
 	start := time.Now()
-	rep := Report{Mode: "sample", Ratio: opts.Ratio, Seed: opts.Seed, Ref: opts.Ref, StartedAt: start.UTC()}
+	rep := Report{Mode: "sample", Ratio: opts.Ratio, Seed: opts.Seed, Ref: opts.Ref, AllowSkip: opts.AllowSkip, StartedAt: start.UTC()}
 	if opts.Full {
 		rep.Mode = "full"
 	}
 	for _, name := range opts.Checks {
-		c := &checker{name: name, max: opts.MaxProblems}
+		c := &checker{name: name, max: opts.MaxProblems, allowSkip: opts.AllowSkip}
 		var err error
 		switch name {
 		case CheckContent:
@@ -241,6 +256,9 @@ func Run(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, opts
 			rep.OK = false
 		}
 	}
+	for _, c := range rep.Checks {
+		rep.Skipped += c.Skipped
+	}
 	rep.Duration = time.Since(start).Round(time.Millisecond).String()
 	rep.Summary = summary(rep)
 	return rep, nil
@@ -250,6 +268,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, opts
 type checker struct {
 	name      string
 	max       int
+	allowSkip bool
 	res       Check
 	truncated int
 }
@@ -272,6 +291,8 @@ func (c *checker) finish(err error) Check {
 		r.Error = err.Error()
 	case len(r.Problems) > 0 || r.Truncated > 0:
 		r.Status = StatusFailed
+	case r.Skipped > 0 && !c.allowSkip:
+		r.Status = StatusFailed
 	default:
 		r.Status = StatusOK
 	}
@@ -287,7 +308,11 @@ func summary(r Report) string {
 		case StatusError:
 			s = fmt.Sprintf("%s: error (%s)", c.Name, c.Error)
 		case StatusFailed:
-			s = fmt.Sprintf("%s: %d problem(s), first %s", c.Name, n, where(c.Problems[0]))
+			if n > 0 {
+				s = fmt.Sprintf("%s: %d problem(s), first %s", c.Name, n, where(c.Problems[0]))
+			} else {
+				s = fmt.Sprintf("%s: failed", c.Name)
+			}
 		default:
 			s = fmt.Sprintf("%s: ok", c.Name)
 		}
@@ -295,7 +320,7 @@ func summary(r Report) string {
 		case CheckContent:
 			s += fmt.Sprintf(" [%d of %d blobs", c.Checked, c.Total)
 			if c.Skipped > 0 {
-				s += fmt.Sprintf(", %d skipped", c.Skipped)
+				s += fmt.Sprintf(", %d not hash-checked", c.Skipped)
 			}
 			s += "]"
 		case CheckAudit:
@@ -308,6 +333,14 @@ func summary(r Report) string {
 	head := "hum verify OK"
 	if !r.OK {
 		head = "hum verify FAILED"
+	}
+	// Skipped blobs lead the line: an "OK" that did not hash everything must
+	// not read like a clean one.
+	switch {
+	case r.Skipped > 0 && r.AllowSkip:
+		head += fmt.Sprintf(" (%d blob(s) could not be decoded and were not hash-checked; allowed by --allow-skip)", r.Skipped)
+	case r.Skipped > 0:
+		head += fmt.Sprintf(" (%d blob(s) could not be decoded and were not hash-checked; --allow-skip to accept)", r.Skipped)
 	}
 	return fmt.Sprintf("%s (%s, seed %d): %s", head, r.Mode, r.Seed, strings.Join(parts, "; "))
 }

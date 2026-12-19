@@ -13,12 +13,23 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/store"
 )
+
+// batchSize is how many rows one keyset page reads (content check) and how
+// many hashes one blob lookup sends (tree check). A variable so tests can
+// page with a few rows.
+var batchSize = 10000
+
+// liveBlobs are the blobs rows the content check samples from: rows whose
+// content was deleted on purpose (purged, reclaimed by retention) are not
+// part of the population.
+const liveBlobs = `purged_at IS NULL AND reclaimed_at IS NULL`
 
 // blobRow is one blobs row picked for re-reading.
 type blobRow struct {
@@ -32,94 +43,139 @@ type blobRow struct {
 
 // checkContent re-reads a sample of blobs (all of them when Full) and checks
 // each object's length, sha256 and git blob sha1 against its row (16.4 row
-// 2). Rows whose content was deleted on purpose (purged, reclaimed by
-// retention) are not part of the population.
+// 2).
+//
+// Rows are read in keyset pages of batchSize ordered by (sha256, level).
+// Each page's objects are read concurrently (Options.Parallel) and its
+// problems recorded before the next page is read, so memory is one page
+// whatever the size of the table. The sample is the ceil(Ratio*total) rows
+// with the smallest seeded md5 key (a stable pseudo-random order, so a seed
+// picks the same rows again over the same table): one query finds the k-th
+// smallest key, and the pages keep only rows at or below it.
 func checkContent(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, opts Options, c *checker) error {
-	const live = `purged_at IS NULL AND reclaimed_at IS NULL`
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM blobs WHERE `+live).Scan(&c.res.Total); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM blobs WHERE `+liveBlobs).Scan(&c.res.Total); err != nil {
 		return fmt.Errorf("count blobs: %w", err)
 	}
 	if c.res.Total == 0 {
 		return nil
 	}
-	const cols = `SELECT sha256, level, size, stored_size, compression, git_sha1 FROM blobs WHERE ` + live
-	var q string
-	var args []any
-	if opts.Full {
-		q = cols + ` ORDER BY sha256, level`
-	} else {
+	seed := strconv.FormatInt(opts.Seed, 10)
+	threshold := "" // "" keeps every row
+	if !opts.Full {
 		k := int64(math.Ceil(opts.Ratio * float64(c.res.Total)))
 		if k < 1 {
 			k = 1
 		}
-		// md5 keyed by the seed: a stable pseudo-random order, so a seed picks
-		// the same rows again over the same table.
-		q = cols + ` ORDER BY md5($1 || ':' || encode(sha256, 'hex') || ':' || level::text), sha256, level LIMIT $2`
-		args = []any{strconv.FormatInt(opts.Seed, 10), k}
+		if k < c.res.Total {
+			// LIMIT/OFFSET lets PostgreSQL keep only k keys while sorting.
+			err := pool.QueryRow(ctx, `SELECT md5($1 || ':' || encode(sha256, 'hex') || ':' || level::text) AS k
+			  FROM blobs WHERE `+liveBlobs+` ORDER BY k LIMIT 1 OFFSET $2`, seed, k-1).Scan(&threshold)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) { // no rows: some went away since the count; take all
+				return fmt.Errorf("sample blobs: %w", err)
+			}
+		}
 	}
+
+	var checked, skipped int64
+	afterSum, afterLevel := []byte{}, int16(math.MinInt16)
+	for {
+		page, err := readBlobPage(ctx, pool, seed, threshold, afterSum, afterLevel, c)
+		if err != nil {
+			return err
+		}
+		var mu sync.Mutex
+		var found []Problem
+		g, gctx := errgroup.WithContext(ctx)
+		g.SetLimit(opts.Parallel)
+		for _, b := range page.rows {
+			g.Go(func() error {
+				ps, skip, err := checkObject(gctx, objects, b)
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				found = append(found, ps...)
+				if skip {
+					skipped++
+				} else {
+					checked++
+				}
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return err
+		}
+		sort.Slice(found, func(i, j int) bool {
+			if found[i].Blob != found[j].Blob {
+				return found[i].Blob < found[j].Blob
+			}
+			return found[i].Kind < found[j].Kind
+		})
+		for _, p := range found {
+			c.add(p)
+		}
+		if !page.more {
+			break
+		}
+		afterSum, afterLevel = page.lastSum, page.lastLevel
+	}
+	c.res.Checked, c.res.Skipped = checked, skipped
+	if skipped > 0 {
+		c.res.Note = fmt.Sprintf("%d compressed (zstd) blob(s) not hash-checked: this build has no zstd decoder, only their stored length was checked", skipped)
+	}
+	return nil
+}
+
+// blobPage is one keyset page of blobs rows.
+type blobPage struct {
+	rows      []blobRow
+	more      bool // the page was full: rows after (lastSum, lastLevel) may follow
+	lastSum   []byte
+	lastLevel int16
+}
+
+// readBlobPage reads the next batchSize live rows after (afterSum,
+// afterLevel) in (sha256, level) order; with a threshold only rows whose
+// seeded md5 key is <= threshold. A sha256 value of the wrong length is
+// reported on c and left out of the page.
+func readBlobPage(ctx context.Context, pool *pgxpool.Pool, seed, threshold string, afterSum []byte, afterLevel int16, c *checker) (blobPage, error) {
+	q := `SELECT sha256, level, size, stored_size, compression, git_sha1 FROM blobs
+	 WHERE ` + liveBlobs + ` AND (sha256, level) > ($1, $2)`
+	args := []any{afterSum, afterLevel, batchSize}
+	if threshold != "" {
+		q += ` AND md5($4 || ':' || encode(sha256, 'hex') || ':' || level::text) <= $5`
+		args = append(args, seed, threshold)
+	}
+	q += ` ORDER BY sha256, level LIMIT $3`
 	rows, err := pool.Query(ctx, q, args...)
 	if err != nil {
-		return fmt.Errorf("sample blobs: %w", err)
+		return blobPage{}, fmt.Errorf("read blobs: %w", err)
 	}
-	var picked []blobRow
+	defer rows.Close()
+	var page blobPage
+	n := 0
 	for rows.Next() {
 		var b blobRow
 		var sum []byte
 		if err := rows.Scan(&sum, &b.level, &b.size, &b.storedSize, &b.compression, &b.gitSHA1); err != nil {
-			rows.Close()
-			return fmt.Errorf("scan blob: %w", err)
+			return blobPage{}, fmt.Errorf("scan blob: %w", err)
 		}
+		n++
+		page.lastSum, page.lastLevel = sum, b.level
 		if len(sum) != len(b.sum) {
 			c.add(Problem{Kind: ProblemHashMismatch, Blob: hashText(sum), Detail: fmt.Sprintf("blobs.sha256 has %d bytes", len(sum))})
 			continue
 		}
 		copy(b.sum[:], sum)
-		picked = append(picked, b)
+		page.rows = append(page.rows, b)
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("sample blobs: %w", err)
+		return blobPage{}, fmt.Errorf("read blobs: %w", err)
 	}
-
-	var mu sync.Mutex
-	var found []Problem
-	var checked, skipped int64
-	g, gctx := errgroup.WithContext(ctx)
-	g.SetLimit(opts.Parallel)
-	for _, b := range picked {
-		g.Go(func() error {
-			ps, skip, err := checkObject(gctx, objects, b)
-			if err != nil {
-				return err
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			found = append(found, ps...)
-			if skip {
-				skipped++
-			} else {
-				checked++
-			}
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return err
-	}
-	sort.Slice(found, func(i, j int) bool {
-		if found[i].Blob != found[j].Blob {
-			return found[i].Blob < found[j].Blob
-		}
-		return found[i].Kind < found[j].Kind
-	})
-	for _, p := range found {
-		c.add(p)
-	}
-	c.res.Checked, c.res.Skipped = checked, skipped
-	if skipped > 0 {
-		c.res.Note = "compressed (zstd) blobs: only the stored length is checked; this build has no zstd decoder"
-	}
-	return nil
+	page.more = n == batchSize
+	return page, nil
 }
 
 // checkObject reads one object. skip is true when its content could not be
@@ -150,6 +206,9 @@ func checkObject(ctx context.Context, objects core.ObjectStore, b blobRow) (ps [
 	defer rc.Close()
 
 	if b.compression == 1 {
+		// No zstd decoder yet (none is written in v0.1, and verify does not
+		// pull in a dependency for it): only the stored length can be
+		// checked. Decode and hash here when compression lands.
 		n, err := io.Copy(io.Discard, rc)
 		if err != nil {
 			if ctx.Err() != nil {

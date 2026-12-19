@@ -33,6 +33,11 @@ type treeCheck struct {
 // mode (path_versions), and the directories with their direct-child counts
 // (dir_versions). With Full it also checks every interval row against the
 // change log, which covers versions that were not sampled (16.4 row 4).
+// Full does not rebuild more directory trees: that is opts.Versions.
+//
+// Files in a pruned_ranges row at a version are not expected in
+// path_versions there (retention removed those rows, 6.13); blobs reclaimed
+// by retention keep their blobs row and so are still registered.
 func checkTree(ctx context.Context, pool *pgxpool.Pool, opts Options, c *checker) error {
 	t := &treeCheck{pool: pool, c: c, names: map[int64]string{}}
 	var head int64
@@ -133,8 +138,7 @@ type actualFile struct {
 
 // compare checks the interval tables at version v against the replayed state.
 func (t *treeCheck) compare(ctx context.Context, v int64, expected map[int64]fileState) error {
-	rows, err := t.pool.Query(ctx, `SELECT pv.path_id, p.path, pv.blob, pv.mode,
-	       EXISTS (SELECT 1 FROM blobs b WHERE b.sha256 = pv.blob)
+	rows, err := t.pool.Query(ctx, `SELECT pv.path_id, p.path, pv.blob, pv.mode
 	  FROM path_versions pv LEFT JOIN paths p ON p.path_id = pv.path_id
 	 WHERE pv.ref_id = $1 AND pv.from_seq <= $2 AND (pv.to_seq IS NULL OR pv.to_seq > $2)
 	 ORDER BY pv.path_id, pv.from_seq`, t.refID, v)
@@ -147,7 +151,7 @@ func (t *treeCheck) compare(ctx context.Context, v int64, expected map[int64]fil
 		var id int64
 		var name *string
 		var a actualFile
-		if err := rows.Scan(&id, &name, &a.blob, &a.mode, &a.registered); err != nil {
+		if err := rows.Scan(&id, &name, &a.blob, &a.mode); err != nil {
 			rows.Close()
 			return fmt.Errorf("scan path_versions: %w", err)
 		}
@@ -167,12 +171,22 @@ func (t *treeCheck) compare(ctx context.Context, v int64, expected map[int64]fil
 	if err := t.loadNames(ctx, expected); err != nil {
 		return err
 	}
+	if err := t.markRegistered(ctx, actual); err != nil {
+		return err
+	}
+	pruned, err := t.prunedAt(ctx, v)
+	if err != nil {
+		return err
+	}
 
 	for id, a := range actual {
 		if !a.registered {
 			probs = append(probs, Problem{Kind: ProblemBlobUnknown, Seq: v, Path: t.name(id), Blob: hashText(a.blob)})
 		}
 		e, ok := expected[id]
+		if pruned[id] {
+			ok = false // a pruned file has no interval row: any row is extra
+		}
 		switch {
 		case !ok:
 			probs = append(probs, Problem{Kind: ProblemFileExtra, Seq: v, Path: t.name(id), Blob: hashText(a.blob),
@@ -186,7 +200,7 @@ func (t *treeCheck) compare(ctx context.Context, v int64, expected map[int64]fil
 		}
 	}
 	for id, e := range expected {
-		if _, ok := actual[id]; !ok {
+		if _, ok := actual[id]; !ok && !pruned[id] {
 			probs = append(probs, Problem{Kind: ProblemFileMissing, Seq: v, Path: t.name(id), Blob: hashText(e.blob),
 				Detail: "the change log has the file, path_versions does not"})
 		}
@@ -202,6 +216,70 @@ func (t *treeCheck) compare(ctx context.Context, v int64, expected map[int64]fil
 		t.c.add(p)
 	}
 	return nil
+}
+
+// markRegistered sets registered on the files whose blob has a blobs row,
+// looking the distinct hashes up batchSize at a time. Every row counts,
+// including purged and reclaimed ones: the content may be gone on purpose,
+// but the blob was registered.
+func (t *treeCheck) markRegistered(ctx context.Context, files map[int64]actualFile) error {
+	var hashes [][]byte
+	seen := map[string]bool{}
+	for _, a := range files {
+		if !seen[string(a.blob)] {
+			seen[string(a.blob)] = true
+			hashes = append(hashes, a.blob)
+		}
+	}
+	known := map[string]bool{}
+	for len(hashes) > 0 {
+		n := min(len(hashes), batchSize)
+		batch := hashes[:n]
+		hashes = hashes[n:]
+		rows, err := t.pool.Query(ctx, `SELECT DISTINCT sha256 FROM blobs WHERE sha256 = ANY($1)`, batch)
+		if err != nil {
+			return fmt.Errorf("look up blobs: %w", err)
+		}
+		for rows.Next() {
+			var sum []byte
+			if err := rows.Scan(&sum); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan blobs: %w", err)
+			}
+			known[string(sum)] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("look up blobs: %w", err)
+		}
+	}
+	for id, a := range files {
+		a.registered = known[string(a.blob)]
+		files[id] = a
+	}
+	return nil
+}
+
+// prunedAt returns the files whose version v lies in a pruned_ranges row
+// (6.13): the retention prune removed their interval rows, so the change
+// log still has them but path_versions must not. They still count as
+// directory children (a pruned file is listed, marked pruned).
+func (t *treeCheck) prunedAt(ctx context.Context, v int64) (map[int64]bool, error) {
+	rows, err := t.pool.Query(ctx, `SELECT path_id FROM pruned_ranges
+	 WHERE ref_id = $1 AND from_seq <= $2 AND to_seq > $2`, t.refID, v)
+	if err != nil {
+		return nil, fmt.Errorf("read pruned_ranges at %d: %w", v, err)
+	}
+	defer rows.Close()
+	out := map[int64]bool{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan pruned_ranges: %w", err)
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }
 
 // compareDirs checks dir_versions at v against the directories implied by
@@ -310,7 +388,11 @@ func (t *treeCheck) name(id int64) string {
 // change log. Together with the empty start state they imply that every
 // version, sampled or not, matches the replay: each interval starts where a
 // change writes exactly that content and ends where a change replaces it,
-// and every change opens and closes the matching intervals.
+// and every change opens and closes the matching intervals. Changes whose
+// interval falls in a pruned_ranges row (6.13) are exempt: the prune removed
+// that interval on purpose. A change at s opens [s, ...), pruned when
+// from_seq <= s < to_seq; it closes an interval ending at s, pruned when
+// from_seq < s <= to_seq.
 var intervalChecks = []struct{ kind, sql string }{
 	{ProblemOverlap, `SELECT x.from_seq, x.path_id, 'previous interval from ' || x.pfrom || ' to ' || coalesce(x.pto::text, 'now')
 	  FROM (SELECT path_id, from_seq, lag(from_seq) OVER w AS pfrom, lag(to_seq) OVER w AS pto
@@ -331,11 +413,15 @@ var intervalChecks = []struct{ kind, sql string }{
 	  FROM changeset_files cf
 	 WHERE cf.ref_id = $1 AND cf.new_blob IS NOT NULL AND NOT EXISTS (SELECT 1 FROM path_versions pv
 	        WHERE pv.ref_id = cf.ref_id AND pv.path_id = cf.path_id AND pv.from_seq = cf.seq
-	          AND pv.blob = cf.new_blob AND pv.mode = cf.new_mode)`},
+	          AND pv.blob = cf.new_blob AND pv.mode = cf.new_mode)
+	   AND NOT EXISTS (SELECT 1 FROM pruned_ranges pr
+	        WHERE pr.ref_id = cf.ref_id AND pr.path_id = cf.path_id AND pr.from_seq <= cf.seq AND cf.seq < pr.to_seq)`},
 	{ProblemChangeNoClose, `SELECT cf.seq, cf.path_id, 'change replaces ' || encode(cf.old_blob, 'hex')
 	  FROM changeset_files cf
 	 WHERE cf.ref_id = $1 AND cf.old_blob IS NOT NULL AND NOT EXISTS (SELECT 1 FROM path_versions pv
-	        WHERE pv.ref_id = cf.ref_id AND pv.path_id = cf.path_id AND pv.to_seq = cf.seq AND pv.blob = cf.old_blob)`},
+	        WHERE pv.ref_id = cf.ref_id AND pv.path_id = cf.path_id AND pv.to_seq = cf.seq AND pv.blob = cf.old_blob)
+	   AND NOT EXISTS (SELECT 1 FROM pruned_ranges pr
+	        WHERE pr.ref_id = cf.ref_id AND pr.path_id = cf.path_id AND pr.from_seq < cf.seq AND cf.seq <= pr.to_seq)`},
 	{ProblemDirOverlap, `SELECT x.from_seq, x.dir_id, 'previous interval from ' || x.pfrom || ' to ' || coalesce(x.pto::text, 'now')
 	  FROM (SELECT dir_id, from_seq, lag(from_seq) OVER w AS pfrom, lag(to_seq) OVER w AS pto
 	          FROM dir_versions WHERE ref_id = $1 WINDOW w AS (PARTITION BY dir_id ORDER BY from_seq)) x
