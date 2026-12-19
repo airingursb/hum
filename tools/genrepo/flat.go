@@ -14,10 +14,8 @@ import (
 // Acceptance row 19: a directory with many flat subdirectories must not get
 // slower. Measure "write one file and merge" and "list the big directory"
 // with --small subdirectories, grow to --large, measure again, and compare
-// p99. A full paged listing is timed too, but only as information: it is
-// proportional to the size by nature, so the pass/fail compares the first
-// page (default page limit), which is what an agent listing the directory
-// gets.
+// p99. Also compare the time per entry of a full paged listing, so a fixed
+// first page cannot hide a slowdown while walking the entire directory.
 
 type flatOpts struct {
 	commonOpts
@@ -25,36 +23,39 @@ type flatOpts struct {
 	batch, batchesPerDraft    int
 	samples, warmup           int
 	listLimit, fullPageLimit  int
+	fullRuns                  int
 	threshold                 float64
 }
 
 // sizeResult is one measured size.
 type sizeResult struct {
-	Subdirs        int     `json:"subdirs"`
-	SeededFiles    int     `json:"seeded_files"`
-	SeedSeconds    float64 `json:"seed_seconds"`
-	SeedMerges     int     `json:"seed_merges"`
-	SeedWriteSec   float64 `json:"seed_write_seconds"`
-	SeedMergeSec   float64 `json:"seed_merge_seconds"`
-	Write          Summary `json:"write_one_file_and_merge"`
-	ListFirstPage  Summary `json:"list_first_page"`
-	FirstPageSize  int     `json:"first_page_entries"`
-	FullListMS     float64 `json:"full_list_ms"`
-	FullListPages  int     `json:"full_list_pages"`
-	FullListCount  int     `json:"full_list_entries"`
-	WriteRetries   int     `json:"write_retries"`
-	FailedWrites   int     `json:"failed_writes"`
-	FailedLists    int     `json:"failed_lists"`
-	UnchangedWrite int     `json:"unexpected_unchanged_writes"`
+	Subdirs            int     `json:"subdirs"`
+	SeededFiles        int     `json:"seeded_files"`
+	SeedSeconds        float64 `json:"seed_seconds"`
+	SeedMerges         int     `json:"seed_merges"`
+	SeedWriteSec       float64 `json:"seed_write_seconds"`
+	SeedMergeSec       float64 `json:"seed_merge_seconds"`
+	Write              Summary `json:"write_one_file_and_merge"`
+	ListFirstPage      Summary `json:"list_first_page"`
+	FirstPageSize      int     `json:"first_page_entries"`
+	FullListMS         float64 `json:"full_list_ms"`
+	FullListPages      int     `json:"full_list_pages"`
+	FullListCount      int     `json:"full_list_entries"`
+	FullListPerEntryMS float64 `json:"full_list_ms_per_entry"`
+	WriteRetries       int     `json:"write_retries"`
+	FailedWrites       int     `json:"failed_writes"`
+	FailedLists        int     `json:"failed_lists"`
+	UnchangedWrite     int     `json:"unexpected_unchanged_writes"`
 }
 
 type flatData struct {
-	Small      sizeResult `json:"small"`
-	Large      sizeResult `json:"large"`
-	WriteRatio float64    `json:"write_p99_ratio"`
-	ListRatio  float64    `json:"list_first_page_p99_ratio"`
-	Threshold  float64    `json:"threshold"`
-	Failures   []string   `json:"failures,omitempty"`
+	Small         sizeResult `json:"small"`
+	Large         sizeResult `json:"large"`
+	WriteRatio    float64    `json:"write_p99_ratio"`
+	ListRatio     float64    `json:"list_first_page_p99_ratio"`
+	FullListRatio float64    `json:"full_list_per_entry_ratio"`
+	Threshold     float64    `json:"threshold"`
+	Failures      []string   `json:"failures,omitempty"`
 }
 
 func runFlat(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -70,8 +71,9 @@ func runFlat(ctx context.Context, args []string, getenv func(string) string, std
 	fs.IntVar(&o.samples, "samples", 300, "measured runs of each operation at each size")
 	fs.IntVar(&o.warmup, "warmup", 20, "unmeasured runs of each operation before sampling")
 	fs.IntVar(&o.listLimit, "list-limit", 0, "page size of the measured listing (0 = server default)")
-	fs.IntVar(&o.fullPageLimit, "full-page-limit", 1000, "page size of the informational full listing")
-	fs.Float64Var(&o.threshold, "threshold", 1.5, "pass when large p99 / small p99 is at most this, for both operations")
+	fs.IntVar(&o.fullPageLimit, "full-page-limit", 1000, "page size of the full listing measured for time per entry")
+	fs.IntVar(&o.fullRuns, "full-list-runs", 5, "timed full listings at each size after one warm-up; the median total is used")
+	fs.Float64Var(&o.threshold, "threshold", 1.5, "maximum large/small ratio for write and first-page p99 and full-list time per entry")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -100,7 +102,7 @@ func runFlat(ctx context.Context, args []string, getenv func(string) string, std
 		Params: map[string]any{
 			"small": o.small, "large": o.large, "files_per_dir": o.filesPerDir, "batch": o.batch,
 			"batches_per_draft": o.batchesPerDraft, "samples": o.samples, "warmup": o.warmup,
-			"list_limit": o.listLimit, "full_page_limit": o.fullPageLimit, "threshold": o.threshold,
+			"list_limit": o.listLimit, "full_page_limit": o.fullPageLimit, "full_list_runs": o.fullRuns, "threshold": o.threshold,
 		},
 	}
 	data, err := f.run(ctx)
@@ -156,6 +158,7 @@ func (f *flatRun) run(ctx context.Context) (*flatData, error) {
 	}
 	data.WriteRatio = Ratio(data.Large.Write.P99MS, data.Small.Write.P99MS)
 	data.ListRatio = Ratio(data.Large.ListFirstPage.P99MS, data.Small.ListFirstPage.P99MS)
+	data.FullListRatio = Ratio(data.Large.FullListPerEntryMS, data.Small.FullListPerEntryMS)
 	return data, nil
 }
 
@@ -206,22 +209,46 @@ func (f *flatRun) size(ctx context.Context, from, to int, phase string) (sizeRes
 	}
 	r.ListFirstPage = Summarize(lists)
 
-	t := time.Now()
+	// One full listing is a few requests at the small size, so a single
+	// timing is noisy; time several after a warm-up and keep the median.
+	var fulls []time.Duration
+	for i := 0; i <= f.o.fullRuns; i++ {
+		if ctx.Err() != nil {
+			return r, ctx.Err()
+		}
+		t := time.Now()
+		pages, count, err := f.fullList(ctx)
+		d := time.Since(t)
+		if err != nil {
+			return r, fmt.Errorf("full listing: %w", err)
+		}
+		r.FullListPages, r.FullListCount = pages, count
+		if i > 0 {
+			fulls = append(fulls, d)
+		}
+	}
+	r.FullListMS = Summarize(fulls).P50MS
+	if r.FullListCount > 0 {
+		r.FullListPerEntryMS = r.FullListMS / float64(r.FullListCount)
+	}
+	return r, nil
+}
+
+// fullList pages through the whole directory and counts the entries.
+func (f *flatRun) fullList(ctx context.Context) (pages, count int, err error) {
 	cursor := ""
 	for {
 		tr, err := f.k.tree(ctx, f.dirPath(), cursor, f.o.fullPageLimit)
 		if err != nil {
-			return r, fmt.Errorf("full listing: %w", err)
+			return pages, count, err
 		}
-		r.FullListPages++
-		r.FullListCount += len(tr.Entries)
+		pages++
+		count += len(tr.Entries)
 		if tr.NextCursor == nil || *tr.NextCursor == "" {
-			break
+			return pages, count, nil
 		}
 		cursor = *tr.NextCursor
 	}
-	r.FullListMS = ms(time.Since(t))
-	return r, nil
 }
 
 func subdirName(i int) string { return fmt.Sprintf("d-%05d", i) }
@@ -322,6 +349,16 @@ func flatChecks(d *flatData) []Check {
 		ratioCheck("19.write", "write one file and merge: large p99 / small p99", d.Small.Write, d.Large.Write, d.WriteRatio),
 		ratioCheck("19.list", "list the big directory (first page): large p99 / small p99", d.Small.ListFirstPage, d.Large.ListFirstPage, d.ListRatio),
 	}
+	fullList := Check{ID: "19.list.full", Name: "full directory listing: large time per entry / small time per entry", Via: "client", Status: Fail,
+		Detail: fmt.Sprintf("%.6f ms/entry at %d subdirs (%d entries, %s ms) vs %.6f ms/entry at %d (%d entries, %s ms): ratio %s (threshold %.2f)",
+			d.Large.FullListPerEntryMS, d.Large.Subdirs, d.Large.FullListCount, fmtMS(d.Large.FullListMS),
+			d.Small.FullListPerEntryMS, d.Small.Subdirs, d.Small.FullListCount, fmtMS(d.Small.FullListMS), fmtRatio(d.FullListRatio), d.Threshold)}
+	if d.Small.FullListCount <= 0 || d.Large.FullListCount <= 0 || d.Small.FullListPerEntryMS <= 0 || d.Large.FullListPerEntryMS <= 0 {
+		fullList.Detail = "no successful full listing with a positive time per entry at one of the sizes"
+	} else if d.FullListRatio <= d.Threshold {
+		fullList.Status = Pass
+	}
+	checks = append(checks, fullList)
 	ok := Check{ID: "19.errors", Name: "every sampled write merged with a new version, every listing answered", Via: "client", Status: Pass}
 	var bad []string
 	for _, s := range []sizeResult{d.Small, d.Large} {
@@ -367,14 +404,22 @@ func printFlat(w io.Writer, rep *Report, d *flatData) {
 		fmt.Fprintln(w)
 		fmt.Fprintf(w, "p99 ratio large/small: write %s, list first page %s (threshold %.2f).\n\n",
 			fmtRatio(d.WriteRatio), fmtRatio(d.ListRatio), d.Threshold)
+		fmt.Fprintln(w, "| subdirs | full-list entries | pages | total ms | ms/entry |")
+		fmt.Fprintln(w, "|---|---|---|---|---|")
+		for _, s := range []sizeResult{d.Small, d.Large} {
+			if s.Subdirs > 0 {
+				fmt.Fprintf(w, "| %d | %d | %d | %s | %.6f |\n", s.Subdirs, s.FullListCount, s.FullListPages, fmtMS(s.FullListMS), s.FullListPerEntryMS)
+			}
+		}
+		fmt.Fprintf(w, "\nFull-list time per entry ratio large/small: %s (threshold %.2f).\n\n", fmtRatio(d.FullListRatio), d.Threshold)
 		fmt.Fprintln(w, "Information only (not judged):")
 		fmt.Fprintln(w)
 		for _, s := range []sizeResult{d.Small, d.Large} {
 			if s.Subdirs == 0 {
 				continue
 			}
-			fmt.Fprintf(w, "- %d subdirs: seeded %d files in %d merges, %.1fs (writes %.1fs, merges %.1fs); full listing %d entries in %d pages, %s ms\n",
-				s.Subdirs, s.SeededFiles, s.SeedMerges, s.SeedSeconds, s.SeedWriteSec, s.SeedMergeSec, s.FullListCount, s.FullListPages, fmtMS(s.FullListMS))
+			fmt.Fprintf(w, "- %d subdirs: seeded %d files in %d merges, %.1fs (writes %.1fs, merges %.1fs)\n",
+				s.Subdirs, s.SeededFiles, s.SeedMerges, s.SeedSeconds, s.SeedWriteSec, s.SeedMergeSec)
 		}
 		fmt.Fprintln(w)
 	}
