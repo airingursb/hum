@@ -181,8 +181,11 @@ type Bridge interface {
 
 	// SnapshotToMain writes the import snapshot on main: one changeset of kind
 	// import whose content equals the legacy head under the repo prefix, mapped
-	// one-to-one to the source head commit; sets repos.cutover_seq.
-	SnapshotToMain(ctx context.Context, c Caller, repo string, headGitSHA SHA1) (ChangesetRef, error)
+	// one-to-one to the source head commit; sets repos.cutover_seq. An
+	// optional ImportSource is recorded in repos.remote_url/default_branch in
+	// the same transaction (empty fields leave the stored value alone); at
+	// most one may be given. Callers that pass none keep the old behaviour.
+	SnapshotToMain(ctx context.Context, c Caller, repo string, headGitSHA SHA1, src ...ImportSource) (ChangesetRef, error)
 
 	// ChangesetsSince lists main changesets after seq that touch prefix, in seq
 	// order, with files, for the exporter. It does not filter retention paths:
@@ -216,6 +219,15 @@ type ChangesetRef struct {
 	Ref  string
 	Seq  int64
 	Hash Hash
+}
+
+// ImportSource says where an import came from, so export can push back to
+// the branch that was imported (12.2 step 7, 12.4). Zero fields mean "do
+// not change": an empty RemoteURL or SourceBranch leaves repos.remote_url or
+// repos.default_branch as it is.
+type ImportSource struct {
+	RemoteURL    string // normalized remote address the history was fetched from
+	SourceBranch string // branch imported, without refs/heads/
 }
 
 // ImportedChangeset is one first-parent commit with its diff to the first

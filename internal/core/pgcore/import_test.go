@@ -280,3 +280,60 @@ func TestImportSnapshotToMain(t *testing.T) {
 		t.Fatalf("verify %+v", rep.FirstFailure)
 	}
 }
+
+// Issue #104: SnapshotToMain records the import source in repos.remote_url
+// and default_branch; empty fields never overwrite what is stored.
+func TestSnapshotRecordsImportSource(t *testing.T) {
+	e := newEnv(t)
+	e.importChain()
+	source := func() (string, string) {
+		t.Helper()
+		repos, err := e.svc.ListRepos(e.ctx, e.admin)
+		must(t, err)
+		return repos[0].RemoteURL, repos[0].DefaultBranch
+	}
+
+	// Old callers (no source) leave both columns NULL.
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	must(t, err)
+	if u, b := source(); u != "" || b != "" {
+		t.Fatalf("no source given, got %q %q", u, b)
+	}
+	// Re-snapshotting the same head returns the existing snapshot and still
+	// records the source.
+	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{RemoteURL: "/srv/git/kb.git", SourceBranch: "master"})
+	must(t, err)
+	if again != snap {
+		t.Fatalf("again %+v, want %+v", again, snap)
+	}
+	if u, b := source(); u != "/srv/git/kb.git" || b != "master" {
+		t.Fatalf("recorded %q %q", u, b)
+	}
+	// Empty fields keep the stored values.
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
+	must(t, err)
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	must(t, err)
+	if u, b := source(); u != "/srv/git/kb.git" || b != "master" {
+		t.Fatalf("empty source overwrote: %q %q", u, b)
+	}
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{SourceBranch: "trunk"})
+	must(t, err)
+	if u, b := source(); u != "/srv/git/kb.git" || b != "trunk" {
+		t.Fatalf("branch only: %q %q", u, b)
+	}
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{RemoteURL: "https://git.example.com/kb.git"})
+	must(t, err)
+	if u, b := source(); u != "https://git.example.com/kb.git" || b != "trunk" {
+		t.Fatalf("url only: %q %q", u, b)
+	}
+	// A refused snapshot writes nothing (same transaction).
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"), core.ImportSource{RemoteURL: "/elsewhere", SourceBranch: "other"})
+	wantCode(t, err, apierr.AlreadyExists)
+	if u, b := source(); u != "https://git.example.com/kb.git" || b != "trunk" {
+		t.Fatalf("refused snapshot wrote %q %q", u, b)
+	}
+	// At most one source.
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{}, core.ImportSource{})
+	wantCode(t, err, apierr.InvalidArgument)
+}
