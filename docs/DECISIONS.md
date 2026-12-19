@@ -360,7 +360,7 @@
 - **Q6 规则配错后的恢复**：v0.2 只做暂停接口、宽限期和运维 SQL 手册；恢复接口 `POST /admin/retention:restore` 放到 v0.3。
 - **Q7 回退窗口存在哪**：`repos.retention_hold_until`、`retention_hold_reason`，和管理员手动暂停共用。管理接口 `GET /admin/retention`、`POST /admin/retention:hold`、`POST /admin/retention:release`，权限照 `POST /exports`、`POST /imports`：钥匙要带 admin（否则 403 `OP_FORBIDDEN`），钥匙的 paths 要盖住整个仓前缀 `/<仓>/`（否则 403 `PATH_FORBIDDEN`）。hold 的 `until` 必须晚于现在，否则 400 `INVALID_ARGUMENT`；hold、release 的 `x-hum-errors` 按现有写接口带上 `TOO_LARGE`、`UNAVAILABLE`（siyao），`GET /admin/retention` 照 `GET /exports/{id}` 带 `UNAVAILABLE`。
   - hold 的副作用：只要有一个仓在暂停，整个部署都不删对象（Q15，状态里 `reclaim_held` 为真），不只是这个仓。停删只推迟删除，不丢数据；没有仓在暂停后照常删。
-  - 待 Airing 确认：hold 是否要求钥匙覆盖 `/`。当前写法是覆盖该仓前缀即可（停删只推迟删除、不丢数据）。
+  - hold 只要求钥匙覆盖该仓前缀（Airing 在 #135 确认）。`until` 最多比现在晚 `HUM_RETENTION_MAX_HOLD`（部署配置，默认 30 天），超过回 400 `INVALID_ARGUMENT`：一把只管一个仓的 admin 钥匙不能把整个部署的删除无限期停下。
 - **Q8 旧历史线 `legacy/*`**：不回收。
 - **Q9 草稿的哪些基线受保护**：开着的草稿当前的 `base_seq`，叠草稿沿链取到底；历史修订的基线不算。
 - **Q10 默认开不开**：默认关，部署配置 `HUM_RETENTION=on` 才跑；不加「马上跑一轮」的接口。`GET /admin/retention` 的结果带 `enabled`（作业开没开）和 `reclaim_held`（因为某个仓在暂停，删内容整步跳过）（siyao）。
