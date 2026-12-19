@@ -65,6 +65,13 @@ const (
 	RateLimited        Code = "RATE_LIMITED"
 	Internal           Code = "INTERNAL"
 	Unavailable        Code = "UNAVAILABLE"
+
+	// SecretNotReplayable: a create whose reply carries a secret shown once
+	// (POST /keys, POST /webhooks) already succeeded under this
+	// Idempotency-Key. The stored reply has no secret, so a replay answers
+	// this, with the id of what the first request created, instead of the
+	// 201 (D40). Added after the first v0.1 list.
+	SecretNotReplayable Code = "SECRET_NOT_REPLAYABLE"
 )
 
 // Codes defined now because the shapes they report are fixed in v0.1, but
@@ -132,6 +139,8 @@ var Specs = map[Code]Spec{
 	RateLimited:        {http.StatusTooManyRequests, ExitRetry, true, true, []string{"retry the same command after Retry-After seconds"}},
 	Internal:           {http.StatusInternalServerError, ExitOther, true, true, []string{"report the request_id; writes may be retried once with the same idempotency key"}},
 	Unavailable:        {http.StatusServiceUnavailable, ExitRetry, true, true, []string{"retry the same command with backoff"}},
+
+	SecretNotReplayable: {http.StatusConflict, ExitUsage, false, true, []string{"hum key revoke <key_id>  # or hum webhook rm <webhook_id>; then create it again"}},
 
 	VersionPruned: {http.StatusGone, ExitNotFound, false, false, []string{"hum cat <path> --ref <oldest_kept>", "hum log <path>"}},
 
