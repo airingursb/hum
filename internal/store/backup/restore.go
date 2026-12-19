@@ -24,8 +24,8 @@ const restoreBatch = 1000
 // export in the index plus every incremental export after it.
 //
 // pool must point at an empty database that already ran the migrations of
-// the exports' schema version (only the seed rows of 0001 may be there; they
-// are replaced). Everything runs in one transaction: the tables are loaded,
+// the exports' schema version (only the migrations' seed rows may be there;
+// they are replaced). Everything runs in one transaction: the tables are loaded,
 // the changeset chain of every line and the audit chain are recomputed
 // and checked against refs and audit_chain_head (a bucket writer can forge
 // a file and its manifest entry, not the chains), then path_versions and
@@ -73,9 +73,9 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, 
 	if err := checkEmpty(ctx, tx); err != nil {
 		return err
 	}
-	// 0001 seeds main, the root path and the audit chain head; the export
-	// has its own copies.
-	for _, t := range []string{"refs", "paths", "audit_chain_head"} {
+	// The migrations seed some rows (seedTables); the export has its own
+	// copies.
+	for _, t := range seedTables {
 		if _, err := tx.Exec(ctx, `DELETE FROM `+t); err != nil {
 			return fmt.Errorf("backup: clear seed rows of %s: %w", t, err)
 		}
@@ -154,7 +154,7 @@ func findTable(m Manifest, name string) (TableFile, bool) {
 // migration seed rows.
 func checkEmpty(ctx context.Context, tx pgx.Tx) error {
 	for _, t := range tables {
-		if t.name == "refs" || t.name == "paths" || t.name == "audit_chain_head" {
+		if slices.Contains(seedTables, t.name) {
 			continue
 		}
 		var n int64
@@ -174,14 +174,15 @@ func checkEmpty(ctx context.Context, tx pgx.Tx) error {
 			return fmt.Errorf("backup: target is not empty: %s has rows", t)
 		}
 	}
-	var refs, heads, paths, audit int64
+	var refs, heads, paths, audit, policy int64
 	err := tx.QueryRow(ctx, `SELECT (SELECT count(*) FROM refs), (SELECT COALESCE(sum(head_seq), 0) FROM refs),
-	    (SELECT count(*) FROM paths), (SELECT COALESCE(sum(id), 0) FROM audit_chain_head)`).Scan(&refs, &heads, &paths, &audit)
+	    (SELECT count(*) FROM paths), (SELECT COALESCE(sum(id), 0) FROM audit_chain_head),
+	    (SELECT COALESCE(sum(version), 0) FROM policy_head)`).Scan(&refs, &heads, &paths, &audit, &policy)
 	if err != nil {
 		return fmt.Errorf("backup: check seed rows: %w", err)
 	}
-	if refs > 1 || heads != 0 || paths > 1 || audit != 0 {
-		return fmt.Errorf("backup: target is not empty: refs, paths or the audit chain moved past the seed rows")
+	if refs > 1 || heads != 0 || paths > 1 || audit != 0 || policy != 0 {
+		return fmt.Errorf("backup: target is not empty: refs, paths, the audit chain or the policy head moved past the seed rows")
 	}
 	return nil
 }

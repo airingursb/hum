@@ -17,8 +17,12 @@ import (
 // AppendImported and SnapshotToMain are in import.go, RecordExport in
 // export.go.
 
-// PutBlob stores content at level 1 and registers it in blobs.
-func (s *Service) PutBlob(ctx context.Context, size int64, body io.Reader) (core.BlobInfo, error) {
+// PutBlob stores content at level 1 and registers it in blobs. Other levels
+// are refused until content is stored per level (#130 K-2).
+func (s *Service) PutBlob(ctx context.Context, level core.Level, size int64, body io.Reader) (core.BlobInfo, error) {
+	if level != blobLevel {
+		return core.BlobInfo{}, cerrf(apierr.InvalidArgument, "level %d: only level %d is stored so far", level, blobLevel)
+	}
 	if size < 0 {
 		return core.BlobInfo{}, cerr(apierr.InvalidArgument, "size must not be negative")
 	}

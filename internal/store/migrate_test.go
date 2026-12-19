@@ -9,7 +9,7 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-const wantVersion = 3
+const wantVersion = 4
 
 func TestMigrateUpDown(t *testing.T) {
 	ctx := context.Background()
@@ -33,7 +33,7 @@ func TestMigrateUpDown(t *testing.T) {
 		t.Fatalf("second Migrate = %d, %v", v, err)
 	}
 
-	if n := countTables(t, db); n != 31+1+1 { // 0001's tables + 0003's retention_queue + goose_db_version
+	if n := countTables(t, db); n != 31+1+5+1 { // 0001's tables + 0003's retention_queue + 0004's five + goose_db_version
 		t.Fatalf("tables after up = %d", n)
 	}
 	var head int64

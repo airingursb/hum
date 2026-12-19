@@ -34,7 +34,8 @@ v0.1 做到哪：待发事件表、webhook 推送和重试、按游标拉事件�
 | `revert.created` | 自动生成了回滚草稿 | 回滚哪个变更集、回滚草稿号 | 通知 | 以后 |
 | `ref.created` / `ref.frozen` / `ref.unfrozen` | 开发布线；冻结、解冻一条线 | 线名、从哪分出、原因 | 运维、发版 | 以后 |
 | `tag.created` | 打了标签 | 标签名、线、版本 | 发版程序 | 以后 |
-| `policy.changed` | `.hum/policy.yaml` 等规则文件合入 | 改了哪些规则文件、新规则来自哪个版本 | 各 humd 实例刷新权限（内部也走这条） | 以后 |
+| `policy.changed` | 改了 `.hum/policy.yaml` 编译结果的合入 | 仓、新规则来自哪个版本（`source_seq`）、级别或 agent 条件变了的前缀（`changed_prefixes`，按订阅钥匙能读的过滤） | 各 humd 实例提前刷新权限；正确性靠每个请求查 `policy_head`，不靠这条（13.3、D43） | v0.2 |
+| `reclassify.done` | 级别变更后的补存作业做完 | 作业号、前缀、新级别 | 运维、校验作业 | v0.2 |
 | `blob.secret_suspected` | 密钥扫描命中 | 草稿、路径、命中的规则名（**不带**命中的内容） | 通知提交人和会话 | 以后 |
 | `blob.purged` | 彻底删除了一份内容 | 内容哈希、删除记录编号 | 各实例和客户端作废缓存 | 以后 |
 | `key.revoked` | 钥匙被撤 | 钥匙编号、主体、原因 | 对接件同步状态 | 以后 |

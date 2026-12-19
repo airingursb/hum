@@ -29,7 +29,11 @@ const (
 type CreateRepoRequest struct {
 	Name         string // [a-z0-9][a-z0-9._-]{0,62}; prefix becomes /<name>/
 	ExportRemote string // optional git remote for exports
-	Idem         *Idempotency
+	// ExportMaxLevel is the highest level a git export of the repo may
+	// contain; an export is refused while any exported path is above it
+	// (D43). nil = deployment default.
+	ExportMaxLevel *Level
+	Idem           *Idempotency
 }
 
 type Repo struct {
@@ -44,6 +48,7 @@ type Repo struct {
 	CutoverSeq      int64
 	LastExportedSeq int64
 	LastExportedSHA *SHA1
+	ExportMaxLevel  *Level
 	CreatedAt       time.Time
 }
 
@@ -161,9 +166,14 @@ type VerifyFailure struct {
 // 12.4). Imports write straight onto lines without drafts, keeping the git
 // author and time; they are idempotent through git_map.
 type Bridge interface {
-	// PutBlob stores content at level 1 (v0.1) and registers it in blobs,
-	// computing sha256, git sha1 and text detection. Content-addressed.
-	PutBlob(ctx context.Context, size int64, body io.Reader) (BlobInfo, error)
+	// PutBlob stores content at level and registers it in blobs, computing
+	// sha256, git sha1 and text detection. Content-addressed within a
+	// level; no dedup across levels (13.4). The importer passes LevelOf of
+	// the path, so restricted content never lands at a lower level first.
+	PutBlob(ctx context.Context, level Level, size int64, body io.Reader) (BlobInfo, error)
+
+	// LevelOf is the level of a path under the current policy of main.
+	LevelOf(ctx context.Context, path string) (Level, error)
 
 	// BlobInfo returns git sha1 and size for hashes, so export can build git
 	// trees without reading content.
