@@ -63,7 +63,11 @@ humd 的全部配置见 `cmd/humd/config.go` 开头。
 
 ## 自检
 
-`deploy/smoke.sh` 从零起整套服务，发钥匙、建仓、写入、合入、重启 humd 后再读回来；再在容器里建一个小 git 仓导进 hum、改一笔、导出回去，核对导出是接在原来历史后面的快进；最后全部删掉（`KEEP=1` 留着不删）。GitHub Actions 的 `compose smoke` 每次改到相关代码都跑它。
+`deploy/smoke.sh` 从零起整套服务，发钥匙、建仓、写入、合入、重启 humd 后再读回来；再在容器里建一个小 git 仓导进 hum、改一笔、导出回去，核对导出是接在原来历史后面的快进；最后全部删掉（`KEEP=1` 留着不删）。
+
+**不要在正式部署的机器上跑。** 收尾是 `docker compose down -v`，会删卷。脚本为此用单独的 compose 项目 `hum-smoke`（`HUM_SMOKE_PROJECT` 可改，设成正式部署用的 `hum` 会直接拒绝），只删它自己建的卷；端口默认 `18080`、`18333`（`HUM_SMOKE_PORT`、`HUM_SMOKE_S3_PORT`），不看 `deploy/.env` 里的 `HUM_PORT`、`HUM_S3_PORT`，免得和正式部署抢端口。但它仍会读 `deploy/.env` 的其它配置、在同一个 Docker 里起容器，所以只在开发机和 CI 上跑。
+
+GitHub Actions 的 `compose smoke` 每次改到相关代码都跑它。
 
 ## 备份
 

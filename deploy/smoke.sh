@@ -3,9 +3,25 @@
 # wait for every health check, then bootstrap, create a repo, write, merge,
 # restart humd and read the file back. Tears everything down at the end
 # (KEEP=1 leaves it running).
+#
+# The teardown is `down -v`, so the script runs under its own compose project
+# (HUM_SMOKE_PROJECT, default hum-smoke) and refuses to run as `hum`, the
+# project a real deployment uses: it only ever deletes its own volumes. Its
+# host ports default to 18080 and 18333 (HUM_SMOKE_PORT, HUM_SMOKE_S3_PORT)
+# so it does not clash with a deployment on 8080 and 8333, whatever
+# deploy/.env says. Still, do not run it on a production machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dc() { docker compose -f deploy/docker-compose.yml "$@"; }
+project=${HUM_SMOKE_PROJECT:-hum-smoke}
+if [[ "$project" == hum ]]; then
+  echo "smoke: refusing to run as compose project 'hum': its teardown would delete that project's volumes" >&2
+  exit 2
+fi
+# Exported variables win over deploy/.env.
+export HUM_PORT=${HUM_SMOKE_PORT:-18080} HUM_S3_PORT=${HUM_SMOKE_S3_PORT:-18333}
+export HUM_S3_PUBLIC_ENDPOINT=http://localhost:$HUM_S3_PORT
+# -p wins over `name:` in the compose file and COMPOSE_PROJECT_NAME in .env.
+dc() { docker compose -p "$project" -f deploy/docker-compose.yml "$@"; }
 if [[ "${KEEP:-}" != 1 ]]; then
   trap 'dc logs --no-color --tail=50 humd || true; dc down -v' EXIT
 fi
@@ -16,8 +32,8 @@ step "up"
 dc up -d --build --wait --wait-timeout 180
 
 step "health"
-curl -fsS http://localhost:${HUM_PORT:-8080}/healthz; echo
-curl -fsS http://localhost:${HUM_PORT:-8080}/readyz; echo
+curl -fsS http://localhost:$HUM_PORT/healthz; echo
+curl -fsS http://localhost:$HUM_PORT/readyz; echo
 
 step "bootstrap"
 out=$(dc exec -T humd humd bootstrap --principal user:smoke --author-name Smoke --author-email smoke@example.com)
