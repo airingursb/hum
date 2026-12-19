@@ -320,6 +320,9 @@ func (a *app) client(g *globals) (*client.Client, error) {
 	case err != nil:
 		return nil, localError(apierr.InvalidArgument, err.Error(), "hum help")
 	}
+	for _, w := range cfg.Warnings {
+		fmt.Fprintln(a.stderr, "hum: warning:", w)
+	}
 	if cfg.Output == "human" {
 		g.human = true
 	}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -422,5 +423,34 @@ func TestMCPNoServer(t *testing.T) {
 	}
 	if !strings.Contains(r.stderr, `"code":"INVALID_ARGUMENT"`) || !strings.Contains(r.stderr, "HUM_SERVER") {
 		t.Fatalf("stderr = %s", r.stderr)
+	}
+}
+
+func TestWarnsOnOpenKeyFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no mode bits on Windows")
+	}
+	srv := clienttest.New(nil)
+	defer srv.Close()
+	key := filepath.Join(t.TempDir(), "siyao.key")
+	if err := os.WriteFile(key, []byte(clienttest.Key+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(key, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, srv, env{"HUM_KEY": "", "HUM_KEY_FILE": key}, "", "whoami")
+	if r.code != 0 || r.out(t)["ok"] != true {
+		t.Fatalf("whoami with a 644 key file must still work: %d %s", r.code, r.stdout)
+	}
+	if !strings.Contains(r.stderr, "hum: warning: key file "+key) || !strings.Contains(r.stderr, "chmod 600") {
+		t.Fatalf("no warning on stderr: %q", r.stderr)
+	}
+
+	if err := os.Chmod(key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := run(t, srv, env{"HUM_KEY": "", "HUM_KEY_FILE": key}, "", "whoami"); r.code != 0 || r.stderr != "" {
+		t.Fatalf("mode 600: code %d stderr %q", r.code, r.stderr)
 	}
 }
