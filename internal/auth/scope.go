@@ -55,13 +55,16 @@ func (d *Denied) Error() string { return string(d.Code) + ": " + d.Message }
 // to /hum/docs/ therefore does not cover /hum/docs/../secret/k.txt, whatever
 // the caller checked before. Callers still NFC-normalise and validate paths
 // first (core does, 6.2), so a valid request never hits this.
+//
+// Tree listings call Covers once per entry, so it compares strings first and
+// checks canonical form only for the prefix that matches (and then path):
+// the result is the same as checking both up front, and a miss costs no
+// more than the string comparisons.
 func Covers(prefixes []string, path string) bool {
-	if !Canonical(path) {
-		return false
-	}
 	for _, p := range prefixes {
-		if Canonical(p) && coversOne(p, path) {
-			return true
+		if coversOne(p, path) && Canonical(p) {
+			// Any other covering prefix would need the same canonical path.
+			return Canonical(path)
 		}
 	}
 	return false
@@ -81,7 +84,12 @@ func coversOne(prefix, path string) bool {
 // other 6.2 rules (lengths, control characters, reserved names); those make
 // a path invalid but cannot make one prefix cover a path outside it.
 func Canonical(p string) bool {
-	if !strings.HasPrefix(p, "/") || !utf8.ValidString(p) || !norm.NFC.IsNormalString(p) {
+	if !strings.HasPrefix(p, "/") {
+		return false
+	}
+	// ASCII is valid UTF-8 and already NFC; only other paths pay for the
+	// Unicode checks (IsNormalString allocates).
+	if !isASCII(p) && (!utf8.ValidString(p) || !norm.NFC.IsNormalString(p)) {
 		return false
 	}
 	if p == "/" {
@@ -90,8 +98,23 @@ func Canonical(p string) bool {
 	if strings.ContainsRune(p, '\\') {
 		return false
 	}
-	for _, seg := range strings.Split(strings.TrimSuffix(p[1:], "/"), "/") {
+	// Walk the segments without allocating (Covers runs per tree entry).
+	rest := strings.TrimSuffix(p[1:], "/")
+	for {
+		seg, next, more := strings.Cut(rest, "/")
 		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		if !more {
+			return true
+		}
+		rest = next
+	}
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
 			return false
 		}
 	}
