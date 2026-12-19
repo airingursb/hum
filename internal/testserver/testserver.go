@@ -243,8 +243,12 @@ func Start(ctx context.Context, opt Options) (srv *Server, err error) {
 		Webhooks: s.EventsAPI,
 		Jobs:     gitbridge.APIJobs{Runner: s.Runner},
 		Idem:     idem,
-		Version:  orDefault(opt.Version, "testserver"),
-		PingDB:   func(ctx context.Context) error { return store.Ready(ctx, s.Pool) },
+		// Receivers are httptest servers, so http is allowed here as in
+		// store.EventsAPI above; humd allows it only with
+		// HUM_WEBHOOK_ALLOW_HTTP=true.
+		WebhookAllowHTTP: true,
+		Version:          orDefault(opt.Version, "testserver"),
+		PingDB:           func(ctx context.Context) error { return store.Ready(ctx, s.Pool) },
 		PingObjectStore: func(ctx context.Context) error {
 			_, err := s.Objects.Exists(ctx, "blobs/ping")
 			return err

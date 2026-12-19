@@ -144,11 +144,48 @@ func TestCovers(t *testing.T) {
 		{nil, "/hum/a.md", false},
 		{[]string{""}, "/hum/a.md", false},
 		{[]string{"/"}, "", false},
+		// Non-canonical paths are never covered (review on #7).
+		{[]string{"/hum/docs/"}, "/hum/docs/../secret/k.txt", false},
+		{[]string{"/"}, "/hum/docs/../secret/k.txt", false},
+		{[]string{"/hum/docs/"}, "/hum/docs/./a.md", false},
+		{[]string{"/hum/docs/"}, "/hum/docs/..", false},
+		{[]string{"/hum/docs/"}, "/hum/docs//a.md", false},
+		{[]string{"/hum/docs/"}, "/hum/docs/a\\..\\b.md", false},
+		{[]string{"/"}, "hum/a.md", false},
+		{[]string{"/hum/docs/"}, "/hum/docs/\xff.md", false},
+		{[]string{"/hum/docs/"}, "/hum/docs/e\u0301.md", false}, // NFD
+		{[]string{"/hum/docs/"}, "/hum/docs/\u00e9.md", true},   // NFC
+		// A non-canonical prefix covers nothing.
+		{[]string{"/hum/../"}, "/hum/../a.md", false},
+		{[]string{"/hum//"}, "/hum//a.md", false},
+		{[]string{"/hum/docs/e\u0301/"}, "/hum/docs/e\u0301/a.md", false},
+		{[]string{"/hum/../", "/hum/"}, "/hum/a.md", true},
 	}
 	for _, tt := range tests {
 		if got := Covers(tt.prefixes, tt.path); got != tt.want {
 			t.Errorf("Covers(%v, %q) = %v, want %v", tt.prefixes, tt.path, got, tt.want)
 		}
+	}
+}
+
+func TestCanonical(t *testing.T) {
+	for _, ok := range []string{"/", "/hum/", "/hum/a.md", "/hum/docs/x/y.md", "/hum/.hum/merge.yaml", "/hum/a..b", "/hum/\u00e9/"} {
+		if !Canonical(ok) {
+			t.Errorf("Canonical(%q) = false", ok)
+		}
+	}
+	for _, bad := range []string{"", "hum/a", "//", "/hum//a", "/hum/./a", "/hum/../a", "/hum/..", "/hum/.", "/hum/./", "/./", "/../", "/hum/a\\b", "/hum/e\u0301", "/hum/\xff"} {
+		if Canonical(bad) {
+			t.Errorf("Canonical(%q) = true", bad)
+		}
+	}
+}
+
+func TestCheckPathsRejectsDotDot(t *testing.T) {
+	s := Scope{KeyID: "k_1", Paths: []string{"/hum/docs/"}, Ops: []string{OpRead}}
+	d := CheckPaths(s, OpRead, "/hum/docs/../secret/k.txt")
+	if d == nil || d.Code != apierr.PathForbidden || d.Path != "/hum/docs/../secret/k.txt" {
+		t.Fatalf("CheckPaths with .. = %+v, want PATH_FORBIDDEN", d)
 	}
 }
 
