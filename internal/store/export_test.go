@@ -26,3 +26,6 @@ func MigrateUpTo(ctx context.Context, pool *pgxpool.Pool, version int64) error {
 
 // LikePrefix exposes likePrefix to the external tests.
 var LikePrefix = likePrefix
+
+// RepoLevelSQL exposes RepoLevel's query to the external tests (EXPLAIN).
+const RepoLevelSQL = repoLevelSQL

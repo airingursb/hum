@@ -86,10 +86,30 @@
 // restore drill uses too). One bundle per repo, not one
 // per level: splitting the history would change its commit ids.
 //
-// The key carries the level (backup/bundles/l{level}/...); the bundle is put
-// in the backend and under the prefix the level config gives that level's
-// blobs. Bundles written before levels (backup/bundles/<repo>/<date>.bundle,
-// main backend) are still found by gitbridge.OpenRepoBundle.
+// The level counts only what is still in path_versions. Versions whose
+// interval rows the retention prune removed (6.13), and the history before
+// the cutover that is fetched from the git remote, are in the bundle but not
+// in the measure: restricted content that exists only there does not raise
+// the bundle's level.
+//
+// The level is decided before the history is read and again right before
+// the upload. If it rose in between (a merge brought higher-level content),
+// nothing is uploaded and the repo is bundled once more at the new level; if
+// it rises again, that repo's line has an error (gitbridge's "level rose
+// ... run again") and the exit status is 1: run humbundle again. With -key
+// there is no second build, as the key names the old level: the line's error
+// gives the old and new level and the directory the key must be under; drop
+// -key or change it and run again.
+//
+// The key carries the level (backup/bundles/l{level}/<repo>/...); the bundle
+// is put in the backend and under the prefix the level config gives that
+// level's blobs. -key must name the repo's level and the repo itself. When a
+// repo's level rises, its earlier bundles stay where they were, at the old
+// level; nothing moves or deletes them, and gitbridge.OpenRepoBundle with
+// the new level does not find the older days (open them with the old level,
+// or by key). Bundles written before levels
+// (backup/bundles/<repo>/<date>.bundle, main backend) are still found by
+// gitbridge.OpenRepoBundle.
 package main
 
 import (
@@ -105,6 +125,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"strings"
 	"syscall"
 	"time"
@@ -138,6 +159,10 @@ type options struct {
 	committer gitbridge.Identity
 	workDir   string
 	git       gitEnv
+
+	// beforeRecheck, when set (tests only, not a flag), runs right before a
+	// repo's level is decided again ahead of the upload.
+	beforeRecheck func(repo string)
 }
 
 type gitEnv struct {
@@ -280,6 +305,11 @@ func (g gitEnv) credentials() gitbridge.CredentialFunc {
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	return runWith(ctx, args, getenv, stdout, stderr, nil)
+}
+
+// runWith is run with options.beforeRecheck set (tests).
+func runWith(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, beforeRecheck func(repo string)) int {
 	o, err := parse(args, getenv, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -288,6 +318,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		fmt.Fprintf(stderr, "humbundle: %v\n", err)
 		return 2
 	}
+	o.beforeRecheck = beforeRecheck
 	fmt.Fprintf(stderr, "humbundle: committer %s <%s> (must be humd's HUM_GIT_COMMITTER_*)\n", o.committer.Name, o.committer.Email)
 	results, err := bundleAll(ctx, o, time.Now())
 	if err != nil {
@@ -368,20 +399,53 @@ func bundleAll(ctx context.Context, o options, now time.Time) ([]line, error) {
 	return out, nil
 }
 
+// bundleAttempts is how many times bundleOne builds a repo's bundle when its
+// level rises during the build (gitbridge.ErrBundleLevelRaised).
+const bundleAttempts = 2
+
 // bundleOne decides the repo's level (store.RepoLevel) and bundles it there.
+// The level is decided again, with the same store.RepoLevel, right before
+// the upload (BundleRequest.Recheck); if it rose meanwhile, nothing is
+// uploaded and the repo is bundled once more at the new level. A second rise
+// is an error: run humbundle again.
+//
+// With -key there is no second build: the key names the old level, so it
+// cannot hold the bundle at the new one. The error says so and gives the
+// directory the key has to be under.
 func bundleOne(ctx context.Context, bridge *gitbridge.Bridge, caller core.Caller, objects *store.LevelRouter, q store.Querier,
 	o options, lv store.Levels, prefixes map[string]string, name string, now time.Time) (gitbridge.BundleResult, error) {
 	prefix, ok := prefixes[name]
 	if !ok {
 		return gitbridge.BundleResult{}, fmt.Errorf("repo %s not found", name)
 	}
-	level, err := store.RepoLevel(ctx, q, prefix, lv.Config.Default)
-	if err != nil {
-		return gitbridge.BundleResult{}, fmt.Errorf("level of repo %s: %w", name, err)
+	var rechecked core.Level // the level the last Recheck gave
+	recheck := func(ctx context.Context) (core.Level, error) {
+		if o.beforeRecheck != nil {
+			o.beforeRecheck(name)
+		}
+		l, err := store.RepoLevel(ctx, q, prefix, lv.Config.Default)
+		rechecked = l
+		return l, err
 	}
-	return bridge.Bundle(ctx, caller, objects, gitbridge.BundleRequest{
-		Repo: name, Level: &level, Remote: o.remote, Branch: o.branch, Key: o.key, Now: now,
-	})
+	for attempt := 1; ; attempt++ {
+		level, err := store.RepoLevel(ctx, q, prefix, lv.Config.Default)
+		if err != nil {
+			return gitbridge.BundleResult{}, fmt.Errorf("level of repo %s: %w", name, err)
+		}
+		res, err := bridge.Bundle(ctx, caller, objects, gitbridge.BundleRequest{
+			Repo: name, Level: &level, Remote: o.remote, Branch: o.branch, Key: o.key, Now: now, Recheck: recheck,
+		})
+		if errors.Is(err, gitbridge.ErrBundleLevelRaised) && o.key != "" {
+			dir := path.Dir(gitbridge.BundleKey(rechecked, name, now)) + "/"
+			return res, fmt.Errorf("repo %s: its level rose from %d to %d while the bundle was built, nothing uploaded; "+
+				"-key %q names level %d, the key must now be under %s: drop -key or change it, then run again (%w)",
+				name, level, rechecked, o.key, level, dir, err)
+		}
+		if errors.Is(err, gitbridge.ErrBundleLevelRaised) && attempt < bundleAttempts {
+			continue
+		}
+		return res, err
+	}
 }
 
 // openObjects opens object storage as humd does: the main backend and each

@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"path"
 	"strings"
 	"testing"
@@ -59,6 +60,11 @@ func (f *levelFixture) file(ref int16, p string, sum []byte, closed bool) {
 		RETURNING path_id`, p, path.Base(p), int16(strings.Count(p, "/"))).Scan(&id); err != nil {
 		f.t.Fatalf("path %s: %v", p, err)
 	}
+	// The line itself: RepoLevel reads every refs row's interval rows.
+	if _, err := f.pool.Exec(f.ctx, `INSERT INTO refs (ref_id, name, kind, head_hash)
+		VALUES ($1, $2, 3, '\x00') ON CONFLICT (ref_id) DO NOTHING`, ref, fmt.Sprintf("legacy/line%d", ref)); err != nil {
+		f.t.Fatalf("line %d: %v", ref, err)
+	}
 	f.seq++
 	var to *int64
 	if closed {
@@ -103,6 +109,11 @@ func TestRepoLevel(t *testing.T) {
 	// /low/: everything below the default.
 	f.file(1, "/low/pub.txt", l0, false)
 
+	// /lines/: level 1 on main, level 3 only on a third line, still open.
+	l3 := f.blob("secret", 3)
+	f.file(1, "/lines/a.txt", l1, false)
+	f.file(3, "/lines/a.txt", l3, false)
+
 	for _, tc := range []struct {
 		prefix string
 		def    core.Level
@@ -114,6 +125,7 @@ func TestRepoLevel(t *testing.T) {
 		{"/kb/", 0, 1},    // /kbx/ is not under /kb/
 		{"/multi/", 1, 2}, // highest of 0, 1 and {1, 2}, any line, closed too
 		{"/low/", 1, 0},   // the content's level, even under the default
+		{"/lines/", 0, 3}, // the highest over every line, not main's
 		{"/empty/", 1, 1}, // no interval row: the default
 		{"/empty/", 2, 2},
 		{"/nope_/", 0, 0},
@@ -132,8 +144,39 @@ func TestRepoLevel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(ctx) //nolint:errcheck // read only
 	if got, err := store.RepoLevel(ctx, tx, "/multi/", 1); err != nil || got != 2 {
 		t.Fatalf("RepoLevel in a tx = %d, %v; want 2", got, err)
+	}
+
+	// path_versions is read through its primary key with ref_id, its first
+	// column, in the condition: with path_id alone the whole index is read.
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := tx.Query(ctx, "EXPLAIN "+store.RepoLevelSQL, store.LikePrefix("/multi/"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, s)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	probe := false
+	for i, s := range plan {
+		if strings.Contains(s, "using path_versions_pkey") && i+1 < len(plan) &&
+			strings.Contains(plan[i+1], "Index Cond:") && strings.Contains(plan[i+1], "ref_id") && strings.Contains(plan[i+1], "path_id") {
+			probe = true
+		}
+	}
+	if p := strings.Join(plan, "\n"); !probe || strings.Contains(p, "Seq Scan on path_versions") {
+		t.Fatalf("path_versions not probed by (ref_id, path_id) on its primary key:\n%s", p)
 	}
 }
