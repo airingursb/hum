@@ -90,6 +90,13 @@ func TestJobStore(t *testing.T) {
 	now = now.Add(40 * time.Second)
 	claim("B", "j_3") // j_3's lease (never renewed) ran out; j_1's did not
 
+	// A lease that ran out but that nobody took is still A's: A can record
+	// progress (which renews it) and nothing is lost.
+	now = now.Add(70 * time.Second) // j_1's lease ended at +110s
+	if err := s.UpdateProgress(ctx, "j_1", "A", json.RawMessage(`{"done":2,"total":3,"last_git_sha":"cd"}`), now); err != nil {
+		t.Fatalf("progress on an expired, untaken lease: %v", err)
+	}
+
 	// A stalls past its lease: B takes j_1 over, with its progress, ahead of j_2.
 	now = now.Add(2 * time.Minute)
 	again := claim("B", "j_1")
@@ -174,5 +181,42 @@ func TestJobStoreCreateJobIdemCrashWindow(t *testing.T) {
 	}
 	if _, err := s.GetJob(ctx, "j_3"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A job left running by a process from before leases has no leases row:
+// it stays its owner's while updated_at is recent and is taken over after
+// staleAfter, as before.
+func TestJobStorePreLeaseRunningJob(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO repos (repo_id, prefix, name, mode, created_at) VALUES (1, '/alpha/', 'alpha', 1, now())`); err != nil {
+		t.Fatal(err)
+	}
+	s := store.NewJobStore(db.Pool, time.Minute)
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	for _, id := range []string{"j_old", "j_next"} {
+		j := gitbridge.Job{ID: id, Kind: gitbridge.JobImport, Repo: "alpha", State: gitbridge.JobQueued,
+			Params: json.RawMessage(`{}`), CreatedBy: "user:a", KeyID: "k_a", CreatedAt: t0, UpdatedAt: t0}
+		if id == "j_next" {
+			j.CreatedAt = t0.Add(time.Second)
+		}
+		if err := s.CreateJob(ctx, j); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// j_old was claimed the old way: running, no lease row.
+	if _, err := db.Pool.Exec(ctx, `UPDATE bridge_jobs SET state = 2, started_at = $1, updated_at = $1 WHERE job_id = 'j_old'`, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := s.ClaimJob(ctx, t0.Add(30*time.Second), "B"); ok || err != nil {
+		t.Fatalf("claimed while the pre-lease job is fresh: %v %v", ok, err)
+	}
+	j, ok, err := s.ClaimJob(ctx, t0.Add(2*time.Minute), "B")
+	if err != nil || !ok || j.ID != "j_old" {
+		t.Fatalf("takeover of the stale pre-lease job: %+v %v %v", j, ok, err)
+	}
+	if err := s.RenewJob(ctx, "j_old", "B", t0.Add(2*time.Minute)); err != nil {
+		t.Fatalf("new holder renews: %v", err)
 	}
 }

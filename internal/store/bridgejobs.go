@@ -33,6 +33,12 @@ const DefaultJobStaleAfter = 10 * time.Minute
 // UpdateProgress and FinishJob only write when the caller still holds it.
 // A running job without a lease row (claimed before leases were used) is
 // treated as before: its owner is gone once updated_at is staleAfter old.
+//
+// Lease times come from the callers' clocks (the now arguments), like
+// updated_at always has, so tests can drive them. Instances must keep their
+// clocks within about two thirds of staleAfter of each other: a Runner
+// renews every third of it, and a faster clock elsewhere sees the lease end
+// that much early.
 type JobStore struct {
 	pool  *pgxpool.Pool
 	stale time.Duration
@@ -155,14 +161,16 @@ func (s *JobStore) ClaimJob(ctx context.Context, now time.Time, holder string) (
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bridge_jobs SET state = 2, started_at = coalesce(started_at, $2), updated_at = $2
-			WHERE job_id = $1`, id, now); err != nil {
-			return err
-		}
+		// Lease row before job row, the same order as renew and FinishJob,
+		// so a takeover racing the old holder cannot deadlock.
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO leases AS l (name, holder, until) VALUES ($1, $2, $3)
 			ON CONFLICT (name) DO UPDATE SET holder = EXCLUDED.holder, until = EXCLUDED.until, version = l.version + 1`,
 			gitbridge.JobLeaseName(id), holder, now.Add(s.stale)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bridge_jobs SET state = 2, started_at = coalesce(started_at, $2), updated_at = $2
+			WHERE job_id = $1`, id, now); err != nil {
 			return err
 		}
 		out, err = scanJob(tx.QueryRow(ctx, `SELECT `+jobCols+` FROM bridge_jobs j JOIN repos r USING (repo_id) WHERE j.job_id = $1`, id))

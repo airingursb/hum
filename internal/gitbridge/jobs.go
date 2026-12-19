@@ -187,7 +187,7 @@ func NewRunner(b *Bridge, store JobStore, ids core.IDs, caller CallerFunc, now f
 		now = time.Now
 	}
 	renew := DefaultLeaseRenew
-	if lt, ok := store.(LeaseTTLer); ok && lt.LeaseTTL() > 0 {
+	if lt, ok := store.(LeaseTTLer); ok && lt.LeaseTTL() >= 3*time.Millisecond {
 		renew = lt.LeaseTTL() / 3
 	}
 	var rb [8]byte
@@ -352,8 +352,15 @@ func (r *Runner) RunOnce(ctx context.Context) (ran bool, err error) {
 
 // keepLease renews the job's lease until ctx ends; on ErrLeaseLost it calls
 // lost and stops. Other errors (store briefly down) are retried next tick.
+//
+// On shutdown (ctx cancelled) the lease is not released: the job is
+// handed out again once it runs out, as with updated_at before leases.
 func (r *Runner) keepLease(ctx context.Context, id string, lost func()) {
-	t := time.NewTicker(r.renewEvery)
+	every := r.renewEvery
+	if every <= 0 {
+		every = DefaultLeaseRenew
+	}
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {
@@ -373,8 +380,9 @@ func (r *Runner) keepLease(ctx context.Context, id string, lost func()) {
 func (r *Runner) Run(ctx context.Context, interval time.Duration) error {
 	for {
 		ran, err := r.RunOnce(ctx)
-		if err != nil && ctx.Err() == nil {
-			// Store trouble: back off and try again.
+		if err != nil && ctx.Err() == nil && !errors.Is(err, ErrLeaseLost) {
+			// Store trouble: back off and try again. A lost lease is not:
+			// another instance has the job, so look for the next one now.
 			ran = false
 		}
 		if ran {
