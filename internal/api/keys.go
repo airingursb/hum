@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"github.com/airingursb/hum/internal/core"
 )
@@ -73,7 +74,7 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 	if err != nil {
 		return writeOp{}, badArg(err.Error())
 	}
-	if len(req.Name) > MaxKeyNameLen {
+	if utf8.RuneCountInString(req.Name) > MaxKeyNameLen {
 		return writeOp{}, badArg("name is longer than 200 characters")
 	}
 	if len(req.Paths) == 0 {
@@ -121,7 +122,7 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 
 func (rc *reqCtx) revokeKey() (writeOp, error) {
 	reason := rc.r.URL.Query().Get("reason")
-	if len(reason) > MaxReasonLen {
+	if utf8.RuneCountInString(reason) > MaxReasonLen {
 		return writeOp{}, badArg("reason is longer than 500 characters")
 	}
 	id := rc.r.PathValue("key_id")
