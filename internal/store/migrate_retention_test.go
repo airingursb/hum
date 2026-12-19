@@ -116,13 +116,18 @@ func TestMigrate0003UpDownUp(t *testing.T) {
 		"index retention_queue_due CREATE INDEX retention_queue_due ON " + db.Schema + ".retention_queue USING btree (repo_id, due_at)",
 		"column retention_progress.swept_rule_set_seq bigint NOT NULL DEFAULT 0 -- Newest",
 		"column retention_progress.sweep_target_seq bigint -- Rule set",
-		"column retention_progress.sweep_after text -- Cursor",
+		"column retention_progress.sweep_after_id bigint -- Cursor",
 		"column repos.retention_hold_until timestamp with time zone -- Prune and reclaim skip",
 		"column repos.retention_hold_reason text -- Why",
 	} {
 		if !hasLine(up, want) {
 			t.Errorf("after up: no line starting with %q", want)
 		}
+	}
+	// The sweep cursor is a path_id (#132): no text cursor whose compare
+	// depends on a collation.
+	if hasLine(up, "column retention_progress.sweep_after ") {
+		t.Error("after up: text cursor retention_progress.sweep_after still exists")
 	}
 	if onlyBefore, _ := shapeDiff(before, up); len(onlyBefore) > 0 {
 		t.Errorf("0003 Up removed or changed:\n  %s", strings.Join(onlyBefore, "\n  "))
