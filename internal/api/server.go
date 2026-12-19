@@ -58,8 +58,12 @@ type Config struct {
 	Events   Events
 	Webhooks Webhooks
 	Jobs     Jobs
-	Now      func() time.Time
-	Rand     io.Reader
+	// WebhookAllowHTTP lets POST /webhooks register http:// URLs (local
+	// tests). By default only https:// is accepted (15.x, openapi
+	// createWebhook). humd sets it from HUM_WEBHOOK_ALLOW_HTTP=true.
+	WebhookAllowHTTP bool
+	Now              func() time.Time
+	Rand             io.Reader
 	// Logger receives every 5xx with its request_id and internal cause, and
 	// panics. nil means slog.Default().
 	Logger *slog.Logger
@@ -85,6 +89,7 @@ type Server struct {
 	events   Events
 	webhooks Webhooks
 	jobs     Jobs
+	hookHTTP bool
 }
 
 // New builds a Server. It panics when cfg.Idem is nil and cfg.MemoryIdem is
@@ -108,6 +113,7 @@ func New(cfg Config) *Server {
 		events:   cfg.Events,
 		webhooks: cfg.Webhooks,
 		jobs:     cfg.Jobs,
+		hookHTTP: cfg.WebhookAllowHTTP,
 	}
 	if s.now == nil {
 		s.now = time.Now
