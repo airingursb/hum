@@ -1,7 +1,11 @@
 package gitbridge
 
 import (
+	"flag"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -12,8 +16,24 @@ import (
 
 // G6 / T17: the three retention matchers side by side. Where all three
 // agree the test asserts it (and the expected value, when the case has
-// one); where they disagree it only logs, so the owner can pick which
-// semantics wins. The disagreements are summarised in the R8 report.
+// one). Where they disagree the result is pinned in a snapshot,
+// testdata/matcher_disagreements.txt, until #131 picks which semantics
+// wins: any new, vanished or changed disagreement fails the test. After
+// an intended change, rewrite the snapshot with
+//
+//	go test ./internal/gitbridge/ -run TestMatcherCompare -update
+//
+// and review the diff.
+
+var updateMatcherSnapshot = flag.Bool("update", false, "rewrite testdata/matcher_disagreements.txt from the current matchers")
+
+const (
+	matcherSnapshotPath = "testdata/matcher_disagreements.txt"
+	matcherSnapshotHead = "# Disagreements among the gitbridge, merge and pgcore retention matchers, pinned by TestMatcherCompare (matcher_compare_test.go) until #131 settles the semantics; regenerate with -update.\n" +
+		"# group|rules|path|gitbridge|merge|pgcore  (rules are pattern#ord in slice order; empty fields are -)\n"
+	// matcherCaseCount guards against cases being dropped silently.
+	matcherCaseCount = 84
+)
 
 var compareMatchers = []struct {
 	name string
@@ -190,6 +210,127 @@ func TestMatcherCompare(t *testing.T) {
 		rows = append(rows, runCompare(t, c.group, c.set, c.path, c.want))
 	}
 
+	if len(rows) != matcherCaseCount {
+		t.Errorf("ran %d cases, want %d: a case was added or dropped; update matcherCaseCount if that was intended", len(rows), matcherCaseCount)
+	}
+	checkMatcherSnapshot(t, rows)
+
+	if testing.Verbose() || t.Failed() {
+		logMatcherTables(t, rows)
+	}
+}
+
+// snapshotField writes an empty field as "-" and rejects values that would
+// break the line format.
+func snapshotField(t *testing.T, v string) string {
+	t.Helper()
+	if strings.ContainsAny(v, "|\n") {
+		t.Fatalf("value %q cannot go into the snapshot: contains | or newline", v)
+	}
+	if v == "" {
+		return "-"
+	}
+	return v
+}
+
+// disagreements returns key -> "gitbridge|merge|pgcore" for every row where
+// the matchers differ; key is "group|rules|path".
+func disagreements(t *testing.T, rows []compareRow) map[string]string {
+	t.Helper()
+	seen := map[string]bool{}
+	out := map[string]string{}
+	for _, r := range rows {
+		key := snapshotField(t, r.group) + "|" + snapshotField(t, r.rules) + "|" + snapshotField(t, r.path)
+		if seen[key] {
+			t.Fatalf("duplicate case %s: snapshot keys must be unique", key)
+		}
+		seen[key] = true
+		if r.got[0] == r.got[1] && r.got[1] == r.got[2] {
+			continue
+		}
+		out[key] = snapshotField(t, r.got[0]) + "|" + snapshotField(t, r.got[1]) + "|" + snapshotField(t, r.got[2])
+	}
+	return out
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func readMatcherSnapshot(t *testing.T) map[string]string {
+	t.Helper()
+	data, err := os.ReadFile(matcherSnapshotPath)
+	if err != nil {
+		t.Fatalf("read snapshot (run with -update to create it): %v", err)
+	}
+	out := map[string]string{}
+	for i, line := range strings.Split(string(data), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		f := strings.Split(line, "|")
+		if len(f) != 6 {
+			t.Fatalf("%s:%d: want 6 |-separated fields, got %d: %q", matcherSnapshotPath, i+1, len(f), line)
+		}
+		key := strings.Join(f[:3], "|")
+		if _, dup := out[key]; dup {
+			t.Fatalf("%s:%d: duplicate key %s", matcherSnapshotPath, i+1, key)
+		}
+		out[key] = strings.Join(f[3:], "|")
+	}
+	return out
+}
+
+func checkMatcherSnapshot(t *testing.T, rows []compareRow) {
+	t.Helper()
+	got := disagreements(t, rows)
+
+	if *updateMatcherSnapshot {
+		var b strings.Builder
+		b.WriteString(matcherSnapshotHead)
+		for _, k := range sortedKeys(got) {
+			b.WriteString(k + "|" + got[k] + "\n")
+		}
+		if err := os.MkdirAll(filepath.Dir(matcherSnapshotPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(matcherSnapshotPath, []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("wrote %d disagreements to %s", len(got), matcherSnapshotPath)
+		return
+	}
+
+	want := readMatcherSnapshot(t)
+	var diff []string
+	for _, k := range sortedKeys(got) {
+		w, ok := want[k]
+		switch {
+		case !ok:
+			diff = append(diff, "+ "+k+"|"+got[k]+"   (new disagreement)")
+		case w != got[k]:
+			diff = append(diff, "~ "+k+"   snapshot "+w+", now "+got[k])
+		}
+	}
+	for _, k := range sortedKeys(want) {
+		if _, ok := got[k]; !ok {
+			diff = append(diff, "- "+k+"|"+want[k]+"   (no longer disagrees, or case removed)")
+		}
+	}
+	if len(diff) > 0 {
+		t.Errorf("matcher disagreements differ from %s (%d in snapshot, %d now); fields group|rules|path|gitbridge|merge|pgcore.\n"+
+			"If the change is intended, rerun with -update and review the diff.\n%s",
+			matcherSnapshotPath, len(want), len(got), strings.Join(diff, "\n"))
+	}
+}
+
+func logMatcherTables(t *testing.T, rows []compareRow) {
+	t.Helper()
 	var b strings.Builder
 	b.WriteString("\n| 组 | 规则(pattern#ord, 切片顺序) | 路径 | gitbridge | merge | pgcore |\n|---|---|---|---|---|---|\n")
 	diff := 0
