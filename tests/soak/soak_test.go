@@ -12,7 +12,8 @@
 // loop waits, up to killAim, for one), and the test fails unless enough of
 // them were hit: a merge whose attempt was lost and then acknowledged on a
 // retry ("late") or left unknown. Every lost call (broken connection, 5xx)
-// must come within a few seconds after a kill; anything else is a failure.
+// must have been in flight at a kill or sent within a few seconds after one;
+// anything else is a failure.
 //
 // Duration: CI runs `go test ./...` with the default of 20s of killing (the
 // whole test then takes about 40-60s). For a long soak set the duration and
@@ -85,7 +86,8 @@ const (
 	// before it kills anyway (and counts a miss).
 	killAim = 5 * time.Second
 	// lostSlack is added to the slowest restart (kill to /readyz 200) to
-	// get the window after a kill in which lost calls are explained by it.
+	// get the window after a kill in which calls sent then may be lost
+	// because of it (see lostCall).
 	lostSlack = 3 * time.Second
 )
 
@@ -196,10 +198,25 @@ type unknown struct {
 }
 
 // lostCall is one call whose outcome was lost (no reply, broken connection
-// or 5xx). Each must be explained by a kill shortly before it.
+// or 5xx). Each must be explained by a kill: the kill came while the call
+// was in flight (start <= kill <= end), or the call was sent within the
+// restart window after a kill (kill <= start <= kill+window).
+//
+// The window is judged on the start, not the end: a call sent while humd is
+// down or still recovering may hang until its callWait timeout (10 s) before
+// it fails, and on a slow or loaded machine its end then falls well past
+// the window although the kill explains it. Judging on the start keeps the
+// window tight (slowest restart + lostSlack) without padding it by callWait.
 type lostCall struct {
-	at   time.Time
-	what string
+	start, end time.Time
+	what       string
+}
+
+// explainedBy reports whether the kill at k explains lc (see lostCall).
+func (lc lostCall) explainedBy(k time.Time, window time.Duration) bool {
+	inFlight := !lc.start.After(k) && !lc.end.Before(k)
+	sentAfter := !lc.start.Before(k) && lc.start.Sub(k) <= window
+	return inFlight || sentAfter
 }
 
 type ledger struct {
@@ -217,10 +234,10 @@ func (l *ledger) addUnknown(u unknown) {
 	l.unknown = append(l.unknown, u)
 	l.mu.Unlock()
 }
-func (l *ledger) addLost(what string, err error) {
-	at := time.Now()
+func (l *ledger) addLost(what string, start time.Time, err error) {
+	end := time.Now()
 	l.mu.Lock()
-	l.lost = append(l.lost, lostCall{at, what + ": " + err.Error()})
+	l.lost = append(l.lost, lostCall{start, end, what + ": " + err.Error()})
 	l.mu.Unlock()
 }
 func (l *ledger) reject(s string) { l.mu.Lock(); l.rejected = append(l.rejected, s); l.mu.Unlock() }
@@ -287,11 +304,12 @@ func worker(id int, c *client.Client, s *shared, runID string) {
 	// names the attempt ("#n ..."); send may run on a background merge, so
 	// it does not read n itself.
 	send := func(what string, f func(ctx context.Context) error) error {
+		start := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), callWait)
 		err := f(ctx)
 		cancel()
 		if err != nil && lost(err) {
-			l.addLost(fmt.Sprintf("w%d %s", id, what), err)
+			l.addLost(fmt.Sprintf("w%d %s", id, what), start, err)
 		}
 		return err
 	}
@@ -763,6 +781,12 @@ func TestSoakKillNine(t *testing.T) {
 	if kills == 0 {
 		t.Errorf("humd was never killed; HUM_SOAK_DURATION %s is too short", dur)
 	}
+	// The aiming itself worked at least once: some kill found a merge in
+	// flight. Without it a run that hit merges by luck would hide a broken
+	// inflight counter.
+	if kills > 0 && aimed < 1 {
+		t.Errorf("no kill of %d was aimed at a merge in flight (inflight never seen within killAim %s)", kills, killAim)
+	}
 	if hits < 1 || hits < kills/3 {
 		t.Errorf("only %d merges were hit by %d kills (%d aimed); want at least 1 and at least kills/3 = %d",
 			hits, kills, aimed, kills/3)
@@ -774,22 +798,23 @@ func TestSoakKillNine(t *testing.T) {
 	for _, u := range l.unknown {
 		t.Logf("unknown: w%d #%d draft %s: %s", u.worker, u.n, u.draftID, u.why)
 	}
-	// Every lost call comes within window after some kill; anything else
-	// is a 5xx or a broken connection no kill explains.
+	// Every lost call was in flight at some kill or sent within window
+	// after one (see lostCall); anything else is a 5xx or a broken
+	// connection no kill explains.
 	window := slowRestart + lostSlack
 	unexplained := 0
 	for _, lc := range l.lost {
 		explained := false
 		for _, k := range killAt {
-			if !lc.at.Before(k) && lc.at.Sub(k) <= window {
+			if lc.explainedBy(k, window) {
 				explained = true
 				break
 			}
 		}
 		if !explained {
 			if unexplained++; unexplained <= 20 {
-				t.Errorf("lost call at %s is not within %s after any kill: %s",
-					lc.at.Sub(start).Round(time.Millisecond), window, lc.what)
+				t.Errorf("lost call sent at %s, failed at %s, neither in flight at a kill nor sent within %s after one: %s",
+					lc.start.Sub(start).Round(time.Millisecond), lc.end.Sub(start).Round(time.Millisecond), window, lc.what)
 			}
 		}
 	}
