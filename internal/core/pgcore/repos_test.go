@@ -1,6 +1,7 @@
 package pgcore
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/airingursb/hum/internal/apierr"
@@ -51,5 +52,57 @@ func TestCreateRepo(t *testing.T) {
 	must(t, err)
 	if !rep.OK {
 		t.Fatalf("verify %+v", rep.FirstFailure)
+	}
+}
+
+// Issue #120: export_remote is echoed by GET /repos, so CreateRepo holds it to
+// the exporter's rule (remoteurl.Validate with ssh allowed). A rejected
+// address leaves no row behind and is not repeated in the error.
+func TestCreateRepoExportRemote(t *testing.T) {
+	e := newEnv(t)
+	count := func(t *testing.T, name string) int {
+		t.Helper()
+		var n int
+		must(t, e.pool.QueryRow(e.ctx, `SELECT count(*) FROM repos WHERE name = $1`, name).Scan(&n))
+		return n
+	}
+	for name, remote := range map[string]string{
+		"query-token": "https://host/x.git?token=secret",
+		"https-user":  "https://secret@host/x.git",
+		"https-pass":  "https://u:secret@host/x.git",
+		"ssh-pass":    "ssh://git:secret@host/x.git",
+		"bad-scheme":  "http://host/x.git#secret",
+		"dotdot":      "/srv/git/../secret",
+		"newline":     "https://host/x.git\nsecret",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := e.svc.CreateRepo(e.ctx, e.admin, core.CreateRepoRequest{Name: name, ExportRemote: remote})
+			wantCode(t, err, apierr.InvalidArgument)
+			if err != nil && strings.Contains(err.Error(), "secret") {
+				t.Errorf("error echoes the address: %v", err)
+			}
+			if n := count(t, name); n != 0 {
+				t.Errorf("rejected repo stored: %d rows", n)
+			}
+		})
+	}
+	for name, remote := range map[string]string{
+		"https":    "https://github.com/a/b.git",
+		"path":     "/srv/git/b.git",
+		"file-url": "file:///srv/git/b.git",
+		"scp":      "git@github.com:a/b.git",
+		"ssh":      "ssh://git@github.com/a/b.git",
+		"none":     "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, err := e.svc.CreateRepo(e.ctx, e.admin, core.CreateRepoRequest{Name: name, ExportRemote: remote})
+			must(t, err)
+			if r.ExportRemote != remote {
+				t.Errorf("export_remote %q, want %q", r.ExportRemote, remote)
+			}
+			if n := count(t, name); n != 1 {
+				t.Errorf("repo rows %d", n)
+			}
+		})
 	}
 }
