@@ -69,9 +69,24 @@ type wsState struct {
 	// IndexedAt is when the index was last saved (Unix ns): a file whose
 	// mtime is in the same second is hashed again (10.3, as git does).
 	IndexedAt int64 `json:"indexed_at"`
+	// Sync is set while a hum sync that rebased the draft on the server
+	// has not finished moving the workspace: the next hum sync resumes
+	// from it instead of answering BASE_MISMATCH.
+	Sync *wsPendingSync `json:"pending_sync,omitempty"`
 	// Files maps the path relative to the root ("cmd/hum/main.go") to
 	// what the workspace knows about it.
 	Files map[string]*wsFile `json:"files"`
+}
+
+// wsPendingSync is a sync in progress (10.2.1): saved before
+// POST /drafts/{id}/rebase, cleared when the workspace is on the new base.
+type wsPendingSync struct {
+	Draft string `json:"draft"`
+	// DraftRev is the draft's revision before the rebase: draft/<id>@r<rev>
+	// is still the old clean side of the files this workspace wrote.
+	DraftRev int `json:"draft_rev"`
+	// To is the version asked for ("" for the head), for the record.
+	To string `json:"to,omitempty"`
 }
 
 // wsFile is one path of the index.

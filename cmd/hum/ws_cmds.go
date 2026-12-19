@@ -269,6 +269,9 @@ func (a *app) wsStatus(ctx context.Context, cmd string, g *globals, draftFlag st
 		if len(sr.problems) > 0 {
 			fmt.Fprintln(a.stdout, "hum write, sync and submit refuse until every path can be read")
 		}
+		if w.st.Sync != nil {
+			fmt.Fprintf(a.stdout, "an interrupted hum sync of %s; next: hum sync\n", w.st.Sync.Draft)
+		}
 		return nil
 	}
 	if chs == nil {
@@ -282,7 +285,7 @@ func (a *app) wsStatus(ctx context.Context, cmd string, g *globals, draftFlag st
 	}
 	out := map[string]any{"root": w.root, "prefix": w.st.Prefix, "base": w.base(), "draft": di,
 		"changes": chs, "unwritten": len(unwritten), "conflicts": conflicts,
-		"unreadable": sr.problems}
+		"unreadable": sr.problems, "sync_interrupted": w.st.Sync != nil}
 	return a.emitJSON(out)
 }
 

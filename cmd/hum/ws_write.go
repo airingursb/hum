@@ -397,13 +397,33 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 				f.Draft, f.DraftMode = "", ""
 			}
 		}
+		resume := false
 		if live && (d.Base.Seq != w.st.BaseSeq || d.Base.Ref != w.st.Line) && draftID == w.st.Draft {
-			return nil, localError(apierr.BaseMismatch, fmt.Sprintf("draft %s is on %s@%d but the workspace is on %s; "+
-				"it was moved outside this workspace", draftID, d.Base.Ref, d.Base.Seq, w.base()),
-				"hum checkout "+w.st.Prefix+" --dir <new dir>  # and copy your edits over")
+			// A sync that rebased the draft and then failed (a read, a
+			// file it could not place) left the draft on the new base and
+			// the workspace on the old one: finish that sync now.
+			ps := w.st.Sync
+			if ps == nil || ps.Draft != draftID || d.Base.Ref != w.st.Line || d.Base.Seq < w.st.BaseSeq || d.Base.StackedOn != nil {
+				return nil, localError(apierr.BaseMismatch, fmt.Sprintf("draft %s is on %s@%d but the workspace is on %s; "+
+					"it was moved outside this workspace", draftID, d.Base.Ref, d.Base.Seq, w.base()),
+					"hum checkout "+w.st.Prefix+" --dir <new dir>  # and copy your edits over")
+			}
+			resume = true
 		}
-		if live {
+		switch {
+		case live && resume:
+			// the rebase is done; the old clean side is the revision
+			// before it. --to is not applied again: the sync finishes
+			// where the rebase went (run hum sync again to go further)
+			oldDraftRef = fmt.Sprintf("draft/%s@r%d", draftID, w.st.Sync.DraftRev)
+		case live:
 			oldDraftRef = fmt.Sprintf("draft/%s@r%d", draftID, d.Rev)
+			// recorded before the rebase, so a failure after it (or a
+			// lost answer) can be resumed instead of BASE_MISMATCH
+			w.st.Sync = &wsPendingSync{Draft: draftID, DraftRev: d.Rev, To: to}
+			if err := w.save(); err != nil {
+				return nil, err
+			}
 			r, err := c.Rebase(ctx, draftID, client.RebaseRequest{ExpectedRev: d.Rev, To: to}, idemKey)
 			ce, isAPI := client.AsError(err)
 			switch {
@@ -420,6 +440,8 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 			default:
 				return nil, err
 			}
+		}
+		if live {
 			nd, err := c.GetDraft(ctx, draftID)
 			if err != nil {
 				return nil, err
@@ -591,7 +613,7 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 			if localEdited && lf.exists {
 				data, err := readLocal(w.diskPath(rel), lf.mode)
 				if err != nil {
-					return nil, localError(apierr.Internal, "read "+rel+": "+err.Error(), "hum sync  # again")
+					return nil, localError(apierr.Internal, "read "+rel+": "+err.Error(), "hum sync  # again; it resumes")
 				}
 				ours = fetched{exists: true, data: data, mode: lf.mode}
 			}
@@ -623,7 +645,7 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 		default:
 			data, err := readLocal(w.diskPath(rel), lf.mode)
 			if err != nil {
-				return nil, localError(apierr.Internal, "read "+rel+": "+err.Error(), "hum sync  # again")
+				return nil, localError(apierr.Internal, "read "+rel+": "+err.Error(), "hum sync  # again; it resumes")
 			}
 			base := oldClean[p]
 			mode := lf.mode
@@ -665,6 +687,7 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 		}
 	}
 	w.st.BaseSeq = newSeq
+	w.st.Sync = nil
 	if err := w.save(); err != nil {
 		return nil, err
 	}

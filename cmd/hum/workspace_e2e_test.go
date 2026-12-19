@@ -8,10 +8,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +30,7 @@ type wsEnv struct {
 	srv  *testserver.Server
 	c    *client.Client // the admin key
 	home string
+	url  string // what hum talks to: the server, or a proxy in front of it
 }
 
 func startWS(t *testing.T) *wsEnv {
@@ -44,13 +50,13 @@ func startWS(t *testing.T) *wsEnv {
 	if _, err := c.CreateRepo(ctx, client.CreateRepoRequest{Name: "ws"}, ""); err != nil {
 		t.Fatalf("create repo: %v", err)
 	}
-	return &wsEnv{t: t, srv: srv, c: c, home: t.TempDir()}
+	return &wsEnv{t: t, srv: srv, c: c, home: t.TempDir(), url: srv.URL}
 }
 
 // hum runs one command in dir as the admin key.
 func (e *wsEnv) hum(dir string, args ...string) result {
 	e.t.Helper()
-	vars := map[string]string{"HOME": e.home, "HUM_SERVER": e.srv.URL, "HUM_KEY": e.srv.AdminKey,
+	vars := map[string]string{"HOME": e.home, "HUM_SERVER": e.url, "HUM_KEY": e.srv.AdminKey,
 		"HUM_CONFIG": filepath.Join(e.home, "none.yaml")}
 	var stdout, stderr bytes.Buffer
 	a := &app{wd: dir, stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr,
@@ -423,6 +429,72 @@ func TestWorkspaceE2ESyncLiveDraft(t *testing.T) {
 	}
 	if got := e.mainFile("/ws/a.txt"); got != "MINE1\nl2\nMINE3\nl4\nUP5\n" {
 		t.Fatalf("main a.txt = %q", got)
+	}
+}
+
+// hum sync that fails after the server rebased the draft (here GET /diff)
+// leaves the draft on the new base and the workspace on the old one; the
+// next hum sync finishes the job instead of answering BASE_MISMATCH.
+func TestWorkspaceE2ESyncResumesAfterRebase(t *testing.T) {
+	e := startWS(t)
+	five := "l1\nl2\nl3\nl4\nl5\n"
+	e.commit(map[string]string{"/ws/a.txt": five, "/ws/b.txt": five})
+	var failDiff atomic.Bool
+	target, _ := url.Parse(e.srv.URL)
+	rp := httputil.NewSingleHostReverseProxy(target)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/diff") && failDiff.CompareAndSwap(true, false) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"ok":false,"error":{"code":"INVALID_ARGUMENT","message":"injected failure","next":[]}}`))
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	e.url = proxy.URL
+
+	tmp := t.TempDir()
+	e.humOK(tmp, "checkout", "/ws/", "--dir", "w")
+	dir := filepath.Join(tmp, "w")
+	writeFileT(t, filepath.Join(dir, "a.txt"), "MINE1\nl2\nl3\nl4\nl5\n")
+	id := e.humOK(dir, "write", "-m", "a")["draft_id"].(string)
+	base := e.humOK(dir, "status")["base"]
+	seq := e.commit(map[string]string{"/ws/a.txt": "l1\nl2\nl3\nl4\nUP5\n", "/ws/b.txt": "b up\n"})
+
+	failDiff.Store(true)
+	if r := e.hum(dir, "sync"); r.code == 0 {
+		t.Fatalf("sync with a failing diff: %s", r.stdout)
+	}
+	d, err := e.c.GetDraft(context.Background(), id)
+	if err != nil || d.Base.Seq != seq {
+		t.Fatalf("draft after the failed sync: %+v %v (the rebase should have happened)", d, err)
+	}
+	st := e.humOK(dir, "status")
+	if st["base"] != base || st["sync_interrupted"] != true {
+		t.Fatalf("status after the failed sync: %v", st)
+	}
+	// writing now would compare against the wrong base
+	if r := e.hum(dir, "write"); r.errCode(t) != string(apierr.BaseMismatch) {
+		t.Fatalf("write mid-sync: %d %s", r.code, r.stdout)
+	}
+
+	s := e.humOK(dir, "sync")
+	if ws := s["workspace"].(map[string]any); ws["to"] != "main@"+itoa(seq) || ws["draft_id"] != id {
+		t.Fatalf("resumed sync: %v", s)
+	}
+	if got := readFileT(t, filepath.Join(dir, "a.txt")); got != "MINE1\nl2\nl3\nl4\nUP5\n" {
+		t.Fatalf("a.txt = %q", got)
+	}
+	if readFileT(t, filepath.Join(dir, "b.txt")) != "b up\n" {
+		t.Fatal("b.txt not updated")
+	}
+	st = e.humOK(dir, "status")
+	if st["base"] != "main@"+itoa(seq) || st["sync_interrupted"] != false || len(st["changes"].([]any)) != 1 || st["unwritten"].(float64) != 0 {
+		t.Fatalf("status after the resumed sync: %v", st)
+	}
+	if s := e.humOK(dir, "submit"); s["merged"] != true || e.mainFile("/ws/a.txt") != "MINE1\nl2\nl3\nl4\nUP5\n" {
+		t.Fatalf("submit: %v", s)
 	}
 }
 
