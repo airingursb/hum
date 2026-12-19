@@ -83,8 +83,8 @@ func TestImportStoresContentAtPathLevel(t *testing.T) {
 
 func lvl(l core.Level) *core.Level { return &l }
 
-// levelAdmin is admin with a max_level that reaches every export_max_level
-// these tests set, as checkLevels requires.
+// levelAdmin is admin at level 2, so it reaches the level 2 prefixes these
+// tests put in repo policies, as checkCaller requires.
 var levelAdmin = func() core.Caller {
 	c := admin
 	c.MaxLevel = 2
@@ -203,10 +203,12 @@ func afterLevelCheck(t *testing.T, f func()) {
 	t.Cleanup(func() { testHookAfterLevelCheck = nil })
 }
 
+// setLevel changes the policy: the level of prefix and the policy version.
 func setLevel(fc *fakeCore, prefix string, l core.Level) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	fc.levels[prefix] = l
+	fc.policyVersion++
 }
 
 func remoteLog(t *testing.T, remote string) string {
@@ -315,27 +317,170 @@ func TestExportMaxLevelChecksRetentionSkipped(t *testing.T) {
 	requireExportRefused(t, err, 1, "bin", "run")
 }
 
-// The starting tree is listed as the caller; a caller whose max_level is
-// below export_max_level might not see every restricted file, so it is
-// refused before anything is listed.
-func TestExportRefusedForCallerBelowExportMaxLevel(t *testing.T) {
+// The export reads the repo as the caller, and reads hide files above the
+// caller's max_level (K-3, hideAbove here). A hidden file would be neither
+// checked nor exported and the commit ids would depend on the caller's
+// level, so the caller must reach the highest level the repo's policy uses,
+// not the highest level of the level config.
+func TestExportCallerLevelAgainstRepoPolicy(t *testing.T) {
 	needGit(t)
-	fc := newFakeCore()
-	seedHistory(fc)
-	fc.repos["kb"].ExportMaxLevel = lvl(1)
+	// levelFake is seedHistory with reads hiding like K-3, export_max_level
+	// limit and the given policy prefixes.
+	levelFake := func(limit *core.Level, policy map[string]core.Level) *fakeCore {
+		fc := newFakeCore()
+		fc.hideAbove = true
+		seedHistory(fc)
+		fc.repos["kb"].ExportMaxLevel = limit
+		for p, l := range policy {
+			fc.levels[p] = l
+		}
+		return fc
+	}
+	requireNothingWritten := func(t *testing.T, fc *fakeCore, res ExportResult, remote string) {
+		t.Helper()
+		if res.Pushed || res.CommitsWritten != 0 || len(fc.records) != 0 {
+			t.Fatalf("refused export still wrote: %+v, %d records", res, len(fc.records))
+		}
+		if refs := gitIn(t, remote, nil, "", "for-each-ref"); refs != "" {
+			t.Fatalf("remote got refs: %s", refs)
+		}
+	}
+
+	// Default deployment (levels 0/1/2), no policy on the repo, key at the
+	// default level 1: exported, with or without export_max_level. Another
+	// repo's level 2 prefix does not count.
+	for _, limit := range []*core.Level{nil, lvl(1)} {
+		fc := levelFake(limit, map[string]core.Level{"/other/secret/": 2})
+		remote := bareRemote(t)
+		res, err := newBridge(t, fc).Export(context.Background(), admin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
+		if err != nil || res.CommitsWritten != 3 || !res.Pushed {
+			t.Fatalf("no policy, limit %v: %+v %v", limit, res, err)
+		}
+	}
+
+	// A level 2 prefix in the repo, caller at 1: refused before anything is
+	// written, whatever export_max_level is.
+	for _, limit := range []*core.Level{nil, lvl(1), lvl(2)} {
+		fc := levelFake(limit, map[string]core.Level{"/kb/docs/": 2})
+		remote := bareRemote(t)
+		res, err := newBridge(t, fc).Export(context.Background(), admin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
+		requireCallerRefused(t, err, 1, 2, "docs", "a.md")
+		requireNothingWritten(t, fc, res, remote)
+	}
+
+	// Caller at 2, export_max_level 1, level 2 content: refused for the
+	// paths above the limit.
+	fc := levelFake(lvl(1), map[string]core.Level{"/kb/docs/": 2})
+	remote := bareRemote(t)
+	res, err := newBridge(t, fc).Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
+	requireExportRefused(t, err, 2, "docs", "a.md", "inner")
+	requireNothingWritten(t, fc, res, remote)
+
+	// Caller at 2, a level 2 prefix with no file under it, export_max_level
+	// 1: nothing is above the limit, exported. The level config has a level
+	// 3 the repo does not use; the caller need not reach it.
+	fc = levelFake(lvl(1), map[string]core.Level{"/kb/secret/": 2})
+	fc.levelConfig = &core.LevelConfig{
+		Levels:  []core.LevelDef{{ID: 0, Name: "public"}, {ID: 1, Name: "internal"}, {ID: 2, Name: "restricted"}, {ID: 3, Name: "secret"}},
+		Default: 1, KeyDefault: 1,
+	}
+	remote = bareRemote(t)
 	b := newBridge(t, fc)
-	low := admin
-	low.MaxLevel = 0
-	_, err := b.Export(context.Background(), low, ExportRequest{Repo: "kb"})
+	res, err = b.Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
+	if err != nil || res.CommitsWritten != 3 || !res.Pushed {
+		t.Fatalf("caller at 2 within the limit: %+v %v", res, err)
+	}
+	// The same repo with a caller at 1 is refused: a file under
+	// /kb/secret/ would be hidden from it.
+	fc.commitMain("more", ada(), t0.Add(10*time.Minute), map[string]*string{"/kb/more.md": ptr("more\n")})
+	_, err = b.Export(context.Background(), admin, ExportRequest{Repo: "kb"})
+	requireCallerRefused(t, err, 1, 2, "secret")
+}
+
+// requireCallerRefused: PATH_FORBIDDEN naming the caller's level, the level
+// the policy of repo kb needs and the repo, never a path.
+func requireCallerRefused(t *testing.T, err error, caller, need core.Level, hidden ...string) {
+	t.Helper()
+	want := "caller max_level " + strconv.Itoa(int(caller)) + " is below " + strconv.Itoa(int(need)) +
+		", the highest level the policy of repo kb uses"
 	var ce *core.Error
-	if !errors.As(err, &ce) || ce.Code != apierr.PathForbidden || !strings.Contains(ce.Message, "max_level") {
-		t.Fatalf("export error %v, want PATH_FORBIDDEN about max_level", err)
+	if !errors.As(err, &ce) || ce.Code != apierr.PathForbidden || !strings.Contains(ce.Message, want) {
+		t.Fatalf("export error %v, want PATH_FORBIDDEN %q", err, want)
 	}
-	if len(fc.records) != 0 {
-		t.Fatalf("refused export recorded %d commits", len(fc.records))
+	if ce.Details != nil {
+		t.Fatalf("details %+v, want none", ce.Details)
 	}
-	if _, err := b.Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb"}); err != nil {
-		t.Fatalf("caller at the limit: %v", err)
+	for _, h := range hidden {
+		if strings.Contains(ce.Message, h) {
+			t.Fatalf("message %q names restricted path part %q", ce.Message, h)
+		}
+	}
+}
+
+// A rule above the caller added after the first check stops the export at
+// the check before the push, with or without export_max_level.
+func TestExportStopsWhenRuleAboveCallerAdded(t *testing.T) {
+	needGit(t)
+	for _, limit := range []*core.Level{nil, lvl(2)} {
+		fc := newFakeCore()
+		fc.hideAbove = true
+		seedHistory(fc)
+		fc.repos["kb"].ExportMaxLevel = limit
+		remote := bareRemote(t)
+		b := newBridge(t, fc)
+		afterLevelCheck(t, func() { setLevel(fc, "/kb/bin/", 2) })
+		res, err := b.Export(context.Background(), admin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
+		requireCallerRefused(t, err, 1, 2, "bin", "run")
+		if res.Pushed || len(fc.records) != 0 {
+			t.Fatalf("limit %v: stopped export still wrote: %+v, %d records", limit, res, len(fc.records))
+		}
+		if refs := gitIn(t, remote, nil, "", "for-each-ref"); refs != "" {
+			t.Fatalf("limit %v: remote got refs: %s", limit, refs)
+		}
+	}
+}
+
+// kbWritten is the number of distinct /kb/ paths seedHistory adds or
+// changes: README.md, docs/a.md, bin/run, link, vendor/lib,
+// docs/a.md/inner.md.
+const kbWritten = 6
+
+// Levels are cached within a policy version: checking before every push
+// does not ask LevelOf for every path again; a new policy version does.
+func TestExportCachesLevelsPerPolicyVersion(t *testing.T) {
+	needGit(t)
+	for _, c := range []struct {
+		name  string
+		bump  bool
+		calls int
+	}{
+		{"same policy", false, kbWritten},
+		{"policy changed after the check", true, 2 * kbWritten},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			fc := newFakeCore()
+			seedHistory(fc)
+			fc.repos["kb"].ExportMaxLevel = lvl(1)
+			// One changeset per batch: a push and a recheck after each.
+			b := New(fc, Config{WorkDir: t.TempDir(), Committer: Identity{Name: "hum", Email: "hum@noreply.example.com"}, BatchSize: 1})
+			if c.bump {
+				afterLevelCheck(t, func() { setLevel(fc, "/other/", 1) })
+			}
+			remote := bareRemote(t)
+			res, err := b.Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.CommitsWritten != 3 {
+				t.Fatalf("result %+v", res)
+			}
+			fc.mu.Lock()
+			calls := fc.levelCalls
+			fc.mu.Unlock()
+			if calls != c.calls {
+				t.Fatalf("LevelOf called %d times, want %d", calls, c.calls)
+			}
+		})
 	}
 }
 

@@ -79,6 +79,10 @@ type exportRun struct {
 	// tree at its start, files its changesets add or change), kept while
 	// export_max_level is set so they are checked again before every push.
 	paths map[string]bool
+	// levels caches LevelOf of paths under policy version levelsAt; it is
+	// dropped when the policy version changes (countOver).
+	levels   map[string]core.Level
+	levelsAt int64
 }
 
 // testHookAfterLevelCheck, when set by a test, runs after checkLevels has
@@ -336,19 +340,20 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 // instead of being exported unchecked. With no limit it returns
 // math.MaxInt64.
 //
-// The tree at from is listed through core.Reader as the caller: core.Bridge
-// has no listing that skips read authorization, and once reads hide paths
-// above the caller's max_level (K-3) that listing would miss restricted
-// files. So the caller's max_level must reach export_max_level, otherwise
-// the export is refused.
+// The tree at from, and every tree the export builds, is read through
+// core.Reader as the caller (core.Bridge has no listing that skips read
+// authorization), and reads hide paths above the caller's max_level (K-3).
+// A hidden file would be neither checked nor written: the export would pass
+// and its commit ids would depend on the caller's level (D43 Q10). So first,
+// with or without export_max_level, checkCaller refuses a caller below the
+// highest level the repo's policy uses.
 func (r *exportRun) checkLevels(model *Tree, from int64, rules core.RetentionRuleSet) (int64, error) {
+	if err := r.checkCaller(); err != nil {
+		return 0, err
+	}
 	limit := r.repo.ExportMaxLevel
 	if limit == nil {
 		return math.MaxInt64, nil
-	}
-	if r.c.MaxLevel < *limit {
-		return 0, &core.Error{Code: apierr.PathForbidden,
-			Message: fmt.Sprintf("export refused: caller max_level %d is below export_max_level %d of repo %s", r.c.MaxLevel, *limit, r.repo.Name)}
 	}
 	ctx, cc := r.ctx, r.b.core
 	r.paths = map[string]bool{}
@@ -406,13 +411,57 @@ func (r *exportRun) written(cs core.Changeset) []string {
 	return out
 }
 
+// checkCaller refuses the export when the caller's max_level is below the
+// highest level the repo's policy uses: its classification and the level of
+// every rule, or the deployment default level when the repo has no policy.
+// Only paths under a prefix above the caller are hidden from its reads, and
+// no path of the repo is above that level, so a caller at it sees the whole
+// repo. A caller below the highest level of the level config is fine as
+// long as this repo uses no such level (the default deployment: levels
+// 0/1/2, keys at 1, no policy).
+//
+// That level is LevelOf of /<repo>/.hum/policy.yaml: core.PolicySnapshot
+// defines it as the highest level the repo's current policy file names, and
+// never below what the rules give (D43 Q2). core.Bridge has no listing of a
+// repo's rules, so this is the one question that answers it. The error
+// names only levels and the repo, never a path.
+func (r *exportRun) checkCaller() error {
+	need, err := r.b.core.LevelOf(r.ctx, "/"+r.repo.Name+"/"+core.HumPolicyFile)
+	if err != nil {
+		return err
+	}
+	if r.c.MaxLevel < need {
+		return &core.Error{Code: apierr.PathForbidden,
+			Message: fmt.Sprintf("export refused: caller max_level %d is below %d, the highest level the policy of repo %s uses; "+
+				"the export reads the repo as the caller and must see every file", r.c.MaxLevel, need, r.repo.Name)}
+	}
+	return nil
+}
+
 // countOver counts the paths above export_max_level under the policy now.
+// Levels are cached under the policy version core.PolicyReader reports and
+// asked from LevelOf again only once that version changes, so the check
+// before every push does not call LevelOf for every path of the export each
+// time. Policy reads policy_head.version on every call (13.3), so a raised
+// level is seen at the next call. LevelOf may answer from a newer policy
+// than the version it is cached under; that version is then already stale
+// and the cache is dropped at the next call.
 func (r *exportRun) countOver(paths map[string]bool) (int, error) {
+	snap, err := r.b.core.Policy(r.ctx)
+	if err != nil {
+		return 0, err
+	}
+	if v := snap.Version(); r.levels == nil || v != r.levelsAt {
+		r.levels, r.levelsAt = map[string]core.Level{}, v
+	}
 	over := 0
 	for p := range paths {
-		l, err := r.b.core.LevelOf(r.ctx, p)
-		if err != nil {
-			return 0, err
+		l, ok := r.levels[p]
+		if !ok {
+			if l, err = r.b.core.LevelOf(r.ctx, p); err != nil {
+				return 0, err
+			}
+			r.levels[p] = l
 		}
 		if l > *r.repo.ExportMaxLevel {
 			over++
@@ -423,8 +472,13 @@ func (r *exportRun) countOver(paths map[string]bool) (int, error) {
 
 // checkChangeset checks the paths cs writes again under the policy now,
 // before apply builds its commit, so a level raised after checkLevels stops
-// the export before anything holding the path is pushed.
+// the export before anything holding the path is pushed. checkCaller runs
+// here too, with or without export_max_level: a rule above the caller added
+// during the export hides files from the reads that build this commit.
 func (r *exportRun) checkChangeset(cs core.Changeset) error {
+	if err := r.checkCaller(); err != nil {
+		return err
+	}
 	if r.repo.ExportMaxLevel == nil {
 		return nil
 	}
@@ -447,7 +501,15 @@ func (r *exportRun) checkChangeset(cs core.Changeset) error {
 // recheckLevels checks every path of this export again under the policy now,
 // just before each push and record, so a level raised after checkLevels on a
 // file the changesets do not touch (one of the starting tree) stops it too.
+// Levels come from the cache of countOver while the policy version stays the
+// same. A level raised after this check and before the push itself is not
+// seen by the batch being pushed; that small window stays (12.4 step 2).
+// checkCaller runs again too, with or without export_max_level, so a rule
+// added above the caller during the export stops it as well.
 func (r *exportRun) recheckLevels() error {
+	if err := r.checkCaller(); err != nil {
+		return err
+	}
 	if r.repo.ExportMaxLevel == nil {
 		return nil
 	}

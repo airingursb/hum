@@ -31,9 +31,17 @@ type fakeCore struct {
 
 	// levels maps a path prefix to its level (LevelOf); blobLevels records
 	// the levels PutBlob stored each hash at, like blobs.level rows.
-	levels     map[string]core.Level
-	blobLevels map[core.Hash]map[core.Level]bool
-	levelCalls int
+	levels          map[string]core.Level
+	blobLevels      map[core.Hash]map[core.Level]bool
+	levelCalls      int
+	policyFileCalls int
+	// levelConfig is what Levels returns; nil = core.DefaultLevelConfig.
+	// policyVersion is the Version of Policy snapshots; setLevel bumps it.
+	levelConfig   *core.LevelConfig
+	policyVersion int64
+	// hideAbove: ListTree and ReadFiles hide paths above the caller's
+	// MaxLevel, as reads do once levels are enforced (K-3).
+	hideAbove bool
 	// unstorable: PutBlob refuses these levels, like a level missing from
 	// the level config (InvalidArgument).
 	unstorable map[core.Level]bool
@@ -89,19 +97,85 @@ func (f *fakeCore) put(data []byte) core.Hash {
 }
 
 // LevelOf: the longest prefix in levels that path starts with, else 1 (the
-// default level of DefaultLevelConfig).
+// default level of DefaultLevelConfig). /<repo>/.hum/policy.yaml is raised
+// to the highest level of any prefix in levels under /<repo>/, like
+// core.PolicySnapshot.LevelOf (D43 Q2). levelCalls counts the other paths
+// only; policyFileCalls counts those.
 func (f *fakeCore) LevelOf(_ context.Context, path string) (core.Level, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.levelCalls++
+	if _, ok := fakePolicyFileRepo(path); ok {
+		f.policyFileCalls++
+	} else {
+		f.levelCalls++
+	}
+	return f.levelLocked(path), nil
+}
+
+func (f *fakeCore) levelLocked(path string) core.Level {
 	best, lv := -1, core.Level(1)
 	for p, l := range f.levels {
 		if strings.HasPrefix(path, p) && len(p) > best {
 			best, lv = len(p), l
 		}
 	}
-	return lv, nil
+	if repo, ok := fakePolicyFileRepo(path); ok {
+		for p, l := range f.levels {
+			if strings.HasPrefix(p, "/"+repo+"/") && l > lv {
+				lv = l
+			}
+		}
+	}
+	return lv
 }
+
+// fakePolicyFileRepo: path is /<repo>/.hum/policy.yaml.
+func fakePolicyFileRepo(path string) (string, bool) {
+	rest, ok := strings.CutSuffix(path, "/"+core.HumPolicyFile)
+	if !ok || !strings.HasPrefix(rest, "/") || strings.Contains(rest[1:], "/") || rest == "/" {
+		return "", false
+	}
+	return rest[1:], true
+}
+
+// hidden: hideAbove is set and path is above c's max_level.
+func (f *fakeCore) hidden(c core.Caller, path string) bool {
+	return f.hideAbove && f.levelLocked(path) > c.MaxLevel
+}
+
+func (f *fakeCore) Levels() core.LevelConfig {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.levelConfig != nil {
+		return *f.levelConfig
+	}
+	return core.DefaultLevelConfig()
+}
+
+func (f *fakeCore) Policy(context.Context) (core.PolicySnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return fakePolicy{f: f, version: f.policyVersion}, nil
+}
+
+// fakePolicy is a snapshot of the fake's levels; only Version is read by
+// the bridge.
+type fakePolicy struct {
+	f       *fakeCore
+	version int64
+}
+
+func (p fakePolicy) LevelOf(path string) core.Level {
+	p.f.mu.Lock()
+	defer p.f.mu.Unlock()
+	return p.f.levelLocked(path)
+}
+
+func (p fakePolicy) AgentRule(string) (core.AgentRead, map[string]string) {
+	return core.AgentAllow, nil
+}
+
+func (p fakePolicy) Version() int64 { return p.version }
 
 func (f *fakeCore) PutBlob(_ context.Context, level core.Level, size int64, body io.Reader) (core.BlobInfo, error) {
 	data, err := io.ReadAll(io.LimitReader(body, size+1))
@@ -366,7 +440,7 @@ func (f *fakeCore) version(spec string) (map[string]fakeFile, error) {
 	return l.versions[seq], nil
 }
 
-func (f *fakeCore) ListTree(_ context.Context, _ core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
+func (f *fakeCore) ListTree(_ context.Context, c core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	files, err := f.version(req.Version)
@@ -376,7 +450,7 @@ func (f *fakeCore) ListTree(_ context.Context, _ core.Caller, req core.ListTreeR
 	seen := map[string]bool{}
 	var entries []core.TreeEntry
 	for p, file := range files {
-		if !strings.HasPrefix(p, req.Path) {
+		if !strings.HasPrefix(p, req.Path) || f.hidden(c, p) {
 			continue
 		}
 		rest := p[len(req.Path):]
@@ -412,7 +486,7 @@ func (f *fakeCore) ListTree(_ context.Context, _ core.Caller, req core.ListTreeR
 	return page, nil
 }
 
-func (f *fakeCore) ReadFiles(_ context.Context, _ core.Caller, req core.ReadFilesRequest) (core.ReadFilesResult, error) {
+func (f *fakeCore) ReadFiles(_ context.Context, c core.Caller, req core.ReadFilesRequest) (core.ReadFilesResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	files, err := f.version(req.Version)
@@ -422,7 +496,7 @@ func (f *fakeCore) ReadFiles(_ context.Context, _ core.Caller, req core.ReadFile
 	var out core.ReadFilesResult
 	for _, spec := range req.Files {
 		file, ok := files[spec.Path]
-		if !ok {
+		if !ok || f.hidden(c, spec.Path) {
 			out.Files = append(out.Files, core.FileResult{Path: spec.Path})
 			continue
 		}
