@@ -90,6 +90,20 @@ var (
 type Store interface {
 	// OutboxAfter returns up to limit events with event_id > after, oldest
 	// first.
+	//
+	// Ordering contract: it never returns an event while an event with a
+	// lower event_id can still become visible. Readers (the dispatcher, GET
+	// /events) move their cursor to the last id they saw and never look below
+	// it again, so a lower id that commits later would be lost. event_id is
+	// an identity column and ids are handed out in a different order than
+	// transactions commit (6.7), so an implementation has to prevent that:
+	// the PG store writes every outbox row under one transaction-level
+	// advisory lock taken just before the id is allocated and held to commit
+	// (internal/store.AppendOutbox, pgcore flushOutbox), so ids become visible
+	// in order; a store that cannot serialise writers must cut its result off
+	// below the lowest id still in flight (e.g. at pg_snapshot_xmin). Ids of
+	// transactions that rolled back are gaps that never fill; skipping them
+	// is fine.
 	OutboxAfter(ctx context.Context, after int64, limit int) ([]OutboxEvent, error)
 
 	// Webhooks lists every webhook, paused ones included.
