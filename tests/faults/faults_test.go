@@ -52,7 +52,8 @@ func TestMergeIsAtomicUnderStatementFaults(t *testing.T) {
 	a := e.agent()
 	e.mustMerge(a, add("/kb/seed.md", "seed\n"))
 
-	fired := 0
+	fired, inTx, clean := 0, 0, false
+	var sawBegin, sawCommit bool
 	for n := 1; n <= maxSweep; n++ {
 		path, content := fmt.Sprintf("/kb/f/%02d.md", n), fmt.Sprintf("probe %d\n", n)
 		d, w := e.draft(a, add(path, content))
@@ -60,19 +61,29 @@ func TestMergeIsAtomicUnderStatementFaults(t *testing.T) {
 
 		e.pg.arm(n)
 		_, err := e.svc.Merge(ctx, a, core.MergeRequest{DraftID: d, Rev: w})
-		hit := e.pg.disarm()
-		if !hit {
+		sh := e.pg.disarm()
+		if !sh.hit {
 			// The merge needs fewer than n statements: it ran clean.
 			if err != nil {
 				t.Fatalf("n=%d: merge without a fault failed: %v", n, err)
 			}
 			e.checkMerged(a, d, path, content, head0+1)
+			clean = true
 			break
 		}
 		fired++
+		if sh.inTx {
+			inTx++
+		}
+		sawBegin = sawBegin || strings.EqualFold(sh.sql, "begin")
+		sawCommit = sawCommit || strings.EqualFold(sh.sql, "commit")
 		if err == nil {
-			t.Fatalf("n=%d: statement %d failed but Merge reported success\nfailed: %s\nall statements while armed:\n  %s",
-				n, n, e.pg.sql, strings.Join(e.pg.trail, "\n  "))
+			// The failure was swallowed. Report it and keep sweeping: the
+			// merge still has to be complete, and later points still count.
+			t.Errorf("n=%d: statement %d failed but Merge reported success (an ignored error? best-effort statements belong in bestEffort)\nfailed: %s\nall statements while armed:\n  %s",
+				n, n, sh.sql, strings.Join(sh.trail, "\n  "))
+			e.checkMerged(a, d, path, content, head0+1)
+			continue
 		}
 
 		// Atomic: all or nothing.
@@ -105,11 +116,17 @@ func TestMergeIsAtomicUnderStatementFaults(t *testing.T) {
 		}
 		e.checkMerged(a, d, path, content, head0+1)
 	}
-	if fired < 5 {
-		t.Fatalf("only %d fault points fired; the sweep did not reach into the merge", fired)
+	if !clean {
+		t.Fatalf("the merge never ran past the fault point within %d statements; raise maxSweep", maxSweep)
+	}
+	// The reads before the transaction make the all-or-nothing check easy;
+	// the sweep must also have failed BEGIN, COMMIT and the writes between.
+	if !sawBegin || !sawCommit || inTx < 8 {
+		t.Fatalf("faults fired at %d positions, %d inside the transaction (begin %v, commit %v); the sweep did not cover the merge transaction",
+			fired, inTx, sawBegin, sawCommit)
 	}
 	e.checkAudit()
-	t.Logf("faults injected at %d statement positions of a merge", fired)
+	t.Logf("faults injected at %d statement positions of a merge, %d inside its transaction", fired, inTx)
 }
 
 // TestWriteIsAtomicUnderObjectStoreFaults fails the object store on a write
@@ -150,15 +167,9 @@ func TestWriteIsAtomicUnderObjectStoreFaults(t *testing.T) {
 	e.obj.failGet.Store(true)
 	r, err := e.svc.ReadFiles(ctx, a, core.ReadFilesRequest{Version: "main", Files: []core.FileReadSpec{{Path: "/kb/x.md"}}})
 	e.obj.failGet.Store(false)
-	if err == nil {
-		for _, f := range r.Files {
-			if f.Exists && f.Content != nil && string(f.Content) != "x\n" {
-				t.Fatalf("read under a failing store returned wrong content %q", f.Content)
-			}
-		}
-		if e.obj.gets.Load() > 0 {
-			t.Fatalf("read called the failing store but reported success: %+v", r.Files)
-		}
+	if err == nil || codeOf(err) != apierr.Unavailable || e.obj.gets.Load() == 0 {
+		t.Fatalf("read under a failing store: err %v (want %s after reading the store, %d store reads), files %+v",
+			err, apierr.Unavailable, e.obj.gets.Load(), r.Files)
 	}
 	if f := e.read(a, "main@"+strconv.FormatInt(m.Seq, 10), "/kb/x.md"); !f.Exists || string(f.Content) != "x\n" {
 		t.Fatalf("read after the store recovered: %+v", f)
@@ -319,20 +330,36 @@ type faultTracer struct {
 	fired  bool
 	sql    string   // the statement that was failed
 	trail  []string // statements seen while armed, for diagnosis
+	inTx   bool     // between begin and commit/rollback when the fault fired
+	open   bool     // a transaction is open (tracks begin/commit/rollback)
+}
+
+// shot is what one armed run saw.
+type shot struct {
+	hit   bool
+	sql   string
+	inTx  bool
+	trail []string
+}
+
+// bestEffort lists statements whose errors pgcore ignores on purpose (a
+// cache fill); failing them says nothing about atomicity.
+func bestEffort(sql string) bool {
+	return strings.HasPrefix(sql, "UPDATE blobs SET line_count")
 }
 
 func (f *faultTracer) arm(n int) {
 	f.mu.Lock()
-	f.armed, f.target, f.seen, f.fired, f.sql, f.trail = true, n, 0, false, "", nil
+	f.armed, f.target, f.seen, f.fired, f.sql, f.trail, f.inTx, f.open = true, n, 0, false, "", nil, false, false
 	f.mu.Unlock()
 }
 
-// disarm stops injecting and reports whether the fault fired.
-func (f *faultTracer) disarm() bool {
+// disarm stops injecting and returns what the run saw.
+func (f *faultTracer) disarm() shot {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.armed = false
-	return f.fired
+	return shot{hit: f.fired, sql: f.sql, inTx: f.inTx, trail: append([]string(nil), f.trail...)}
 }
 
 func (f *faultTracer) next(ctx context.Context, sql string) context.Context {
@@ -341,8 +368,17 @@ func (f *faultTracer) next(ctx context.Context, sql string) context.Context {
 	if !f.armed {
 		return ctx
 	}
-	f.trail = append(f.trail, oneLine(sql))
-	if f.fired {
+	line := oneLine(sql)
+	f.trail = append(f.trail, line)
+	lower := strings.ToLower(line)
+	wasOpen := f.open
+	switch {
+	case lower == "begin" || strings.HasPrefix(lower, "begin "):
+		f.open = true
+	case lower == "commit" || lower == "rollback":
+		f.open = false
+	}
+	if f.fired || bestEffort(line) {
 		return ctx
 	}
 	f.seen++
@@ -350,7 +386,8 @@ func (f *faultTracer) next(ctx context.Context, sql string) context.Context {
 		return ctx
 	}
 	f.fired = true
-	f.sql = oneLine(sql)
+	f.sql = line
+	f.inTx = wasOpen || f.open
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
 	return cctx
