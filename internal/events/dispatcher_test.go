@@ -1,10 +1,12 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -91,9 +93,18 @@ func (r *receiver) deliveries() []delivery {
 
 func identity(enc []byte) ([]byte, error) { return enc, nil }
 
+// allowAll is an Access that sends every event unchanged.
+type allowAll struct{}
+
+func (allowAll) Visible(_ context.Context, _ Webhook, ev OutboxEvent) (OutboxEvent, bool, error) {
+	return ev, true, nil
+}
+
 func newDispatcher(t *testing.T, st Store, clk *clock, tweak func(*Config)) *Dispatcher {
 	t.Helper()
-	cfg := Config{Store: st, OpenSecret: identity, Now: clk.Now, Holder: "test"}
+	// The receivers are httptest servers on http://127.0.0.1.
+	cfg := Config{Store: st, OpenSecret: identity, Access: allowAll{}, Now: clk.Now, Holder: "test",
+		AllowHTTP: true, AllowInternal: true}
 	if tweak != nil {
 		tweak(&cfg)
 	}
@@ -342,7 +353,11 @@ func TestSlowReceiverTimesOut(t *testing.T) {
 	t.Cleanup(func() { close(release) }) // runs first: unblock the handler
 	hookRow(m, "wh_1", slow.URL)
 	appendMerged(m, "/a")
-	d := newDispatcher(t, m, clk, func(c *Config) { c.Timeout = 50 * time.Millisecond })
+	var logs bytes.Buffer
+	d := newDispatcher(t, m, clk, func(c *Config) {
+		c.Timeout = 50 * time.Millisecond
+		c.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	})
 
 	start := time.Now()
 	if err := d.DeliverOnce(ctx); err != nil {
@@ -352,11 +367,15 @@ func TestSlowReceiverTimesOut(t *testing.T) {
 		t.Fatalf("DeliverOnce took %s; timeout not applied", el)
 	}
 	h, _ := m.Webhook("wh_1")
-	if h.State != HookRetrying || h.Cursor != 0 || h.Attempts != 1 || h.LastStatus != 0 || !strings.Contains(h.LastError, "timeout") {
+	if h.State != HookRetrying || h.Cursor != 0 || h.Attempts != 1 || h.LastStatus != 0 || h.LastError != "delivery failed" {
 		t.Fatalf("row = %+v", h)
 	}
 	if strings.Contains(h.LastError, slow.URL) {
 		t.Fatalf("last_error leaks the URL: %q", h.LastError)
+	}
+	// The timeout itself is only in the log.
+	if !strings.Contains(logs.String(), "webhook delivery timed out") {
+		t.Fatalf("log = %q", logs.String())
 	}
 }
 
@@ -542,7 +561,8 @@ func TestRun(t *testing.T) {
 	})
 	hookRow(m, "wh_1", rcv.URL)
 	d, err := New(Config{
-		Store: m, OpenSecret: identity, Holder: "test",
+		Store: m, OpenSecret: identity, Access: allowAll{}, Holder: "test",
+		AllowHTTP: true, AllowInternal: true,
 		PollInterval: time.Hour, BackoffBase: 20 * time.Millisecond,
 	})
 	if err != nil {
@@ -587,5 +607,66 @@ func TestRun(t *testing.T) {
 		if g.sigErr != nil {
 			t.Fatalf("signature: %v", g.sigErr)
 		}
+	}
+}
+
+// TestEventCommittedLateIsNotLost is the case from design 6.7: A takes
+// event_id 2, B takes 3 and commits first. The store holds 3 back while 2 is
+// open (the OutboxAfter contract), so the cursor never passes 2 and both are
+// delivered, in order, once A commits.
+func TestEventCommittedLateIsNotLost(t *testing.T) {
+	ctx := context.Background()
+	clk := newClock()
+	m := NewMemStore(clk.Now)
+	rcv := newReceiver(t, clk.Now, nil)
+	hookRow(m, "wh_1", rcv.URL)
+	d := newDispatcher(t, m, clk, nil)
+
+	appendMerged(m, "/app/a.go") // 1
+	a := m.Begin()               // 2, open
+	appendMerged(m, "/app/b.go") // 3, committed first
+	if err := d.DeliverOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(rcv.deliveries()); !equalIDs(got, []int64{1}) {
+		t.Fatalf("delivered %v while 2 is open, want [1]", got)
+	}
+	if h, _ := m.Webhook("wh_1"); h.Cursor != 1 {
+		t.Fatalf("cursor = %d while 2 is open, want 1", h.Cursor)
+	}
+
+	a.Commit(OutboxEvent{Type: core.EventDraftConflict, Paths: []string{"/app/a.go"}})
+	if err := d.DeliverOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(rcv.deliveries()); !equalIDs(got, []int64{1, 2, 3}) {
+		t.Fatalf("delivered %v, want [1 2 3]", got)
+	}
+
+	// A rolled-back id is a gap that never fills: delivery goes past it.
+	b := m.Begin()               // 4
+	appendMerged(m, "/app/c.go") // 5
+	b.Rollback()
+	if err := d.DeliverOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(rcv.deliveries()); !equalIDs(got, []int64{1, 2, 3, 5}) {
+		t.Fatalf("delivered %v, want [1 2 3 5]", got)
+	}
+}
+
+func TestNewRequiresStoreSecretAndAccess(t *testing.T) {
+	m := NewMemStore(nil)
+	for name, cfg := range map[string]Config{
+		"store":  {OpenSecret: identity, Access: allowAll{}},
+		"secret": {Store: m, Access: allowAll{}},
+		"access": {Store: m, OpenSecret: identity},
+	} {
+		if _, err := New(cfg); err == nil {
+			t.Errorf("New without %s: no error", name)
+		}
+	}
+	if _, err := New(Config{Store: m, OpenSecret: identity, Access: allowAll{}}); err != nil {
+		t.Fatalf("New with all three: %v", err)
 	}
 }

@@ -9,8 +9,10 @@ import (
 // Permission filtering by the hook's key is separate (Access).
 //
 //   - Types empty = every type.
-//   - Prefixes empty = every path. A prefix ending in "/" is a directory;
-//     otherwise it names one path (and anything under it).
+//   - Prefixes empty = every path. A prefix ending in "/" is a directory and
+//     covers everything below it; any other prefix names exactly one file.
+//     This is the rule key scopes use (auth.Covers, 13.3), so a hook's filter
+//     and its key's scope read a prefix the same way.
 //   - With outbox.paths set, the event matches when any touched path is under
 //     a hook prefix. Without paths, it matches when a touched directory
 //     (outbox.prefixes) and a hook prefix overlap either way.
@@ -45,10 +47,12 @@ func Matches(h Webhook, ev OutboxEvent) bool {
 	return true
 }
 
-// under reports whether path is prefix itself or lies below it.
+// under reports whether prefix covers path, as auth.Covers does: a
+// directory prefix (ending in "/") covers path when path starts with it, a
+// file prefix only when path is that file.
 func under(path, prefix string) bool {
 	if strings.HasSuffix(prefix, "/") {
 		return strings.HasPrefix(path, prefix)
 	}
-	return path == prefix || strings.HasPrefix(path, prefix+"/")
+	return path == prefix
 }
