@@ -91,9 +91,16 @@ func (r *receiver) deliveries() []delivery {
 
 func identity(enc []byte) ([]byte, error) { return enc, nil }
 
+// allowAll is an Access that sends every event unchanged.
+type allowAll struct{}
+
+func (allowAll) Visible(_ context.Context, _ Webhook, ev OutboxEvent) (OutboxEvent, bool, error) {
+	return ev, true, nil
+}
+
 func newDispatcher(t *testing.T, st Store, clk *clock, tweak func(*Config)) *Dispatcher {
 	t.Helper()
-	cfg := Config{Store: st, OpenSecret: identity, Now: clk.Now, Holder: "test"}
+	cfg := Config{Store: st, OpenSecret: identity, Access: allowAll{}, Now: clk.Now, Holder: "test"}
 	if tweak != nil {
 		tweak(&cfg)
 	}
@@ -542,7 +549,7 @@ func TestRun(t *testing.T) {
 	})
 	hookRow(m, "wh_1", rcv.URL)
 	d, err := New(Config{
-		Store: m, OpenSecret: identity, Holder: "test",
+		Store: m, OpenSecret: identity, Access: allowAll{}, Holder: "test",
 		PollInterval: time.Hour, BackoffBase: 20 * time.Millisecond,
 	})
 	if err != nil {
@@ -632,5 +639,21 @@ func TestEventCommittedLateIsNotLost(t *testing.T) {
 	}
 	if got := ids(rcv.deliveries()); !equalIDs(got, []int64{1, 2, 3, 5}) {
 		t.Fatalf("delivered %v, want [1 2 3 5]", got)
+	}
+}
+
+func TestNewRequiresStoreSecretAndAccess(t *testing.T) {
+	m := NewMemStore(nil)
+	for name, cfg := range map[string]Config{
+		"store":  {OpenSecret: identity, Access: allowAll{}},
+		"secret": {Store: m, Access: allowAll{}},
+		"access": {Store: m, OpenSecret: identity},
+	} {
+		if _, err := New(cfg); err == nil {
+			t.Errorf("New without %s: no error", name)
+		}
+	}
+	if _, err := New(Config{Store: m, OpenSecret: identity, Access: allowAll{}}); err != nil {
+		t.Fatalf("New with all three: %v", err)
 	}
 }

@@ -44,19 +44,21 @@ var ErrKeyInactive = errors.New("events: webhook key revoked or expired")
 // (15.4 step 3, 13.3, 13.4): drop paths the key cannot read, redact, or skip
 // the event. It returns the event to send and whether to send it at all, or
 // ErrKeyInactive to pause the hook. It is implemented next to keys and
-// policies (internal/auth or core); with a nil Access events go out as
-// written.
+// policies (internal/auth or core). It is the only path-scope check on
+// delivery (Matches only applies the hook's own filters), so Config.Access
+// is required.
 type Access interface {
 	Visible(ctx context.Context, h Webhook, ev OutboxEvent) (OutboxEvent, bool, error)
 }
 
-// Config configures a Dispatcher. Store and OpenSecret are required.
+// Config configures a Dispatcher. Store, OpenSecret and Access are required.
 type Config struct {
 	Store Store
 	// OpenSecret decrypts webhooks.secret_enc (HUM_MASTER_KEY) into the HMAC
 	// signing secret.
 	OpenSecret func(enc []byte) ([]byte, error)
-	Access     Access
+	// Access applies the hook key's rights to every event before it is sent.
+	Access Access
 
 	// Client sends deliveries. The default does not follow redirects: a 3xx
 	// is a failed attempt.
@@ -104,6 +106,11 @@ func New(cfg Config) (*Dispatcher, error) {
 	}
 	if cfg.OpenSecret == nil {
 		return nil, errors.New("events: Config.OpenSecret is required")
+	}
+	if cfg.Access == nil {
+		// Without it a hook whose key is scoped to /docs/ would get events
+		// and paths from all of /.
+		return nil, errors.New("events: Config.Access is required")
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultTimeout
@@ -391,21 +398,19 @@ func (d *Dispatcher) deliverHook(ctx context.Context, h Webhook) {
 				cursor = ev.EventID
 				continue
 			}
-			if d.cfg.Access != nil {
-				vis, send, err := d.cfg.Access.Visible(ctx, h, ev)
-				switch {
-				case errors.Is(err, ErrKeyInactive):
-					pause(err.Error(), 0)
-					return
-				case err != nil:
-					d.fail(h, ev, &cursor, &attempts, 0, fmt.Errorf("access check: %w", err), save, pause)
-					return
-				case !send:
-					cursor = ev.EventID
-					continue
-				}
-				ev = vis
+			vis, send, err := d.cfg.Access.Visible(ctx, h, ev)
+			switch {
+			case errors.Is(err, ErrKeyInactive):
+				pause(err.Error(), 0)
+				return
+			case err != nil:
+				d.fail(h, ev, &cursor, &attempts, 0, fmt.Errorf("access check: %w", err), save, pause)
+				return
+			case !send:
+				cursor = ev.EventID
+				continue
 			}
+			ev = vis
 			if ok, err := d.cfg.Store.AcquireLease(ctx, lease, d.cfg.Holder, d.cfg.LeaseTTL); err != nil || !ok {
 				// Lost the lease (e.g. paused long enough to expire): stop;
 				// the cursor check in SaveDelivery guards the rest.
