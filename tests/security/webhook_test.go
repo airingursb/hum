@@ -103,8 +103,8 @@ func deliveryMACMatches(header string, body []byte, secret string) bool {
 	var timestamp string
 	var signatures [][]byte
 	for _, field := range strings.Split(header, ",") {
-		key, value, ok := strings.Cut(strings.TrimSpace(field), "=")
-		if !ok {
+		key, value, found := strings.Cut(strings.TrimSpace(field), "=")
+		if !found {
 			return false
 		}
 		switch key {
@@ -182,9 +182,13 @@ func TestWebhookSignaturesAndRetry(t *testing.T) {
 	if first.status != http.StatusInternalServerError || retry.status != http.StatusNoContent || !bytes.Equal(first.body, retry.body) {
 		t.Errorf("expected first delivery to fail with 500 and retry the same event with 204; statuses=%d/%d, same body=%t", first.status, retry.status, bytes.Equal(first.body, retry.body))
 	}
-	// ID stability on retry is an observation; the receiver owns deduplication.
-	t.Logf("OBSERVATION retry: %s=%s -> %s, same ID=%t; %s=%s -> %s; status=%d -> %d", events.HeaderEventID, firstID, retryID,
-		firstID == retryID, events.HeaderAttempt, first.header.Get(events.HeaderAttempt), retry.header.Get(events.HeaderAttempt), first.status, retry.status)
+	if firstID != retryID {
+		t.Errorf("retry changed %s: first=%q retry=%q", events.HeaderEventID, firstID, retryID)
+	}
+	if first.header.Get(events.HeaderAttempt) != "1" || retry.header.Get(events.HeaderAttempt) != "2" {
+		t.Errorf("%s: first=%q retry=%q, want 1/2", events.HeaderAttempt,
+			first.header.Get(events.HeaderAttempt), retry.header.Get(events.HeaderAttempt))
+	}
 	seq2 := commitHTTP(t, e, e.srv.AdminKey, "/kb/docs/", "/kb/docs/hook-second.md", "second\n")
 	second := awaitDelivery(t, deliveries)
 	secondID := assertHookDelivery(t, second, secret, seq2)
