@@ -3,9 +3,19 @@
 # wait for every health check, then bootstrap, create a repo, write, merge,
 # restart humd and read the file back. Tears everything down at the end
 # (KEEP=1 leaves it running).
+#
+# It runs under its own compose project (HUM_SMOKE_PROJECT, default
+# hum-smoke), so the teardown's `down -v` only removes the volumes this
+# script created, never the `hum` project of a real deployment on the same
+# machine.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-dc() { docker compose -f deploy/docker-compose.yml "$@"; }
+project=${HUM_SMOKE_PROJECT:-hum-smoke}
+if [[ "$project" == hum ]]; then
+  echo "smoke: refusing to run as compose project 'hum'; its teardown deletes that project's volumes" >&2
+  exit 2
+fi
+dc() { docker compose -p "$project" -f deploy/docker-compose.yml "$@"; }
 if [[ "${KEEP:-}" != 1 ]]; then
   trap 'dc logs --no-color --tail=50 humd || true; dc down -v' EXIT
 fi
