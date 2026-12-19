@@ -230,6 +230,12 @@
 | 保留策略：版本被替换后最短保留多久才可回收 | 24 小时 | `core.RetentionMinAge`（部署配置 `HUM_RETENTION_MIN_AGE`），v0.2 用 |
 | 保留策略：区间行删掉到内容删掉的宽限期 | 7 天 | `core.RetentionGracePeriod`，v0.2 用 |
 | 保留策略：回收作业每批几个路径 | 500 | `core.RetentionBatchPaths`，v0.2 用 |
+| 保留策略：回收作业租约时长 | 2 分钟 | `core.RetentionLeaseTTL`，v0.2 用 |
+| 保留策略：回收作业多久醒一次 | 1 分钟 | `core.RetentionTick`，v0.2 用 |
+| 保留策略：排队一轮最多看几个变更集 | 5000 | `core.RetentionEnqueueSeqs`，v0.2 用 |
+| 保留策略：规则变化全扫一轮最多几个路径 | 10000 | `core.RetentionSweepPaths`，v0.2 用 |
+| 保留策略：删内容一批几个 | 1000 | `core.RetentionReclaimBatch`，v0.2 用 |
+| 保留策略：因受保护版本留下的路径多久再看 | 24 小时 | `core.RetentionDeferRecheck`，v0.2 用 |
 
 ---
 
@@ -342,3 +348,25 @@
   - 退出码 2：按 HTTP 状态猜码的老客户端遇到不认识的 409 也是 2，新旧一致。命令行看到这个码会提示「钥匙已经建过，先吊销再跑一次」。
 - 编号：D37、D38 在 #48 那一串分支上，D39 在 #49 上，都还没进 `main`，这条接着从 D40 编。
 - 影响：`core.Idempotency.Encode` 给的是**要存的**结果；对这两个接口，它和这次发出去的响应只差 `secret`。核心层和 `internal/store` 照旧把 `Encode` 给的字节在业务事务里存下（D21、D37），不用改。
+
+### D42. 保留策略回收作业（v0.2）的接口和行为（#119、#129，Airing 定，接入层几条 siyao 定）
+
+- 依据：#119 的回收作业提案第 8 节。Airing 同意第 8 节全部推荐；标「siyao」的几条是接入层的事，siyao 在 #119 定。编号：D41 在 #108 的分支上，还没进 `main`，这条从 D42 编。
+- **Q1 核引用算哪些草稿**：开着的草稿，加上 30 天恢复窗口内已放弃或已过期的草稿；已合入的、过了恢复窗口的不算。
+- **Q2 非主线上读到已回收的内容**（已关闭草稿的修订、草稿 diff）：回 410 `VERSION_PRUNED`，不加新码。`VersionPrunedDetails` 的必填字段从 `[path, version, pruned, oldest_kept]` 放宽成 `[path, version]`，没有回收段时不给 `pruned`、`oldest_kept`；这时 `next` 是 `hum draft show <草稿>`、`hum log <路径>`（siyao）。草稿 diff 那一头标 `pruned: true`。读已回收对象不再回 503。
+- **Q3 到期以后谁来触发**：新表 `retention_queue`（迁移 0003），每个路径一行，带到期时间；处理完按下一个保留版本的到期时间重新排队。不再每天全扫。
+- **Q4 规则收紧后**：规则集一变，就把匹配新规则集的路径分批全部排队。
+- **Q5 保留几版、几天**：用主线头那一套规则；资格（这段版本里每一版都在 `export: skip` 规则下）按每一版当时的规则集判。
+- **Q6 规则配错后的恢复**：v0.2 只做暂停接口、宽限期和运维 SQL 手册；恢复接口 `POST /admin/retention:restore` 放到 v0.3。
+- **Q7 回退窗口存在哪**：`repos.retention_hold_until`、`retention_hold_reason`，和管理员手动暂停共用。管理接口 `GET /admin/retention`、`POST /admin/retention:hold`、`POST /admin/retention:release`，要 admin；hold 的 `until` 必须晚于现在，否则 400 `INVALID_ARGUMENT`；hold、release 的 `x-hum-errors` 按现有写接口带上 `TOO_LARGE`、`UNAVAILABLE`（siyao）。
+- **Q8 旧历史线 `legacy/*`**：不回收。
+- **Q9 草稿的哪些基线受保护**：开着的草稿当前的 `base_seq`，叠草稿沿链取到底；历史修订的基线不算。
+- **Q10 默认开不开**：默认关，部署配置 `HUM_RETENTION=on` 才跑；不加「马上跑一轮」的接口。`GET /admin/retention` 的结果带 `enabled`（作业开没开）和 `reclaim_held`（因为某个仓在暂停，删内容整步跳过）（siyao）。
+- **Q11 删对象在事务里还是事务外**：在事务里，拿着 `blobs` 行锁删。写入方复用 `reclaim_after` 或 `reclaimed_at` 不为空的内容时，按哈希顺序加行锁、重新写对象、清空这两列。
+- **Q12 `retention.pruned` 带不带路径**：带。`data` 是 `{repo, rule_set_seq, path_count, version_count, bytes, from_seq, to_seq, files, files_truncated}`：数量字段不叫 `paths`（别的事件里 `paths` 都是路径数组）；路径清单照 `changeset.merged` 叫 `files`，最多 200 个，`files_truncated` 必填；版本范围用整数 `from_seq`、`to_seq`。按钥匙过滤（D38）时只删 `files` 里看不到的路径，数量和范围是整批的（siyao）。
+- **Q13 `oldest_kept` 的意思**：这个路径在主线区间表里最早那一行的版本，和 `GET /retention`、8.6 的例子一致（siyao）。
+- **Q14 对象存储旧版本**：部署文档要求给旧版本对象配生命周期规则，建议保留 30 天后清除（`deploy/retention.md`）。
+- **Q15 有仓暂停时删内容**：v0.2 整步跳过；prune 照常。
+- Go 接口：占位的 `core.RetentionAdmin` 改名 `core.RetentionJobs`（`EnqueueRetention`、`PruneBatch`、`ReclaimBlobs`、`RetentionRepos`，都带 `RetentionRun{Holder, Now, LeaseTTL}`），只有 humd 调；另加 `core.RetentionAdmin`（`RetentionStatus`、`HoldRetention`、`ReleaseRetention`）给接入层。两个都不嵌进 `core.Service`。作业里和当前时间比较的 SQL 都用 `RetentionRun.Now`。每个作业事务开头续租并核对 `retention-prune` 租约，核不上回 `core.ErrRetentionLeaseLost`。
+- 接入层要跟着改（R7）：`internal/api` 的事件类型白名单和 `cmd/hum` 加 `retention.pruned`，否则 `types=` 过滤和 webhook 订阅回 400；`VersionPrunedDetails` 的 `pruned`、`oldest_kept` 为空时不输出。
+- 新初值见 D26 表。

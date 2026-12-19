@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -18,9 +19,11 @@ import (
 //   - git export skips paths whose rule has ExportSkip at that version (12.11,
 //     Bridge.RetentionRulesAt)
 //
-// Not in v0.1 (v0.2): the prune job, pruned_ranges rows, 410 VERSION_PRUNED on
-// reads, blobs.reclaim_after / reclaimed_at. The read types below already carry
-// the pruned shapes so the API does not change when the job ships.
+// v0.2 adds the prune job (RetentionJobs, run by humd when HUM_RETENTION=on;
+// off by default), its admin surface (RetentionAdmin), pruned_ranges rows,
+// blobs.reclaim_after / reclaimed_at, 410 VERSION_PRUNED and the pruned marks
+// on reads, and the retention.pruned event (D42). The read types already
+// carried the pruned shapes in v0.1, so read responses keep their shape.
 //
 // Example (paths made up):
 //
@@ -98,11 +101,12 @@ type RetentionInfo struct {
 	Rule *RetentionRule
 	// RuleSetSeq is the main seq from which this rule set applies.
 	RuleSetSeq int64
-	// OldestKept is the oldest version still readable for this path; before
-	// any prune (always in v0.1) it is the path's first version.
+	// OldestKept is the oldest version still readable for this path: the
+	// smallest path_versions.from_seq on main ("main@N"). Before any prune it
+	// is the path's first version.
 	OldestKept string
-	// PrunedRanges / PrunedChanges summarise pruned_ranges for the path
-	// (always 0 in v0.1).
+	// PrunedRanges / PrunedChanges summarise pruned_ranges for the path: the
+	// row count and the sum of change_count.
 	PrunedRanges  int
 	PrunedChanges int64
 }
@@ -124,33 +128,166 @@ type RetentionRuleRef struct {
 	KeepDays     int
 }
 
-// RetentionAdmin is reserved for the v0.2 prune job (6.13 steps 1-4). It is
-// declared so the storage layer can plan for it; v0.1 servers do not run it.
-type RetentionAdmin interface {
-	// PruneBatch prunes up to limit candidate paths of a repo in one
-	// transaction under lease "retention-prune" and returns what it did.
-	PruneBatch(ctx context.Context, repo string, limit int) (PruneReport, error)
-	// ReclaimBlobs deletes objects whose reclaim_after has passed and that are
-	// no longer referenced (path_versions via pv_blob, draft tables, uploads).
-	ReclaimBlobs(ctx context.Context, limit int) (ReclaimReport, error)
+// RetentionJobs is the v0.2 prune job (6.13 steps 1-4, D42). Only humd's
+// retention loop calls it, on the concrete service type: it is not part of
+// Service nor of the API's core interface. There is no Caller: audit rows use
+// the system principal app:humd. Every SQL comparison with the current time
+// (lease until, queue due_at, retention_hold_until, reclaim_after, the
+// minimum age, keep_days, the draft restore window) uses run.Now, never the
+// database clock, so tests can inject a clock.
+//
+// Every method runs in one transaction whose first statement renews lease
+// "retention-prune" for run.Holder (until = run.Now + run.LeaseTTL) and
+// checks that exactly one row changed; otherwise it rolls back and returns
+// ErrRetentionLeaseLost.
+type RetentionJobs interface {
+	// EnqueueRetention fills retention_queue: paths of main changesets after
+	// retention_progress.last_seq (at most maxSeqs seqs) that match the rule
+	// set in force at their seq, and, after a rule set change, every file
+	// path of the repo that matches the newest rule set (at most
+	// RetentionSweepPaths per call; the cursor is kept in
+	// retention_progress).
+	EnqueueRetention(ctx context.Context, run RetentionRun, maxSeqs int) (EnqueueReport, error)
+
+	// PruneBatch handles up to limit due queue rows of one repo: deletes the
+	// closed path_versions rows no rule keeps, writes or extends
+	// pruned_ranges, sets blobs.reclaim_after, writes one retention.prune
+	// audit entry and one retention.pruned event, and re-queues each path
+	// for when its next kept version expires. A repo on hold returns
+	// Held=true and changes nothing.
+	PruneBatch(ctx context.Context, run RetentionRun, repo string, limit int) (PruneReport, error)
+
+	// ReclaimBlobs takes up to limit blobs whose reclaim_after has passed,
+	// re-checks references under a row lock (path_versions on any ref; open
+	// drafts, and drafts abandoned or expired within the restore window;
+	// their live uploads) and deletes the unreferenced objects inside the
+	// transaction. While any repo is on hold it does nothing and returns
+	// SkippedHeld=true.
+	ReclaimBlobs(ctx context.Context, run RetentionRun, limit int) (ReclaimReport, error)
+
+	// RetentionRepos lists repos that have due queue rows and no hold at
+	// run.Now, in a stable order.
+	RetentionRepos(ctx context.Context, run RetentionRun) ([]string, error)
 }
 
+// RetentionRun is what every RetentionJobs call runs under.
+type RetentionRun struct {
+	Holder   string        // lease holder (instance id), renewed and checked in each transaction
+	Now      time.Time     // the current time for this call; all time comparisons use it
+	LeaseTTL time.Duration // lease until = Now + LeaseTTL
+}
+
+// ErrRetentionLeaseLost: the retention-prune lease is no longer held by
+// RetentionRun.Holder (another instance took it over). The call changed
+// nothing; the loop stops this round.
+var ErrRetentionLeaseLost = errors.New("core: retention-prune lease lost")
+
+// EnqueueReport says what one EnqueueRetention call looked at.
+type EnqueueReport struct {
+	Changesets int   // main changesets read for the incremental pass
+	Paths      int   // queue rows inserted or moved earlier
+	SweptPaths int   // paths read by the rule change sweep
+	LastSeq    int64 // retention_progress.last_seq after the call (highest over repos)
+}
+
+// PruneReport says what one PruneBatch call did.
 type PruneReport struct {
-	Paths      int
-	Rows       int
-	Bytes      int64
-	RuleSetSeq int64
-	ListSHA256 Hash // sha256 of the pruned interval list, written to audit
+	Repo       string
+	Paths      int   // paths whose rows were pruned
+	Rows       int   // path_versions rows deleted
+	Ranges     int   // pruned_ranges rows written or extended
+	Bytes      int64 // size of the deleted rows' content
+	RuleSetSeq int64 // rule set at the head of main, which set the limits
+	ListSHA256 Hash  // sha256 of the pruned interval list, written to audit
+	Held       bool  // the repo is on hold; nothing was done
+	Deferred   int   // paths with rows kept only because they cover a protected version
+	Requeued   int   // paths given a later due_at
+	Drained    bool  // no due queue rows left for the repo
 }
 
+// ReclaimReport says what one ReclaimBlobs call did.
 type ReclaimReport struct {
-	Deleted int
-	Kept    int // still referenced; reclaim_after cleared
+	Deleted     int   // objects deleted, reclaimed_at set
+	Kept        int   // still referenced; reclaim_after cleared
+	Bytes       int64 // size of the deleted objects
+	Failed      int   // object delete failed; the row is left for the next round
+	SkippedHeld bool  // some repo is on hold; the whole step was skipped
 }
 
-// Retention initial values (6.13, s23 row 28). Suggested, deployment-tunable.
+// RetentionAdmin is the admin surface of the prune job: GET /admin/retention,
+// POST /admin/retention:hold and POST /admin/retention:release (`hum
+// retention status|hold|release`). Every method requires admin on the repo
+// prefix; an unknown repo is NOT_FOUND. Times are compared with the service
+// clock.
+type RetentionAdmin interface {
+	// RetentionStatus reports the prune job's progress for one repo.
+	RetentionStatus(ctx context.Context, c Caller, repo string) (RetentionStatus, error)
+
+	// HoldRetention stops prune and reclaim for the repo until req.Until
+	// (repos.retention_hold_until, hold_reason), used during a migration
+	// rollback window or while a wrong rule is fixed. Until must be later
+	// than now, else INVALID_ARGUMENT. It returns once no prune or reclaim
+	// transaction is in flight for the repo. Writes one retention.hold audit
+	// entry. Holding a held repo replaces Until and Reason.
+	HoldRetention(ctx context.Context, c Caller, req RetentionHoldRequest) (RetentionStatus, error)
+
+	// ReleaseRetention clears the hold (retention_hold_until = NULL). Writes
+	// one retention.release audit entry; releasing a repo with no hold
+	// succeeds and changes nothing.
+	ReleaseRetention(ctx context.Context, c Caller, req RetentionReleaseRequest) (RetentionStatus, error)
+}
+
+// RetentionStatus is one repo's prune job state.
+type RetentionStatus struct {
+	Repo string // "/kb/"
+	// Enabled is the deployment switch HUM_RETENTION (default off, D42).
+	// When false nothing is pruned or reclaimed; the counts below still show
+	// what would be.
+	Enabled    bool
+	HoldUntil  *time.Time // nil when not on hold, or the hold has passed
+	HoldReason string
+	// ReclaimHeld: object deletion is paused for every repo because some
+	// repo (this one or another) is on hold (D42, Q15).
+	ReclaimHeld bool
+	LastSeq     int64 // retention_progress.last_seq
+	QueueDue    int64 // queue rows due now
+	QueueTotal  int64 // all queue rows
+	// PrunedRanges / PrunedChanges sum pruned_ranges for the repo.
+	PrunedRanges  int64
+	PrunedChanges int64
+	// ReclaimPending / ReclaimPendingBytes: blobs with reclaim_after set and
+	// reclaimed_at NULL (waiting for the grace period). Counted over the
+	// content pruned in this repo, so a blob shared with another repo counts
+	// in both.
+	ReclaimPending      int64
+	ReclaimPendingBytes int64
+	Reclaimed           int64 // blobs with reclaimed_at set, same counting
+}
+
+// RetentionHoldRequest is POST /admin/retention:hold.
+type RetentionHoldRequest struct {
+	Repo   string    // repo name, as in POST /repos
+	Until  time.Time // must be later than now
+	Reason string    // free text, at most 500 characters
+	Idem   *Idempotency
+}
+
+// RetentionReleaseRequest is POST /admin/retention:release.
+type RetentionReleaseRequest struct {
+	Repo string
+	Idem *Idempotency
+}
+
+// Retention initial values (6.13, s23 row 28, D26, D42). Suggested,
+// deployment-tunable.
 const (
-	RetentionMinAge      = 24 * time.Hour     // HUM_RETENTION_MIN_AGE: never prune a version replaced less than this ago
-	RetentionGracePeriod = 7 * 24 * time.Hour // interval rows deleted -> object deleted
-	RetentionBatchPaths  = 500
+	RetentionMinAge       = 24 * time.Hour     // HUM_RETENTION_MIN_AGE: never prune a version replaced less than this ago
+	RetentionGracePeriod  = 7 * 24 * time.Hour // HUM_RETENTION_GRACE: interval rows deleted -> object deleted
+	RetentionBatchPaths   = 500                // paths per PruneBatch
+	RetentionLeaseTTL     = 2 * time.Minute    // lease retention-prune
+	RetentionTick         = time.Minute        // how often the loop wakes up
+	RetentionEnqueueSeqs  = 5000               // changesets per EnqueueRetention
+	RetentionSweepPaths   = 10000              // paths per rule change sweep call
+	RetentionReclaimBatch = 1000               // blobs per ReclaimBlobs
+	RetentionDeferRecheck = 24 * time.Hour     // re-check of paths kept for a protected version
 )
