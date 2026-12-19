@@ -46,8 +46,8 @@ const (
 	ExportSkip RetentionExport = 1 // not exported to git (12.11); the only value for now
 )
 
-// RetentionRule is one entry of the retention: section, compiled. First match
-// by Ord wins. At least one of KeepVersions / KeepDays is set (> 0); a version
+// RetentionRule is one entry of the retention: section, compiled. Of the
+// rules matching a path, the one with the lowest Ord wins. At least one of KeepVersions / KeepDays is set (> 0); a version
 // is kept if either keeps it. Whether a missing one gets a default is open
 // (DECISIONS D27); the compiler applies whatever is decided, the table stores
 // the effective values.
@@ -70,8 +70,11 @@ type RetentionRuleSet struct {
 	CreatedAt time.Time
 }
 
-// Match returns the first rule matching a repo-relative path, or nil.
-// Implementations must use the same glob semantics as merge rules.
+// Match returns the rule with the lowest Ord among those matching a
+// repo-relative path, or nil. Glob semantics are those of merge rules: a
+// trailing "**" matches one or more segments, never zero (6.13). The prune
+// job, GET /retention and git export all use merge.RetentionMatcher, so the
+// three agree on which rule a path falls under (D42).
 type RetentionMatcher interface {
 	Match(set RetentionRuleSet, repoRelPath string) *RetentionRule
 }
@@ -130,8 +133,9 @@ type RetentionRuleRef struct {
 
 // RetentionJobs is the v0.2 prune job (6.13 steps 1-4, D42). Only humd's
 // retention loop calls it, on the concrete service type: it is not part of
-// Service nor of the API's core interface. There is no Caller: audit rows use
-// the system principal app:humd. Every SQL comparison with the current time
+// Service nor of the API's core interface (D42 says why). There is no Caller:
+// the retention.prune audit entry and the retention.pruned event carry the
+// system principal app:humd. Every SQL comparison with the current time
 // (lease until, queue due_at, retention_hold_until, reclaim_after, the
 // minimum age, keep_days, the draft restore window) uses run.Now, never the
 // database clock, so tests can inject a clock.
@@ -151,10 +155,12 @@ type RetentionJobs interface {
 
 	// PruneBatch handles up to limit due queue rows of one repo: deletes the
 	// closed path_versions rows no rule keeps, writes or extends
-	// pruned_ranges, sets blobs.reclaim_after, writes one retention.prune
-	// audit entry and one retention.pruned event, and re-queues each path
-	// for when its next kept version expires. A repo on hold returns
-	// Held=true and changes nothing.
+	// pruned_ranges, sets blobs.reclaim_after, and re-queues each path for
+	// when its next kept version expires. When the batch deleted rows
+	// (Rows > 0) it writes one retention.prune audit entry and one
+	// retention.pruned event, both with principal app:humd; a batch that
+	// deleted nothing writes neither. A repo on hold returns Held=true and
+	// changes nothing.
 	PruneBatch(ctx context.Context, run RetentionRun, repo string, limit int) (PruneReport, error)
 
 	// ReclaimBlobs takes up to limit blobs whose reclaim_after has passed,
@@ -179,7 +185,9 @@ type RetentionRun struct {
 
 // ErrRetentionLeaseLost: the retention-prune lease is no longer held by
 // RetentionRun.Holder (another instance took it over). The call changed
-// nothing; the loop stops this round.
+// nothing; the loop stops this round. It is a plain sentinel, not a *Error:
+// only RetentionJobs returns it, only humd's loop sees it (errors.Is), and it
+// never reaches the API.
 var ErrRetentionLeaseLost = errors.New("core: retention-prune lease lost")
 
 // EnqueueReport says what one EnqueueRetention call looked at.
@@ -216,19 +224,24 @@ type ReclaimReport struct {
 
 // RetentionAdmin is the admin surface of the prune job: GET /admin/retention,
 // POST /admin/retention:hold and POST /admin/retention:release (`hum
-// retention status|hold|release`). Every method requires admin on the repo
-// prefix; an unknown repo is NOT_FOUND. Times are compared with the service
+// retention status|hold|release`). Every method requires op admin
+// (OP_FORBIDDEN otherwise) and key paths covering the whole repo root
+// /<repo>/ (PATH_FORBIDDEN otherwise), as POST /exports and POST /imports
+// do; an unknown repo is NOT_FOUND. Times are compared with the service
 // clock.
 type RetentionAdmin interface {
 	// RetentionStatus reports the prune job's progress for one repo.
 	RetentionStatus(ctx context.Context, c Caller, repo string) (RetentionStatus, error)
 
-	// HoldRetention stops prune and reclaim for the repo until req.Until
+	// HoldRetention stops pruning the repo until req.Until
 	// (repos.retention_hold_until, hold_reason), used during a migration
-	// rollback window or while a wrong rule is fixed. Until must be later
-	// than now, else INVALID_ARGUMENT. It returns once no prune or reclaim
-	// transaction is in flight for the repo. Writes one retention.hold audit
-	// entry. Holding a held repo replaces Until and Reason.
+	// rollback window or while a wrong rule is fixed. Side effect on the
+	// whole deployment: while any repo is on hold, ReclaimBlobs deletes no
+	// object for any repo (ReclaimHeld, Q15); deletion is only postponed,
+	// nothing is lost. Until must be later than now, else INVALID_ARGUMENT.
+	// It returns once no prune or reclaim transaction is in flight. Writes
+	// one retention.hold audit entry. Holding a held repo replaces Until and
+	// Reason.
 	HoldRetention(ctx context.Context, c Caller, req RetentionHoldRequest) (RetentionStatus, error)
 
 	// ReleaseRetention clears the hold (retention_hold_until = NULL). Writes
@@ -249,19 +262,20 @@ type RetentionStatus struct {
 	// ReclaimHeld: object deletion is paused for every repo because some
 	// repo (this one or another) is on hold (D42, Q15).
 	ReclaimHeld bool
-	LastSeq     int64 // retention_progress.last_seq
-	QueueDue    int64 // queue rows due now
-	QueueTotal  int64 // all queue rows
+	LastSeq     int64 // retention_progress.last_seq of this repo
+	QueueDue    int64 // this repo's queue rows due now
+	QueueTotal  int64 // all of this repo's queue rows
 	// PrunedRanges / PrunedChanges sum pruned_ranges for the repo.
 	PrunedRanges  int64
 	PrunedChanges int64
-	// ReclaimPending / ReclaimPendingBytes: blobs with reclaim_after set and
-	// reclaimed_at NULL (waiting for the grace period). Counted over the
-	// content pruned in this repo, so a blob shared with another repo counts
-	// in both.
-	ReclaimPending      int64
-	ReclaimPendingBytes int64
-	Reclaimed           int64 // blobs with reclaimed_at set, same counting
+	// The three blob counts are for the whole deployment, all repos
+	// together: blobs record no repo and pruned_ranges no content hash, so
+	// they cannot be split by repo (the same reason Q15 skips the whole
+	// reclaim step during a hold, D42). Every repo's status shows the same
+	// values.
+	ReclaimPending      int64 // all repos: blobs with reclaim_after set and reclaimed_at NULL
+	ReclaimPendingBytes int64 // all repos: their size
+	Reclaimed           int64 // all repos: blobs with reclaimed_at set
 }
 
 // RetentionHoldRequest is POST /admin/retention:hold.

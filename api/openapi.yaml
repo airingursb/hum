@@ -1364,9 +1364,13 @@ paths:
         Whether the prune job is on for this deployment (`enabled`, off by
         default), whether the repo is on hold, how far the job got, and how
         much content waits for the grace period before it is deleted (6.13,
-        D42). Read this before turning the job on. Admin on the repo prefix.
+        D42). Read this before turning the job on. The queue and pruned
+        counts are for this repo; `reclaim_pending`, `reclaim_pending_bytes`
+        and `reclaimed` are for all repos together. The key's paths must
+        cover the whole repo root `/<repo>/` (PATH_FORBIDDEN otherwise), as
+        for POST /exports.
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - name: repo
           in: query
@@ -1384,6 +1388,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
 
   /api/v1/admin/retention:hold:
     post:
@@ -1395,11 +1400,18 @@ paths:
         (otherwise 400 INVALID_ARGUMENT). Used for a migration rollback
         window and while a wrong retention rule is fixed (6.13, D42). Holding
         a held repo replaces `until` and `reason`. The reply comes once no
-        prune or reclaim transaction is in flight for the repo: after it, no
-        version of the repo is pruned and no object is deleted, for any repo,
-        until the hold ends. Admin on the repo prefix.
+        prune or reclaim transaction is in flight: after it, no version of
+        the repo is pruned until the hold ends.
+
+        Side effect on the whole deployment: while any repo is on hold, no
+        object is deleted for any repo (`reclaim_held` is true in every
+        repo's status). Deletion is only postponed; nothing is lost, and it
+        resumes once no repo is on hold.
+
+        The key's paths must cover the whole repo root `/<repo>/`
+        (PATH_FORBIDDEN otherwise), as for POST /exports.
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1432,11 +1444,13 @@ paths:
       operationId: releaseRetention
       summary: End a repo's retention hold (hum retention release)
       description: |
-        Clears the hold; pruning and reclaiming resume on the next round.
-        Releasing a repo with no hold succeeds and changes nothing. Admin on
-        the repo prefix.
+        Clears the hold; pruning resumes on the next round, and so does
+        deleting objects once no other repo is on hold. Releasing a repo
+        with no hold succeeds and changes nothing. The key's paths must cover
+        the whole repo root `/<repo>/` (PATH_FORBIDDEN otherwise), as for
+        POST /exports.
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -3130,7 +3144,11 @@ components:
         pruned_changes: { type: integer, format: int64, description: 'Versions of the path pruned, summed over its ranges.' }
     RetentionStatus:
       type: object
-      description: Prune job state of one repo (GET /admin/retention, D42).
+      description: |
+        Prune job state of one repo (GET /admin/retention, D42). The queue
+        and pruned counts are this repo's; `reclaim_pending`,
+        `reclaim_pending_bytes` and `reclaimed` are for all repos together,
+        because a content blob records no repo and may be shared by several.
       required: [repo, enabled, reclaim_held, last_seq, queue_due, queue_total, pruned_ranges, pruned_changes, reclaim_pending, reclaim_pending_bytes, reclaimed]
       properties:
         repo: { $ref: '#/components/schemas/DirPath' }
@@ -3138,14 +3156,14 @@ components:
         hold_until: { type: [string, 'null'], format: date-time, description: 'End of the hold; null when the repo is not on hold now.' }
         hold_reason: { type: [string, 'null'] }
         reclaim_held: { type: boolean, description: 'Deleting content is paused for every repo because some repo (this or another) is on hold; pruning of repos not on hold goes on.' }
-        last_seq: { type: integer, format: int64, description: 'Last main seq the job has queued paths from.' }
-        queue_due: { type: integer, format: int64, description: 'Paths due for pruning now.' }
-        queue_total: { type: integer, format: int64, description: 'Paths queued, due now or later.' }
-        pruned_ranges: { type: integer, format: int64 }
-        pruned_changes: { type: integer, format: int64, description: 'Versions pruned so far.' }
-        reclaim_pending: { type: integer, format: int64, description: 'Contents pruned from this repo that wait for the grace period before deletion.' }
-        reclaim_pending_bytes: { type: integer, format: int64 }
-        reclaimed: { type: integer, format: int64, description: 'Contents pruned from this repo and already deleted.' }
+        last_seq: { type: integer, format: int64, description: 'Last main seq of this repo the job has queued paths from.' }
+        queue_due: { type: integer, format: int64, description: 'Paths of this repo due for pruning now.' }
+        queue_total: { type: integer, format: int64, description: 'Paths of this repo queued, due now or later.' }
+        pruned_ranges: { type: integer, format: int64, description: 'Pruned ranges of this repo.' }
+        pruned_changes: { type: integer, format: int64, description: 'Versions of this repo pruned so far.' }
+        reclaim_pending: { type: integer, format: int64, description: 'All repos together: contents pruned that wait for the grace period before deletion. Same value in every repo''s status.' }
+        reclaim_pending_bytes: { type: integer, format: int64, description: 'All repos together: size of the contents counted in `reclaim_pending`.' }
+        reclaimed: { type: integer, format: int64, description: 'All repos together: pruned contents already deleted.' }
     RetentionHoldRequest:
       type: object
       required: [repo, until]

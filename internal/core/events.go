@@ -20,8 +20,10 @@ const (
 	EventDraftStateChanged EventType = "draft.state_changed" // v0.1
 
 	// EventRetentionPruned is sent by the v0.2 prune job (6.13, D42): one per
-	// PruneBatch that pruned something, data RetentionPrunedData. Caches drop
-	// old versions of the listed paths.
+	// PruneBatch that deleted rows (PruneReport.Rows > 0), none for a batch
+	// that deleted nothing; data RetentionPrunedData. There is no key: the
+	// actor is the system principal app:humd with the other fields empty.
+	// Caches drop old versions of the listed paths.
 	EventRetentionPruned EventType = "retention.pruned" // v0.2
 )
 

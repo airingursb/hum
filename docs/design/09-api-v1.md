@@ -74,8 +74,8 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 管理 | `GET /audit` | 按编号往后翻操作记录（参数 `after`、`principal`、`action`、`limit`） | admin | 有 |
 | 管理 | `POST /audit:verify` | 从头重算操作记录的哈希链和各条线的变更集链，报出第一条对不上的。只读的 POST，不用幂等键 | admin | 有 |
 | 管理 | `POST /admin/purge` | 彻底删除某份内容（第十三节） | admin | 后面 |
-| 管理 | `GET /admin/retention` | 一个仓的回收作业状态（参数 `repo`）：部署打开了没有（`enabled`）、暂停到什么时候、有没有因为某个仓暂停而整体停删内容（`reclaim_held`）、队列里多少路径、回收了多少段和多少次改动、等宽限期的待删量。命令行 `hum retention status <仓>`（6.13，D42） | admin | v0.2 |
-| 管理 | `POST /admin/retention:hold`、`:release` | 暂停、恢复一个仓的回收（`{repo, until, reason}`、`{repo}`，要幂等键）。`until` 必须晚于现在，否则 400 `INVALID_ARGUMENT`。hold 返回时这个仓没有在途批次，之后不再删任何对象。命令行 `hum retention hold <仓> --until … --reason …`、`hum retention release <仓>` | admin | v0.2 |
+| 管理 | `GET /admin/retention` | 一个仓的回收作业状态（参数 `repo`）：部署打开了没有（`enabled`）、暂停到什么时候、有没有因为某个仓暂停而整体停删内容（`reclaim_held`）、队列里多少路径、回收了多少段和多少次改动、等宽限期的待删量（待删量是所有仓合计，按仓分不出来）。钥匙的 paths 要盖住整个仓前缀 `/<仓>/`，否则 403 `PATH_FORBIDDEN`。命令行 `hum retention status <仓>`（6.13，D42） | admin | v0.2 |
+| 管理 | `POST /admin/retention:hold`、`:release` | 暂停、恢复一个仓的回收（`{repo, until, reason}`、`{repo}`，要幂等键）。`until` 必须晚于现在，否则 400 `INVALID_ARGUMENT`。hold 返回时这个仓没有在途批次，之后这个仓不再回收；只要有一个仓在暂停，整个部署都不删对象（只推迟，不丢数据）。钥匙的 paths 要盖住整个仓前缀 `/<仓>/`，否则 403 `PATH_FORBIDDEN`。命令行 `hum retention hold <仓> --until … --reason …`、`hum retention release <仓>` | admin | v0.2 |
 | 健康 | `GET /healthz`、`GET /readyz` | 活着没有；PG 和对象存储连得上没有 | 不要钥匙 | 有 |
 | 订阅 | `GET /events` | 按编号拉事件（`after`），长轮询（`wait` 最长 60 秒）；可按类型、前缀过滤（第十五节） | read（只给有权限路径上的事件） | 有 |
 | 订阅 | `POST /webhooks`、`GET /webhooks`、`DELETE /webhooks/{id}` | 注册、列出、删除推送地址；推送带签名（签名密钥只在注册时返回一次），失败会重试 | admin | 有 |
