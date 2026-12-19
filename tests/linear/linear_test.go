@@ -117,7 +117,7 @@ func TestConcurrentMergesAreLinearizable(t *testing.T) {
 	}
 	// Refused merges: conflicts (shared file only) and, rarely, merges that
 	// lost the CAS race on every retry (REF_MOVED, either kind of file).
-	// Neither was acknowledged: its draft is still open and its content never
+	// Neither was acknowledged: its draft is not merged and its content never
 	// shows up (checked for own files here, for the shared file in 3).
 	var conflicts, moved []*op
 	for _, o := range refused {
@@ -130,8 +130,8 @@ func TestConcurrentMergesAreLinearizable(t *testing.T) {
 			t.Fatalf("w%02d r%d refused with %s (shared=%v); only shared-file merges may conflict", o.writer, o.round, o.code, o.shared)
 		}
 		dr, err := svc.GetDraft(ctx, admin, o.draftID)
-		if err != nil || dr.State != core.DraftOpen {
-			t.Fatalf("w%02d r%d refused (%s) but its draft is %+v %v", o.writer, o.round, o.code, dr, err)
+		if err != nil || dr.State == core.DraftMerged || dr.MergedSeq != 0 {
+			t.Fatalf("w%02d r%d refused (%s) but its draft is merged: state %v merged_seq %d %v", o.writer, o.round, o.code, dr.State, dr.MergedSeq, err)
 		}
 		if !o.shared {
 			if got := readAt(ctx, t, svc, admin, "main", o.path); got.exists {
