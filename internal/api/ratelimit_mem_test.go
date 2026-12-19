@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -129,5 +130,43 @@ func TestMemLimiterClockBackwards(t *testing.T) {
 	}
 	if d := take(1); d.Allowed {
 		t.Fatalf("second take 1 s after t0 = %+v", d)
+	}
+}
+
+// Concurrent takes never hand out more than a bucket holds, and a denied
+// take spends nothing from the other bucket (run under -race).
+func TestMemLimiterConcurrent(t *testing.T) {
+	m := NewMemLimiter(func() time.Time { return t0 })
+	ctx := context.Background()
+	r := Rate{Limit: 100, Window: time.Hour}
+	sess := []Subject{{SubjectSession, "user:x/a"}, {SubjectSession, "user:x/b"}}
+	person := Subject{SubjectPrincipal, "user:x"}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	allowed := map[Subject]int{}
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(s Subject) {
+			defer wg.Done()
+			for i := 0; i < 20; i++ {
+				d := m.Take(ctx, []Charge{
+					{Subject: s, Class: ClassWrite, Rate: Rate{Limit: 60, Window: time.Hour}, N: 1},
+					{Subject: person, Class: ClassWrite, Rate: r, N: 1},
+				})
+				if d.Allowed {
+					mu.Lock()
+					allowed[s]++
+					mu.Unlock()
+				}
+			}
+		}(sess[g%2])
+	}
+	wg.Wait()
+	a, b := allowed[sess[0]], allowed[sess[1]]
+	if a+b != 100 || a > 60 || b > 60 {
+		t.Fatalf("allowed %d + %d, want 100 in all and at most 60 each", a, b)
+	}
+	if d := m.Take(ctx, []Charge{{Subject: person, Class: ClassWrite, Rate: r, N: 1}}); d.Allowed || d.Remaining != 0 {
+		t.Fatalf("person after = %+v", d)
 	}
 }

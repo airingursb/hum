@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -566,4 +567,77 @@ func TestRateLimitEmptyUpload(t *testing.T) {
 		t.Fatalf("duplicate upload: %d %s", r.status, r.body)
 	}
 	checkRL(t, r, 100, 40, 2160)
+}
+
+// TestRateLimitConcurrentWrites: concurrent writes of one session through
+// the server get exactly the session's budget; the rest are limited, and
+// the pause count is kept consistent (run under -race).
+func TestRateLimitConcurrentWrites(t *testing.T) {
+	pauser := NewMemPauser()
+	cfg := DefaultRateLimit()
+	cfg.Session.WritePerMin = 20
+	cfg.PauseAfter = 1000
+	cfg.Pauser = pauser
+	h := rlHarness(t, cfg)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	status := map[int]int{}
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				r := postDraft(h, secretS1, "c"+strconv.Itoa(g)+"-"+strconv.Itoa(i))
+				mu.Lock()
+				status[r.status]++
+				mu.Unlock()
+			}
+		}(g)
+	}
+	wg.Wait()
+	if status[201] != 20 || status[429] != 60 || len(status) != 2 {
+		t.Fatalf("statuses = %v, want 20 × 201 and 60 × 429", status)
+	}
+	if n := h.core.count("OpenDraft"); n != 20 {
+		t.Fatalf("OpenDraft ran %d times", n)
+	}
+	if len(pauser.Paused()) != 0 {
+		t.Fatal("paused below PauseAfter")
+	}
+}
+
+// TestRateLimitLongPoll: GET /events?wait= is charged one read when it
+// starts, however long it waits.
+func TestRateLimitLongPoll(t *testing.T) {
+	h, ff := newFeatureHarness(t)
+	cfg := DefaultRateLimit()
+	cfg.Session.ReadFilesPerMin = 2 // one back every 30 s
+	h.srv = New(Config{Core: h.core, Idem: h.idem, Version: "0.1.0-test", Now: h.srv.now, Logger: quiet,
+		Events: ff, Webhooks: ff, Jobs: ff, RateLimit: cfg})
+	ff.listEvents = func(_ core.Caller, q EventQuery) (EventPage, error) {
+		h.advance(q.Wait) // the poll waits its full time and finds nothing
+		return EventPage{}, nil
+	}
+	for i := 0; i < 3; i++ {
+		r := h.do("GET", "/api/v1/events?wait=30", secretS1, "", nil)
+		if r.status != 200 {
+			t.Fatalf("poll %d: %d %s", i, r.status, r.body)
+		}
+		// 2 - 1 at the start of every poll; the 30 s waited refill the one.
+		checkRL(t, r, 2, 1, 30)
+	}
+	if n := h.core.count("ListEvents"); n != 3 {
+		t.Fatalf("ListEvents ran %d times", n)
+	}
+	// Polls that return at once use the bucket up on the third.
+	ff.listEvents = func(core.Caller, EventQuery) (EventPage, error) { return EventPage{}, nil }
+	for i := 0; i < 2; i++ {
+		if r := h.do("GET", "/api/v1/events?wait=30", secretS1, "", nil); r.status != 200 {
+			t.Fatalf("quick poll %d: %d %s", i, r.status, r.body)
+		}
+	}
+	checkLimited(t, h.do("GET", "/api/v1/events?wait=30", secretS1, "", nil), ClassReadFiles, SubjectSession, 2, time.Minute)
+	if n := h.core.count("ListEvents"); n != 5 {
+		t.Fatalf("ListEvents ran %d times, want 5", n)
+	}
 }
