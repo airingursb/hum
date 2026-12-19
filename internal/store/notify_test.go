@@ -114,8 +114,9 @@ func TestListenerWakesDispatcher(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, err := events.New(events.Config{
-		Store:        s,
-		OpenSecret:   func(b []byte) ([]byte, error) { return b, nil },
+		Store:      s,
+		OpenSecret: func(b []byte) ([]byte, error) { return b, nil },
+		Access:     allowAllAccess{}, AllowHTTP: true, AllowInternal: true,
 		PollInterval: time.Hour,
 	})
 	if err != nil {
