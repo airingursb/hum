@@ -90,6 +90,9 @@ type Server struct {
 	webhooks Webhooks
 	jobs     Jobs
 	hookHTTP bool
+	// retention is Core's retention admin surface; nil until core has it
+	// (retentionAdminOf).
+	retention core.RetentionAdmin
 }
 
 // New builds a Server. It panics when cfg.Idem is nil and cfg.MemoryIdem is
@@ -114,6 +117,8 @@ func New(cfg Config) *Server {
 		webhooks: cfg.Webhooks,
 		jobs:     cfg.Jobs,
 		hookHTTP: cfg.WebhookAllowHTTP,
+
+		retention: retentionAdminOf(cfg.Core),
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -232,11 +237,9 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/exports", ops: A, write: (*reqCtx).startExport},
 		{method: "GET", path: "/exports/{job_id}", ops: A, read: (*reqCtx).getExport},
 
-		// Retention admin (#119 R1): placeholders that answer 503 until the
-		// handlers land with R7.
-		{method: "GET", path: "/admin/retention", ops: A, read: (*reqCtx).retentionOff},
-		{method: "POST", path: "/admin/retention:hold", ops: A, write: (*reqCtx).retentionWriteOff},
-		{method: "POST", path: "/admin/retention:release", ops: A, write: (*reqCtx).retentionWriteOff},
+		{method: "GET", path: "/admin/retention", ops: A, read: (*reqCtx).getRetentionStatus},
+		{method: "POST", path: "/admin/retention:hold", ops: A, write: (*reqCtx).holdRetention},
+		{method: "POST", path: "/admin/retention:release", ops: A, write: (*reqCtx).releaseRetention},
 
 		{method: "GET", path: "/audit", ops: A, read: (*reqCtx).listAudit},
 		{method: "POST", path: "/audit:verify", ops: A, read: (*reqCtx).verifyAudit, body: true},

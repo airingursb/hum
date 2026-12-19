@@ -121,7 +121,7 @@ type Server struct {
 	keyOrder  []string
 
 	// NoAdmin makes admin routes (repos create, imports, exports,
-	// webhooks, audit) answer 403 OP_FORBIDDEN, as for a key without admin.
+	// webhooks, audit, retention admin) answer 403 OP_FORBIDDEN, as for a key without admin.
 	NoAdmin bool
 	// JobFailure, when set, makes every import and export job end failed
 	// with this code.
@@ -135,6 +135,10 @@ type Server struct {
 	events    []map[string]any
 	hooks     map[string]map[string]any
 	hookOrder []string
+
+	retentionOn bool                     // GET /admin/retention "enabled"
+	holds       map[string]retentionHold // repo name -> hold
+	pruned      map[string][]prunedRange // path -> pruned ranges (PruneHistory)
 }
 
 // New starts a fake humd with the given files on main at seq 1.
@@ -379,6 +383,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.writeError(w, 403, apierr.OpForbidden, "the key has no admin", []string{"hum key show"})
 	case r.Method == "POST" && path == "/repos":
 		s.createRepo(w, body)
+	case (r.Method == "GET" && path == "/admin/retention") ||
+		(r.Method == "POST" && (path == "/admin/retention:hold" || path == "/admin/retention:release")):
+		s.retentionAdmin(w, r, path, body)
 	case r.Method == "POST" && (path == "/imports" || path == "/exports"):
 		s.startJob(w, strings.TrimSuffix(strings.TrimPrefix(path, "/"), "s"), body)
 	case r.Method == "GET" && (strings.HasPrefix(path, "/imports/") || strings.HasPrefix(path, "/exports/")):
@@ -484,6 +491,9 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	view, d, err := s.view(ref)
 	if err != nil {
 		s.writeError(w, 400, apierr.InvalidArgument, err.Error(), nil)
+		return
+	}
+	if s.prunedRead(w, path, ref) {
 		return
 	}
 	if _, ok := view[path]; !ok {
@@ -905,6 +915,9 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	if len(entries) == 0 {
 		s.writeError(w, 404, apierr.NotFound, path+" has no history", []string{"hum ls " + parent(path)})
 		return
+	}
+	if r.URL.Query().Get("expand") != "true" {
+		entries = s.foldPruned(path, entries)
 	}
 	writeJSON(w, 200, map[string]any{"path": path, "entries": entries, "next_cursor": nil})
 }
