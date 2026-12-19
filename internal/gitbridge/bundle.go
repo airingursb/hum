@@ -31,6 +31,26 @@ import (
 // the objects of the history before the cutover are fetched from a git remote
 // that has it (the export remote, normally). Everything after the cutover is
 // built from core.
+//
+// Levels (13.4, #148). A bundle is stored at one level, the one the caller
+// gives (BundleRequest.Level); humbundle takes the highest blobs.level of the
+// blobs the repo's path_versions rows refer to. Two limits of that measure:
+//
+//   - It only sees content still in path_versions. History whose interval
+//     rows were removed (retention prune, pruned_ranges, 6.13) does not count, nor does
+//     anything only in the git history fetched from the remote for the time
+//     before the cutover; the bundle still carries that history. Content of
+//     a higher level that exists only there does not raise the bundle.
+//   - A repo's level can rise between runs. The bundles written before stay
+//     where they were, at the lower level, and are not moved or deleted;
+//     OpenRepoBundle(new level, old day) does not find them (it looks under
+//     the new level, then at the key from before levels). Read an older
+//     bundle by its key (OpenBundle) or with the level it was written at.
+//
+// The level is decided before the history is read, so BundleRequest.Recheck
+// decides it again right before the upload; a rise in between refuses the
+// upload (ErrBundleLevelRaised) instead of putting the new content at the
+// old level.
 
 // BundleObjects is where a bundle is uploaded; core.ObjectStore and
 // store.LevelRouter satisfy it. The router sends the bundle to its level's
@@ -57,12 +77,28 @@ type BundleRequest struct {
 	// branch, else "main".
 	Branch string
 	// Key is the object key; default BundleKey(*Level, Repo, Now). A key
-	// given here must be under backup/bundles/l{Level}/ too (BundleKeyLevel),
-	// so that OpenBundle finds it in the same backend.
+	// given here must be under backup/bundles/l{Level}/<Repo>/ too
+	// (BundleKeyLevel, and the repo segment is this repo's name), so that
+	// OpenBundle finds it in the same backend and it cannot land among
+	// another repo's bundles.
 	Key string
 	// Now dates the default key; zero means time.Now().
 	Now time.Time
+	// Recheck, when set, decides the repo's level again once the bundle is
+	// built and verified, right before the upload: Level is decided before
+	// the history is read, and a merge in between can bring content of a
+	// higher level into the bundle. If Recheck gives a level above Level,
+	// nothing is uploaded and Bundle returns ErrBundleLevelRaised; the
+	// caller decides the level again and runs Bundle again. A lower or equal
+	// level keeps Level (a bundle may sit higher than needed, never lower).
+	// Normally the same query the caller decided Level with.
+	Recheck func(ctx context.Context) (core.Level, error)
 }
+
+// ErrBundleLevelRaised: the repo's level (BundleRequest.Recheck) rose above
+// BundleRequest.Level while the bundle was built; nothing was uploaded.
+// Decide the level again and run Bundle again.
+var ErrBundleLevelRaised = errors.New("gitbridge: the repo's level rose while its bundle was built; nothing uploaded, run again")
 
 // BundleResult says what was uploaded.
 type BundleResult struct {
@@ -160,7 +196,9 @@ var ErrBundleNotFound = errors.New("gitbridge: no bundle for that repo and day")
 // it: BundleKey(level, …) in level's backend, level being decided the same
 // way as for the write. When that key is missing it falls back to the key
 // from before levels (LegacyBundleKey, main backend). It returns the key it
-// opened.
+// opened. It does not look at other levels: after a repo's level rose, its
+// older bundles are still at the old level and need that level (or their
+// key, with OpenBundle).
 func OpenRepoBundle(ctx context.Context, objects BundleStore, level core.Level, repo string, day time.Time) (io.ReadCloser, string, error) {
 	for _, key := range []string{BundleKey(level, repo, day), LegacyBundleKey(repo, day)} {
 		ok, err := objects.Exists(ctx, key)
@@ -232,8 +270,9 @@ func (b *Bridge) Bundle(ctx context.Context, c core.Caller, objects BundleObject
 		res.Key = BundleKey(res.Level, repo.Name, now)
 	} else if lvl, ok, err := BundleKeyLevel(res.Key); err != nil {
 		return res, err
-	} else if !ok || lvl != res.Level {
-		return res, invalid(fmt.Sprintf("bundle key %q must be under %sl%d/<repo>/, the level of the repo's content", res.Key, bundleRoot, res.Level))
+	} else if dir := bundleRoot + "l" + strconv.Itoa(int(res.Level)) + "/" + repo.Name + "/"; !ok || lvl != res.Level ||
+		!strings.HasPrefix(res.Key, dir) || len(res.Key) == len(dir) {
+		return res, invalid(fmt.Sprintf("bundle key %q must be under %s: the level of the repo's content, then the repo", res.Key, dir))
 	}
 
 	work, err := os.MkdirTemp(b.cfg.WorkDir, "hum-bundle-")
@@ -368,6 +407,17 @@ func (b *Bridge) Bundle(ctx context.Context, c core.Caller, objects BundleObject
 	}
 	if _, err := g.run(ctx, dir, "", "", nil, "bundle", "verify", "--quiet", file); err != nil {
 		return res, err
+	}
+	// Everything the bundle holds has been read: a level decided now covers
+	// it (Recheck).
+	if req.Recheck != nil {
+		now, err := req.Recheck(ctx)
+		if err != nil {
+			return res, fmt.Errorf("gitbridge: level of repo %s before upload: %w", repo.Name, err)
+		}
+		if now > res.Level {
+			return res, fmt.Errorf("%w: repo %s was level %d when the bundle started, %d before upload", ErrBundleLevelRaised, repo.Name, res.Level, now)
+		}
 	}
 	f, err := os.Open(file)
 	if err != nil {
