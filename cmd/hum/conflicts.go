@@ -58,11 +58,8 @@ func (a *app) sync(ctx context.Context, cmd string, args []string) error {
 		if *rev >= 0 {
 			return usagef(cmd, "--rev goes with hum sync outside a workspace")
 		}
-		id := firstOf(pos, *draftFlag)
-		if id == "" {
-			id = w.wsDraftID(a, "")
-		}
-		return a.wsSync(ctx, g, w, id, *to)
+		// the draft is picked once the workspace is locked (its index read again)
+		return a.wsSync(ctx, g, w, firstOf(pos, *draftFlag), *to)
 	}
 	id, err := a.draftID(cmd, pos, *draftFlag)
 	if err != nil {

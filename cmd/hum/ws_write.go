@@ -722,7 +722,7 @@ func (a *app) writeConflict(w *workspace, rel string, base, ours, theirs fetched
 }
 
 // wsSync is hum sync inside a workspace.
-func (a *app) wsSync(ctx context.Context, g *globals, w *workspace, draftID, to string) error {
+func (a *app) wsSync(ctx context.Context, g *globals, w *workspace, named, to string) error {
 	c, err := a.client(g)
 	if err != nil {
 		return err
@@ -731,7 +731,7 @@ func (a *app) wsSync(ctx context.Context, g *globals, w *workspace, draftID, to 
 		return err
 	}
 	defer w.unlock()
-	rep, err := a.syncWorkspace(ctx, c, w, draftID, to, g.idemKey)
+	rep, err := a.syncWorkspace(ctx, c, w, w.wsDraftID(a, named), to, g.idemKey)
 	if err != nil {
 		return err
 	}

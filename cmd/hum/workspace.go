@@ -195,6 +195,9 @@ func (w *workspace) save() error {
 		return localError(apierr.Internal, "write workspace index: "+err.Error())
 	}
 	_, werr := tmp.Write(append(b, '\n'))
+	if werr == nil {
+		werr = tmp.Sync() // the rename must not land before the content
+	}
 	cerr := tmp.Close()
 	if werr == nil {
 		werr = cerr
@@ -206,15 +209,29 @@ func (w *workspace) save() error {
 		_ = os.Remove(tmp.Name())
 		return localError(apierr.Internal, "write workspace index: "+werr.Error())
 	}
+	if d, err := os.Open(dir); err == nil { // the rename itself, best effort
+		_ = d.Sync()
+		d.Close()
+	}
 	return nil
 }
 
 // lock takes .hum/local/lock so only one hum changes the workspace at a
-// time (10.2).
+// time (10.2), then reads the index again: what was read before the lock
+// may be from before another hum's last save.
 func (w *workspace) lock() error {
 	l, err := acquireLock(filepath.Join(w.localDir(), wsLockName))
 	if err != nil {
 		return err
+	}
+	p := filepath.Join(w.localDir(), wsStateName)
+	if _, err := os.Stat(p); err == nil { // hum checkout locks before the first save
+		st, err := loadState(p)
+		if err != nil {
+			l.release()
+			return err
+		}
+		w.st = st
 	}
 	w.locks = l
 	return nil
