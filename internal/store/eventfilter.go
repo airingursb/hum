@@ -216,8 +216,8 @@ func knownLevel(lc core.LevelConfig, l core.Level) bool {
 //     dropped when it is not kept, and an unreadable "other_path" field is
 //     removed.
 //   - When anything was dropped, values that would count what was dropped
-//     go too (scrubCounts): retention.pruned keeps only its string and
-//     array fields; changeset.merged gets files_truncated false.
+//     go too (scrubCounts): retention.pruned keeps only repo, prefixes
+//     and files; changeset.merged gets files_truncated false.
 //   - When nothing was dropped the payload is passed on byte for byte.
 //
 // There is no "covers / sees everything" shortcut any more: a key covering
@@ -362,14 +362,21 @@ func subjectPaths(t core.EventType, data any) (out []string, fromData bool) {
 	return out, true
 }
 
+// prunedKeep is the retention.pruned fields that survive scrubCounts: the
+// repository and the (already filtered) prefixes and files. Named, not
+// typed, so a new field is dropped until someone decides it is safe.
+var prunedKeep = map[string]bool{"repo": true, "prefixes": true, "files": true}
+
 // scrubCounts removes from data, after something was dropped for this key,
 // the values from which the dropped part could be inferred. It reports
 // whether it changed data.
 //
 //   - retention.pruned (6.13: prefixes, version range, counts; no data
-//     schema in openapi yet): every top-level field that is not a string or
-//     an array goes (paths, rows, bytes, path_count, version_count, the
-//     version range, ...). They are the batch's numbers, not the key's.
+//     schema in openapi yet): only the fields in prunedKeep stay (repo,
+//     prefixes, files, themselves already filtered); every other top-level
+//     field goes, whatever its type (counts, a version range as numbers, an
+//     array of versions or a "3-10" string, ...). They describe the whole
+//     batch, not the part this key may see.
 //   - changeset.merged: files_truncated is required by openapi, so it is
 //     recomputed from what is left: at most EventFilesLimit files remain,
 //     hence false. A reader that needs the full list asks
@@ -382,10 +389,8 @@ func scrubCounts(t core.EventType, data any) bool {
 	changed := false
 	switch t {
 	case core.EventRetentionPruned:
-		for k, v := range m {
-			switch v.(type) {
-			case string, []any:
-			default:
+		for k := range m {
+			if !prunedKeep[k] {
 				delete(m, k)
 				changed = true
 			}

@@ -194,6 +194,22 @@ func TestEventsFilterPayloadPerKey(t *testing.T) {
 			},
 		},
 		{
+			// Fields outside repo/prefixes/files go by name, not type: an
+			// array of versions or a "3-10" string range would count what
+			// was dropped as well as a number would.
+			name: "retention pruned non-count fields", typ: core.EventRetentionPruned,
+			payload: `{"repo":"kb","prefixes":["/kb/","/kb/secret/"],"files":["/kb/a.md","/kb/secret/s.md"],
+				"versions":[1,2],"range":"3-10","note":"two files"}`,
+			prefixes: []string{"/kb/"},
+			want: map[string]string{
+				"L1":   `{"repo":"kb","prefixes":["/kb/"],"files":["/kb/a.md"]}`,
+				"L2":   `{"repo":"kb","prefixes":["/kb/"],"files":["/kb/a.md"]}`,
+				"L3":   unchanged,
+				"SESS": unchanged,
+				"PUB":  "",
+			},
+		},
+		{
 			// Nothing dropped: the counts stay (reverse case).
 			name: "retention pruned readable", typ: core.EventRetentionPruned,
 			payload:  `{"repo":"kb","prefixes":["/kb/"],"files":["/kb/a.md"],"paths":1,"rows":3}`,
