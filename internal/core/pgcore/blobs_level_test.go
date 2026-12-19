@@ -474,3 +474,21 @@ func TestLevelsUsedFollowsTransaction(t *testing.T) {
 		t.Fatalf("levels_used %v, want [1 3]", got)
 	}
 }
+
+// A read takes the copy at the level of the path it reads (4.9 of #130), not
+// whichever level's row comes first.
+func TestReadUsesPathLevelCopy(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	e.withLevels()
+	a := e.agent("/kb/")
+	x := "kept at two levels\n"
+	e.commit(a, put("/kb/pub.md", x), put("/kb/vault/a.md", x))
+	e.wantStored(h(x), x, 1, 3)
+	e.obj.mu.Lock()
+	delete(e.obj.m, blobKey(h(x), 1, 0))
+	e.obj.mu.Unlock()
+	if f := e.read(a, "main", "/kb/vault/a.md"); string(f.Content) != x {
+		t.Fatalf("level-3 path reads %q", f.Content)
+	}
+}

@@ -99,10 +99,11 @@ type blobMeta struct {
 	storedSize  int64 // set by blobMetasAt only; 0 means size (uncompressed)
 }
 
-// blobMetas reads blobs rows for the hashes (first level found). It is for
-// what does not depend on the level (size, git sha1, whether content is
-// archived at all); content stored for a path is looked up with
-// blobMetasAt.
+// blobMetas reads one blobs row per hash: a row whose object is still there
+// first, then the lowest level. It is for what does not depend on the
+// level (size, git sha1) where no path, so no level, is known, such as
+// Bridge.BlobInfo; content stored for a path is read with blobMetasAt, and
+// whether content is present at a level is liveBlobsAt's answer.
 func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMeta, error) {
 	out := make(map[core.Hash]blobMeta, len(hs))
 	if len(hs) == 0 {
@@ -113,7 +114,7 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 		raw[i] = append([]byte(nil), hs[i][:]...)
 	}
 	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (sha256) sha256, size, is_text, line_count, level, compression, git_sha1
-	  FROM blobs WHERE sha256 = ANY($1) ORDER BY sha256, level`, raw)
+	  FROM blobs WHERE sha256 = ANY($1) ORDER BY sha256, (reclaimed_at IS NULL AND purged_at IS NULL) DESC, level`, raw)
 	if err != nil {
 		return nil, internal(err, "read blobs")
 	}
