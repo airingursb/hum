@@ -29,6 +29,8 @@ type Core interface {
 	core.Keys
 	core.Repos
 	core.Audit
+	// Levels is core.PolicyReader's level config (GET /levels).
+	Levels() core.LevelConfig
 }
 
 // Config wires a Server.
@@ -208,6 +210,7 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/diff", ops: R, read: (*reqCtx).diffVersions},
 		{method: "GET", path: "/active-changes", ops: R, read: (*reqCtx).activeChanges},
 		{method: "GET", path: "/retention", ops: R, read: (*reqCtx).getRetention},
+		{method: "GET", path: "/levels", ops: R, read: (*reqCtx).listLevels},
 
 		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
 		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},
@@ -234,6 +237,7 @@ func (s *Server) table() []route {
 
 		{method: "GET", path: "/audit", ops: A, read: (*reqCtx).listAudit},
 		{method: "POST", path: "/audit:verify", ops: A, read: (*reqCtx).verifyAudit, body: true},
+		{method: "GET", path: "/admin/reclassifications", ops: A, read: (*reqCtx).listReclassifications},
 
 		{method: "GET", path: "/events", ops: R, read: (*reqCtx).listEvents},
 		{method: "POST", path: "/webhooks", ops: A, write: (*reqCtx).createWebhook},
