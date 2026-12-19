@@ -36,6 +36,7 @@ hum/
 ├── testdata/golden/          三方合并标准用例（保留原许可声明）
 ├── tests/e2e/                验收清单的自动化脚本
 ├── tools/genrepo/            造数脚本：造一份大知识库仓那样的假数据，模拟多个写入方同时写
+├── scripts/                ✓ hum-write-changed.sh：把 git 克隆里改了的文件写进草稿（#58）
 └── docs/
     ├── design/               设计稿，一节一个文件
     ├── DECISIONS.md        ✓ 已定和待定的取舍
