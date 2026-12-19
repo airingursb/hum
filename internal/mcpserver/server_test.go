@@ -3,6 +3,9 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -11,9 +14,14 @@ import (
 
 func connect(t *testing.T, b Backend) *mcp.ClientSession {
 	t.Helper()
+	return connectWith(t, b, &Options{KeyPrefix: "test"})
+}
+
+func connectWith(t *testing.T, b Backend, opts *Options) *mcp.ClientSession {
+	t.Helper()
 	ctx := context.Background()
 	st, ct := mcp.NewInMemoryTransports()
-	if _, err := New(b, &Options{KeyPrefix: "test"}).Connect(ctx, st, nil); err != nil {
+	if _, err := New(b, opts).Connect(ctx, st, nil); err != nil {
 		t.Fatalf("server connect: %v", err)
 	}
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(ctx, ct, nil)
@@ -173,6 +181,37 @@ func TestIdempotencyKeys(t *testing.T) {
 	want := []string{"test:1", "test:2"}
 	if strings.Join(rec.keys, ",") != strings.Join(want, ",") {
 		t.Errorf("keys = %v, want %v", rec.keys, want)
+	}
+}
+
+// TestIdempotencyKeysPerProcessStart: the default prefix carries a ULID taken
+// when the server starts, so two servers in the same process (the same pid,
+// as after a restart in a container) never hand humd the same key.
+func TestIdempotencyKeysPerProcessStart(t *testing.T) {
+	keyRE := regexp.MustCompile(`^mcp-[0-9]+-[0-9A-HJKMNP-TV-Z]{26}:1$`)
+	seen := map[string]bool{}
+	for i := 0; i < 50; i++ {
+		rec := &recorder{Backend: NewFake(nil)}
+		cs := connectWith(t, rec, nil)
+		var d Draft
+		call(t, cs, "hum_draft_open", map[string]any{"title": "a", "paths": []string{"/x"}}, &d)
+		if len(rec.keys) != 1 {
+			t.Fatalf("keys = %v, want one", rec.keys)
+		}
+		k := rec.keys[0]
+		if !keyRE.MatchString(k) {
+			t.Fatalf("key %q does not look like mcp-<pid>-<ULID>:1", k)
+		}
+		if !strings.HasPrefix(k, fmt.Sprintf("mcp-%d-", os.Getpid())) {
+			t.Errorf("key %q does not start with this pid", k)
+		}
+		if len(k) > 200 {
+			t.Errorf("key %q is longer than the 200 characters humd takes", k)
+		}
+		if seen[k] {
+			t.Fatalf("server %d reused key %q from an earlier server", i, k)
+		}
+		seen[k] = true
 	}
 }
 

@@ -20,7 +20,7 @@ const Version = "0.1.0-spike"
 // agent session, forgotten on restart.
 type session struct {
 	backend Backend
-	prefix  string // idempotency key prefix, the process id by default
+	prefix  string // idempotency key prefix: this process
 	calls   atomic.Int64
 
 	mu       sync.Mutex
@@ -29,14 +29,16 @@ type session struct {
 
 // Options tunes New. The zero value is fine.
 type Options struct {
-	// KeyPrefix replaces the process id in idempotency keys. Tests set it.
+	// KeyPrefix names this process in idempotency keys. The default is
+	// "mcp-<pid>-<ULID at start>": the ULID keeps a later process that
+	// gets the same pid from replaying this one's results. Tests set it.
 	KeyPrefix string
 }
 
 // New builds the MCP server with the spike's tools on top of b.
 func New(b Backend, opts *Options) *mcp.Server {
 	s := &session{backend: b, lastRead: map[string]string{}}
-	s.prefix = fmt.Sprintf("mcp-%d", os.Getpid())
+	s.prefix = fmt.Sprintf("mcp-%d-%s", os.Getpid(), newULID())
 	if opts != nil && opts.KeyPrefix != "" {
 		s.prefix = opts.KeyPrefix
 	}
@@ -61,8 +63,10 @@ func New(b Backend, opts *Options) *mcp.Server {
 	return srv
 }
 
-// idemKey is "<prefix>:<call number>" (10.9). The SDK hands a retried call to
-// us as a new call, so retries within one call are the backend client's job.
+// idemKey is "<process>:<call n>" (10.9), one per write tool call. Retries
+// of that call inside the backend reuse it; a call the agent sends again
+// reaches us as a new tools/call and gets a new key, so its protection is
+// expected_rev and base_blob (9.6 point 6).
 func (s *session) idemKey() string {
 	return fmt.Sprintf("%s:%d", s.prefix, s.calls.Add(1))
 }
