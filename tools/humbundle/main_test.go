@@ -4,12 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/core/pgcore"
@@ -106,6 +110,45 @@ func TestParseUsage(t *testing.T) {
 	}
 }
 
+func TestLikePrefix(t *testing.T) {
+	for in, want := range map[string]string{
+		"/cli/":    "/cli/%",
+		"/a_b/":    `/a\_b/%`,
+		"/100%/":   `/100\%/%`,
+		`/back\x/`: `/back\\x/%`,
+	} {
+		if got := likePrefix(in); got != want {
+			t.Errorf("likePrefix(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// raiseToLevel2 stores the current content of path at level 2 as well: a
+// second blobs row (sha256, 2) and the object copied to its level 2 key,
+// which the router puts in level 2's backend.
+func raiseToLevel2(t *testing.T, ctx context.Context, pool *pgxpool.Pool, objects *store.LevelRouter, path string) {
+	t.Helper()
+	var sum []byte
+	var compression int16
+	err := pool.QueryRow(ctx, `SELECT b.sha256, b.compression FROM paths p
+		JOIN path_versions pv ON pv.path_id = p.path_id AND pv.to_seq IS NULL
+		JOIN blobs b ON b.sha256 = pv.blob AND b.level = 1
+		WHERE p.path = $1 AND NOT p.is_dir`, path).Scan(&sum, &compression)
+	if err != nil {
+		t.Fatalf("blob of %s: %v", path, err)
+	}
+	var h core.Hash
+	copy(h[:], sum)
+	if err := objects.Copy(ctx, store.BlobKey(1, h, compression == 1), store.BlobKey(2, h, compression == 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, line_count, scan_state, created_at)
+		SELECT sha256, 2, size, stored_size, compression, git_sha1, is_text, line_count, scan_state, created_at
+		FROM blobs WHERE sha256 = $1 AND level = 1`, sum); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCredentials(t *testing.T) {
 	g := gitEnv{host: "git.example.com", username: "u", password: "p", sshCommand: "ssh -i k"}
 	f := g.credentials()
@@ -136,8 +179,19 @@ func TestRunBundlesRepo(t *testing.T) {
 	}
 	db := pgtest.New(t)
 	ctx := context.Background()
-	objDir := t.TempDir()
-	objects, err := store.NewFSStore(objDir)
+	// Level 2 has its own directory, as HUM_LEVELS_FILE would give it.
+	objDir, l2Dir := t.TempDir(), t.TempDir()
+	levelsFile := filepath.Join(t.TempDir(), "levels.yaml")
+	if err := os.WriteFile(levelsFile, []byte("default: internal\nkey_default: internal\nlevels:\n"+
+		"  - {id: 0, name: public}\n  - {id: 1, name: internal}\n"+
+		"  - {id: 2, name: restricted, storage: {dir: "+l2Dir+"}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lv, err := store.LoadLevels(levelsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects, err := store.OpenLevelRouter(lv, store.MainBackend{FSDir: objDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +211,7 @@ func TestRunBundlesRepo(t *testing.T) {
 		t.Fatal(err)
 	}
 	big := bytes.Repeat([]byte("0123456789abcdef"), (core.InlineContentLimit/16)+1)
-	bigInfo, err := svc.PutBlob(ctx, int64(len(big)), bytes.NewReader(big))
+	bigInfo, err := svc.PutBlob(ctx, 1, int64(len(big)), bytes.NewReader(big))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,6 +237,7 @@ func TestRunBundlesRepo(t *testing.T) {
 	env := map[string]string{
 		"HUM_PG_DSN":      db.DSN + sep + "search_path=" + db.Schema,
 		"HUM_FS_DIR":      objDir,
+		"HUM_LEVELS_FILE": levelsFile,
 		"HUM_KEY":         issued.Secret,
 		"HUM_GIT_WORKDIR": t.TempDir(),
 
@@ -198,9 +253,22 @@ func TestRunBundlesRepo(t *testing.T) {
 		t.Fatalf("%v: %s", err, out.String())
 	}
 	// The UTC date of the default key, allowing for midnight between run and here.
-	keyOn := func(t time.Time) string { return "backup/bundles/cli/" + t.UTC().Format("2006-01-02") + ".bundle" }
-	if l.Error != "" || l.Commits != 1 || l.Head == "" || (l.Key != keyOn(time.Now()) && l.Key != keyOn(time.Now().Add(-time.Minute))) {
+	// Only level 1 content: the bundle is a level 1 object, in the main
+	// directory, and the level 2 directory stays empty.
+	keyOn := func(level, repo string, t time.Time) string {
+		return "backup/bundles/l" + level + "/" + repo + "/" + t.UTC().Format("2006-01-02") + ".bundle"
+	}
+	isKey := func(k, level, repo string) bool {
+		return k == keyOn(level, repo, time.Now()) || k == keyOn(level, repo, time.Now().Add(-time.Minute))
+	}
+	if l.Error != "" || l.Commits != 1 || l.Head == "" || l.Level != 1 || !isKey(l.Key, "1", "cli") {
 		t.Fatalf("result %+v", l)
+	}
+	if _, err := os.Stat(filepath.Join(objDir, filepath.FromSlash(l.Key))); err != nil {
+		t.Fatalf("level 1 bundle not in the main directory: %v", err)
+	}
+	if ents, err := os.ReadDir(l2Dir); err != nil || len(ents) != 0 {
+		t.Fatalf("level 2 directory after a level 1 bundle: %v, %v", ents, err)
 	}
 	if l.Committer != "hum bot <bot@example.com>" || !strings.Contains(errb.String(), "committer hum bot <bot@example.com>") {
 		t.Fatalf("committer in output %q, stderr %s", l.Committer, errb.String())
@@ -243,6 +311,68 @@ func TestRunBundlesRepo(t *testing.T) {
 		t.Fatalf("head committer %q, output says %q", c, l.Committer)
 	}
 	git(clone, "fsck", "--no-dangling")
+
+	// a.txt's content now also sits at level 2 (as after its directory was
+	// raised to restricted and the backfill copied it): the repo's highest
+	// level is 2, so its bundle goes to level 2's directory and not to the
+	// main one. Repo "other" (prefix /other/, only level 1 content) stays at
+	// level 1.
+	if _, err := svc.CreateRepo(ctx, admin, core.CreateRepoRequest{Name: "other"}); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := svc.OpenDraft(ctx, admin, core.OpenDraftRequest{Title: "feat: other", Paths: []string{"/other/"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2, err := svc.WriteChanges(ctx, admin, core.WriteChangesRequest{DraftID: d2.Draft.ID, Changes: []core.Change{
+		{Path: "/other/o.txt", Op: core.OpAdd, Content: []byte("o\n")},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Merge(ctx, admin, core.MergeRequest{DraftID: d2.Draft.ID, Rev: w2.Rev}); err != nil {
+		t.Fatal(err)
+	}
+	raiseToLevel2(t, ctx, db.Pool, objects, "/cli/a.txt")
+
+	out.Reset()
+	if code := run(ctx, []string{"-repo", "cli,other"}, envOf(env), &out, &errb); code != 0 {
+		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, out.String(), errb.String())
+	}
+	dec := json.NewDecoder(&out)
+	var l2, lo line
+	if err := dec.Decode(&l2); err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.Decode(&lo); err != nil {
+		t.Fatal(err)
+	}
+	if l2.Error != "" || l2.Level != 2 || !isKey(l2.Key, "2", "cli") || l2.Head != l.Head {
+		t.Fatalf("level 2 result %+v (level 1 head %s)", l2, l.Head)
+	}
+	if lo.Error != "" || lo.Level != 1 || !isKey(lo.Key, "1", "other") {
+		t.Fatalf("other repo result %+v", lo)
+	}
+	if _, err := os.Stat(filepath.Join(l2Dir, filepath.FromSlash(l2.Key))); err != nil {
+		t.Fatalf("level 2 bundle not in the level 2 directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(objDir, filepath.FromSlash(l2.Key))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("level 2 bundle in the main directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(objDir, "backup", "bundles", "l2")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("main directory has backup/bundles/l2: %v", err)
+	}
+	// Read back the way a restore drill does.
+	day, _ := time.Parse("2006-01-02", strings.TrimSuffix(filepath.Base(l2.Key), ".bundle"))
+	rc2, key, err := gitbridge.OpenRepoBundle(ctx, objects, 2, "cli", day)
+	if err != nil || key != l2.Key {
+		t.Fatalf("OpenRepoBundle: %s, %v", key, err)
+	}
+	n, err := io.Copy(io.Discard, rc2)
+	rc2.Close()
+	if err != nil || n != l2.Size {
+		t.Fatalf("read back %d bytes (%v), result says %d", n, err, l2.Size)
+	}
 
 	// A repo that does not exist is a failed line and exit 1, not a crash.
 	out.Reset()

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,7 +32,10 @@ import (
 // that has it (the export remote, normally). Everything after the cutover is
 // built from core.
 
-// BundleObjects is where a bundle is uploaded; core.ObjectStore satisfies it.
+// BundleObjects is where a bundle is uploaded; core.ObjectStore and
+// store.LevelRouter satisfy it. When it also has Route (LevelRoutes, as
+// store.LevelRouter does), the bundle goes to its level's backend; a plain
+// store holds every level itself.
 type BundleObjects interface {
 	Put(ctx context.Context, key string, size int64, body io.Reader) error
 }
@@ -39,13 +43,22 @@ type BundleObjects interface {
 // BundleRequest is one cold backup of one repo.
 type BundleRequest struct {
 	Repo string
+	// Level is the highest confidentiality level of the repo's content
+	// (13.4, #148): the bundle holds the whole history, so it is stored with
+	// that level's objects. Required; the caller decides it (humbundle takes
+	// the highest blobs.level the repo's interval rows refer to). There is
+	// no default, so a forgotten level cannot put restricted history in a
+	// lower level's storage.
+	Level *core.Level
 	// Remote holds the imported history (needed only for an imported repo);
 	// default: the repo's export_remote, then its remote_url.
 	Remote string
 	// Branch is the branch name inside the bundle; default the repo's default
 	// branch, else "main".
 	Branch string
-	// Key is the object key; default BundleKey(Repo, Now).
+	// Key is the object key; default BundleKey(*Level, Repo, Now). A key
+	// given here must be under backup/bundles/l{Level}/ too (BundleKeyLevel),
+	// so that OpenBundle finds it in the same backend.
 	Key string
 	// Now dates the default key; zero means time.Now().
 	Now time.Time
@@ -55,7 +68,9 @@ type BundleRequest struct {
 type BundleResult struct {
 	Repo string `json:"repo"`
 	Key  string `json:"key"`
-	Size int64  `json:"size"`
+	// Level is the level whose storage holds the bundle.
+	Level core.Level `json:"level"`
+	Size  int64      `json:"size"`
 	// Head is the bundle's head commit: what an export of the whole of main
 	// would leave on the branch.
 	Head   string `json:"head"`
@@ -77,9 +92,144 @@ type BundleResult struct {
 // history, so there is no branch to put in a bundle.
 var ErrNothingToBundle = errors.New("gitbridge: repo has no history to bundle")
 
-// BundleKey is the default object key: backup/bundles/<repo>/<UTC date>.bundle.
-func BundleKey(repo string, now time.Time) string {
-	return "backup/bundles/" + repo + "/" + now.UTC().Format("2006-01-02") + ".bundle"
+// bundleRoot is the key prefix of every cold backup bundle.
+const bundleRoot = "backup/bundles/"
+
+// BundleKey is the default object key (16.3, 13.4):
+// backup/bundles/l{level}/<repo>/<UTC date>.bundle.
+func BundleKey(level core.Level, repo string, now time.Time) string {
+	return bundleRoot + "l" + strconv.Itoa(int(level)) + "/" + repo + "/" + now.UTC().Format("2006-01-02") + ".bundle"
+}
+
+// LegacyBundleKey is the key bundles had before levels:
+// backup/bundles/<repo>/<UTC date>.bundle, on the main backend. Only read
+// (OpenRepoBundle); new bundles use BundleKey.
+func LegacyBundleKey(repo string, now time.Time) string {
+	return bundleRoot + repo + "/" + now.UTC().Format("2006-01-02") + ".bundle"
+}
+
+// BundleKeyLevel reads the level segment of a bundle key:
+// backup/bundles/l{n}/<at least two more segments> gives (n, true, nil). Any
+// other key gives ok = false, including the keys from before levels
+// (backup/bundles/<repo>/<date>.bundle, even for a repo named like "l2":
+// those have only one segment after the repo). A level segment that is not
+// a plain non-negative decimal int16 (l01, l-1, l99999) is an error.
+func BundleKeyLevel(key string) (level core.Level, ok bool, err error) {
+	rest, found := strings.CutPrefix(key, bundleRoot)
+	if !found {
+		return 0, false, nil
+	}
+	parts := strings.Split(rest, "/")
+	seg := parts[0]
+	if len(parts) < 3 || len(seg) < 2 || seg[0] != 'l' || seg[1] < '0' || seg[1] > '9' {
+		return 0, false, nil
+	}
+	n, perr := strconv.ParseUint(seg[1:], 10, 15)
+	if perr != nil || (len(seg) > 2 && seg[1] == '0') {
+		return 0, false, fmt.Errorf("gitbridge: bundle key %q has a bad level segment", key)
+	}
+	return core.Level(n), true, nil
+}
+
+// LevelRoutes is the part of store.LevelRouter a bundle needs: the backend
+// that holds a key, and the key inside it.
+//
+// The router routes by key (store.KeyLevel), and only blobs/l{n}/ and
+// staging/l{n}/ carry a level there; every other key, backup/bundles/
+// included, goes to the main backend. Until the router knows bundle keys,
+// a bundle asks it where level n's blob keys go (levelBackend) and uses that
+// backend and prefix with its own key.
+type LevelRoutes interface {
+	Route(key string) (core.ObjectStore, string, error)
+}
+
+// levelBackend is the backend of level's objects and the key there for
+// key: the route of a blobs/l{level}/ key (only computed, never written),
+// with the route's prefix put in front of key.
+func levelBackend(r LevelRoutes, level core.Level, key string) (core.ObjectStore, string, error) {
+	probe := "blobs/l" + strconv.Itoa(int(level)) + "/" + key
+	st, routed, err := r.Route(probe)
+	if err != nil {
+		return nil, "", fmt.Errorf("gitbridge: backend of level %d: %w", level, err)
+	}
+	prefix, ok := strings.CutSuffix(routed, probe)
+	if !ok || st == nil {
+		return nil, "", fmt.Errorf("gitbridge: backend of level %d: router gave key %q for %q", level, routed, probe)
+	}
+	return st, prefix + key, nil
+}
+
+// putBundle uploads to level's backend when objects routes by level, else
+// to objects itself.
+func putBundle(ctx context.Context, objects BundleObjects, level core.Level, key string, size int64, body io.Reader) error {
+	if r, ok := objects.(LevelRoutes); ok {
+		st, k, err := levelBackend(r, level, key)
+		if err != nil {
+			return err
+		}
+		return st.Put(ctx, k, size, body)
+	}
+	return objects.Put(ctx, key, size, body)
+}
+
+// BundleStore is what reading a bundle back needs; core.ObjectStore and
+// store.LevelRouter satisfy it.
+type BundleStore interface {
+	Get(ctx context.Context, key string) (io.ReadCloser, error)
+	Exists(ctx context.Context, key string) (bool, error)
+}
+
+// bundleTarget is where key is read: a levelled key (BundleKeyLevel) in its
+// level's backend when objects routes by level; any other key, as objects
+// routes it (a key from before levels: the main backend, where it was
+// written).
+func bundleTarget(objects BundleStore, key string) (BundleStore, string, error) {
+	lvl, ok, err := BundleKeyLevel(key)
+	if err != nil {
+		return nil, "", err
+	}
+	if r, isRouter := objects.(LevelRoutes); ok && isRouter {
+		return levelBackend(r, lvl, key)
+	}
+	return objects, key, nil
+}
+
+// OpenBundle opens the bundle at key (a restore drill reads it back with
+// it): see bundleTarget for where it looks.
+func OpenBundle(ctx context.Context, objects BundleStore, key string) (io.ReadCloser, error) {
+	st, k, err := bundleTarget(objects, key)
+	if err != nil {
+		return nil, err
+	}
+	return st.Get(ctx, k)
+}
+
+// ErrBundleNotFound: neither the levelled nor the old key of a repo's bundle
+// for that day exists.
+var ErrBundleNotFound = errors.New("gitbridge: no bundle for that repo and day")
+
+// OpenRepoBundle opens repo's bundle of day (UTC date) the way Bundle wrote
+// it: BundleKey(level, …) in level's backend, level being decided the same
+// way as for the write. When that key is missing it falls back to the key
+// from before levels (LegacyBundleKey, main backend). It returns the key it
+// opened.
+func OpenRepoBundle(ctx context.Context, objects BundleStore, level core.Level, repo string, day time.Time) (io.ReadCloser, string, error) {
+	for _, key := range []string{BundleKey(level, repo, day), LegacyBundleKey(repo, day)} {
+		st, k, err := bundleTarget(objects, key)
+		if err != nil {
+			return nil, "", err
+		}
+		ok, err := st.Exists(ctx, k)
+		if err != nil {
+			return nil, "", err
+		}
+		if !ok {
+			continue
+		}
+		rc, err := st.Get(ctx, k)
+		return rc, key, err
+	}
+	return nil, "", fmt.Errorf("%w: %s on %s (level %d)", ErrBundleNotFound, repo, day.UTC().Format("2006-01-02"), level)
 }
 
 // bundleReader is what finding the imported head needs beyond Core.
@@ -122,13 +272,24 @@ func (b *Bridge) Bundle(ctx context.Context, c core.Caller, objects BundleObject
 		return res, err
 	}
 	res.Branch = branch
+	if req.Level == nil {
+		return res, errors.New("gitbridge: BundleRequest.Level is required: the highest level of the repo's content, whose storage holds the bundle")
+	}
+	if *req.Level < 0 {
+		return res, invalid(fmt.Sprintf("bundle level %d is negative", *req.Level))
+	}
+	res.Level = *req.Level
 	res.Key = req.Key
 	if res.Key == "" {
 		now := req.Now
 		if now.IsZero() {
 			now = time.Now()
 		}
-		res.Key = BundleKey(repo.Name, now)
+		res.Key = BundleKey(res.Level, repo.Name, now)
+	} else if lvl, ok, err := BundleKeyLevel(res.Key); err != nil {
+		return res, err
+	} else if !ok || lvl != res.Level {
+		return res, invalid(fmt.Sprintf("bundle key %q must be under %sl%d/<repo>/, the level of the repo's content", res.Key, bundleRoot, res.Level))
 	}
 
 	work, err := os.MkdirTemp(b.cfg.WorkDir, "hum-bundle-")
@@ -273,7 +434,7 @@ func (b *Bridge) Bundle(ctx context.Context, c core.Caller, objects BundleObject
 	if err != nil {
 		return res, err
 	}
-	if err := objects.Put(ctx, res.Key, st.Size(), f); err != nil {
+	if err := putBundle(ctx, objects, res.Level, res.Key, st.Size(), f); err != nil {
 		return res, err
 	}
 	res.Size = st.Size()
