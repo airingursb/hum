@@ -454,17 +454,16 @@ func TestRunRechecksLevelBeforeUpload(t *testing.T) {
 	ctx := context.Background()
 	e.addFiles(t, "race", map[string]string{"/race/a.txt": "a\n"})
 	e.addFiles(t, "race2", map[string]string{"/race2/b.txt": "b\n"})
-	t.Cleanup(func() { beforeRecheck = nil })
 
 	calls := 0
-	beforeRecheck = func(repo string) {
+	hook := func(repo string) {
 		calls++
 		if repo == "race" && calls == 1 {
 			raiseTo(t, ctx, e.db.Pool, e.objects, "/race/a.txt", 2)
 		}
 	}
 	var out, errb bytes.Buffer
-	if code := run(ctx, []string{"-repo", "race"}, envOf(e.env), &out, &errb); code != 0 {
+	if code := runWith(ctx, []string{"-repo", "race"}, envOf(e.env), &out, &errb, hook); code != 0 {
 		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, out.String(), errb.String())
 	}
 	var l line
@@ -483,7 +482,7 @@ func TestRunRechecksLevelBeforeUpload(t *testing.T) {
 
 	// Raised twice: to 2 during the first build, to 3 during the second.
 	calls = 0
-	beforeRecheck = func(repo string) {
+	hook = func(repo string) {
 		calls++
 		switch calls {
 		case 1:
@@ -493,7 +492,7 @@ func TestRunRechecksLevelBeforeUpload(t *testing.T) {
 		}
 	}
 	out.Reset()
-	if code := run(ctx, []string{"-repo", "race2"}, envOf(e.env), &out, &errb); code != 1 {
+	if code := runWith(ctx, []string{"-repo", "race2"}, envOf(e.env), &out, &errb, hook); code != 1 {
 		t.Fatalf("raised twice: exit %d, %s", code, out.String())
 	}
 	l = line{}
@@ -508,7 +507,6 @@ func TestRunRechecksLevelBeforeUpload(t *testing.T) {
 			t.Fatalf("raised twice: a bundle was uploaded to %s", d)
 		}
 	}
-	beforeRecheck = nil
 	out.Reset()
 	if code := run(ctx, []string{"-repo", "race2"}, envOf(e.env), &out, &errb); code != 0 {
 		t.Fatalf("rerun: exit %d, %s", code, out.String())
@@ -519,6 +517,54 @@ func TestRunRechecksLevelBeforeUpload(t *testing.T) {
 	}
 	if hasBundle(t, e.objDir, "race2") || hasBundle(t, e.l2Dir, "race2") {
 		t.Fatal("rerun: a bundle below level 3")
+	}
+}
+
+// With -key, a level that rises during the build is not retried: the key
+// names the old level. The line's error gives both levels and the new
+// directory, not gitbridge's "must be under" of a rebuild; nothing is
+// uploaded. A key under the new level then works.
+func TestRunKeyLevelRaised(t *testing.T) {
+	e := newRunEnv(t)
+	ctx := context.Background()
+	e.addFiles(t, "kl", map[string]string{"/kl/a.txt": "a\n"})
+
+	calls := 0
+	hook := func(repo string) {
+		calls++
+		if calls == 1 {
+			raiseTo(t, ctx, e.db.Pool, e.objects, "/kl/a.txt", 2)
+		}
+	}
+	var out, errb bytes.Buffer
+	code := runWith(ctx, []string{"-repo", "kl", "-key", "backup/bundles/l1/kl/x.bundle"}, envOf(e.env), &out, &errb, hook)
+	if code != 1 {
+		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, out.String(), errb.String())
+	}
+	var l line
+	if err := json.Unmarshal(out.Bytes(), &l); err != nil {
+		t.Fatalf("%v: %s", err, out.String())
+	}
+	for _, want := range []string{"from 1 to 2", "backup/bundles/l2/kl/", "-key", "backup/bundles/l1/kl/x.bundle"} {
+		if !strings.Contains(l.Error, want) {
+			t.Errorf("error %q lacks %q", l.Error, want)
+		}
+	}
+	if strings.Contains(l.Error, "must be under backup/bundles/l1/") || calls != 1 {
+		t.Fatalf("rebuilt with the old key: %q after %d rechecks", l.Error, calls)
+	}
+	for _, d := range []string{e.objDir, e.l2Dir, e.l3Dir} {
+		if hasBundle(t, d, "kl") {
+			t.Fatalf("a bundle was uploaded to %s", d)
+		}
+	}
+
+	out.Reset()
+	if code := run(ctx, []string{"-repo", "kl", "-key", "backup/bundles/l2/kl/x.bundle"}, envOf(e.env), &out, &errb); code != 0 {
+		t.Fatalf("key at the new level: exit %d, %s", code, out.String())
+	}
+	if !hasBundle(t, e.l2Dir, "kl") {
+		t.Fatal("no bundle in level 2's directory")
 	}
 }
 
