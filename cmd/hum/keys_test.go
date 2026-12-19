@@ -101,6 +101,44 @@ func TestKeyCreateUsage(t *testing.T) {
 	}
 }
 
+// A key issued for someone else needs --principal and the author flags, or
+// that person's merges are audited and exported as the issuer (issue #22).
+func TestKeyCreateForSomeoneElse(t *testing.T) {
+	srv := clienttest.New(nil)
+	defer srv.Close()
+
+	r := run(t, srv, nil, "", "help")
+	if r.code != 0 {
+		t.Fatalf("help: exit %d", r.code)
+	}
+	var line string
+	for _, l := range strings.Split(r.stdout, "\n") {
+		if strings.Contains(l, "[--principal user:<name>|app:<name>]") {
+			line = l
+		}
+	}
+	for _, f := range []string{"--principal", "--author-name", "--author-email"} {
+		if !strings.Contains(line, f) {
+			t.Fatalf("key create usage lacks %s:\n%s", f, r.stdout)
+		}
+		if !strings.Contains(r.stdout, "      "+f+" ") {
+			t.Fatalf("usage does not say what %s does:\n%s", f, r.stdout)
+		}
+	}
+
+	r = run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--principal", "user:bob",
+		"--author-name", "Bob", "--author-email", "bob@example.com")
+	if r.code != 0 {
+		t.Fatalf("exit %d: %s", r.code, r.stdout)
+	}
+	body := srv.Requests()[len(srv.Requests())-1].Body
+	for _, want := range []string{`"principal":"user:bob"`, `"author_name":"Bob"`, `"author_email":"bob@example.com"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("body %s lacks %s", body, want)
+		}
+	}
+}
+
 func TestKeyListShowRevoke(t *testing.T) {
 	srv := clienttest.New(nil)
 	defer srv.Close()

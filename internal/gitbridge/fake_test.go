@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ type fakeCore struct {
 	blobs     map[core.Hash][]byte
 	lines     map[string]*fakeLine
 	gitmap    map[core.SHA1]core.GitResolution
+	sideMeta  map[core.SHA1]core.GitCommitMeta // SideCommitMeta seen by AppendImported
 	retention map[string][]core.RetentionRuleSet
 	records   []core.ExportRecord
 
@@ -51,6 +53,7 @@ type fakeLine struct {
 func newFakeCore() *fakeCore {
 	return &fakeCore{
 		repos: map[string]*core.Repo{}, blobs: map[core.Hash][]byte{}, gitmap: map[core.SHA1]core.GitResolution{},
+		sideMeta:           map[core.SHA1]core.GitCommitMeta{},
 		lines:              map[string]*fakeLine{"main": {name: "main", versions: []map[string]fakeFile{{}}}},
 		retention:          map[string][]core.RetentionRuleSet{},
 		snapshotSetsAnchor: true, pageLimit: 3,
@@ -177,6 +180,12 @@ func (f *fakeCore) AppendImported(_ context.Context, _ core.Caller, req core.Imp
 	l := f.lines["legacy/"+req.Repo]
 	if l == nil {
 		return core.ChangesetRef{}, notFound("legacy line")
+	}
+	for _, m := range req.SideCommitMeta {
+		if !slices.Contains(req.SideCommits, m.GitSHA) {
+			return core.ChangesetRef{}, fmt.Errorf("fake: side commit metadata for %s, which is not in SideCommits", Hex(m.GitSHA))
+		}
+		f.sideMeta[m.GitSHA] = m
 	}
 	files := map[string]*fakeFile{}
 	for _, file := range req.Files {

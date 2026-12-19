@@ -100,10 +100,13 @@ func (rc *reqCtx) uploadContent() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	// TODO(core): openapi answers 200 when the content was already staged in
-	// this draft and 201 when it was staged now, but core.UploadResult does
-	// not say which; 201 is sent for both until it does.
-	return http.StatusCreated, wireUpload{
+	// 9.2: 201 when the content was staged now, 200 when this draft already
+	// had it verified.
+	status := http.StatusCreated
+	if res.AlreadyStaged {
+		status = http.StatusOK
+	}
+	return status, wireUpload{
 		UploadID: res.UploadID,
 		SHA256:   hashStr(res.SHA256),
 		Size:     res.Size,

@@ -218,13 +218,17 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 			return res, fmt.Errorf("gitbridge: commit %s: %w", Hex(id), err)
 		}
 		var side []core.SHA1
+		var sideMeta []core.GitCommitMeta
 		if len(pc.Parents) > 1 {
 			if side, err = im.sideCommits(ctx, pc.Parents); err != nil {
 				return res, err
 			}
+			if sideMeta, err = im.commitMetas(side); err != nil {
+				return res, err
+			}
 		}
 		ic := core.ImportedChangeset{
-			Repo: req.Repo, GitSHA: id, TreeSHA: pc.Tree, Parents: pc.Parents, SideCommits: side,
+			Repo: req.Repo, GitSHA: id, TreeSHA: pc.Tree, Parents: pc.Parents, SideCommits: side, SideCommitMeta: sideMeta,
 			AuthorName: pc.Author.Name, AuthorEmail: pc.Author.Email, AuthorTime: unixTime(pc.Author.When), AuthorTZ: pc.Author.TZ,
 			CommitterName: pc.Committer.Name, CommitterEmail: pc.Committer.Email, CommitterTime: unixTime(pc.Committer.When), CommitterTZ: pc.Committer.TZ,
 			RawMessage: pc.Message, ExtraHeaders: pc.ExtraHeaders, Files: files,
@@ -500,6 +504,28 @@ func (im *importer) sideCommits(ctx context.Context, parents []core.SHA1) ([]cor
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+// commitMetas reads the raw metadata of side commits, so core stores a
+// git_commits row for each and they can be rebuilt with the same sha
+// (12.2 step 3).
+func (im *importer) commitMetas(ids []core.SHA1) ([]core.GitCommitMeta, error) {
+	out := make([]core.GitCommitMeta, 0, len(ids))
+	for _, id := range ids {
+		raw, err := im.cat.read(id, "commit")
+		if err != nil {
+			return nil, err
+		}
+		pc, err := ParseCommit(raw)
+		if err != nil {
+			return nil, fmt.Errorf("gitbridge: side commit %s: %w", Hex(id), err)
+		}
+		out = append(out, core.GitCommitMeta{GitSHA: id, TreeSHA: pc.Tree, Parents: pc.Parents,
+			AuthorName: pc.Author.Name, AuthorEmail: pc.Author.Email, AuthorTime: unixTime(pc.Author.When), AuthorTZ: pc.Author.TZ,
+			CommitterName: pc.Committer.Name, CommitterEmail: pc.Committer.Email, CommitterTime: unixTime(pc.Committer.When),
+			CommitterTZ: pc.Committer.TZ, RawMessage: pc.Message, ExtraHeaders: pc.ExtraHeaders})
+	}
+	return out, nil
 }
 
 // loadTree fills t with every file of a git tree (used when resuming).

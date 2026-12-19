@@ -54,6 +54,64 @@ func TestShow(t *testing.T) {
 	}
 }
 
+func TestShowPatch(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/docs/a.md": "a\n"})
+	defer srv.Close()
+	mergeOne(t, srv, "/hum/docs/a.md", "a2\n")
+
+	r := run(t, srv, nil, "", "show", "main@2", "--patch")
+	if r.code != 0 {
+		t.Fatalf("exit %d: %s", r.code, r.stdout)
+	}
+	m := r.out(t)
+	d, _ := m["diff"].(map[string]any)
+	es, _ := d["entries"].([]any)
+	want := "--- a/hum/docs/a.md\n+++ b/hum/docs/a.md\n@@ -1,1 +1,1 @@\n-a\n+a2\n"
+	if m["seq"] != 2.0 || d["from"] != "main@1" || d["to"] != "main@2" || len(es) != 1 || es[0].(map[string]any)["unified"] != want {
+		t.Fatalf("--patch: %s", r.stdout)
+	}
+	if req := srv.Requests()[len(srv.Requests())-1]; req.Path != "/diff" ||
+		req.Query != "format=unified&from=main%401&prefix=%2Fhum%2Fdocs%2F&to=main%402" {
+		t.Fatalf("diff request: %+v", req)
+	}
+
+	r = run(t, srv, nil, "", "show", "-H", "2", "--patch")
+	if r.code != 0 || !strings.Contains(r.stdout, "modify  as_is  /hum/docs/a.md\n\nmain@1..main@2 under /hum/docs/: 1 paths\nmodify /hum/docs/a.md\n"+want) {
+		t.Fatalf("-H: exit %d: %s", r.code, r.stdout)
+	}
+
+	// main@1 is the import: its parent is main@0, before any file.
+	r = run(t, srv, nil, "", "show", "main@1", "--patch")
+	d, _ = r.out(t)["diff"].(map[string]any)
+	if es, _ = d["entries"].([]any); r.code != 0 || len(es) != 1 || es[0].(map[string]any)["op"] != "add" ||
+		!strings.HasPrefix(es[0].(map[string]any)["unified"].(string), "--- /dev/null\n") {
+		t.Fatalf("first changeset: exit %d: %s", r.code, r.stdout)
+	}
+
+	// Without --patch there is no diff request and no "diff" member.
+	n := len(srv.Requests())
+	if r = run(t, srv, nil, "", "show", "main@2"); r.out(t)["diff"] != nil || len(srv.Requests()) != n+1 {
+		t.Fatalf("plain show: %s", r.stdout)
+	}
+}
+
+func TestCommonDir(t *testing.T) {
+	for _, tc := range []struct {
+		paths []string
+		want  string
+	}{
+		{nil, "/"},
+		{[]string{"/hum/a.md"}, "/hum/"},
+		{[]string{"/hum/internal/merge/a.go", "/hum/internal/mergex/b.go"}, "/hum/internal/"},
+		{[]string{"/hum/a/b.go", "/hum/a/c/d.go"}, "/hum/a/"},
+		{[]string{"/hum/a.md", "/kb/b.md"}, "/"},
+	} {
+		if got := commonDir(tc.paths); got != tc.want {
+			t.Errorf("%v: %q, want %q", tc.paths, got, tc.want)
+		}
+	}
+}
+
 func TestConflicts(t *testing.T) {
 	srv := clienttest.New(map[string]string{"/hum/a.md": "base\n"})
 	defer srv.Close()
@@ -156,7 +214,22 @@ func TestDiffDraft(t *testing.T) {
 	if q := srv.Requests()[len(srv.Requests())-1].Query; q != "against=base&rev=1" {
 		t.Fatalf("query %q", q)
 	}
-	for _, args := range [][]string{{"diff", id, "--patch"}, {"diff", "main@1"}, {"diff", "main@1", "main@1", "/hum/", "--rev", "1"}} {
+	r = run(t, srv, nil, "", "diff", id, "--patch")
+	es = r.out(t)["entries"].([]any)
+	if want := "--- /dev/null\n+++ b/hum/b.md\n@@ -0,0 +1,1 @@\n+b\n"; r.code != 0 || len(es) != 1 || es[0].(map[string]any)["unified"] != want {
+		t.Fatalf("--patch: exit %d: %s", r.code, r.stdout)
+	}
+	if q := srv.Requests()[len(srv.Requests())-1].Query; q != "format=unified" {
+		t.Fatalf("--patch query %q", q)
+	}
+	r = run(t, srv, nil, "", "diff", id, "--patch", "--rev", "1", "-H")
+	if want := "add    /hum/b.md\n--- /dev/null\n+++ b/hum/b.md\n@@ -0,0 +1,1 @@\n+b\n"; r.code != 0 || !strings.HasSuffix(r.stdout, want) {
+		t.Fatalf("--patch -H: exit %d: %q", r.code, r.stdout)
+	}
+	if q := srv.Requests()[len(srv.Requests())-1].Query; q != "format=unified&rev=1" {
+		t.Fatalf("--patch --rev query %q", q)
+	}
+	for _, args := range [][]string{{"diff", "main@1"}, {"diff", "main@1", "main@1", "/hum/", "--rev", "1"}} {
 		if r = run(t, srv, nil, "", args...); r.code != apierr.ExitUsage {
 			t.Errorf("%v: exit %d: %s", args, r.code, r.stdout)
 		}

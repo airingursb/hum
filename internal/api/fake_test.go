@@ -67,6 +67,9 @@ type fakeCore struct {
 	retention    func(core.Caller, string, string) (core.RetentionInfo, error)
 	listAudit    func(core.Caller, core.AuditQuery) (core.AuditPage, error)
 	verifyAudit  func(core.Caller, core.VerifyOptions) (core.VerifyReport, error)
+	rebase       func(core.Caller, core.RebaseRequest) (core.WriteChangesResult, error)
+	resolve      func(core.Caller, core.ResolveRequest) (core.WriteChangesResult, error)
+	abandon      func(core.Caller, string) (core.Draft, error)
 }
 
 func newFakeCore() *fakeCore {
@@ -258,4 +261,19 @@ func (f *fakeCore) ListAudit(_ context.Context, c core.Caller, q core.AuditQuery
 func (f *fakeCore) VerifyAudit(_ context.Context, c core.Caller, o core.VerifyOptions) (core.VerifyReport, error) {
 	f.record("VerifyAudit", nil)
 	return f.verifyAudit(c, o)
+}
+
+func (f *fakeCore) Rebase(_ context.Context, c core.Caller, req core.RebaseRequest) (core.WriteChangesResult, error) {
+	f.record("Rebase", req.Idem)
+	return f.rebase(c, req)
+}
+
+func (f *fakeCore) Resolve(_ context.Context, c core.Caller, req core.ResolveRequest) (core.WriteChangesResult, error) {
+	f.record("Resolve", req.Idem)
+	return f.resolve(c, req)
+}
+
+func (f *fakeCore) Abandon(_ context.Context, c core.Caller, id string, idem *core.Idempotency) (core.Draft, error) {
+	f.record("Abandon", idem)
+	return f.abandon(c, id)
 }
