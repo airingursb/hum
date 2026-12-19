@@ -206,11 +206,15 @@ func (h *humdProc) stop() {
 	}
 }
 
-// restart stops and starts humd; with HUM_RETENTION=on the new process does
-// a retention round right away.
-func (h *humdProc) restart(r *R) {
+// restart stops and starts humd with extra added to its environment (nil
+// keeps it as it was); with HUM_RETENTION=on the new process does a
+// retention round right away.
+func (h *humdProc) restart(r *R, extra map[string]string) {
 	r.Helper()
 	h.stop()
+	for k, v := range extra {
+		h.env = append(h.env, k+"="+v)
+	}
 	h.start(r)
 }
 
@@ -425,8 +429,9 @@ func retentionStatusEntry(r *R, he *env, repo string, wantEnabled bool) {
 // they are gaps too.
 func TestRow21RetentionPrune(t *testing.T) {
 	r := row(t, 21, "v0.2 retention: the prune job drops old versions")
-	h := startHumd(r, 21, map[string]string{
-		"HUM_RETENTION": "on", "HUM_RETENTION_MIN_AGE": "1ms", "HUM_RETENTION_GRACE": "1ms"})
+	// Build the repo with retention off: with it on from the start, a tick
+	// during the commits could prune before the "before" check below.
+	h := startHumd(r, 21, nil)
 	he := h.api()
 	rr := buildRetRepo(r, he, 21)
 	before := getRetention(r, he, rr.state)
@@ -434,9 +439,10 @@ func TestRow21RetentionPrune(t *testing.T) {
 		r.Fatalf("GET /retention before the round: %+v, want nothing pruned and oldest_kept main@%d", before, rr.stateSeqs[0])
 	}
 
-	// The round at start-up ran on an empty database; the next one is a
-	// minute away. A restart runs one now; the wait also covers a tick.
-	h.restart(r)
+	// Turn retention on: the new process runs a round at start-up; the
+	// wait also covers a tick.
+	h.restart(r, map[string]string{
+		"HUM_RETENTION": "on", "HUM_RETENTION_MIN_AGE": "1ms", "HUM_RETENTION_GRACE": "1ms"})
 	const want = retStateVersions - 1
 	pruned := func() (rows, changes int64) {
 		return h.count(r, `SELECT count(*) FROM pruned_ranges`),
@@ -542,7 +548,7 @@ func TestRow22RetentionOffByDefault(t *testing.T) {
 	rr := buildRetRepo(r, he, 22)
 	// Same moment as row 21: a fresh process, where the loop would run a
 	// round at once. Give it the time row 21's round takes.
-	h.restart(r)
+	h.restart(r, nil)
 	time.Sleep(3 * time.Second)
 
 	for _, q := range []struct{ what, sql string }{
@@ -586,6 +592,8 @@ func TestRow22RetentionOffByDefault(t *testing.T) {
 			r.Fatalf("GET /admin/retention says enabled with HUM_RETENTION unset: %s", x.body)
 		}
 		r.ok("GET /admin/retention reports enabled=false")
+	} else {
+		r.Fatalf("GET /admin/retention: HTTP %d %s", x.status, x.body)
 	}
 	r.finish()
 }
