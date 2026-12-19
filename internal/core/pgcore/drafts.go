@@ -1245,10 +1245,10 @@ func (s *Service) SetScope(ctx context.Context, c core.Caller, req core.ScopeReq
 // ---------- abandon / restore / expire ----------
 
 func (s *Service) Abandon(ctx context.Context, c core.Caller, draftID string, idem *core.Idempotency) (core.Draft, error) {
-	return s.setState(ctx, c, draftID, idem, "draft.abandon", func(d draftRow) (core.DraftState, error) {
+	return s.setState(ctx, c, draftID, idem, "draft.abandon", func(tx q, d draftRow) (core.DraftState, error) {
 		if hasOp(c, core.OpAdmin) {
 			// admins may abandon or restore anyone's draft
-		} else if ok, err := s.ownsDraft(ctx, s.pool, c, d); err != nil {
+		} else if ok, err := s.ownsDraft(ctx, tx, c, d); err != nil {
 			return 0, err
 		} else if !ok {
 			return 0, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
@@ -1261,10 +1261,10 @@ func (s *Service) Abandon(ctx context.Context, c core.Caller, draftID string, id
 }
 
 func (s *Service) Restore(ctx context.Context, c core.Caller, draftID string, idem *core.Idempotency) (core.Draft, error) {
-	return s.setState(ctx, c, draftID, idem, "draft.restore", func(d draftRow) (core.DraftState, error) {
+	return s.setState(ctx, c, draftID, idem, "draft.restore", func(tx q, d draftRow) (core.DraftState, error) {
 		if hasOp(c, core.OpAdmin) {
 			// admins may abandon or restore anyone's draft
-		} else if ok, err := s.ownsDraft(ctx, s.pool, c, d); err != nil {
+		} else if ok, err := s.ownsDraft(ctx, tx, c, d); err != nil {
 			return 0, err
 		} else if !ok {
 			return 0, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
@@ -1276,7 +1276,7 @@ func (s *Service) Restore(ctx context.Context, c core.Caller, draftID string, id
 	})
 }
 
-func (s *Service) setState(ctx context.Context, c core.Caller, draftID string, idem *core.Idempotency, action string, next func(draftRow) (core.DraftState, error)) (core.Draft, error) {
+func (s *Service) setState(ctx context.Context, c core.Caller, draftID string, idem *core.Idempotency, action string, next func(q, draftRow) (core.DraftState, error)) (core.Draft, error) {
 	var out core.Draft
 	if err := denied(auth.CheckOp(scopeOf(c), auth.OpWrite)); err != nil {
 		return out, err
@@ -1292,7 +1292,7 @@ func (s *Service) setState(ctx context.Context, c core.Caller, draftID string, i
 		} else if !ok {
 			return cerrf(apierr.NotFound, "draft %s not found", draftID)
 		}
-		to, err := next(d)
+		to, err := next(tx, d)
 		if err != nil {
 			return err
 		}

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 )
@@ -317,4 +319,26 @@ func TestGlobManyDoubleStars(t *testing.T) {
 	if d := time.Since(start); d > 100*time.Millisecond {
 		t.Fatalf("took %v", d)
 	}
+}
+
+// Abandon and restore check ownership on their own transaction: a path-scoped
+// key must not need a second connection (Codex review on #64).
+func TestAbandonRestoreOnOneConnection(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	cfg := e.pool.Config()
+	cfg.MaxConns = 1
+	one, err := pgxpool.NewWithConfig(e.ctx, cfg)
+	must(t, err)
+	defer one.Close()
+	svc, err := New(Config{Pool: one, Objects: e.obj, Merger: &testMerger{}, Notifier: e.note})
+	must(t, err)
+	a := e.agent("/kb/docs/")
+	d := e.open(a, "one conn", "/kb/docs/")
+	ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
+	defer cancel()
+	_, err = svc.Abandon(ctx, a, d.Draft.ID, nil)
+	must(t, err)
+	_, err = svc.Restore(ctx, a, d.Draft.ID, nil)
+	must(t, err)
 }
