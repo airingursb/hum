@@ -90,14 +90,82 @@ func getLevels(r *R) lvConf {
 	return lc
 }
 
-// lvLive records whether the server enforces levels: keys carry max_level
-// and paths carry the level of the current policy.
+// lvLive records whether the server enforces levels. Two kinds of signal:
+// the wire (keys carry max_level, paths carry the level of the current
+// policy) and behaviour (a key below restricted reads a restricted file and
+// gets 404 or 403). Either one is enough: levels may be enforced before
+// they are on the wire (K-3 before I-6), and a wire that says "live" while a
+// low key still reads the file is a leak the strict checks must catch.
 type lvLive struct {
-	keys  bool // every key of the row came back with the max_level asked for
-	paths bool // a path under a restricted prefix reads back with that level
+	keys     bool // every key of the row came back with the max_level asked for
+	paths    bool // a path under a restricted prefix reads back with that level
+	enforced bool // a key below restricted got 404/403 for a restricted file
+	internal int  // the default level: a key without max_level reads up to it
 }
 
-func (l lvLive) on() bool { return l.keys && l.paths }
+func newLive(lc lvConf) lvLive { return lvLive{keys: true, paths: true, internal: lc.internal} }
+
+func (l lvLive) on() bool { return l.enforced || l.wire() }
+
+// wire is the wire signal alone: max_level on keys and level on files.
+func (l lvLive) wire() bool { return l.keys && l.paths }
+
+// probeConceal judges a read of the restricted file path, with content
+// want, by a key whose max_level is below restricted: 404 NOT_FOUND or 403
+// PATH_FORBIDDEN means levels are enforced (whether 403 is acceptable is
+// for the strict checks to say); 200 with the content means they are not.
+func probeConceal(r *R, lv *lvLive, x resp, path, want string) {
+	r.Helper()
+	switch {
+	case x.status == http.StatusOK:
+		if c, ok := contentOf(x.body); !ok || c != want {
+			r.Fatalf("level probe: the low key reads restricted %s as 200 without its content: %s", path, x.body)
+		}
+		r.Logf("level probe: the low key reads restricted %s (200): concealment not enforced", path)
+	case x.status == http.StatusNotFound && x.errCode() == string(apierr.NotFound),
+		x.status == http.StatusForbidden && x.errCode() == string(apierr.PathForbidden):
+		lv.enforced = true
+		r.Logf("level probe: the low key gets HTTP %d %s for restricted %s: levels enforced", x.status, x.errCode(), path)
+	default:
+		r.Fatalf("level probe: the low key reads restricted %s: HTTP %d %s", path, x.status, x.body)
+	}
+}
+
+func contentOf(b []byte) (string, bool) {
+	var f struct {
+		Content *string `json:"content"`
+	}
+	if json.Unmarshal(b, &f) != nil || f.Content == nil {
+		return "", false
+	}
+	return *f.Content, true
+}
+
+const gapHighKey = "a key that asked for the restricted max_level has none on the wire and cannot read restricted paths (K-4 #160 Airing: IssueKey; I-6 siyao: max_level on the wire)"
+
+// readHigh reads path at ref with a key that asked for the restricted
+// level and wants content. While max_level is not on the wire (lv.keys
+// false) the key may be level 1, so a 404/403 is a gap, and readHigh says
+// false; anything else than the content is a failure.
+func readHigh(r *R, lv *lvLive, key, path, ref, want string) bool {
+	r.Helper()
+	x := readFileAt(r, key, path, ref)
+	if !lv.keys && (x.status == http.StatusNotFound || x.status == http.StatusForbidden) {
+		lv.enforced = true
+		if !containsStr(r.gaps, gapHighKey) {
+			r.gap("%s", gapHighKey)
+		}
+		r.Logf("the restricted-level key reads %s at %q: HTTP %d (no max_level on the key)", path, ref, x.status)
+		return false
+	}
+	if x.status != http.StatusOK {
+		r.Fatalf("read %s at %q with the restricted-level key: HTTP %d %s", path, ref, x.status, x.body)
+	}
+	if c, ok := contentOf(x.body); !ok || c != want {
+		r.Fatalf("read %s at %q with the restricted-level key: want %q, got %s", path, ref, want, x.body)
+	}
+	return true
+}
 
 const (
 	gapKeyLevel  = "POST /keys does not take max_level: the key comes back without max_level (K-4 #160 Airing: IssueKey; I-6 siyao: max_level on the wire)"
@@ -115,11 +183,15 @@ func issueLevelKey(r *R, lv *lvLive, name string, paths, ops []string, level int
 		"paths": paths, "ops": ops, "max_level": level,
 	}
 	x := E.do(r, http.MethodPost, "/api/v1/keys", E.adminKey, body, "key-"+name+"-"+runID)
+	fellBack := false
 	if x.status == http.StatusBadRequest && x.errCode() == string(apierr.InvalidArgument) &&
 		bytes.Contains(x.body, []byte("max_level is not supported yet")) {
 		// pgcore's placeholder before K-4: issue without it.
-		r.gap("%s", gapKeyLevel)
+		if !containsStr(r.gaps, gapKeyLevel) {
+			r.gap("%s", gapKeyLevel)
+		}
 		lv.keys = false
+		fellBack = true
 		delete(body, "max_level")
 		x = E.do(r, http.MethodPost, "/api/v1/keys", E.adminKey, body, "key-"+name+"-nolevel-"+runID)
 	}
@@ -137,6 +209,13 @@ func issueLevelKey(r *R, lv *lvLive, name string, paths, ops []string, level int
 		r.Fatalf("POST /keys returned no secret: %s", x.body)
 	}
 	switch {
+	case fellBack:
+		// Issued without max_level: whatever level the key has (none, or the
+		// key default once I-6 sends the field while K-4 is not merged) is
+		// not the one asked for, and that is the gap already recorded.
+		if k.Key.MaxLevel != nil {
+			r.Logf("%s was issued without max_level and has max_level %d (asked for %d)", name, *k.Key.MaxLevel, level)
+		}
 	case k.Key.MaxLevel == nil:
 		if !containsStr(r.gaps, gapKeyLevel) {
 			r.gap("%s", gapKeyLevel)
@@ -149,10 +228,20 @@ func issueLevelKey(r *R, lv *lvLive, name string, paths, ops []string, level int
 }
 
 // checkPathLevel reads path with key and checks its level. A reply
-// without level is a gap; any other level than want is a failure.
+// without level is a gap; any other level than want is a failure. key
+// asked for a max_level that covers path; while that did not reach the
+// wire (lv.keys false) a 404/403 is the same gap, not a failure.
 func checkPathLevel(r *R, lv *lvLive, key, path string, want int) {
 	r.Helper()
 	x := readFileAt(r, key, path, "")
+	if !lv.keys && want > lv.internal && (x.status == http.StatusNotFound || x.status == http.StatusForbidden) {
+		lv.enforced = true
+		if !containsStr(r.gaps, gapHighKey) {
+			r.gap("%s", gapHighKey)
+		}
+		r.Logf("level of %s not checked: the key reading it gets HTTP %d", path, x.status)
+		return
+	}
 	if x.status != http.StatusOK {
 		r.Fatalf("read %s with a key that may read it: HTTP %d %s", path, x.status, x.body)
 	}
@@ -230,6 +319,14 @@ func writeRaw(r *R, key, draftID string, rev int, changes ...map[string]any) res
 func mergeRaw(r *R, key, draftID string, rev int) resp {
 	r.Helper()
 	return E.do(r, http.MethodPost, "/api/v1/drafts/"+draftID+"/merge", key, map[string]any{"rev": rev}, idem("merge"))
+}
+
+func abandonRaw(r *R, key, draftID string) {
+	r.Helper()
+	x := E.do(r, http.MethodPost, "/api/v1/drafts/"+draftID+"/abandon", key, map[string]any{"reason": "e2e"}, idem("abandon"))
+	if x.status != http.StatusOK {
+		r.Fatalf("abandon draft %s: HTTP %d %s", draftID, x.status, x.body)
+	}
 }
 
 func revOf(r *R, x resp) int {
@@ -398,7 +495,7 @@ func TestRow23RestrictedDedup(t *testing.T) {
 	repo := repoName(23)
 	E.createRepo(r, repo)
 	lc := getLevels(r)
-	lv := lvLive{keys: true, paths: true}
+	lv := newLive(lc)
 	dirA, dirB := "/"+repo+"/team-a/", "/"+repo+"/team-b/"
 	admin2 := issueLevelKey(r, &lv, "lv-admin-"+repo, []string{"/"}, []string{"read", "write", "merge", "admin", "issue"}, lc.restricted)
 	commit(r, E.client(admin2), repo, "restrict team-a and team-b", map[string]string{
@@ -463,7 +560,7 @@ func TestRow23RestrictedDedup(t *testing.T) {
 		defects = append(defects, fmt.Sprintf("B's new_blob of the hash A merged, never uploaded in B's draft, was accepted (HTTP %d); want 422 BLOB_MISSING (7.3, D41)", x.status))
 		r.Logf("defect: %s", defects[len(defects)-1])
 		// The draft now holds the file; start over in a clean one.
-		E.do(r, http.MethodPost, "/api/v1/drafts/"+d1+"/abandon", keyB, map[string]any{"reason": "e2e"}, idem("abandon"))
+		abandonRaw(r, keyB, d1)
 		d1, rev1 = openDraftRaw(r, keyB, "B writes shared", []string{dirB})
 	default:
 		r.Fatalf("B's new_blob of the hash A merged, not uploaded in B's draft: want 422 BLOB_MISSING, got HTTP %d %s", x.status, x.body)
@@ -506,8 +603,10 @@ func TestRow23RestrictedDedup(t *testing.T) {
 	}
 
 	switch {
-	case !lv.on():
-		r.note("storage per level (one (h, %d) row, one object) not checked: levels are not enforced yet", lc.restricted)
+	case !lv.wire():
+		// Concealment on reads (K-3) says nothing about storage per level
+		// (K-2), so this waits for the wire, not for the behaviour probe.
+		r.note("storage per level (one (h, %d) row, one object) not checked: max_level or level is not on the wire yet", lc.restricted)
 	case E.srv == nil:
 		r.note("one (h, %d) row and one object: not visible over HTTP; covered by the core tests of K-2 #158", lc.restricted)
 	default:
@@ -550,7 +649,7 @@ func TestRow24RestrictedLooksAbsent(t *testing.T) {
 	repo := repoName(24)
 	E.createRepo(r, repo)
 	lc := getLevels(r)
-	lv := lvLive{keys: true, paths: true}
+	lv := newLive(lc)
 	secret := "/" + repo + "/secret/"
 	have, none := secret+"aa.md", secret+"zz.md"
 	admin2 := issueLevelKey(r, &lv, "lv-admin-"+repo, []string{"/"}, []string{"read", "write", "merge", "admin", "issue"}, lc.restricted)
@@ -570,13 +669,9 @@ func TestRow24RestrictedLooksAbsent(t *testing.T) {
 	xNone := readFileAt(r, low, none, "")
 	bx := E.do(r, http.MethodPost, "/api/v1/files:batchGet", low, map[string]any{
 		"files": []map[string]any{{"path": have}, {"path": none}}, "hints": false}, "")
+	probeConceal(r, &lv, xHave, have, "restricted content\n")
 	if !lv.on() {
-		r.note("the internal key's reads of the restricted file were not judged: levels are not enforced yet (read of it: HTTP %d)", xHave.status)
-		if xNone.status == http.StatusOK {
-			// 8.3 item 3 wants a concealed single read to be 404 and byte for
-			// byte like a missing path; today a missing path is 200.
-			r.note("a missing path reads HTTP 200 exists:false here, but 8.3 says a concealed path reads 404 NOT_FOUND byte for byte like a missing one; this row expects 404 for both once levels are on (K-3 #159)")
-		}
+		r.note("the internal key's reads of the restricted file were not judged: levels are not enforced yet (no max_level/level on the wire, and the internal key reads it: HTTP %d)", xHave.status)
 		r.finish()
 		return
 	}
@@ -633,7 +728,7 @@ func TestRow25Reclassify(t *testing.T) {
 	repo := repoName(25)
 	E.createRepo(r, repo)
 	lc := getLevels(r)
-	lv := lvLive{keys: true, paths: true}
+	lv := newLive(lc)
 	probe, notes := "/"+repo+"/probe/", "/"+repo+"/notes/"
 	file := notes + "a.md"
 	policyPath := "/" + repo + "/.hum/policy.yaml"
@@ -656,6 +751,7 @@ func TestRow25Reclassify(t *testing.T) {
 		r.Fatalf("before the change the internal key reads %s at %s as %q", file, old, got)
 	}
 	r.ok("before the change: notes/ is internal, the max_level %d key reads %s at %s", lc.internal, file, old)
+	probeConceal(r, &lv, readFileAt(r, low, probe+"p.md", ""), probe+"p.md", "probe\n")
 
 	newPolicy := policyYAML(lc.restrictedName, probe, notes)
 	if lv.on() {
@@ -672,7 +768,7 @@ func TestRow25Reclassify(t *testing.T) {
 			r.Fatalf("merge of a policy change without admin: want 403 OP_FORBIDDEN need admin, got HTTP %d %s", x.status, x.body)
 		}
 		r.ok("merging the policy change without admin is 403 OP_FORBIDDEN, need admin")
-		E.do(r, http.MethodPost, "/api/v1/drafts/"+d+"/abandon", noAdmin, map[string]any{"reason": "e2e"}, idem("abandon"))
+		abandonRaw(r, noAdmin, d)
 	} else {
 		r.note("the admin check on policy changes was not run: levels are not enforced yet")
 	}
@@ -684,9 +780,7 @@ func TestRow25Reclassify(t *testing.T) {
 	// Right after the merge.
 	lowOld := []resp{readFileAt(r, low, file, old), readFileAt(r, low, file, fmt.Sprintf("main@%d", s2)), readFileAt(r, low, file, "")}
 	jobState := reclassJob(r, admin2, notes, lc)
-	if got := readMain(r, E.client(high), file, old); got != "notes v1\n" {
-		r.Fatalf("the max_level %d key reads %s at %s as %q right after the change", lc.restricted, file, old, got)
-	}
+	highReads := readHigh(r, &lv, high, file, old, "notes v1\n")
 	if lv.on() {
 		for i, x := range lowOld {
 			if x.status != http.StatusNotFound || x.errCode() != string(apierr.NotFound) {
@@ -697,10 +791,12 @@ func TestRow25Reclassify(t *testing.T) {
 	} else {
 		r.note("the max_level %d key's reads after the change were not judged: levels are not enforced yet (HTTP %d)", lc.internal, lowOld[0].status)
 	}
-	switch jobState {
-	case "":
+	switch {
+	case !highReads:
+		r.note("the max_level %d key's read of %s at %s right after the change not judged: the key has no max_level", lc.restricted, file, old)
+	case jobState == "":
 		r.ok("the max_level %d key reads %s at %s right after the change (job state not visible)", lc.restricted, file, old)
-	case "done":
+	case jobState == "done":
 		r.note("the backfill job was already done when first listed, so \"read before it is done\" is not proven")
 		r.ok("the max_level %d key reads %s at %s after the change", lc.restricted, file, old)
 	default:
@@ -713,13 +809,14 @@ func TestRow25Reclassify(t *testing.T) {
 		return
 	}
 	waitReclass(r, admin2, notes, lc)
-	if got := readMain(r, E.client(high), file, old); got != "notes v1\n" {
-		r.Fatalf("after the job the max_level %d key reads %s at %s as %q", lc.restricted, file, old, got)
+	if x := readFileAt(r, low, file, old); x.status != http.StatusNotFound || x.errCode() != string(apierr.NotFound) {
+		r.Fatalf("after the job the max_level %d key reads %s at %s: want 404 NOT_FOUND, got HTTP %d %s", lc.internal, file, old, x.status, x.body)
 	}
-	if x := readFileAt(r, low, file, old); x.status != http.StatusNotFound {
-		r.Fatalf("after the job the max_level %d key reads %s at %s: HTTP %d %s", lc.internal, file, old, x.status, x.body)
+	if readHigh(r, &lv, high, file, old, "notes v1\n") {
+		r.ok("after the job: max_level %d still reads the old version, max_level %d still gets 404", lc.restricted, lc.internal)
+	} else {
+		r.ok("after the job: max_level %d still gets 404 (the max_level %d read waits for the key's level)", lc.internal, lc.restricted)
 	}
-	r.ok("after the job: max_level %d still reads the old version, max_level %d still gets 404", lc.restricted, lc.internal)
 	if E.srv == nil {
 		r.note("every historical blob at level %d: not visible over HTTP against an external server; level_coverage (S-3) covers it", lc.restricted)
 	} else {
@@ -738,7 +835,8 @@ func b64(s string) string { return *client.InlineContent([]byte(s)) }
 const gapReclass = "GET /admin/reclassifications is %s (I-6 siyao: route; K-5 Airing: the backfill job)"
 
 // reclassJob finds the backfill job of prefix in GET /admin/reclassifications
-// and returns its state; "" when the route is a placeholder (a gap).
+// and returns its state; "" when the route is a placeholder or lists no
+// job for prefix (a gap either way).
 func reclassJob(r *R, key, prefix string, lc lvConf) string {
 	r.Helper()
 	x := E.do(r, http.MethodGet, "/api/v1/admin/reclassifications?prefix="+url.QueryEscape(prefix), key, nil, "")
@@ -772,7 +870,9 @@ func reclassJob(r *R, key, prefix string, lc lvConf) string {
 			return j.State
 		}
 	}
-	r.Fatalf("GET /admin/reclassifications has no job for %s after the change: %s", prefix, x.body)
+	// The route answers but lists no job: the route (I-6) is in, the job
+	// that the policy merge should start (K-5) is not.
+	r.gap("GET /admin/reclassifications lists no job for %s after the change (K-5 Airing: the backfill job): %s", prefix, bytes.TrimSpace(x.body))
 	return ""
 }
 
@@ -792,6 +892,9 @@ func waitReclass(r *R, key, prefix string, lc lvConf) {
 			}
 		}
 		st := reclassJob(r, key, prefix, lc)
+		if st == "" {
+			r.Fatalf("the backfill job of %s was listed, then disappeared from GET /admin/reclassifications", prefix)
+		}
 		if st == "done" {
 			r.ok("the backfill job of %s is done", prefix)
 			return
@@ -812,7 +915,7 @@ func blobsMissingAt(r *R, prefix string, level int) []string {
 	rows, err := E.srv.Pool.Query(ctx, `
 		SELECT DISTINCT encode(pv.blob, 'hex')
 		FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
-		WHERE p.path LIKE $1 || '%'
+		WHERE left(p.path, char_length($1::text)) = $1::text
 		  AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.sha256 = pv.blob AND b.level = $2)`,
 		prefix, int16(level))
 	if err != nil {
