@@ -81,6 +81,18 @@ HUM_SERVER=$HUM HUM_KEY_FILE=admin.key hum import-git https://github.com/airingu
 
 核对（第 3 条）：任务结果里的 `commits_imported` = `git rev-list --first-parent --count main`，`tree_mismatches` 是 0；`hum cat /hum/README.md` 和 GitHub 上一样。导入以后，hum 记下 GitHub 当时的头提交，之后的导出都接在它后面，GitHub 那边只会快进，不用强推。
 
+**导入完马上合入第一笔、导出一次**，再通知大家 `git pull`。原因：导入时 GitHub 的头提交在 hum 里对应的是旧历史线（`hum resolve-git hum <它>` 回 `legacy/hum@N`），第 5 步开草稿要的是主线版本，`--base legacy/hum@N` 会被拒。第一笔合入导出以后，GitHub 的头提交就对应 `main@2` 了，大家拉下来再按第 5 步走。第一笔改什么都行，比如在 README 里写一句「源头已经搬到 hum」：
+
+```sh
+HUM_SERVER=$HUM HUM_KEY_FILE=admin.key
+export HUM_SERVER HUM_KEY_FILE
+export HUM_DRAFT=$(hum draft new "docs: hum is now the source" --paths /hum/README.md | jq -r .draft_id)
+hum cat /hum/README.md | jq -r .content > README.md   # hum cat 打的是 JSON，正文在 .content
+printf '\n> 从切换这天起，源头是 hum；GitHub 上是 hum 导出的副本，别直接往这里推。\n' >> README.md
+hum write /hum/README.md --from README.md && hum submit
+hum export-git /hum/ --wait
+```
+
 ## 5. 每个人的 agent 改成走 hum
 
 在自己电脑上：
