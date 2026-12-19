@@ -55,7 +55,7 @@
 
 | 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
 |---|---|---|---|---|---|---|
-| `INVALID_ARGUMENT` | 400 | 2 | 参数缺了、格式不对、取值不认（比如 v0.1 不认的版本名 `main-green`）；合入的草稿里 `.hum/merge.yaml` 写错了（比如保留策略两个数都没写、数字小于 1、路径模式写错）；v0.2 起合入的草稿里 `.hum/policy.yaml` 写错了（级别名不认识、子目录级别比上级低、`agent_read: labels` 没给标签）；签钥匙时 `max_level` 超过配置里最高的一档 | `hum <命令> --help` | `{}` 或 `{field}`；配置写错时是 `ConfigInvalidDetails`：`file`、`line`、`field`、`reason`（`policy.yaml` 多三个 `reason`：`unknown_level`、`below_parent_level`、`missing_labels`） | 是 |
+| `INVALID_ARGUMENT` | 400 | 2 | 参数缺了、格式不对、取值不认（比如 v0.1 不认的版本名 `main-green`）；合入的草稿里 `.hum/merge.yaml` 写错了（比如保留策略两个数都没写、数字小于 1、路径模式写错）；v0.2 起合入的草稿里 `.hum/policy.yaml` 写错了（级别名不认识、子目录级别比上级低、`agent_read: labels` 没给标签）；签钥匙时 `max_level` 超过配置里最高的一档 | `hum <命令> --help` | `{}` 或 `{field}`；配置写错时是 `ConfigInvalidDetails`：`file`、`line`、`field`、`reason`（`policy.yaml` 多三个 `reason`：`unknown_level`、`below_parent_level`、`missing_labels`）。v0.2 起 `bad_value` 还用在：策略的仓名不合法、同一个仓有两份策略、规则前缀不规范或不以 `/` 结尾、前缀在仓外、同一份策略里前缀重复、`agent_read` 取值不认识；`unknown_level` 还用在：部署级别配置的默认级别不在配置的级别里，这时 `file` 为空、`field` 是 `default` | 是 |
 | `INVALID_PATH` | 400 | 2 | 路径不合规：有 `..`、`.`、空段、控制字符、反斜杠、超长、保留名，或者不在任何仓下面 | `hum help paths` | `InvalidPathDetails`：`path`、`reason` | 是 |
 | `IDEM_KEY_REQUIRED` | 400 | 2 | 写请求没带幂等键 | `hum <命令>`（命令行会自己带） | `{}` | 是 |
 | `UNAUTHENTICATED` | 401 | 3 | 没带钥匙、钥匙不对、已吊销 | `export HUM_KEY=<钥匙>`；`hum auth set --key-file <文件>` | `{}` | 是 |
