@@ -3,6 +3,9 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -26,9 +29,14 @@ func humd(t *testing.T, files map[string]string) (*clienttest.Server, *HTTP) {
 // connect runs the MCP server on b over the SDK's in-memory transport.
 func connect(t *testing.T, b Backend) *mcp.ClientSession {
 	t.Helper()
+	return connectWith(t, b, &Options{KeyPrefix: "test"})
+}
+
+func connectWith(t *testing.T, b Backend, opts *Options) *mcp.ClientSession {
+	t.Helper()
 	ctx := context.Background()
 	st, ct := mcp.NewInMemoryTransports()
-	if _, err := New(b, &Options{KeyPrefix: "test"}).Connect(ctx, st, nil); err != nil {
+	if _, err := New(b, opts).Connect(ctx, st, nil); err != nil {
 		t.Fatalf("server connect: %v", err)
 	}
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0"}, nil).Connect(ctx, ct, nil)
@@ -516,5 +524,38 @@ func TestParseChangeset(t *testing.T) {
 		if ok != want.ok || (ok && (ref != want.ref || seq != want.seq)) {
 			t.Errorf("parseChangeset(%q) = %q, %d, %v", in, ref, seq, ok)
 		}
+	}
+}
+
+// TestIdempotencyKeysPerProcessStart: the default prefix carries a ULID taken
+// when the server starts, so two servers in the same process (the same pid,
+// as after a restart in a container) never send humd the same key.
+func TestIdempotencyKeysPerProcessStart(t *testing.T) {
+	keyRE := regexp.MustCompile(`^mcp-[0-9]+-[0-9A-HJKMNP-TV-Z]{26}:1$`)
+	srv, b := humd(t, nil)
+	for i := 0; i < 50; i++ {
+		cs := connectWith(t, b, nil)
+		var d client.DraftOpened
+		call(t, cs, "hum_draft_open", map[string]any{"title": "a", "paths": []string{"/hum/a.md"}}, &d)
+	}
+	seen := map[string]bool{}
+	for _, r := range writes(srv) {
+		k := r.IdempotencyKey
+		if !keyRE.MatchString(k) {
+			t.Fatalf("key %q does not look like mcp-<pid>-<ULID>:1", k)
+		}
+		if !strings.HasPrefix(k, fmt.Sprintf("mcp-%d-", os.Getpid())) {
+			t.Errorf("key %q does not start with this pid", k)
+		}
+		if len(k) > 200 {
+			t.Errorf("key %q is longer than the 200 characters humd takes", k)
+		}
+		if seen[k] {
+			t.Fatalf("a later server reused key %q", k)
+		}
+		seen[k] = true
+	}
+	if len(seen) != 50 {
+		t.Errorf("humd saw %d keys, want 50", len(seen))
 	}
 }
