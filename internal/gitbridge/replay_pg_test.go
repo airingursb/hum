@@ -7,12 +7,16 @@ package gitbridge
 // cover the bridge logic; this one covers what only the real store can get
 // wrong (path intervals, modes, blob storage, the snapshot on main).
 //
+// 17.1 ⑤ says "import, then export commit by commit and compare". Imported
+// history lives on legacy/<repo> and is never exported again (12.2, 12.4),
+// so the export side here is the first commit made in hum after the import:
+// it must land as a fast-forward on the source head.
+//
 // Needs HUM_TEST_PG_DSN and a git binary; skipped without either.
 
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -102,7 +106,9 @@ func TestReplayOnPostgres(t *testing.T) {
 		t.Fatalf("import: %v", err)
 	}
 	chain := strings.Fields(src.git("rev-list", "--first-parent", "--reverse", "main"))
-	if res.CommitsImported != len(chain) || res.TreeMismatches != 0 || res.SourceHead != chain[len(chain)-1] {
+	// Side commits: side 1, side 2, other root, o1, o2, o3.
+	if res.CommitsImported != len(chain) || res.TreeMismatches != 0 || res.NotRebuildable != 0 ||
+		res.SideCommitsMapped != 6 || res.LegacyHeadSeq != int64(len(chain)) || res.SourceHead != chain[len(chain)-1] {
 		t.Fatalf("import result %+v, chain %d", res, len(chain))
 	}
 
@@ -164,10 +170,18 @@ func TestReplayOnPostgres(t *testing.T) {
 		t.Fatalf("exported commit's parent %s, want source head %s", p, head)
 	}
 	want := gitIn(t, bare, nil, "", "ls-tree", "-r", head)
-	got := gitIn(t, bare, nil, "", "ls-tree", "-r", "main")
-	added := "100644 blob " + Hex(HashObject("blob", []byte("written in hum\n"))) + "\tdocs/note.md\n"
-	if !strings.Contains(got, added) || strings.Replace(got, added, "", 1) != want {
-		t.Fatalf("exported tree:\n%s\nsource head:\n%s", got, want)
+	added := "100644 blob " + Hex(HashObject("blob", []byte("written in hum\n"))) + "\tdocs/note.md"
+	var rest []string
+	found := false
+	for _, l := range strings.Split(gitIn(t, bare, nil, "", "ls-tree", "-r", "main"), "\n") {
+		if l == added {
+			found = true
+			continue
+		}
+		rest = append(rest, l)
+	}
+	if !found || strings.Join(rest, "\n") != want {
+		t.Fatalf("exported tree, minus %q:\n%s\nsource head:\n%s", added, strings.Join(rest, "\n"), want)
 	}
 	gitIn(t, bare, nil, "", "fsck", "--no-dangling")
 }
@@ -181,10 +195,7 @@ func TestReplayCaseCollisionStops(t *testing.T) {
 	src.write("docs/readme.md", "lower\n")
 	src.commit("init")
 	src.write("docs/README.md", "upper\n")
-	src.commit("add README.md next to readme.md")
-	if _, err := os.Stat(filepath.Join(src.dir, "docs/README.md")); err != nil {
-		t.Skipf("file system folds case, cannot build the source repo: %v", err)
-	}
+	second := src.commit("add README.md next to readme.md")
 	if n := len(strings.Fields(src.git("ls-tree", "--name-only", "HEAD", "docs/"))); n != 2 {
 		t.Skipf("source repo has %d names in docs/, want 2 (case-insensitive file system)", n)
 	}
@@ -197,5 +208,19 @@ func TestReplayCaseCollisionStops(t *testing.T) {
 	var ce *core.Error
 	if !errors.As(err, &ce) || ce.Code != apierr.CaseCollision {
 		t.Fatalf("import err %v, want %s", err, apierr.CaseCollision)
+	}
+	if !strings.Contains(ce.Message, second) {
+		t.Fatalf("CASE_COLLISION %q does not name the commit %s", ce.Message, second)
+	}
+	// It stopped after the first commit: legacy has version 1 only, and no
+	// snapshot reached main.
+	if _, _, err := coreTree(ctx, e.svc, e.admin, "legacy/hum@1", "/hum/", nil); err != nil {
+		t.Fatalf("legacy/hum@1: %v", err)
+	}
+	if _, err := e.svc.ReadFiles(ctx, e.admin, core.ReadFilesRequest{Version: "legacy/hum@2", Files: []core.FileReadSpec{{Path: "/hum/docs/readme.md"}}}); err == nil {
+		t.Fatal("legacy/hum@2 exists after the import stopped")
+	}
+	if _, files, err := coreTree(ctx, e.svc, e.admin, "main", "/hum/", nil); err == nil && len(files) != 0 {
+		t.Fatalf("main has %d files under /hum/ after a stopped import", len(files))
 	}
 }
