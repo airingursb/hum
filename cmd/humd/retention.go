@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/airingursb/hum/internal/core"
@@ -180,6 +181,10 @@ func (l *retentionLoop) prune(ctx context.Context) bool {
 	if l.stop(ctx, "repos", err) {
 		return true
 	}
+	// RetentionRepos sorts by the database collation, which need not agree
+	// with Go's byte order for names with '.', '_' or '-'. The start search
+	// below compares with <, so sort the same way first.
+	repos = slices.Sorted(slices.Values(repos))
 	start := 0
 	for start < len(repos) && repos[start] < l.next {
 		start++

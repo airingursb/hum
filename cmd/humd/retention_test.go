@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/core/pgcore"
 	"github.com/airingursb/hum/internal/merge"
@@ -28,8 +29,32 @@ func TestLoadConfigRetentionDefaultOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Retention != (RetentionEnv{MaxHold: 30 * 24 * time.Hour}) {
-		t.Fatalf("retention defaults: %+v", c.Retention)
+	// MaxHold's default is pgcore's, not a copy kept in humd.
+	if c.Retention != (RetentionEnv{MaxHold: pgcore.RetentionMaxHold}) || pgcore.RetentionMaxHold != 30*24*time.Hour {
+		t.Fatalf("retention defaults: %+v (pgcore.RetentionMaxHold %v)", c.Retention, pgcore.RetentionMaxHold)
+	}
+}
+
+// Every HUM_RETENTION_* value reaches pgcore.RetentionConfig, MaxHold
+// included; unset, MaxHold is pgcore's default and the rest stay zero for
+// pgcore to fill in.
+func TestRetentionConfigForPgcore(t *testing.T) {
+	c, err := LoadConfig(env(map[string]string{"HUM_PG_DSN": "x", "HUM_FS_DIR": "/tmp/o",
+		"HUM_RETENTION": "on", "HUM_RETENTION_MIN_AGE": "1h30m", "HUM_RETENTION_GRACE": "72h",
+		"HUM_RETENTION_SWEEP_PATHS": "250", "HUM_RETENTION_MAX_HOLD": "2h"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := pgcore.RetentionConfig{Enabled: true, MinAge: 90 * time.Minute, Grace: 72 * time.Hour, SweepPaths: 250, MaxHold: 2 * time.Hour}
+	if got := retentionConfig(c.Retention); got == nil || *got != want {
+		t.Fatalf("pgcore config %+v, want %+v", got, want)
+	}
+	c, err = LoadConfig(env(map[string]string{"HUM_PG_DSN": "x", "HUM_FS_DIR": "/tmp/o"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := retentionConfig(c.Retention); *got != (pgcore.RetentionConfig{MaxHold: pgcore.RetentionMaxHold}) {
+		t.Fatalf("pgcore config unset %+v", got)
 	}
 }
 
@@ -432,6 +457,99 @@ func TestRetentionPruneNoRowsMovesOn(t *testing.T) {
 	}
 }
 
+// endlessRows is a repo that always has another full batch to delete.
+func endlessRows() []core.PruneReport {
+	rs := make([]core.PruneReport, 100)
+	for i := range rs {
+		rs[i] = core.PruneReport{Rows: 1}
+	}
+	return rs
+}
+
+// The rotation holds over several rounds while repos come and go: the repo
+// next points at is deleted (the walk starts at the name after it), a repo
+// is added at the end (it gets its turn in the same walk), and both at
+// once. a always has more work than the budget, so every round ends early
+// and the start matters.
+func TestRetentionPruneRotationRepoListChanges(t *testing.T) {
+	jobs := &fakeJobs{repos: []string{"a", "b", "c"}, prune: map[string][]core.PruneReport{"a": endlessRows()}}
+	l := budgetLoop(jobs)
+	for i, step := range []struct {
+		repos     []string // the list for this round
+		want      string
+		wantNext  string
+		reasoning string
+	}{
+		{[]string{"a", "b", "c"}, "prune:a prune:a prune:a", "b", "a uses the whole budget"},
+		{[]string{"a", "c"}, "prune:c prune:a prune:a", "c", "b (next) deleted: start at c, round to a"},
+		{[]string{"a", "c", "d"}, "prune:c prune:d prune:a", "c", "d added at the end: visited after c, before a"},
+		{[]string{"a", "d", "e"}, "prune:d prune:e prune:a", "d", "c (next) deleted and e added: start at d, e in turn"},
+		{[]string{"a", "d", "e", "f"}, "prune:d prune:e prune:f", "a", "f added: all three before a, a is next"},
+		{[]string{"a", "d", "e", "f"}, "prune:a prune:a prune:a", "d", "a's turn again"},
+	} {
+		jobs.mu.Lock()
+		jobs.repos = step.repos
+		jobs.mu.Unlock()
+		got := roundCalls(l, jobs)
+		if want := "enqueue repos " + step.want + " reclaim"; got != want {
+			t.Fatalf("round %d (%s)\n got %s\nwant %s", i+1, step.reasoning, got, want)
+		}
+		if l.next != step.wantNext {
+			t.Fatalf("round %d (%s): next %q, want %q", i+1, step.reasoning, l.next, step.wantNext)
+		}
+	}
+}
+
+// The database sorts repo names by its collation, which can put "ab"
+// before "a-c" where Go's byte order puts it after. The start search must
+// not depend on that order: from next = "ab" the walk is ab, b, then round
+// to a-c, whatever order RetentionRepos used.
+func TestRetentionPruneStartIgnoresListOrder(t *testing.T) {
+	for _, repos := range [][]string{{"ab", "a-c", "b"}, {"a-c", "ab", "b"}, {"b", "ab", "a-c"}} {
+		jobs := &fakeJobs{repos: repos}
+		l := testLoop(jobs, &fakeLeases{}, "h1")
+		l.next = "ab"
+		if got, want := roundCalls(l, jobs), "enqueue repos prune:ab prune:b prune:a-c reclaim"; got != want {
+			t.Fatalf("list %v\n got %s\nwant %s", repos, got, want)
+		}
+	}
+}
+
+// A repo whose batches delete nothing and never drain it (every due path
+// requeued or deferred) gets one PruneBatch per round, does not sleep the
+// pause and does not use up the budget: the repos after it are reached in
+// the same round, round after round.
+func TestRetentionPruneNoRowsNoSpin(t *testing.T) {
+	stuck := make([]core.PruneReport, 100)
+	for i := range stuck {
+		stuck[i] = core.PruneReport{Requeued: 3, Deferred: 1}
+	}
+	jobs := &fakeJobs{repos: []string{"a", "b", "c"}, prune: map[string][]core.PruneReport{"a": stuck}}
+	l := budgetLoop(jobs)
+	l.pause = time.Hour // a sleep after a no-rows batch would hang the test
+	for i := 1; i <= 3; i++ {
+		done := make(chan string, 1)
+		go func() { done <- roundCalls(l, jobs) }()
+		select {
+		case got := <-done:
+			if want := "enqueue repos prune:a prune:b prune:c reclaim"; got != want {
+				t.Fatalf("round %d\n got %s\nwant %s", i, got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("round %d paused after a batch that deleted nothing", i)
+		}
+		if l.next != "" {
+			t.Fatalf("round %d: next %q, want a full walk", i, l.next)
+		}
+	}
+	jobs.mu.Lock()
+	left := len(jobs.prune["a"])
+	jobs.mu.Unlock()
+	if left != 100-3 {
+		t.Fatalf("a got %d batches over 3 rounds, want 3", 100-left)
+	}
+}
+
 // Two instances on one lease: only the holder works; when it stops and
 // releases, the other takes over on its next tick.
 func TestRetentionTwoInstancesFake(t *testing.T) {
@@ -829,6 +947,89 @@ func TestRetentionLoopHoldSkipsRepo(t *testing.T) {
 		t.Fatalf("pruned %d ranges after release, want 1", n)
 	}
 	l.release(e.ctx)
+}
+
+// HUM_RETENTION_MAX_HOLD reaches pgcore through newService, the constructor
+// serve uses: with 2h a 3-hour hold is refused with INVALID_ARGUMENT naming
+// the setting and nothing is held; a 1-hour hold is accepted. Unset, the
+// same 3-hour hold is accepted and pgcore's 30-day default applies.
+func TestServeMaxHoldReachesPgcore(t *testing.T) {
+	dsn := freshDB(t)
+	ctx := context.Background()
+	pool, err := openDB(ctx, Config{PGDSN: dsn, Migrate: true}, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	objects, err := store.NewFSStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := func(envm map[string]string) *pgcore.Service {
+		t.Helper()
+		envm["HUM_PG_DSN"], envm["HUM_FS_DIR"] = dsn, "/unused"
+		cfg, err := LoadConfig(env(envm))
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc, err := newService(cfg, pool, objects, store.NewULIDs(nil, nil), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return svc
+	}
+	capped := service(map[string]string{"HUM_RETENTION_MAX_HOLD": "2h"})
+	k, err := capped.Bootstrap(ctx, core.BootstrapRequest{Principal: "user:root", Name: "root", AuthorName: "Root", AuthorEmail: "root@example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin, err := capped.Authenticate(ctx, k.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := capped.CreateRepo(ctx, admin, core.CreateRepoRequest{Name: "kb"}); err != nil {
+		t.Fatal(err)
+	}
+	hold := func(svc *pgcore.Service, d time.Duration) error {
+		_, err := svc.HoldRetention(ctx, admin, core.RetentionHoldRequest{Repo: "kb", Until: time.Now().Add(d), Reason: "test"})
+		return err
+	}
+	held := func() bool {
+		return countRows(t, pool, `SELECT count(*) FROM repos WHERE name = 'kb' AND retention_hold_until IS NOT NULL`) == 1
+	}
+
+	err = hold(capped, 3*time.Hour)
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != apierr.InvalidArgument {
+		t.Fatalf("3h hold with HUM_RETENTION_MAX_HOLD=2h: %v, want INVALID_ARGUMENT", err)
+	}
+	if !strings.Contains(ce.Message, "HUM_RETENTION_MAX_HOLD") || !strings.Contains(ce.Message, "2h0m0s") {
+		t.Fatalf("message does not name the 2h limit: %q", ce.Message)
+	}
+	if held() {
+		t.Fatal("a refused hold was stored")
+	}
+	if err := hold(capped, time.Hour); err != nil {
+		t.Fatalf("1h hold under a 2h cap: %v", err)
+	}
+
+	def := service(map[string]string{})
+	if err := hold(def, 3*time.Hour); err != nil {
+		t.Fatalf("3h hold with the default cap: %v", err)
+	}
+	err = hold(def, pgcore.RetentionMaxHold+time.Hour)
+	if !errors.As(err, &ce) || ce.Code != apierr.InvalidArgument || !strings.Contains(ce.Message, "30 days") {
+		t.Fatalf("hold past the default cap: %v, want INVALID_ARGUMENT naming 30 days", err)
+	}
+}
+
+func countRows(t *testing.T, pool *pgxpool.Pool, sql string) int64 {
+	t.Helper()
+	var n int64
+	if err := pool.QueryRow(context.Background(), sql).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
 }
 
 // serve with HUM_RETENTION=on starts the loop (the lease appears with a

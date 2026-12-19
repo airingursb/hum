@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/airingursb/hum/internal/core/pgcore"
 )
 
 // Config is humd's deployment configuration, read from the environment so
@@ -118,7 +120,8 @@ type GitEnv struct {
 
 // RetentionEnv is the retention part of Config. For MinAge, Grace and
 // SweepPaths a zero means "not set": pgcore then uses the D26 initial
-// value. MaxHold is always set, defaultRetentionMaxHold when not given.
+// value. MaxHold is always set, pgcore.RetentionMaxHold when not given:
+// pgcore owns the default, humd keeps no copy of its own.
 type RetentionEnv struct {
 	Enabled    bool
 	MinAge     time.Duration
@@ -126,9 +129,6 @@ type RetentionEnv struct {
 	SweepPaths int
 	MaxHold    time.Duration
 }
-
-// defaultRetentionMaxHold is HUM_RETENTION_MAX_HOLD's default (#135).
-const defaultRetentionMaxHold = 30 * 24 * time.Hour
 
 // LoadConfig reads Config from getenv. Every problem is reported at once.
 func LoadConfig(getenv func(string) string) (Config, error) {
@@ -234,7 +234,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	default:
 		bad("HUM_RETENTION", "must be on or off")
 	}
-	c.Retention.MaxHold = defaultRetentionMaxHold
+	c.Retention.MaxHold = pgcore.RetentionMaxHold
 	for _, d := range []struct {
 		name string
 		to   *time.Duration
