@@ -30,8 +30,8 @@ func TestExportRestoreRetentionState(t *testing.T) {
 
 	// State the v0.2 job would leave: app is half way through a rule
 	// change sweep and has three queued paths; kb is held.
-	exec(`INSERT INTO retention_progress (repo_id, last_seq, swept_rule_set_seq, sweep_target_seq, sweep_after)
-	      SELECT repo_id, 5, 2, 3, '/app/main.go' FROM repos WHERE name = 'app'`)
+	exec(`INSERT INTO retention_progress (repo_id, last_seq, swept_rule_set_seq, sweep_target_seq, sweep_after_id)
+	      SELECT repo_id, 5, 2, 3, (SELECT path_id FROM paths WHERE path = '/app/main.go') FROM repos WHERE name = 'app'`)
 	exec(`INSERT INTO retention_progress (repo_id, last_seq) SELECT repo_id, 9 FROM repos WHERE name = 'kb'`)
 	exec(`INSERT INTO retention_queue (repo_id, path_id, due_at, reason)
 	      SELECT r.repo_id, p.path_id, timestamptz '2026-12-01 00:00:00+00' + p.path_id * interval '1 hour', 1 + (p.path_id % 4)::smallint
@@ -70,7 +70,7 @@ func TestExportRestoreRetentionState(t *testing.T) {
 	exec(`INSERT INTO retention_queue (repo_id, path_id, due_at, reason)
 	      SELECT r.repo_id, p.path_id, timestamptz '2026-12-24 12:00:00+00', 3
 	        FROM repos r, paths p WHERE r.name = 'kb' AND p.path = '/kb/x.md'`)
-	exec(`UPDATE retention_progress SET swept_rule_set_seq = 3, sweep_target_seq = NULL, sweep_after = NULL
+	exec(`UPDATE retention_progress SET swept_rule_set_seq = 3, sweep_target_seq = NULL, sweep_after_id = NULL
 	       WHERE repo_id = (SELECT repo_id FROM repos WHERE name = 'app')`)
 	exec(`UPDATE repos SET retention_hold_until = NULL, retention_hold_reason = NULL WHERE name = 'kb'`)
 	if n := queued(); n != 3 {
