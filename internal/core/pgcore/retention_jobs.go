@@ -106,6 +106,40 @@ const draftRefWindow = core.DraftRestoreWindow + 24*time.Hour
 // RetentionLeaseName is the leases row the prune job holds (6.8).
 const RetentionLeaseName = "retention-prune"
 
+// inRetentionTx is inTx with the isolation level written out: PruneBatch
+// and ReclaimBlobs run READ COMMITTED whatever default_transaction_isolation
+// the database or role has (Airing in #162, proposal 4.4 step 1). Their
+// locking reads depend on it: under READ COMMITTED a row another
+// transaction changed and committed (an R4 writer that revived a blob and
+// cleared its reclaim_after) is re-checked against the WHERE clause when
+// FOR UPDATE reaches it, instead of failing with a serialization error, and
+// the reference re-check, a later statement, sees every reference committed
+// before it started.
+func (s *Service) inRetentionTx(ctx context.Context, fn func(tx pgx.Tx, st *txState) error) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return internal(err, "begin")
+	}
+	st := &txState{}
+	if err := fn(tx, st); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return err
+	}
+	if err := flushOutbox(ctx, tx, st); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return internal(err, "commit")
+	}
+	if s.notify != nil {
+		for _, id := range st.events {
+			s.notify.Notify(id)
+		}
+	}
+	return nil
+}
+
 // errRetentionHeld rolls a job transaction back when the repo (PruneBatch)
 // or any repo (ReclaimBlobs) is on hold; the caller turns it into a report.
 var errRetentionHeld = errors.New("pgcore: retention hold")
@@ -448,23 +482,27 @@ type retentionPrunedPayload struct {
 	FilesTruncated bool     `json:"files_truncated"`
 }
 
-// PruneBatch implements core.RetentionJobs. One transaction; locks in this
+// PruneBatch implements core.RetentionJobs. One READ COMMITTED transaction
+// (inRetentionTx); locks in this
 // order: leases row; the repos row FOR SHARE (HoldRetention's UPDATE waits
 // for the batch); due retention_queue rows FOR UPDATE SKIP LOCKED; the
 // closed path_versions rows of the batch's paths FOR UPDATE, path_id then
 // from_seq ascending (the live rows are read without a lock, so a merge of
 // the same path never waits for the batch); their pruned_ranges rows; the
 // blobs rows of the deleted rows in (sha256, level) order; audit_chain_head;
-// the outbox lock at commit.
+// the outbox lock at commit. The blobs rows come before audit_chain_head and
+// the outbox lock, as in R4's writers (reviveBlobs), so neither waits for
+// the other while holding what the other needs.
 //
-// retentionHook, when set (tests only), runs after the locking reads.
+// retentionHook, when set (tests only), runs after the locking reads
+// ("prune:locked") and after the blobs rows are locked ("prune:blobs").
 func (s *Service) PruneBatch(ctx context.Context, run core.RetentionRun, repo string, limit int) (core.PruneReport, error) {
 	run = normRun(run)
 	if limit <= 0 {
 		limit = core.RetentionBatchPaths
 	}
 	var rep core.PruneReport
-	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
+	err := s.inRetentionTx(ctx, func(tx pgx.Tx, st *txState) error {
 		rep = core.PruneReport{}
 		return s.pruneBatch(ctx, tx, st, run, repo, limit, &rep)
 	})
@@ -720,7 +758,12 @@ func (s *Service) pruneBatch(ctx context.Context, tx pgx.Tx, st *txState, run co
 	}
 
 	// Step 6: reclaim_after on the deleted rows' content, rows locked in
-	// (sha256, level) order like R4's writers.
+	// (sha256, level) order like R4's writers. reclaim_after is never set
+	// less than a grace period ahead (s.ret.Grace, positive: New fills zero
+	// with core.RetentionGracePeriod and rejects negative values), and never
+	// moved earlier: R4's writers reuse an unmarked row without a lock, which
+	// is safe only because a row is marked at least a grace period before
+	// the reclaim may delete its object.
 	if len(deleted) > 0 {
 		hs := make([][]byte, 0, len(deleted))
 		for _, b := range deleted {
@@ -733,6 +776,9 @@ func (s *Service) pruneBatch(ctx context.Context, tx pgx.Tx, st *txState, run co
 		if _, err := tx.Exec(ctx, `UPDATE blobs SET reclaim_after = greatest(coalesce(reclaim_after, '-infinity'::timestamptz), $2)
 		  WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL`, hs, run.Now.Add(s.ret.Grace)); err != nil {
 			return internal(err, "mark blobs for reclaim")
+		}
+		if s.retentionHook != nil {
+			s.retentionHook("prune:blobs")
 		}
 	}
 	var one int
@@ -959,12 +1005,36 @@ SELECT u.sha256 FROM uploads u
  WHERE u.draft_id = ANY ((SELECT ids FROM live)::text[]) AND u.sha256 IN (SELECT sha FROM h)
    AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3`
 
-// ReclaimBlobs implements core.RetentionJobs. One transaction; locks: leases
-// row; every repos row FOR SHARE in repo_id order (HoldRetention waits for
-// the step; any hold skips it, Q15); up to limit due blobs rows FOR UPDATE
-// SKIP LOCKED. References are re-checked inside the transaction, after the
-// row locks (proposal 4.4 step 3, D42 Q1), and the objects are deleted
-// while the locks are held (Q11).
+// reclaimDueSQL takes ReclaimBlobs' batch: $2 rows due at $1 (now). The
+// batch is the rows due longest (due, read without a lock); they are then
+// locked in (sha256, level) order, the order R4's writers use (ORDER BY is
+// applied before FOR UPDATE: LockRows over a Sort). The due test is repeated
+// on b: under READ COMMITTED FOR UPDATE re-checks it against the latest
+// version of a row changed since the statement began, so a row a writer
+// revived and committed meanwhile is left out; one a writer still holds is
+// skipped (SKIP LOCKED), never waited for.
+const reclaimDueSQL = `WITH due AS (SELECT sha256, level FROM blobs
+   WHERE reclaim_after <= $1 AND reclaimed_at IS NULL AND purged_at IS NULL
+   ORDER BY reclaim_after, sha256, level LIMIT $2)
+ SELECT b.sha256, b.level, b.compression, b.size FROM blobs b JOIN due ON b.sha256 = due.sha256 AND b.level = due.level
+ WHERE b.reclaim_after <= $1 AND b.reclaimed_at IS NULL AND b.purged_at IS NULL
+ ORDER BY b.sha256, b.level FOR UPDATE OF b SKIP LOCKED`
+
+// ReclaimBlobs implements core.RetentionJobs. One READ COMMITTED
+// transaction (inRetentionTx, #162); locks: leases row; every repos row FOR
+// SHARE in repo_id order (HoldRetention waits for the step; any hold skips
+// it, Q15); up to limit due blobs rows FOR UPDATE SKIP LOCKED, taken in
+// (sha256, level) order like R4's writers (reviveBlobs). References are
+// re-checked inside the transaction, after the row locks (proposal 4.4 step
+// 3, D42 Q1), and the objects are deleted while the locks are held, before
+// the commit (Q11); a failed delete leaves the row as it was (no
+// reclaimed_at). It writes no audit entry (D42: only PruneBatch does); if
+// it ever does, the entry goes after every blobs row lock, as in PruneBatch.
+//
+// Lock order against R4: the job never waits for a blobs row (SKIP LOCKED
+// skips a row a writer holds, and the writer clears its reclaim_after), and
+// a writer waiting for a row the job holds waits only for the commit: the
+// job holds nothing else a writer takes after its blobs rows.
 func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit int) (core.ReclaimReport, error) {
 	run = normRun(run)
 	if limit <= 0 {
@@ -974,7 +1044,7 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 		return core.ReclaimReport{}, internal(errors.New("no object store"), "reclaim blobs")
 	}
 	var rep core.ReclaimReport
-	err := s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
+	err := s.inRetentionTx(ctx, func(tx pgx.Tx, _ *txState) error {
 		rep = core.ReclaimReport{}
 		if err := renewRetentionLease(ctx, tx, run); err != nil {
 			return err
@@ -997,9 +1067,7 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 			level, comp int16
 			size        int64
 		}
-		rows, err = tx.Query(ctx, `SELECT sha256, level, compression, size FROM blobs
-		 WHERE reclaim_after <= $1 AND reclaimed_at IS NULL AND purged_at IS NULL
-		 ORDER BY reclaim_after, sha256, level LIMIT $2 FOR UPDATE SKIP LOCKED`, run.Now, limit)
+		rows, err = tx.Query(ctx, reclaimDueSQL, run.Now, limit)
 		if err != nil {
 			return internal(err, "read due blobs")
 		}
@@ -1061,6 +1129,9 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 			}
 			rep.Deleted++
 			rep.Bytes += c.size
+		}
+		if s.retentionHook != nil {
+			s.retentionHook("reclaim:deleted")
 		}
 		return nil
 	})
