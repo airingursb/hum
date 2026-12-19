@@ -61,14 +61,17 @@ type wsWriteResult struct {
 // workspace checked out or last wrote, never what the draft holds now
 // (07 step 7). With no draft it opens one at the workspace base, declaring
 // the changed files as its paths (10.1). w must be locked.
-func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace, draftFlag, msg, idemKey string) (*wsWriteResult, error) {
-	found, err := w.scan()
+func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace, cmd, draftFlag, msg, idemKey string) (*wsWriteResult, error) {
+	sr, err := w.scan()
 	if err != nil {
+		return nil, err
+	}
+	if err := sr.mustBeReadable(cmd); err != nil {
 		return nil, err
 	}
 	res := &wsWriteResult{Written: []string{}, Skipped: []map[string]string{}}
 	var todo []wsChange
-	for _, ch := range w.changes(found, true) {
+	for _, ch := range w.changes(sr.found, true) {
 		f := w.st.Files[ch.Rel]
 		if f != nil && f.Conflict == conflictServer {
 			res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
@@ -283,7 +286,7 @@ func (a *app) writeAll(ctx context.Context, g *globals, draftFlag, msg string) e
 		return err
 	}
 	defer w.unlock()
-	res, err := a.writeWorkspace(ctx, c, w, draftFlag, msg, g.idemKey)
+	res, err := a.writeWorkspace(ctx, c, w, "write", draftFlag, msg, g.idemKey)
 	if err != nil {
 		return err
 	}
@@ -359,10 +362,14 @@ type wsConflict struct {
 // does not merge gets conflict markers (10.1). to is "" for the head.
 // w must be locked.
 func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace, draftID, to, idemKey string) (*wsSyncReport, error) {
-	found, err := w.scan()
+	sr, err := w.scan()
 	if err != nil {
 		return nil, err
 	}
+	if err := sr.mustBeReadable("sync"); err != nil {
+		return nil, err
+	}
+	found := sr.found
 	rep := &wsSyncReport{From: w.base(), Updated: []string{}, Merged: []string{}, Conflicts: []wsConflict{}}
 	oldBase := w.base()
 	oldDraftRef := ""
@@ -582,7 +589,10 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 			// it as markers: draft side (local file if edited) vs target
 			ours := oldClean[p]
 			if localEdited && lf.exists {
-				data, _ := readLocal(w.diskPath(rel), lf.mode)
+				data, err := readLocal(w.diskPath(rel), lf.mode)
+				if err != nil {
+					return nil, localError(apierr.Internal, "read "+rel+": "+err.Error(), "hum sync  # again")
+				}
 				ours = fetched{exists: true, data: data, mode: lf.mode}
 			}
 			kind := a.writeConflict(w, rel, oldBaseSide[p], ours, nb)
@@ -611,7 +621,10 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 			rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "changed_deleted", Where: "local",
 				Next: "rm " + rel + " to accept the delete, or hum write to keep it"})
 		default:
-			data, _ := readLocal(w.diskPath(rel), lf.mode)
+			data, err := readLocal(w.diskPath(rel), lf.mode)
+			if err != nil {
+				return nil, localError(apierr.Internal, "read "+rel+": "+err.Error(), "hum sync  # again")
+			}
 			base := oldClean[p]
 			mode := lf.mode
 			if lf.mode == cm {
@@ -795,10 +808,11 @@ func (a *app) wsResolve(ctx context.Context, g *globals, w *workspace, draftFlag
 	if id == "" {
 		return localError(apierr.InvalidArgument, "the workspace has no draft", "hum status")
 	}
-	found, err := w.scan()
+	sr, err := w.scan()
 	if err != nil {
 		return err
 	}
+	found := sr.found
 	req := client.ResolveRequest{}
 	var rels []string
 	for _, p := range paths {
@@ -883,7 +897,7 @@ func (a *app) wsSubmit(ctx context.Context, g *globals, w *workspace, draftFlag 
 		return err
 	}
 	defer w.unlock()
-	wr, err := a.writeWorkspace(ctx, c, w, draftFlag, "", "")
+	wr, err := a.writeWorkspace(ctx, c, w, "submit", draftFlag, "", "")
 	if err != nil {
 		return err
 	}

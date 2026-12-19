@@ -206,12 +206,12 @@ func (a *app) wsStatus(ctx context.Context, cmd string, g *globals, draftFlag st
 	if w == nil {
 		return notInWorkspace(cmd)
 	}
-	found, err := w.scan()
+	sr, err := w.scan()
 	if err != nil {
 		return err
 	}
-	chs := w.changes(found, false)
-	unwritten := w.changes(found, true)
+	chs := w.changes(sr.found, false)
+	unwritten := w.changes(sr.found, true)
 	var conflicts []string
 	for rel, f := range w.st.Files {
 		if f.Conflict != "" {
@@ -263,6 +263,12 @@ func (a *app) wsStatus(ctx context.Context, cmd string, g *globals, draftFlag st
 		if len(unwritten) > 0 {
 			fmt.Fprintf(a.stdout, "%d not written into a draft yet; next: hum write -m <message>\n", len(unwritten))
 		}
+		for _, pr := range sr.problems {
+			fmt.Fprintf(a.stdout, "unreadable %s: %s\n", pr.Path, pr.Error)
+		}
+		if len(sr.problems) > 0 {
+			fmt.Fprintln(a.stdout, "hum write, sync and submit refuse until every path can be read")
+		}
 		return nil
 	}
 	if chs == nil {
@@ -271,8 +277,12 @@ func (a *app) wsStatus(ctx context.Context, cmd string, g *globals, draftFlag st
 	if conflicts == nil {
 		conflicts = []string{}
 	}
+	if sr.problems == nil {
+		sr.problems = []scanProblem{}
+	}
 	out := map[string]any{"root": w.root, "prefix": w.st.Prefix, "base": w.base(), "draft": di,
-		"changes": chs, "unwritten": len(unwritten), "conflicts": conflicts}
+		"changes": chs, "unwritten": len(unwritten), "conflicts": conflicts,
+		"unreadable": sr.problems}
 	return a.emitJSON(out)
 }
 

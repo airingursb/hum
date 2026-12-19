@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/client"
 	"github.com/airingursb/hum/internal/client/clienttest"
 )
@@ -63,6 +64,64 @@ func sentChanges(srv *clienttest.Server, from int) bool {
 		}
 	}
 	return false
+}
+
+// A file the scan cannot read (a locked file, EMFILE) is not a delete:
+// status lists it as unreadable, and write, sync and submit refuse.
+func TestWorkspaceUnreadableIsNotDeleted(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "a\n", "/hum/b.md": "b\n"})
+	defer srv.Close()
+	dir := fakeWS(t, srv)
+	// b.md changes on disk, so the scan has to read it, and the read fails
+	writeFileT(t, filepath.Join(dir, "b.md"), "B!\n")
+	writeFileT(t, filepath.Join(dir, "a.md"), "A\n")
+	orig := readFile
+	readFile = func(p string) ([]byte, error) {
+		if filepath.Base(p) == "b.md" {
+			return nil, errors.New("too many open files")
+		}
+		return orig(p)
+	}
+	defer func() { readFile = orig }()
+
+	r := run(t, srv, env{wdKey: dir}, "", "status")
+	out := r.out(t)
+	if got := statusPaths(t, out); !sameMap(got, map[string]string{"/hum/a.md": "modified"}) {
+		t.Fatalf("status changes = %v (b.md must not be deleted)", got)
+	}
+	if u := out["unreadable"].([]any); len(u) != 1 || u[0].(map[string]any)["path"] != "/hum/b.md" {
+		t.Fatalf("unreadable = %v", out["unreadable"])
+	}
+	n := len(srv.Requests())
+	for _, cmd := range []string{"write", "sync", "submit"} {
+		r := run(t, srv, env{wdKey: dir}, "", cmd)
+		if r.code != apierr.ExitUsage || r.errCode(t) != string(apierr.InvalidArgument) || !strings.Contains(r.stdout, "/hum/b.md") {
+			t.Fatalf("%s with an unreadable file: %d %s", cmd, r.code, r.stdout)
+		}
+	}
+	if sentChanges(srv, n) {
+		t.Fatal("a write went out while a file could not be read")
+	}
+	readFile = orig
+	if r := run(t, srv, env{wdKey: dir}, "", "write"); r.code != 0 {
+		t.Fatalf("write once readable: %s", r.stdout)
+	}
+}
+
+// An indexed path that is neither a file nor gone (a directory in its
+// place is a delete; a FIFO is not content) is reported, not deleted.
+func TestWorkspaceIndexedPathReplaced(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "a\n", "/hum/d.md": "d\n"})
+	defer srv.Close()
+	dir := fakeWS(t, srv)
+	if err := os.Remove(filepath.Join(dir, "d.md")); err != nil {
+		t.Fatal(err)
+	}
+	writeFileT(t, filepath.Join(dir, "d.md", "x.md"), "x\n") // a directory took d.md's place
+	got := statusPaths(t, run(t, srv, env{wdKey: dir}, "", "status").out(t))
+	if !sameMap(got, map[string]string{"/hum/d.md": "deleted", "/hum/d.md/x.md": "added"}) {
+		t.Fatalf("status = %v", got)
+	}
 }
 
 // The index is read again once the lock is held.

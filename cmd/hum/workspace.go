@@ -255,12 +255,49 @@ type localFile struct {
 	mtime  int64
 }
 
+// scanProblem is a path the scan could not read. Such a path is neither
+// changed nor deleted: write, sync and submit refuse while there are any,
+// because only "no such file" means a file was deleted.
+type scanProblem struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+// scanResult is what scan found.
+type scanResult struct {
+	// found is every indexed path (exists false when deleted) and every
+	// untracked file that is not ignored, by root-relative path. Paths in
+	// problems are not in it.
+	found    map[string]localFile
+	problems []scanProblem
+}
+
+// mustBeReadable is the error write, sync, resolve and submit give when
+// the scan could not read some paths.
+func (sr *scanResult) mustBeReadable(cmd string) error {
+	if len(sr.problems) == 0 {
+		return nil
+	}
+	parts := make([]string, len(sr.problems))
+	for i, p := range sr.problems {
+		parts[i] = p.Path + " (" + p.Error + ")"
+	}
+	e := localError(apierr.InvalidArgument, fmt.Sprintf("hum %s stopped: %d path(s) could not be read, so it cannot tell whether they changed: %s",
+		cmd, len(parts), strings.Join(parts, "; ")),
+		"fix the permissions or close what holds the files, then run the command again",
+		"add paths that should not be versioned to .humignore")
+	e.Details, _ = json.Marshal(map[string]any{"unreadable": sr.problems})
+	return e
+}
+
 // scan looks at every indexed path and every file on disk that is not
-// ignored, and returns what it found per root-relative path. Indexed
-// paths come back even when missing (exists false). It refreshes each
-// indexed file's Seen; the caller saves the index if it wants to keep that.
-func (w *workspace) scan() (map[string]localFile, error) {
-	out := map[string]localFile{}
+// ignored. Indexed paths come back even when missing (exists false), but
+// only when they are really gone: any other error makes the path a
+// problem. It refreshes each indexed file's Seen; the caller saves the
+// index if it wants to keep that.
+func (w *workspace) scan() (*scanResult, error) {
+	sr := &scanResult{found: map[string]localFile{}}
+	out := sr.found
 	tracked := map[string]bool{} // directories that hold indexed paths
 	for rel, f := range w.st.Files {
 		if f.Skipped != "" {
@@ -271,17 +308,23 @@ func (w *workspace) scan() (map[string]localFile, error) {
 			tracked[d] = true
 		}
 	}
+	bad := map[string]string{} // rel -> error, for indexed and untracked paths
 	racy := time.Unix(0, w.st.IndexedAt).Truncate(time.Second).UnixNano()
 	ig := newIgnorer()
 	err := filepath.WalkDir(w.root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if p == w.root {
-				return err
-			}
-			return nil // unreadable entries are left alone
+		if err != nil && p == w.root {
+			return err
 		}
 		rel, _ := filepath.Rel(w.root, p)
 		rel = norm.NFC.String(filepath.ToSlash(rel))
+		if err != nil {
+			// a directory that cannot be listed (EACCES, EMFILE): what is
+			// below it is unknown; indexed paths there are checked after
+			// the walk, and the directory itself is a problem unless it
+			// is ignored
+			bad[rel+"/"] = err.Error()
+			return nil
+		}
 		if d.IsDir() {
 			if rel == "." {
 				ig.load(w.root, "")
@@ -306,6 +349,9 @@ func (w *workspace) scan() (map[string]localFile, error) {
 		}
 		info, err := os.Lstat(p)
 		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				bad[rel] = err.Error()
+			}
 			return nil
 		}
 		lf := localFile{exists: true, size: info.Size(), mtime: info.ModTime().UnixNano()}
@@ -318,7 +364,7 @@ func (w *workspace) scan() (map[string]localFile, error) {
 				lf.mode = "exec"
 			}
 		default:
-			return nil // sockets, devices: not content
+			return nil // sockets, devices: not content (an indexed one is checked after the walk)
 		}
 		if f != nil && f.Seen != nil && f.Seen.Size == lf.size && f.Seen.MTime == lf.mtime &&
 			f.Seen.Mode == lf.mode && lf.mtime < racy {
@@ -326,6 +372,9 @@ func (w *workspace) scan() (map[string]localFile, error) {
 		} else {
 			data, err := readLocal(p, lf.mode)
 			if err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					bad[rel] = err.Error()
+				}
 				return nil
 			}
 			lf.blob = client.BlobOf(data)
@@ -339,7 +388,42 @@ func (w *workspace) scan() (map[string]localFile, error) {
 	if err != nil {
 		return nil, localError(apierr.Internal, "scan workspace: "+err.Error())
 	}
-	return out, nil
+	// An indexed path the walk did not see is deleted only when it is
+	// really gone (it, or a directory above it, does not exist or is no
+	// longer a directory); anything else is a problem, not a delete.
+	for rel, lf := range out {
+		if lf.exists || bad[rel] != "" {
+			continue
+		}
+		if w.st.Files[rel] == nil {
+			continue
+		}
+		info, err := w.lstatInside(rel)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			bad[rel] = err.Error()
+		case info.IsDir():
+			// a directory took the file's place: the file is deleted
+		case !info.Mode().IsRegular() && info.Mode()&fs.ModeSymlink == 0:
+			bad[rel] = "not a regular file or symlink (" + info.Mode().Type().String() + ")"
+		default:
+			why := "the scan could not read it"
+			for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+				if e := bad[d+"/"]; e != "" {
+					why = "directory " + d + ": " + e
+					break
+				}
+			}
+			bad[rel] = why
+		}
+	}
+	for rel, e := range bad {
+		delete(out, strings.TrimSuffix(rel, "/"))
+		sr.problems = append(sr.problems, scanProblem{Path: w.abs(rel), Error: e})
+	}
+	sort.Slice(sr.problems, func(i, j int) bool { return sr.problems[i].Path < sr.problems[j].Path })
+	return sr, nil
 }
 
 // readLocal reads a file's content; a symlink's content is its target.
@@ -348,8 +432,12 @@ func readLocal(p, mode string) ([]byte, error) {
 		t, err := os.Readlink(p)
 		return []byte(t), err
 	}
-	return os.ReadFile(p)
+	return readFile(p)
 }
+
+// readFile is os.ReadFile; tests replace it to fail like a locked file or
+// EMFILE would.
+var readFile = os.ReadFile
 
 // wsChange is one difference between the disk and a reference (the base
 // or the clean side).
@@ -424,6 +512,29 @@ func hasMarkers(data []byte) bool {
 }
 
 // ---------- placing files ----------
+
+// lstatInside is os.Lstat of rel that never goes through a symlink: every
+// directory on the way must be a real directory. A missing directory, or
+// one replaced by a file or a symlink, means rel does not exist in the
+// workspace (fs.ErrNotExist).
+func (w *workspace) lstatInside(rel string) (fs.FileInfo, error) {
+	segs := strings.Split(rel, "/")
+	p := w.root
+	for i, seg := range segs {
+		p = filepath.Join(p, seg)
+		info, err := os.Lstat(p)
+		if err != nil {
+			return nil, err
+		}
+		if i == len(segs)-1 {
+			return info, nil
+		}
+		if !info.IsDir() {
+			return nil, fs.ErrNotExist
+		}
+	}
+	return nil, fs.ErrNotExist
+}
 
 // placeFile writes data at rel with mode, replacing what is there, and
 // returns what is now on disk. Symlinks whose target leaves the workspace
