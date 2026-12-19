@@ -18,6 +18,36 @@ import (
 
 // Findings from the review of #38.
 
+// A draft.conflict event goes to every key covering the path, so it carries
+// the hunks' line ranges but not the unmerged text (review of #66).
+func TestConflictEventHasNoHunkText(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a, b := e.agent("/kb/"), e.agent("/kb/")
+	e.commit(a, put("/kb/x.md", "base\n"))
+	da, db := e.open(a, "A"), e.open(b, "B")
+	wa := e.write(a, da.Draft.ID, 0, modify("/kb/x.md", h("base\n"), "secret a\n"))
+	wb := e.write(b, db.Draft.ID, 0, modify("/kb/x.md", h("base\n"), "secret b\n"))
+	_, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: da.Draft.ID, Rev: wa.Rev})
+	must(t, err)
+	_, err = e.svc.Merge(e.ctx, b, core.MergeRequest{DraftID: db.Draft.ID, Rev: wb.Rev})
+	wantCode(t, err, apierr.MergeConflict)
+	var payload string
+	must(t, e.pool.QueryRow(e.ctx, `SELECT payload::text FROM outbox WHERE type = 'draft.conflict'`).Scan(&payload))
+	if strings.Contains(payload, "secret") || strings.Contains(payload, "base\\n") {
+		t.Fatalf("conflict event carries file text: %s", payload)
+	}
+	if !strings.Contains(payload, `"draft_lines"`) || !strings.Contains(payload, wHash(h("secret b\n"))) {
+		t.Fatalf("conflict event lost the line ranges or hashes: %s", payload)
+	}
+	// The owner still gets the text from the conflicts read.
+	got, err := e.svc.Conflicts(e.ctx, b, db.Draft.ID)
+	must(t, err)
+	if got.Conflicts[0].Hunks[0].Draft != "secret b\n" {
+		t.Fatalf("stored conflict lost its text: %+v", got.Conflicts[0].Hunks[0])
+	}
+}
+
 // A narrower key of the same person must not see or act on that person's
 // drafts outside its paths; a session key only owns its own session's drafts.
 func TestDraftOwnerNeedsPathsAndSession(t *testing.T) {
