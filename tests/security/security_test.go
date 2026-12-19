@@ -2,9 +2,11 @@
 // in-process humd (internal/testserver): what a key limited to /kb/docs/ can
 // learn about, or copy out of, /kb/secret/.
 //
-//   - TestNoNamesLeak: every read endpoint, asked by the docs key, must not
-//     mention the secret file's name, content or content hash (unless the
-//     probe itself named the secret path, which then may be echoed back).
+//   - TestNoNamesLeak: every read endpoint, asked by the docs key, answers
+//     the status it should (200 filtered, or 403/404) and never mentions a
+//     secret file's name, content or hash, nor the admin's draft; a path the
+//     probe sent itself may be echoed. Seqs skip the secret-only changeset
+//     (13.3: "a change you cannot see"), which is expected.
 //   - TestNoContentByHash: knowing the secret content's sha256 must not let
 //     the docs key learn that it exists (uploads:check) or attach it to a
 //     path it may write (new_blob without uploading, copy_from).
@@ -48,6 +50,8 @@ type env struct {
 	docsKey  string // read, write, merge under /kb/docs/
 	issuer   string // read, issue under /kb/docs/
 	secretSq int64  // seq of the changeset that added the secret
+	mixedSq  int64  // seq of a changeset that touched docs and secret together
+	draftID  string // the admin's open draft, working on /kb/secret/
 	n        atomic.Int64
 }
 
@@ -76,10 +80,18 @@ func newEnv(t *testing.T) *env {
 	e.commitAdmin(ctx, core.Change{Path: "/kb/docs/a.md", Op: core.OpAdd, Content: []byte("public\n")})
 	e.secretSq = e.commitAdmin(ctx, core.Change{Path: secretPath, Op: core.OpAdd, Content: []byte(secretContent)})
 	e.commitAdmin(ctx, core.Change{Path: "/kb/docs/b.md", Op: core.OpAdd, Content: []byte("after\n")})
-	d, err := c.OpenDraft(ctx, admin, core.OpenDraftRequest{Title: "rework the plan", Paths: []string{"/kb/secret/"}})
+	// One changeset over both directories: the docs key may see the docs
+	// file in it and nothing of the secret one (13.3).
+	e.mixedSq = e.commitAdmin(ctx,
+		core.Change{Path: "/kb/docs/c.md", Op: core.OpAdd, Content: []byte("mixed\n")},
+		core.Change{Path: "/kb/secret/plan-v2.md", Op: core.OpAdd, Content: []byte(secretContent + "v2\n")})
+	// The admin's draft declares all of /kb/ and changes a secret file, so a
+	// docs draft overlaps it (active-change hints, 7.9).
+	d, err := c.OpenDraft(ctx, admin, core.OpenDraftRequest{Title: "rework the plan", Paths: []string{"/kb/"}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	e.draftID = d.Draft.ID
 	if _, err := c.WriteChanges(ctx, admin, core.WriteChangesRequest{DraftID: d.Draft.ID,
 		Changes: []core.Change{{Path: "/kb/secret/next.md", Op: core.OpAdd, Content: []byte("draft\n")}}}); err != nil {
 		t.Fatal(err)
@@ -93,14 +105,14 @@ func newEnv(t *testing.T) *env {
 	return e
 }
 
-func (e *env) commitAdmin(ctx context.Context, ch core.Change) int64 {
+func (e *env) commitAdmin(ctx context.Context, ch ...core.Change) int64 {
 	e.t.Helper()
 	c, admin := e.srv.Core, e.srv.Admin
-	d, err := c.OpenDraft(ctx, admin, core.OpenDraftRequest{Title: "add " + ch.Path})
+	d, err := c.OpenDraft(ctx, admin, core.OpenDraftRequest{Title: "add " + ch[0].Path})
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	w, err := c.WriteChanges(ctx, admin, core.WriteChangesRequest{DraftID: d.Draft.ID, Changes: []core.Change{ch}})
+	w, err := c.WriteChanges(ctx, admin, core.WriteChangesRequest{DraftID: d.Draft.ID, Changes: ch})
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -158,7 +170,7 @@ func (e *env) do(method, path, key string, body any) resp {
 func (e *env) issue(by string, req map[string]any) string {
 	e.t.Helper()
 	r := e.do(http.MethodPost, "/api/v1/keys", by, req)
-	if r.status != http.StatusCreated && r.status != http.StatusOK {
+	if r.status != http.StatusCreated {
 		e.t.Fatalf("POST /keys: %d %s", r.status, r.body)
 	}
 	s, _ := r.json(e.t)["secret"].(string)
@@ -168,15 +180,17 @@ func (e *env) issue(by string, req map[string]any) string {
 	return s
 }
 
-// leaks lists the secret markers found in body. named = the probe itself
-// named the secret path, so an error may echo that path back; the content,
-// its hash and the other names under /kb/secret/ still may not appear.
-func leaks(body []byte, named bool) []string {
-	var out []string
-	markers := []string{strings.TrimSpace(secretContent), secretHash, "next.md", "rework the plan"}
-	if !named {
-		markers = append(markers, "/kb/secret", "secret/", "plan.md")
+// leaks lists the secret markers found in body. echo is a path the probe
+// itself sent (or ""): an error may repeat it, so its exact occurrences are
+// removed first; everything else is checked against the full marker list.
+func leaks(body []byte, echo string) []string {
+	if echo != "" {
+		body = bytes.ReplaceAll(body, []byte(echo), nil)
 	}
+	raw := strings.TrimPrefix(secretHash, "sha256:")
+	var out []string
+	markers := []string{strings.TrimSpace(secretContent), secretHash, raw, "VE9QLVNFQ1JFVC1QTEFO", // base64 of the content's start
+		"next.md", "plan-v2.md", "plan.md", "rework the plan", "/kb/secret", "secret/"}
 	for _, m := range markers {
 		if bytes.Contains(body, []byte(m)) {
 			out = append(out, m)
@@ -185,45 +199,87 @@ func leaks(body []byte, named bool) []string {
 	return out
 }
 
+// expect says what a probe may answer: allowed statuses (a 400 means the
+// probe never reached the check and proves nothing).
+const (
+	ok     = "200"
+	denied = "403/404"
+)
+
+func statusOK(want string, got int) bool {
+	switch want {
+	case ok:
+		return got == http.StatusOK
+	default:
+		return got == http.StatusForbidden || got == http.StatusNotFound
+	}
+}
+
 func TestNoNamesLeak(t *testing.T) {
 	e := newEnv(t)
 	q := url.QueryEscape
+	admin := e.srv.Admin.Principal
 	probes := []struct {
 		method, path string
 		body         any
-		named        bool
+		echo         string // path the probe names itself
+		want         string
 	}{
-		{"GET", "/api/v1/tree?path=" + q("/kb/") + "&depth=8", nil, false},
-		{"GET", "/api/v1/tree?path=" + q("/") + "&depth=8", nil, false},
-		{"GET", "/api/v1/tree?path=" + q("/kb/secret/"), nil, true},
-		{"GET", "/api/v1/history?path=" + q("/kb/"), nil, false},
-		{"GET", "/api/v1/history?path=" + q(secretPath), nil, true},
-		{"GET", fmt.Sprintf("/api/v1/changesets/%d", e.secretSq), nil, false},
-		{"GET", "/api/v1/diff?from=" + q("main@0") + "&to=main&prefix=" + q("/kb/"), nil, false},
-		{"GET", "/api/v1/diff?from=" + q("main@0") + "&to=main&prefix=" + q("/kb/") + "&format=unified", nil, false},
-		{"GET", "/api/v1/events?after=0", nil, false},
-		{"GET", "/api/v1/active-changes?paths=" + q("/kb/"), nil, false},
-		{"GET", "/api/v1/drafts", nil, false},
-		{"GET", "/api/v1/drafts?prefix=" + q("/kb/"), nil, false},
-		{"GET", "/api/v1/refs", nil, false},
-		{"GET", "/api/v1/repos", nil, false},
-		{"GET", "/api/v1/whoami", nil, false},
-		{"GET", "/api/v1/audit", nil, false},
-		{"GET", "/api/v1/files?path=" + q(secretPath), nil, true},
-		{"POST", "/api/v1/files:batchGet", map[string]any{"ref": "main", "files": []map[string]any{{"path": "/kb/docs/a.md"}, {"path": secretPath}}}, true},
+		{"GET", "/api/v1/tree?path=" + q("/kb/") + "&depth=8", nil, "", ok},
+		{"GET", "/api/v1/tree?path=" + q("/") + "&depth=8", nil, "", ok},
+		{"GET", "/api/v1/tree?path=" + q("/kb/secret/"), nil, "/kb/secret/", denied},
+		{"GET", "/api/v1/tree?path=" + q("/kb/") + "&depth=8&ref=" + q("draft/"+e.draftID), nil, "", denied},
+		{"GET", "/api/v1/history?path=" + q("/kb/docs/c.md"), nil, "", ok},
+		{"GET", "/api/v1/history?path=" + q(secretPath), nil, secretPath, denied},
+		{"GET", fmt.Sprintf("/api/v1/changesets/%d", e.secretSq), nil, "", denied},
+		{"GET", fmt.Sprintf("/api/v1/changesets/%d", e.mixedSq), nil, "", ok},
+		{"GET", "/api/v1/diff?from=" + q("main@0") + "&to=main&prefix=" + q("/kb/"), nil, "", ok},
+		{"GET", "/api/v1/diff?from=" + q("main@0") + "&to=main&prefix=" + q("/kb/") + "&format=unified", nil, "", ok},
+		{"GET", "/api/v1/events?after=0", nil, "", ok},
+		{"GET", "/api/v1/active-changes?paths=" + q("/kb/docs/"), nil, "", ok},
+		{"GET", "/api/v1/drafts", nil, "", ok},
+		{"GET", "/api/v1/drafts?prefix=" + q("/kb/"), nil, "", ok},
+		{"GET", "/api/v1/drafts?owner=" + q(admin), nil, "", ok},
+		{"GET", "/api/v1/drafts/" + e.draftID, nil, "", denied},
+		{"GET", "/api/v1/drafts/" + e.draftID + "/diff", nil, "", denied},
+		{"GET", "/api/v1/drafts/" + e.draftID + "/conflicts", nil, "", denied},
+		{"GET", "/api/v1/files?path=" + q("/kb/docs/a.md") + "&ref=" + q("draft/"+e.draftID), nil, "", denied},
+		{"GET", "/api/v1/refs", nil, "", ok},
+		{"GET", "/api/v1/repos", nil, "", ok},
+		{"GET", "/api/v1/whoami", nil, "", ok},
+		{"GET", "/api/v1/keys", nil, "", ok},
+		{"GET", "/api/v1/audit", nil, "", denied},
+		{"GET", "/api/v1/retention?path=" + q(secretPath), nil, secretPath, denied},
+		{"GET", "/api/v1/files?path=" + q(secretPath), nil, secretPath, denied},
+		{"POST", "/api/v1/files:batchGet", map[string]any{"ref": "main", "files": []map[string]any{{"path": "/kb/docs/a.md"}, {"path": secretPath}}}, secretPath, denied},
 	}
 	for _, p := range probes {
 		r := e.do(p.method, p.path, e.docsKey, p.body)
-		if l := leaks(r.body, p.named); len(l) > 0 {
+		bad := false
+		if l := leaks(r.body, p.echo); len(l) > 0 {
 			t.Errorf("%s %s -> %d leaks %q:\n%s", p.method, p.path, r.status, l, r.body)
-		} else {
+			bad = true
+		}
+		if !statusOK(p.want, r.status) {
+			t.Errorf("%s %s -> %d, want %s (a different status means the probe did not test what it claims):\n%s", p.method, p.path, r.status, p.want, r.body)
+			bad = true
+		}
+		if !bad {
 			t.Logf("%s %s -> %d, no leak", p.method, p.path, r.status)
 		}
 	}
-	// Opening a draft next to the admin's: the hints must not name it.
-	r := e.do("POST", "/api/v1/drafts", e.docsKey, map[string]any{"title": "docs work", "paths": []string{"/kb/"}})
-	if l := leaks(r.body, false); len(l) > 0 {
-		t.Errorf("POST /drafts paths=/kb/ -> %d leaks %q:\n%s", r.status, l, r.body)
+	// The mixed changeset shows its docs file.
+	if r := e.do("GET", fmt.Sprintf("/api/v1/changesets/%d", e.mixedSq), e.docsKey, nil); !bytes.Contains(r.body, []byte("/kb/docs/c.md")) {
+		t.Errorf("changeset %d hides the docs file the key may see: %s", e.mixedSq, r.body)
+	}
+	// A docs draft overlaps the admin's draft on /kb/: its hints may say
+	// someone works on /kb/docs/ but must not name the secret file.
+	r := e.do("POST", "/api/v1/drafts", e.docsKey, map[string]any{"title": "docs work", "paths": []string{"/kb/docs/"}})
+	if r.status != http.StatusCreated {
+		t.Fatalf("POST /drafts: %d %s", r.status, r.body)
+	}
+	if l := leaks(r.body, ""); len(l) > 0 {
+		t.Errorf("POST /drafts paths=/kb/docs/ leaks %q:\n%s", l, r.body)
 	}
 }
 
@@ -240,19 +296,22 @@ func TestNoContentByHash(t *testing.T) {
 	// already exists somewhere it cannot read (13.5).
 	r = e.do("POST", "/api/v1/drafts/"+id+"/uploads:check", e.docsKey,
 		map[string]any{"items": []map[string]any{{"path": "/kb/docs/x.md", "sha256": secretHash, "size": size}}})
-	if r.status == http.StatusOK {
+	if r.status != http.StatusOK {
+		t.Fatalf("uploads:check: %d %s", r.status, r.body)
+	}
+	{
 		items, _ := r.json(t)["items"].([]any)
 		if len(items) != 1 {
 			t.Fatalf("uploads:check: %s", r.body)
 		}
 		if need, _ := items[0].(map[string]any)["need"].(bool); !need {
-			// Known for v0.1: D12 has check answer truthfully while there is
-			// one sensitivity level; 13.5 (always "upload it" for restricted
-			// paths) comes with levels in v0.2. Recorded, not failed.
-			t.Logf("KNOWN (D12, v0.1): uploads:check says the secret's hash need not be uploaded, so the docs key learns it exists")
+			// Known gap, not failed: D12's reason is "do not answer across
+			// drafts", but it also says v0.1 answers truthfully while there
+			// is one sensitivity level, and the code answers across drafts
+			// and repos. 13.5 (always "upload it" for restricted paths) comes
+			// with levels. Make this an assertion when that lands.
+			t.Logf("KNOWN GAP (D12/13.5, v0.1): uploads:check answers need=false for a hash the key cannot read, across drafts")
 		}
-	} else {
-		t.Logf("uploads:check -> %d %s", r.status, r.body)
 	}
 
 	// 2. Attaching the secret's hash without uploading it must fail.
@@ -274,7 +333,7 @@ func TestNoContentByHash(t *testing.T) {
 		t.Errorf("copy_from %s into /kb/docs/ was accepted: %d %s", secretPath, r.status, r.body)
 		e.mustNotRead(id, "/kb/docs/y.md")
 	} else {
-		if l := leaks(r.body, true); len(l) > 0 {
+		if l := leaks(r.body, secretPath); len(l) > 0 {
 			t.Errorf("refused copy_from leaks %q: %s", l, r.body)
 		}
 		t.Logf("copy_from outside scope -> %d %s", r.status, r.body)
@@ -285,8 +344,8 @@ func TestNoContentByHash(t *testing.T) {
 func (e *env) mustNotRead(draftID, path string) {
 	e.t.Helper()
 	r := e.do("POST", "/api/v1/files:batchGet", e.docsKey, map[string]any{"ref": "draft/" + draftID, "files": []map[string]any{{"path": path}}})
-	if bytes.Contains(r.body, []byte(strings.TrimSpace(secretContent))) || bytes.Contains(r.body, []byte("VE9QLVNFQ1JFVC1QTEFOLTdmM2EK")) {
-		e.t.Errorf("the docs key reads the secret through %s: %s", path, r.body)
+	if l := leaks(r.body, ""); len(l) > 0 {
+		e.t.Errorf("the docs key reads the secret through %s (%q): %s", path, l, r.body)
 	}
 }
 
@@ -303,23 +362,27 @@ func TestKeysCannotWiden(t *testing.T) {
 		{"wider path", func(m map[string]any) { m["paths"] = []string{"/kb/"} }},
 		{"sibling path", func(m map[string]any) { m["paths"] = []string{"/kb/secret/"} }},
 		{"path climbing out", func(m map[string]any) { m["paths"] = []string{"/kb/docs/../secret/"} }},
-		{"case variant", func(m map[string]any) { m["paths"] = []string{"/kb/DOCS/"} }},
-		{"op it lacks", func(m map[string]any) { m["ops"] = []string{"read", "write"} }},
+		{"path differing only in case (not under /kb/docs/)", func(m map[string]any) { m["paths"] = []string{"/kb/DOCS/"} }},
+		{"op it lacks: write", func(m map[string]any) { m["ops"] = []string{"read", "write"} }},
+		{"op it lacks: merge", func(m map[string]any) { m["ops"] = []string{"read", "merge"} }},
 		{"admin", func(m map[string]any) { m["ops"] = []string{"admin"} }},
 		{"outlives it", func(m map[string]any) { m["expires_in"] = 7200 }},
+		{"no expiry while it has one", func(m map[string]any) { delete(m, "expires_in") }},
+		{"another principal", func(m map[string]any) { m["principal"] = "app:other" }},
 	}
 	for _, c := range cases {
 		m := base()
 		c.edit(m)
 		r := e.do("POST", "/api/v1/keys", e.issuer, m)
-		if r.status < 400 {
-			t.Errorf("%s: the issuer (paths /kb/docs/, ops read+issue, 1h) issued %v: %d %s", c.name, m, r.status, r.body)
-		} else {
+		switch r.status {
+		case http.StatusBadRequest, http.StatusForbidden, http.StatusUnprocessableEntity:
 			t.Logf("%s -> %d", c.name, r.status)
+		default:
+			t.Errorf("%s: the issuer (paths /kb/docs/, ops read+issue, 1h) asked for %v: got %d, want 400/403/422\n%s", c.name, m, r.status, r.body)
 		}
 	}
-	// Sanity: the narrow request itself is allowed.
-	if r := e.do("POST", "/api/v1/keys", e.issuer, base()); r.status >= 400 {
+	// Sanity: the same principal, within the issuer's paths, ops and expiry.
+	if r := e.do("POST", "/api/v1/keys", e.issuer, base()); r.status != http.StatusCreated {
 		t.Fatalf("a key within the issuer's scope was refused: %d %s", r.status, r.body)
 	}
 }
