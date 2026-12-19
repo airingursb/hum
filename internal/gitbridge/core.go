@@ -170,13 +170,16 @@ func coreTree(ctx context.Context, cc Core, c core.Caller, version, prefix strin
 					}
 					continue
 				}
-				if e.Pruned {
-					return fmt.Errorf("gitbridge: %s%s pruned at %s", dir, e.Name, version)
-				}
 				p := dir + e.Name
 				rel := strings.TrimPrefix(p, prefix)
+				// Skip first: retention may reclaim a skipped path's history
+				// (6.13), and the export never needs it. A pruned path the
+				// export does need breaks the reclaim invariant.
 				if skip != nil && skip(rel) {
 					continue
+				}
+				if e.Pruned {
+					return fmt.Errorf("gitbridge: %s pruned at %s but not skipped by export", p, version)
 				}
 				files = append(files, item{rel: rel, mode: e.Mode, blob: e.Blob, path: p})
 			}
