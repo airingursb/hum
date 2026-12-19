@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/airingursb/hum/internal/apierr"
 )
@@ -368,7 +369,11 @@ func codeForStatus(status int) apierr.Code {
 func snippet(b []byte) string {
 	s := strings.TrimSpace(string(b))
 	if len(s) > 200 {
-		s = s[:200] + "..."
+		cut := 200
+		for i := 0; i < utf8.UTFMax && !utf8.RuneStart(s[cut]); i++ {
+			cut-- // do not split a multi-byte character
+		}
+		s = s[:cut] + "..."
 	}
 	if s == "" {
 		s = "(empty body)"

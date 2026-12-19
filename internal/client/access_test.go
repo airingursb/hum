@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/client"
@@ -209,5 +210,23 @@ func TestCodeForStatus(t *testing.T) {
 	_, err := rawServer(t, 404, "").Whoami(context.Background())
 	if e, _ := client.AsError(err); e == nil || !strings.Contains(e.Message, "(empty body)") {
 		t.Errorf("empty body message: %v", err)
+	}
+}
+
+// A long non-JSON body is cut in the message without splitting a character.
+func TestErrorSnippetKeepsUTF8(t *testing.T) {
+	body := strings.Repeat("网", 100) // 300 bytes
+	_, err := rawServer(t, 502, body).Whoami(context.Background())
+	e, ok := client.AsError(err)
+	if !ok || !strings.HasSuffix(e.Message, "...") {
+		t.Fatalf("not cut: %v", err)
+	}
+	if !utf8.ValidString(e.Message) {
+		t.Fatalf("message is not valid UTF-8: %q", e.Message)
+	}
+	short := strings.Repeat("网", 10)
+	_, err = rawServer(t, 502, short).Whoami(context.Background())
+	if e, _ := client.AsError(err); e == nil || !strings.HasSuffix(e.Message, short) {
+		t.Fatalf("short body: %v", err)
 	}
 }
