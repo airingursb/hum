@@ -51,6 +51,8 @@ hum cat /demo/hello.txt
 | `HUM_PG_PASSWORD` | `hum-dev-password` | PostgreSQL 密码 |
 | `HUM_S3_ACCESS_KEY` / `HUM_S3_SECRET_KEY` | `hum` / `hum-dev-secret` | 对象存储的访问钥匙，两个容器共用 |
 | `HUM_MASTER_KEY` | 空 | 32 字节（`openssl rand -hex 32`）。加密 webhook 密钥；空着就不发 webhook |
+| `HUM_WEBHOOK_ALLOW_HTTP` | 空 | `true` 时 webhook 地址可以是 `http://`（本机试用）；默认只收 `https://` |
+| `HUM_WEBHOOK_ALLOW_INTERNAL` | 空 | `true` 时 webhook 可以发到本机、内网、云上元数据这类内部地址；默认拒绝。和上一个分开配：本机试 http 不等于放开内网 |
 | `HUM_PUBLIC_URL` | `http://localhost:8080` | 外面怎么访问 humd |
 | `HUM_S3_PUBLIC_ENDPOINT` | `http://localhost:8333` | 大文件的下载链接指向这里，要让客户端能连到 |
 | `HUM_PORT` / `HUM_S3_PORT` | `8080` / `8333` | 映射到本机的端口 |

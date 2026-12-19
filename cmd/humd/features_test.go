@@ -36,7 +36,7 @@ func TestServeGitBridgeAndWebhooks(t *testing.T) {
 	envm := map[string]string{
 		"HUM_PG_DSN": dsn, "HUM_FS_DIR": t.TempDir(), "HUM_LISTEN": addr,
 		"HUM_PUBLIC_URL": "http://" + addr, "HUM_MASTER_KEY": base64.StdEncoding.EncodeToString(master),
-		"HUM_LOG_LEVEL": "warn", "HUM_WEBHOOK_ALLOW_HTTP": "true", "HUM_GIT_WORKDIR": filepath.Join(t.TempDir(), "not", "yet"),
+		"HUM_LOG_LEVEL": "warn", "HUM_WEBHOOK_ALLOW_HTTP": "true", "HUM_WEBHOOK_ALLOW_INTERNAL": "true", "HUM_GIT_WORKDIR": filepath.Join(t.TempDir(), "not", "yet"),
 		"HUM_GIT_COMMITTER_NAME": "hum test", "HUM_GIT_COMMITTER_EMAIL": "hum@example.com",
 	}
 	var out, errb bytes.Buffer

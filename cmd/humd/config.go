@@ -57,6 +57,9 @@ import (
 //
 //	HUM_WEBHOOK_ALLOW_HTTP=true accepts http:// webhook URLs (local testing);
 //	                     default https only
+//	HUM_WEBHOOK_ALLOW_INTERNAL=true lets webhooks reach loopback, private,
+//	                     link-local and other internal addresses (15.4);
+//	                     default refused
 //
 // Other:
 //
@@ -76,7 +79,8 @@ type Config struct {
 
 	Git GitEnv
 
-	WebhookAllowHTTP bool
+	WebhookAllowHTTP     bool
+	WebhookAllowInternal bool
 
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
@@ -190,6 +194,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		bad("HUM_GIT_HOST", "a bare host name like github.com")
 	}
 	c.WebhookAllowHTTP = getenv("HUM_WEBHOOK_ALLOW_HTTP") == "true"
+	// Separate from ALLOW_HTTP: a deployment trying http locally must not
+	// also let webhooks reach loopback, private or metadata addresses.
+	c.WebhookAllowInternal = getenv("HUM_WEBHOOK_ALLOW_INTERNAL") == "true"
 
 	if v := getenv("HUM_LOG_LEVEL"); v != "" {
 		if err := c.LogLevel.UnmarshalText([]byte(v)); err != nil {

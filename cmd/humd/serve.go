@@ -117,8 +117,9 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 			_, err := objects.Exists(ctx, "readyz/probe")
 			return err
 		},
-		Events: feat.eventsAPI,
-		Jobs:   feat.jobsAPI,
+		Events:           feat.eventsAPI,
+		Jobs:             feat.jobsAPI,
+		WebhookAllowHTTP: cfg.WebhookAllowHTTP,
 	}
 	if feat.webhooks {
 		apiCfg.Webhooks = feat.eventsAPI

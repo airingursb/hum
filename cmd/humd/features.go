@@ -60,6 +60,7 @@ func newEvents(cfg Config, pool *pgxpool.Pool, ids core.IDs, log *slog.Logger) (
 		f.dispatcher, err = events.New(events.Config{
 			Store: es, OpenSecret: box.Open, Access: store.NewKeyAccess(pool),
 			UserAgent: "humd/" + version, Logger: log,
+			AllowHTTP: cfg.WebhookAllowHTTP, AllowInternal: cfg.WebhookAllowInternal,
 		})
 		if err != nil {
 			return nil, err
