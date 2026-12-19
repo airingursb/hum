@@ -499,6 +499,8 @@ func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID strin
 	} else if !ok {
 		return nil, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 	}
+	// Only this draft's own uploads answer need=false; whether the content
+	// exists anywhere else is not revealed (#94).
 	var hs []core.Hash
 	for _, p := range probes {
 		hs = append(hs, p.SHA256)
@@ -514,23 +516,18 @@ func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID strin
 	return out, nil
 }
 
-// availableBlobs: archived blobs plus this draft's verified uploads.
+// availableBlobs: the hashes this draft has a verified upload of (state 3,
+// or 4 once attached). Archived blobs do not count: new_blob only names
+// content the caller sent to this draft, never content that is merely
+// somewhere in the repo (#94, design 7.3). Archiving still dedups.
 func (s *Service) availableBlobs(ctx context.Context, tx q, draftID string, hs []core.Hash) (map[core.Hash]bool, error) {
 	out := map[core.Hash]bool{}
-	metas, err := blobMetas(ctx, tx, hs)
-	if err != nil {
-		return nil, err
-	}
-	var raw [][]byte
-	for _, h := range hs {
-		if _, ok := metas[h]; ok {
-			out[h] = true
-		} else {
-			raw = append(raw, append([]byte(nil), h[:]...))
-		}
-	}
-	if len(raw) == 0 {
+	if len(hs) == 0 {
 		return out, nil
+	}
+	raw := make([][]byte, 0, len(hs))
+	for _, h := range hs {
+		raw = append(raw, append([]byte(nil), h[:]...))
 	}
 	rows, err := tx.Query(ctx, `SELECT DISTINCT sha256 FROM uploads WHERE draft_id = $1 AND sha256 = ANY($2) AND state IN (3, 4)`, draftID, raw)
 	if err != nil {
