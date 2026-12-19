@@ -33,6 +33,10 @@ checks already cover every version's files (an interval that disagrees with
 the change log anywhere is reported where it starts or ends); what they do not
 cover is `dir_versions` child counts at versions that were not rebuilt.
 
+`level_coverage` (confidentiality levels, 13.4) is not in the default list yet:
+ask for it with `--checks content,audit,tree,level_coverage` (or alone with
+`--checks level_coverage`). See [Levels](#levels).
+
 `--versions -1` rebuilds and compares every version: one read of the
 interval tables per version, i.e. versions × live files rows. Fine on a short
 line or in a restore drill on a small repo; hours on a long one.
@@ -118,3 +122,48 @@ each one up in `path_versions` through `pv_blob`. On a large database a
 partial index such as
 `CREATE INDEX … ON blobs (sha256) WHERE reclaimed_at IS NOT NULL` would avoid
 that scan; this build does not add one.
+
+## Levels
+
+`level_coverage` checks that content is stored at least at the level its path
+has **now** (13.4, #148). Content is stored per `(sha256, level)` and only
+deduplicated within a level; after a directory's level is raised, the
+reclassify job copies its history and drafts to the new level.
+
+| | default (`--ratio`) | `--full` |
+|---|---|---|
+| population | every distinct (file, content) pair referenced by a `path_versions` row of **any line**, or by a `draft_files` row of a draft that can still be merged (state open, in review, mergeable, conflicted) | same |
+| checked | the pairs whose seeded md5 key falls under `--ratio` (at least one) | all |
+
+For each checked pair the path's level is computed from the current policy:
+the newest `policy_sets` row of each repo and its `policy_rules`, compiled with
+`internal/core/policy` (the code `humd` decides with) at `policy_head.version`.
+A set with no rules and no default level is a removed policy file. With no
+policy at all every path has the deployment default level, and content written
+before levels (all at level 1) passes.
+
+| problem kind | what is wrong |
+|---|---|
+| `level_not_covered` | the content's highest live `blobs` row (not purged, not reclaimed) is below the path's level. `path`, `blob` (sha256) and, in `detail`, the level needed and the levels it is stored at; `(referenced by open drafts only)` when no line references it. A row **above** the path's level is fine. Content with no live row at all is not reported here (the tree check's `blob_not_registered` / `blob_reclaimed`, or a purge) |
+
+**Reclassify in progress**: a `level_not_covered` under the prefix of a
+`reclassify_jobs` row that is still pending or running is listed in the check's
+`pending` (detail names the job), noted, and counted in the summary as
+`pending reclassify`, but **does not fail the run**: the backfill to the new
+level has not finished, and until it has, reads fall back to the lower copy
+and are still decided at the new level. A done job excuses nothing, nor does a
+failed one (state 5): those are failures.
+
+The level config is `core.DefaultLevelConfig()` (0 public, 1 internal,
+2 restricted; paths default to internal), the same as `humd` without
+`HUM_LEVELS_FILE`. `humverify` has no flag for a levels file yet; a deployment
+with its own `HUM_LEVELS_FILE` must not rely on this check until it has (the
+library takes `Options.Levels`). A policy naming a level the config does not
+know makes the check end with `error`, not a guess.
+
+The check reads in **one repeatable-read, read-only transaction** (policy, jobs,
+references, blobs), so a merge that changes the policy and creates its jobs is
+seen whole or not at all. Cost: one statement that groups `path_versions` of
+every line (plus open drafts' files) by `(path_id, blob)` and sorts by path, so
+it scans `path_versions` in full in **both** modes; the sample only saves the
+`blobs` lookups. Run it on the replica, like `--full`.
