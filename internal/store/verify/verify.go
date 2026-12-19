@@ -132,6 +132,7 @@ const (
 	ProblemPrunedOverlap  = "pruned_range_overlap"     // two pruned_ranges rows of one file overlap (Full)
 	ProblemPrunedCount    = "pruned_change_count"      // change_count != changes of the file in the range (Full)
 	ProblemPrunedDelete   = "pruned_range_has_delete"  // the change log deletes the file inside the range (Full)
+	ProblemPrunedLatest   = "pruned_latest_version"    // a pruned range holds the file's latest version on its line (Full)
 	ProblemBlobReclaimed  = "blob_reclaimed"           // path_versions names a blob whose every blobs row is reclaimed
 )
 

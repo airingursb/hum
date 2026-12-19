@@ -33,6 +33,16 @@ const opDelete = 3
 //   - pruned_range_has_delete: a delete of the file lies in [from_seq,
 //     to_seq): the file existed through the whole range, a delete-and-re-add
 //     splits it in two. Seq is the delete's version.
+//   - pruned_latest_version: the range holds the file's latest version on
+//     its line (open or closed), which 6.13 step 2 always keeps: no
+//     path_versions row of the same file on the same line starts at or after
+//     to_seq, or to_seq is past the line's head_seq. Without this a file
+//     whose every interval was pruned, and its content reclaimed, would pass
+//     the rebuild (a pruned file is not expected in path_versions) while its
+//     content at the head is gone. A file deleted at to_seq and never added
+//     back is reported too: the closed interval ending at the delete is its
+//     latest version. Ranges with from_seq >= to_seq are bad_pruned_range
+//     only. Seq is the range's from_seq.
 //   - blob_reclaimed: a path_versions row (any line, open or closed) names a
 //     blob whose every blobs row was reclaimed by retention and not purged
 //     (reclaimed_at set, purged_at NULL): the content it shows was deleted
@@ -86,6 +96,17 @@ var retentionChecks = []struct {
 	   AND cf.seq >= pr.from_seq AND cf.seq < pr.to_seq
 	 WHERE cf.op = ` + fmt.Sprint(opDelete) + `
 	 ORDER BY pr.ref_id, pr.path_id, cf.seq`, false},
+	{ProblemPrunedLatest, `SELECT pr.ref_id, pr.path_id, pr.from_seq, NULL::bytea,
+	       'pruned range ' || pr.from_seq || ' to ' || pr.to_seq ||
+	       CASE WHEN pr.to_seq > r.head_seq THEN ' runs past head ' || r.head_seq
+	            ELSE ': no interval of the file from ' || pr.to_seq || ' on' END ||
+	       ', so it holds the latest version'
+	  FROM pruned_ranges pr
+	  JOIN refs r ON r.ref_id = pr.ref_id
+	 WHERE pr.from_seq < pr.to_seq
+	   AND (pr.to_seq > r.head_seq OR NOT EXISTS (SELECT 1 FROM path_versions pv
+	        WHERE pv.ref_id = pr.ref_id AND pv.path_id = pr.path_id AND pv.from_seq >= pr.to_seq))
+	 ORDER BY pr.ref_id, pr.path_id, pr.from_seq`, false},
 	{ProblemBlobReclaimed, `SELECT pv.ref_id, pv.path_id, pv.from_seq, pv.blob,
 	       'interval ' || pv.from_seq || ' to ' || coalesce(pv.to_seq::text, 'now') ||
 	       ': every blobs row of its content is reclaimed'

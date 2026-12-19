@@ -92,6 +92,7 @@ check):
 | `pruned_range_overlap` | `--full`, every line | a range of a file starts before **any** earlier range of the file ends, not only the previous one: `[1,10)`, `[2,3)`, `[5,6)` reports both later ones (adjacent ranges are fine) |
 | `pruned_change_count` | `--full`, every line | `change_count` is not the number of `changeset_files` rows of the file with `seq` in `[from_seq, to_seq)` |
 | `pruned_range_has_delete` | `--full`, every line | the file is deleted (`op = 3`) inside the range; a delete at `to_seq` is fine |
+| `pruned_latest_version` | `--full`, every line | the range holds the file's latest version on its line, which 6.13 step 2 always keeps (open or closed): no `path_versions` row of the same file on the same line has `from_seq >= to_seq`, or `to_seq` is past the line's `head_seq`. A file deleted at `to_seq` and never added back counts: its closed interval up to the delete is its latest version. `detail` gives the range and which of the two it is |
 
 The `--full` ones are not limited to `--ref`: their problems name the line in
 `chain` (summary: `kind line@seq path`). `seq` is the offending row's
@@ -107,6 +108,27 @@ the prune removed them, and the retention checks read the `pruned_ranges` row
 it wrote after).
 Pause the retention jobs during `--full`, or re-run once to confirm before
 acting on a retention problem.
+
+### Not covered
+
+These retention rules (6.13) are not checked; a run can pass with them
+broken:
+
+- **Content still used outside `path_versions` was not reclaimed** (6.13
+  step 4): content named by an open draft, a draft still in its recovery
+  window, or an upload reference that has not expired must not be reclaimed.
+  `blob_reclaimed` only looks at `path_versions`; `draft_files`,
+  `draft_file_revs`, `draft_conflicts` and the upload staging area are not
+  checked yet. To be added.
+- **Content is deleted only after the grace period**: the reclaim clears
+  `reclaim_after` when it sets `reclaimed_at`, so afterwards there is nothing
+  left to compare the reclaim time against.
+- **Versions the export rules keep** (6.13 step 2: a version that was exported
+  to git as an ordinary file because the path was not under a retention rule
+  then, 12.11): telling them apart needs the retention rules of the time
+  matched against each path, which a SQL check cannot do. Only the latest
+  version (`pruned_latest_version`) is checked among the versions step 2
+  keeps.
 
 Cost: the `pruned_ranges` checks read that table in full and, per range, can
 probe `path_versions` by its primary key (`ref_id, path_id, from_seq`) and
