@@ -1,7 +1,10 @@
 package e2e
 
 import (
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -47,6 +50,66 @@ func TestRow03ImportSource(t *testing.T) {
 				t.Fatalf("notes %v do not explain source selection: want %q", r.notes, tc.note)
 			}
 		})
+	}
+}
+
+// Row 3's readback lists paths with -z and reads them through one git
+// cat-file --batch: non-ASCII and spaced names must come back verbatim, a
+// deleted path must read as missing, and contents must be byte-exact.
+func TestRow03ReadbackPaths(t *testing.T) {
+	r := &R{T: t}
+	dir := t.TempDir()
+	git(r, "", "init", "-q", "-b", "main", dir)
+	files := map[string]string{
+		"文档/设计 稿.md":   "中文内容\n",
+		"a b/c.txt":    "no trailing newline",
+		"plain.txt":    "",
+		"tab\there.md": "tab\n\n",
+	}
+	for p, content := range files {
+		full := filepath.Join(dir, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(r, dir, "add", "-A")
+	git(r, dir, "-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", "commit", "-q", "-m", "one")
+	first := strings.TrimSpace(git(r, dir, "rev-parse", "HEAD"))
+	git(r, dir, "rm", "-q", "文档/设计 稿.md")
+	if err := os.WriteFile(filepath.Join(dir, "plain.txt"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(r, dir, "add", "-A")
+	git(r, dir, "-c", "user.name=e2e", "-c", "user.email=e2e@example.invalid", "commit", "-q", "-m", "two")
+	second := strings.TrimSpace(git(r, dir, "rev-parse", "HEAD"))
+
+	listed := gitPaths(r, dir, "ls-tree", "-r", "--name-only", "-z", first)
+	slices.Sort(listed)
+	want := slices.Sorted(maps.Keys(files))
+	if !slices.Equal(listed, want) {
+		t.Fatalf("ls-tree -z paths = %q, want %q", listed, want)
+	}
+	changed := gitPaths(r, dir, "diff-tree", "-r", "--no-commit-id", "--name-only", "-z", first, second)
+	slices.Sort(changed)
+	if want := []string{"plain.txt", "文档/设计 稿.md"}; !slices.Equal(changed, want) {
+		t.Fatalf("diff-tree -z paths = %q, want %q", changed, want)
+	}
+
+	blobs := openGitBlobs(r, dir)
+	defer blobs.close()
+	for _, p := range want {
+		if got, ok := blobs.read(r, first, p); !ok || got != files[p] {
+			t.Fatalf("cat-file %s:%s = %q, %v; want %q", first[:12], p, got, ok, files[p])
+		}
+	}
+	if got, ok := blobs.read(r, second, "文档/设计 稿.md"); ok {
+		t.Fatalf("deleted path read as %q, want missing", got)
+	}
+	if got, ok := blobs.read(r, second, "plain.txt"); !ok || got != "changed\n" {
+		t.Fatalf("plain.txt at second = %q, %v", got, ok)
 	}
 }
 

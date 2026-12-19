@@ -33,7 +33,7 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 
 第 3 条默认导入仓根下 hum 自己的完整 git 历史（`git rev-parse --is-shallow-repository` 为 `false`）。浅克隆或没有 git 仓时，在临时目录造一个 4 提交的小仓，结果的 `note:` 会注明退回原因，明确这次没有验证 hum 的完整历史。显式设置 `HUM_E2E_IMPORT_REPO` 优先于默认选择。CI 的 checkout 用 `fetch-depth: 0`；若 HEAD 是游离的，测试会把当前 HEAD 的全部可达历史拉到临时裸仓的 `e2e-import` 分支，再交给只接受分支名的导入器，无需设置 `HUM_E2E_IMPORT_BRANCH`，源仓不增加分支。
 
-提交计数核对两项：首父链提交数等于导入变更集数；`git rev-list --count <源提交>` 的全部可达提交数等于首父链提交数加导入结果里的 `side_commits_mapped`（旁支提交的 `git_map` 关系 2）。导入器逐个首父提交从核心重算树哈希，测试保持 `tree_mismatches = 0` 的断言，并逐个提交、逐个文件经 HTTP 读回原内容，最后核对主线快照。结果还记录导入任务用时与含文件读回的整条用时。
+提交计数核对两项：首父链提交数等于导入变更集数；`git rev-list --count <源提交>` 的全部可达提交数等于首父链提交数加导入结果里的 `side_commits_mapped`（旁支提交的 `git_map` 关系 2）。导入器逐个首父提交从核心重算树哈希，测试保持 `tree_mismatches = 0` 的断言。文件读回经 HTTP 按 `git:<sha>` 读：首个提交全量核；之后每个首父提交只核相对上一个首父提交变了的路径（`git diff-tree -r --name-only -z`），在该提交里已删掉的路径要读成不存在；最后对源头提交全量核 `git:<head>` 和 `main` 两遍。git 那边的内容由一个常驻的 `git cat-file --batch` 供给，路径一律用 `-z` 列、按 NUL 切，非 ASCII 和带空格的文件名不会被转义。结果还记录导入任务用时、文件读回用时与整条用时。
 
 在开发机上验证指定的完整克隆（源仓的 remote 可以是本机裸仓，测试只读取本地历史）：
 

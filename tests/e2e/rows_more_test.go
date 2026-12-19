@@ -84,27 +84,138 @@ func TestRow03Import(t *testing.T) {
 		job.JobID, res.CommitsImported, res.FilesVerified)
 	r.ok("all %d reachable git commits accounted for: %d first-parent changesets + %d side commits mapped", total, len(shas), *res.SideCommitsMapped)
 
+	// Read back: the first commit in full, then for every later first-parent
+	// commit only the paths git reports changed against the previous one
+	// (a path missing from the commit must be gone in hum too), then HEAD in
+	// full on both git:<head> and main. Contents come from one long-lived
+	// git cat-file --batch.
 	key := E.writerKey(r, repo)
 	c := E.client(key)
-	checked := 0
-	for _, sha := range shas {
-		for _, f := range gitLines(r, src, "ls-tree", "-r", "--name-only", sha) {
-			want := gitOut(r, src, "show", sha+":"+f)
-			got := readMain(r, c, "/"+repo+"/"+f, "git:"+sha)
-			if got != want {
+	blobs := openGitBlobs(r, src)
+	defer blobs.close()
+	readbackStarted := time.Now()
+	checkAll := func(sha, ref string) int {
+		r.Helper()
+		files := gitPaths(r, src, "ls-tree", "-r", "--name-only", "-z", sha)
+		for _, f := range files {
+			want, ok := blobs.read(r, sha, f)
+			if !ok {
+				r.Fatalf("%s at %s: listed by git ls-tree but git cat-file reports it missing", f, sha[:12])
+			}
+			if readMain(r, c, "/"+repo+"/"+f, ref) != want {
+				r.Fatalf("%s at %q: hum and git %s differ", f, ref, sha[:12])
+			}
+		}
+		return len(files)
+	}
+	reads, deleted := checkAll(shas[0], "git:"+shas[0]), 0
+	for i := 1; i < len(shas); i++ {
+		sha := shas[i]
+		for _, f := range gitPaths(r, src, "diff-tree", "-r", "--no-commit-id", "--name-only", "-z", shas[i-1], sha) {
+			want, ok := blobs.read(r, sha, f)
+			if !ok {
+				readGone(r, c, "/"+repo+"/"+f, "git:"+sha)
+				deleted++
+				continue
+			}
+			if readMain(r, c, "/"+repo+"/"+f, "git:"+sha) != want {
 				r.Fatalf("%s at %s: hum and git differ", f, sha[:12])
 			}
-			checked++
+			reads++
 		}
 	}
-	for _, f := range gitLines(r, src, "ls-tree", "-r", "--name-only", head) {
-		if readMain(r, c, "/"+repo+"/"+f, "main") != gitOut(r, src, "show", head+":"+f) {
-			r.Fatalf("%s on main differs from git %s", f, head)
-		}
-	}
-	r.ok("every file of every imported commit reads back identical by git sha (%d reads), and main equals %s", checked, head)
-	r.note("row 3 completed in %s including file readback", time.Since(started).Round(time.Millisecond))
+	headFiles := checkAll(head, "git:"+head)
+	checkAll(head, "main")
+	r.ok("the first commit in full, then every changed file of the other %d first-parent commits read back identical by git sha (%d reads, %d deletions confirmed absent); all %d files of %s read back identical by git sha and on main",
+		len(shas)-1, reads, deleted, headFiles, head)
+	r.note("file readback took %s; row 3 completed in %s", time.Since(readbackStarted).Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
 	r.finish()
+}
+
+// readGone checks that path does not exist at ref: GET /files answers 200
+// with exists false (as the batch read does) or NOT_FOUND.
+func readGone(r *R, c *client.Client, path, ref string) {
+	r.Helper()
+	ctx, cancel := ctxT()
+	defer cancel()
+	no := false
+	f, err := c.ReadFile(ctx, client.ReadFileRequest{Path: path, Ref: ref, Hints: &no})
+	if err == nil {
+		if f.Exists {
+			r.Fatalf("read %s at %q: exists in hum, but git has no such file there: %s", path, ref, f.Raw)
+		}
+		return
+	}
+	if ce, ok := client.AsError(err); !ok || ce.Code != apierr.NotFound {
+		r.Fatalf("read %s at %q: %v, want exists false or NOT_FOUND since git has no such file there", path, ref, err)
+	}
+}
+
+// gitBlobs reads file contents from one long-lived git cat-file --batch.
+type gitBlobs struct {
+	cmd *exec.Cmd
+	in  io.WriteCloser
+	out *bufio.Reader
+}
+
+func openGitBlobs(r *R, dir string) *gitBlobs {
+	r.Helper()
+	cmd := exec.Command("git", "-C", dir, "cat-file", "--batch")
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+E.tmp)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		r.Fatalf("git cat-file --batch: %v", err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		r.Fatalf("git cat-file --batch: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		r.Fatalf("git cat-file --batch: %v", err)
+	}
+	return &gitBlobs{cmd: cmd, in: in, out: bufio.NewReaderSize(out, 1<<16)}
+}
+
+// read returns the blob at rev:path, or false if rev has no such path.
+func (b *gitBlobs) read(r *R, rev, path string) (string, bool) {
+	r.Helper()
+	if strings.ContainsAny(path, "\n") {
+		r.Fatalf("git cat-file --batch cannot name %q: path contains a newline", path)
+	}
+	if _, err := io.WriteString(b.in, rev+":"+path+"\n"); err != nil {
+		r.Fatalf("git cat-file --batch: write %s:%s: %v", rev, path, err)
+	}
+	line, err := b.out.ReadString('\n')
+	if err != nil {
+		r.Fatalf("git cat-file --batch: read header for %s:%s: %v", rev, path, err)
+	}
+	line = strings.TrimSuffix(line, "\n")
+	if strings.HasSuffix(line, " missing") {
+		return "", false
+	}
+	// <oid> SP <type> SP <size> LF <contents> LF
+	parts := strings.Split(line, " ")
+	if len(parts) != 3 {
+		r.Fatalf("git cat-file --batch: %s:%s: unexpected header %q", rev, path, line)
+	}
+	if parts[1] != "blob" {
+		r.Fatalf("git cat-file --batch: %s:%s is a %s, not a file", rev, path, parts[1])
+	}
+	size, err := strconv.Atoi(parts[2])
+	if err != nil {
+		r.Fatalf("git cat-file --batch: %s:%s: bad size in %q", rev, path, line)
+	}
+	buf := make([]byte, size+1)
+	if _, err := io.ReadFull(b.out, buf); err != nil {
+		r.Fatalf("git cat-file --batch: read %s:%s: %v", rev, path, err)
+	}
+	return string(buf[:size]), true
+}
+
+func (b *gitBlobs) close() {
+	b.in.Close()
+	b.cmd.Wait()
 }
 
 func row3ImportSource(r *R, root string) string {
@@ -280,11 +391,20 @@ func git(r *R, dir string, args ...string) string {
 	return string(out)
 }
 
-func gitOut(r *R, dir string, args ...string) string { r.Helper(); return git(r, dir, args...) }
-
 func gitLines(r *R, dir string, args ...string) []string {
 	r.Helper()
 	return strings.Fields(git(r, dir, args...))
+}
+
+// gitPaths runs a git command given -z and splits its NUL-terminated path
+// list, so names with spaces or non-ASCII bytes come back unquoted.
+func gitPaths(r *R, dir string, args ...string) []string {
+	r.Helper()
+	out := strings.TrimSuffix(git(r, dir, args...), "\x00")
+	if out == "" {
+		return nil
+	}
+	return strings.Split(out, "\x00")
 }
 
 // Row 8: concurrency loses nothing. 19.7: 20 processes submit
@@ -466,7 +586,7 @@ func exportedTree(r *R, repo, head string) []string {
 	matches, _ := filepath.Glob(filepath.Join(E.tmp, "remote-"+repo+"-*.git"))
 	for _, m := range matches {
 		if strings.TrimSpace(git(r, m, "rev-parse", "refs/heads/main")) == head {
-			return gitLines(r, m, "ls-tree", "-r", "--name-only", head)
+			return gitPaths(r, m, "ls-tree", "-r", "--name-only", "-z", head)
 		}
 	}
 	r.Fatalf("no remote with head %s", head)
