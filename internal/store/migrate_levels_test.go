@@ -59,7 +59,7 @@ func TestMigrate0004UpDownUp(t *testing.T) {
 		"table policy_rules -- Compiled rules",
 		"column policy_rules.prefix text NOT NULL -- Absolute directory prefix",
 		"column policy_rules.level smallint -- Level id",
-		"column policy_rules.agent_read smallint NOT NULL DEFAULT 1 -- Session keys only",
+		"column policy_rules.agent_read smallint NOT NULL DEFAULT 0 -- Session keys only (13.3): 0 inherit",
 		"column policy_rules.agent_labels jsonb -- ",
 		"constraint policy_rules.policy_rules_pkey PRIMARY KEY (repo_id, source_seq, ord)",
 		"table policy_head -- Single row",
@@ -69,7 +69,8 @@ func TestMigrate0004UpDownUp(t *testing.T) {
 		"constraint levels_used.levels_used_pkey PRIMARY KEY (level)",
 		"table reclassify_jobs -- Backfill after a level change",
 		"column reclassify_jobs.state smallint NOT NULL -- 1 pending",
-		"column reclassify_jobs.cursor_path bigint NOT NULL DEFAULT 0 -- Resume point of the current phase. Phase 1: last paths.path_id",
+		"column reclassify_jobs.cursor_path bigint NOT NULL DEFAULT 0 -- Resume point of phase 1",
+		"column reclassify_jobs.cursor_text text -- Resume point of phase 2",
 		"index reclassify_open CREATE INDEX reclassify_open ON " + db.Schema + ".reclassify_jobs USING btree (state, created_at) WHERE (state = ANY (ARRAY[1, 2]))",
 		"index reclassify_prefix CREATE INDEX reclassify_prefix ON " + db.Schema + ".reclassify_jobs USING btree (prefix, source_seq)",
 		"column repos.export_max_level smallint -- Highest level a git export",
@@ -131,22 +132,43 @@ func TestMigrate0004UpDownUp(t *testing.T) {
 	mustExec(`INSERT INTO policy_rules (repo_id, source_seq, ord, prefix, level, agent_read, agent_labels)
 	          VALUES (1, 5, 0, '/kb/meetings/', 2, 2, '{"account":"compliant"}')`)
 	mustExec(`INSERT INTO policy_rules (repo_id, source_seq, ord, prefix) VALUES (1, 5, 1, '/kb/meetings/public/')`)
+	// A rule without agent_read is stored as 0 (inherit), not 1 (allow):
+	// otherwise reloading the rules lifts the parent's deny.
+	var agentRead int16
+	if err := db.Pool.QueryRow(ctx, `SELECT agent_read FROM policy_rules WHERE ord = 1`).Scan(&agentRead); err != nil || agentRead != 0 {
+		t.Fatalf("default agent_read = %d, %v; want 0 (inherit)", agentRead, err)
+	}
+	mustExec(`INSERT INTO policy_rules (repo_id, source_seq, ord, prefix, level, agent_read) VALUES (1, 5, 3, '/kb/meetings/minutes/', 2, 0)`)
+	for _, v := range []int{1, 3} {
+		mustExec(`INSERT INTO policy_rules (repo_id, source_seq, ord, prefix, agent_read) VALUES (1, 5, $1, '/kb/y/', $2)`, 10+v, v)
+	}
 	if err := exec(`INSERT INTO policy_rules (repo_id, source_seq, ord, prefix, agent_read) VALUES (1, 5, 2, '/kb/x/', 2)`); err == nil {
 		t.Error("agent_read = 2 without agent_labels was accepted")
 	}
-	if err := exec(`INSERT INTO policy_rules (repo_id, source_seq, ord, prefix, agent_read) VALUES (1, 5, 2, '/kb/x/', 4)`); err == nil {
-		t.Error("agent_read = 4 was accepted")
+	for _, v := range []int{4, -1} {
+		if err := exec(`INSERT INTO policy_rules (repo_id, source_seq, ord, prefix, agent_read) VALUES (1, 5, 2, '/kb/x/', $1)`, v); err == nil {
+			t.Errorf("agent_read = %d was accepted", v)
+		}
 	}
 	mustExec(`INSERT INTO reclassify_jobs (job_id, prefix, from_level, to_level, source_seq, state, created_at)
 	          VALUES ('j_1', '/kb/meetings/', 1, 2, 5, 1, now())`)
 	var phase int16
 	var cursor, copied, skipped int64
-	if err := db.Pool.QueryRow(ctx, `SELECT phase, cursor_path, copied, skipped FROM reclassify_jobs WHERE job_id = 'j_1'`).
-		Scan(&phase, &cursor, &copied, &skipped); err != nil {
+	var cursorText *string
+	if err := db.Pool.QueryRow(ctx, `SELECT phase, cursor_path, cursor_text, copied, skipped FROM reclassify_jobs WHERE job_id = 'j_1'`).
+		Scan(&phase, &cursor, &cursorText, &copied, &skipped); err != nil {
 		t.Fatal(err)
 	}
-	if phase != 1 || cursor != 0 || copied != 0 || skipped != 0 {
-		t.Fatalf("new job defaults: phase %d cursor %d copied %d skipped %d", phase, cursor, copied, skipped)
+	if phase != 1 || cursor != 0 || cursorText != nil || copied != 0 || skipped != 0 {
+		t.Fatalf("new job defaults: phase %d cursor %d cursor_text %v copied %d skipped %d", phase, cursor, cursorText, copied, skipped)
+	}
+	// Phase 2 resumes from a text id (draft_id/upload_id), which cursor_path
+	// cannot hold.
+	const uploadID = "u_01JF0000000000000000000000"
+	mustExec(`UPDATE reclassify_jobs SET phase = 2, cursor_text = $1 WHERE job_id = 'j_1'`, uploadID)
+	if err := db.Pool.QueryRow(ctx, `SELECT cursor_text FROM reclassify_jobs WHERE job_id = 'j_1'`).Scan(&cursorText); err != nil ||
+		cursorText == nil || *cursorText != uploadID {
+		t.Fatalf("cursor_text after update = %v, %v", cursorText, err)
 	}
 	for _, bad := range []struct{ what, sql string }{
 		{"a relative policy prefix", `INSERT INTO policy_rules (repo_id, source_seq, ord, prefix) VALUES (1, 5, 2, 'kb/x/')`},

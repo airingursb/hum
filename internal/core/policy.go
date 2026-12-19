@@ -62,12 +62,19 @@ func DefaultLevelConfig() LevelConfig {
 
 // AgentRead mirrors policy_rules.agent_read and agent_read: in policy.yaml
 // (13.2). It applies to session keys only (13.3 step 5).
+//
+// AgentInherit is a rule without agent_read: it takes the condition of the
+// next shorter prefix that has one, and AgentAllow when none has. It is
+// stored as 0 so that reloading policy_rules keeps "not written" apart from
+// an explicit allow; otherwise a child prefix that only sets a level would
+// lift its parent's deny. PolicySnapshot.AgentRule never returns it.
 type AgentRead int16
 
 const (
-	AgentAllow  AgentRead = 1 // agent_read: allow
-	AgentLabels AgentRead = 2 // agent_read: labels; the key's labels must contain AgentLabels
-	AgentDeny   AgentRead = 3 // agent_read: deny
+	AgentInherit AgentRead = 0 // agent_read not written: inherit from the parent prefix
+	AgentAllow   AgentRead = 1 // agent_read: allow
+	AgentLabels  AgentRead = 2 // agent_read: labels; the key's labels must contain AgentLabels
+	AgentDeny    AgentRead = 3 // agent_read: deny
 )
 
 // HumPolicyFile is the repo-relative path of the policy file (13.2), next
@@ -76,9 +83,9 @@ const HumPolicyFile = ".hum/policy.yaml"
 
 // PolicyRule is one compiled rule (one row of policy_rules).
 type PolicyRule struct {
-	Prefix      string // absolute, ends with "/"; no wildcards in v0.2
-	Level       *Level // nil = inherit from the next shorter prefix
-	AgentRead   AgentRead
+	Prefix      string            // absolute, ends with "/"; no wildcards in v0.2
+	Level       *Level            // nil = inherit from the next shorter prefix
+	AgentRead   AgentRead         // AgentInherit = not written
 	AgentLabels map[string]string // AgentRead == AgentLabels
 }
 
@@ -112,7 +119,8 @@ type PolicySnapshot interface {
 	// level must not read them, or a low-level key learns where the
 	// restricted directories are.
 	LevelOf(path string) Level
-	// AgentRule is the agent condition of the longest matching rule.
+	// AgentRule is the agent condition of the longest matching rule whose
+	// AgentRead is not AgentInherit, else AgentAllow.
 	AgentRule(path string) (AgentRead, map[string]string)
 	// Version is policy_head.version the snapshot was compiled at.
 	Version() int64
