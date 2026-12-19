@@ -661,23 +661,30 @@ func (f *failStore) Delete(ctx context.Context, key string) error {
 // content that got a new reference (another path on main, an open draft) is
 // kept and its reclaim_after cleared; a failed delete leaves reclaimed_at
 // NULL for the next round. Merged drafts' references do not count.
+//
+// The references are made before the prune marks the content: one a normal
+// write makes after the mark is revived by R4 (#162) at write time and never
+// reaches the job (see reclaimSetupRef).
 func TestRetentionReclaim(t *testing.T) {
 	e := newRetEnv(t)
 	fs := &failStore{memStore: e.obj}
 	e.svc.objects = fs
 	e.rules("retention:\n  - paths: [\"state/**\"]\n    keep_versions: 1\n")
 	e.versions("/kb/state/a.json", 5, time.Hour) // v0..v3 pruned
+	content := func(i int) string { return fmt.Sprintf("/kb/state/a.json v%d\n", i) }
+	key := func(i int) string { return blobKey(h(content(i)), blobLevel, 0) }
+	// references the reclaim will find: v1 on another path, v2 in an open draft
+	e.upsert("/kb/copy.txt", content(1))
+	d := e.open(e.admin, "holds v2")
+	e.write(e.admin, d.Draft.ID, 0, put("/kb/draft.txt", content(2)))
 	e.advance(2 * day)
 	e.enqueue()
 	if rep := e.prune(); rep.Rows != 4 {
 		t.Fatalf("prune %+v", rep)
 	}
-	content := func(i int) string { return fmt.Sprintf("/kb/state/a.json v%d\n", i) }
-	key := func(i int) string { return blobKey(h(content(i)), blobLevel, 0) }
-	// new references before reclaim: v1 on another path, v2 in an open draft
-	e.upsert("/kb/copy.txt", content(1))
-	d := e.open(e.admin, "holds v2")
-	e.write(e.admin, d.Draft.ID, 0, put("/kb/draft.txt", content(2)))
+	for i := 0; i < 4; i++ {
+		e.mustBeMarked(content(i))
+	}
 	// before the grace period: nothing due
 	if rep, err := e.svc.ReclaimBlobs(e.ctx, e.run(), 0); err != nil || rep.Deleted+rep.Kept+rep.Failed != 0 {
 		t.Fatalf("early reclaim %+v %v", rep, err)

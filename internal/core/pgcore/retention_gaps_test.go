@@ -66,10 +66,12 @@ func (e *env) addLevel(content string, level int16) {
 // level goes.
 func TestRetentionReclaimLevelsBySHA(t *testing.T) {
 	t.Run("referenced", func(t *testing.T) {
-		e, v0 := reclaimSetup(t)
+		// A main reference, written before the prune marks v0
+		// (reclaimSetupRef); path_versions has no level.
+		e, v0 := reclaimSetupRef(t, func(e *env, v0 string) { e.upsert("/kb/copy.txt", v0) })
 		e.addLevel(v0, 0)
 		e.addLevel(v0, 2)
-		e.upsert("/kb/copy.txt", v0) // a main reference; path_versions has no level
+		e.mustBeMarked(v0)
 		e.advance(7*day + time.Minute)
 		e.onlyRef(v0, "path_versions")
 		rep := e.reclaim()
@@ -109,15 +111,30 @@ func TestRetentionReclaimLevelsBySHA(t *testing.T) {
 // blobs are due after the grace period.
 func fourPruned(t *testing.T) (*env, func(int) string) {
 	t.Helper()
+	return fourPrunedRef(t, nil)
+}
+
+// fourPrunedRef is fourPruned with ref run after v0..v4 are written and
+// before the prune marks v0..v3, so the references it makes reach the
+// reclaim job's re-check (see reclaimSetupRef).
+func fourPrunedRef(t *testing.T, ref func(e *env, content func(int) string)) (*env, func(int) string) {
+	t.Helper()
 	e := newRetEnv(t)
 	e.rules("retention:\n  - paths: [\"state/**\"]\n    keep_versions: 1\n")
 	e.versions("/kb/state/a.json", 5, time.Hour)
+	content := func(i int) string { return fmt.Sprintf("/kb/state/a.json v%d\n", i) }
+	if ref != nil {
+		ref(e, content)
+	}
 	e.advance(2 * day)
 	e.enqueue()
 	if rep := e.prune(); rep.Rows != 4 {
 		t.Fatalf("prune %+v", rep)
 	}
-	return e, func(i int) string { return fmt.Sprintf("/kb/state/a.json v%d\n", i) }
+	for i := 0; i < 4; i++ {
+		e.mustBeMarked(content(i))
+	}
+	return e, content
 }
 
 // Gap 2: of four due blobs, v1 (another path on main) and v2 (an open
@@ -125,10 +142,11 @@ func fourPruned(t *testing.T) (*env, func(int) string) {
 // cleared; v0 and v3 are deleted with reclaimed_at set; the counts and
 // bytes say so; a second round finds nothing.
 func TestRetentionReclaimPartlyReferenced(t *testing.T) {
-	e, content := fourPruned(t)
-	e.upsert("/kb/copy.txt", content(1))
-	d := e.open(e.admin, "holds v2")
-	e.write(e.admin, d.Draft.ID, 0, put("/kb/draft.txt", content(2)))
+	e, content := fourPrunedRef(t, func(e *env, content func(int) string) {
+		e.upsert("/kb/copy.txt", content(1))
+		d := e.open(e.admin, "holds v2")
+		e.write(e.admin, d.Draft.ID, 0, put("/kb/draft.txt", content(2)))
+	})
 	e.advance(7*day + time.Minute)
 	rep := e.reclaim()
 	if rep.Kept != 2 || rep.Deleted != 2 || rep.Failed != 0 || rep.SkippedHeld || rep.Bytes != int64(len(content(0))+len(content(3))) {
@@ -240,9 +258,11 @@ func (e *env) blobsSnapshot() string {
 // changed (not even the referenced candidate's reclaim_after), no object
 // deleted. After the release the step runs as usual.
 func TestRetentionReclaimSkippedForOtherRepoHold(t *testing.T) {
-	e, content := fourPruned(t)
+	// v1 is referenced from main before the prune marks it, so v1 is still
+	// marked: without the hold the job would keep it and clear its
+	// reclaim_after, which the snapshot below checks did not happen.
+	e, content := fourPrunedRef(t, func(e *env, content func(int) string) { e.upsert("/kb/copy.txt", content(1)) })
 	e.repo("other")
-	e.upsert("/kb/copy.txt", content(1)) // v1 would be Kept, clearing reclaim_after
 	e.advance(7*day + time.Minute)
 	_, err := e.svc.HoldRetention(e.ctx, e.admin, core.RetentionHoldRequest{Repo: "other", Until: e.clock.Now().Add(day), Reason: "rollback window"})
 	must(t, err)

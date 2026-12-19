@@ -63,19 +63,52 @@ func TestRetentionMissingChangesetTime(t *testing.T) {
 	}
 }
 
-// reclaimSetup prunes v0 of /kb/state/a.json (keep_versions 1) and moves the
-// clock past the grace period, so v0's blob is due. It returns v0's content.
+// reclaimSetup prunes v0 of /kb/state/a.json (keep_versions 1), which marks
+// v0's blob for reclaim; the caller moves the clock past the grace period to
+// make it due. It returns v0's content.
 func reclaimSetup(t *testing.T) (*env, string) {
+	t.Helper()
+	return reclaimSetupRef(t, nil)
+}
+
+// reclaimSetupRef is reclaimSetup with ref run after v0 is written and before
+// the prune marks it.
+//
+// The reclaim tests check the job's own branch "still referenced at the
+// re-check, so keep": the content is marked, nothing revives it, and the job
+// finds the reference. So a test's references are made before the mark (ref
+// here, or the setup's order in the inline tests), or inserted as rows with
+// SQL. A reference a normal write makes after the mark does not reach the
+// job: with R4 (#162) the writer revives the content under the blobs row
+// locks and clears reclaim_after (see TestRetentionReclaimSkipsR4WriterRow).
+func reclaimSetupRef(t *testing.T, ref func(e *env, v0 string)) (*env, string) {
 	t.Helper()
 	e := newRetEnv(t)
 	e.rules("retention:\n  - paths: [\"state/**\"]\n    keep_versions: 1\n")
 	e.versions("/kb/state/a.json", 2, time.Hour)
+	v0 := "/kb/state/a.json v0\n"
+	if ref != nil {
+		ref(e, v0)
+	}
 	e.advance(2 * day)
 	e.enqueue()
 	if rep := e.prune(); rep.Rows != 1 {
 		t.Fatalf("prune %+v", rep)
 	}
-	return e, "/kb/state/a.json v0\n"
+	e.mustBeMarked(v0)
+	return e, v0
+}
+
+// mustBeMarked checks that every blobs row of content has reclaim_after set
+// and is not reclaimed: the prune marked it even if it is referenced
+// elsewhere, so the reclaim job is what decides.
+func (e *env) mustBeMarked(content string) {
+	e.t.Helper()
+	hh := h(content)
+	if n := e.count(`SELECT count(*) FROM blobs WHERE sha256 = $1 AND (reclaim_after IS NULL OR reclaimed_at IS NOT NULL)`, hh[:]); n != 0 ||
+		e.count(`SELECT count(*) FROM blobs WHERE sha256 = $1`, hh[:]) == 0 {
+		e.t.Fatalf("%q not marked for reclaim: %+v", content, e.blobRows(content))
+	}
 }
 
 func (e *env) reclaim() core.ReclaimReport {
@@ -184,14 +217,16 @@ func TestRetentionReclaimEachSource(t *testing.T) {
 	})
 
 	// An old revision of an abandoned draft: rev 1 wrote v0, rev 2
-	// replaced it, so only draft_file_revs still has v0.
+	// replaced it, so only draft_file_revs still has v0. The draft is
+	// written and abandoned before the prune marks v0 (reclaimSetupRef).
 	t.Run("draft_file_revs", func(t *testing.T) {
-		e, v0 := reclaimSetup(t)
-		d := e.open(e.admin, "revs")
-		w := e.write(e.admin, d.Draft.ID, 0, put("/kb/d.txt", v0))
-		e.write(e.admin, d.Draft.ID, w.Rev, modify("/kb/d.txt", h(v0), "rev 2\n"))
-		_, err := e.svc.Abandon(e.ctx, e.admin, d.Draft.ID, nil)
-		must(t, err)
+		e, v0 := reclaimSetupRef(t, func(e *env, v0 string) {
+			d := e.open(e.admin, "revs")
+			w := e.write(e.admin, d.Draft.ID, 0, put("/kb/d.txt", v0))
+			e.write(e.admin, d.Draft.ID, w.Rev, modify("/kb/d.txt", h(v0), "rev 2\n"))
+			_, err := e.svc.Abandon(e.ctx, e.admin, d.Draft.ID, nil)
+			must(t, err)
+		})
 		e.advance(7*day + time.Minute)
 		e.onlyRef(v0, "draft_file_revs")
 		if rep := e.reclaim(); rep.Kept != 1 || rep.Deleted != 0 || !e.objectExists(v0) {
