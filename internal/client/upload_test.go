@@ -3,8 +3,12 @@ package client_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -270,5 +274,65 @@ func TestWriteChangesAfterUploadOtherBlobMissing(t *testing.T) {
 		if strings.HasPrefix(r, "PUT ") {
 			t.Fatalf("uploaded for another blob's BLOB_MISSING: %v", routesOf(srv, id))
 		}
+	}
+}
+
+// A file cut short while it is sent: the transport reports a body shorter
+// than its Content-Length. That is the local "content changed" error after
+// one try, not UNAVAILABLE retried as if the server were unreachable.
+func TestUploadFileTruncatedWhileSending(t *testing.T) {
+	srv, c, id := uploadEnv(t)
+	r := &changing{first: bytes.Repeat([]byte("a"), 2<<20), later: bytes.Repeat([]byte("a"), 1<<20)}
+	_, err := c.UploadFile(context.Background(), id, "/hum/cut.bin", r, 2<<20)
+	ce, ok := client.AsError(err)
+	if !ok || ce.Code != apierr.InvalidArgument || !ce.Local || !strings.Contains(ce.Message, "changed while it was being uploaded") || ce.Attempts != 1 {
+		t.Fatalf("want a local error about the change after one try, got %v (%+v)", err, ce)
+	}
+	if n := len(routesOf(srv, id)); n > 3 { // open, check, at most one PUT reaching it
+		t.Fatalf("requests: %v", routesOf(srv, id))
+	}
+}
+
+// humd answers 403 or 413 before the body is all sent: the answer is
+// used, not retried as a broken connection.
+func TestUploadFileRefusedMidBody(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		code   apierr.Code
+	}{{403, apierr.PathForbidden}, {413, apierr.TooLarge}} {
+		t.Run(string(tc.code), func(t *testing.T) {
+			var puts atomic.Int64
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPost {
+					var req struct {
+						Items []client.UploadProbe `json:"items"`
+					}
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					it := req.Items[0]
+					fmt.Fprintf(w, `{"items":[{"path":%q,"sha256":%q,"need":true}]}`, it.Path, it.SHA256)
+					return
+				}
+				puts.Add(1)
+				_, _ = io.CopyN(io.Discard, r.Body, 64<<10) // a little, then refuse
+				w.WriteHeader(tc.status)
+				fmt.Fprintf(w, `{"error":{"code":%q,"message":"no","next":[],"details":{},"request_id":"r","retryable":false}}`, tc.code)
+			}))
+			defer ts.Close()
+			c := client.New(ts.URL, clienttest.Key)
+			c.Sleep = func(context.Context, time.Duration) error { return nil }
+			data := bytes.Repeat([]byte("z"), 20<<20)
+			_, err := c.UploadFile(context.Background(), "d_x", "/hum/z.bin", bytes.NewReader(data), int64(len(data)))
+			ce, ok := client.AsError(err)
+			if !ok {
+				t.Fatalf("err %v", err)
+			}
+			if n := puts.Load(); n > int64(client.DefaultMaxRetries)+1 {
+				t.Fatalf("%d PUTs: retried without end", n)
+			}
+			if ce.Code != tc.code || puts.Load() != 1 {
+				t.Fatalf("got %s after %d PUTs (%v), want %s after 1", ce.Code, puts.Load(), err, tc.code)
+			}
+		})
 	}
 }

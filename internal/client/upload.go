@@ -217,17 +217,23 @@ func (c *Client) putContent(ctx context.Context, draftID, blob string, r io.Read
 			return &out, nil
 		}
 		apiErr.Attempts = attempt
-		if ctx.Err() != nil || attempt > maxRetries || !shouldRetry(apiErr, attempt) {
+		if ctx.Err() != nil {
 			return nil, apiErr
 		}
-		if apiErr.Code == apierr.HashMismatch {
-			// Retryable for bytes damaged on the way; not when the content
-			// itself changed since it was hashed, which every retry would
-			// send again.
-			if now, _, err := HashContent(io.NewSectionReader(r, 0, size)); err != nil || now != blob {
+		if apiErr.Code == apierr.HashMismatch || (apiErr.Local && apiErr.Status == 0) {
+			// HASH_MISMATCH is retryable for bytes damaged on the way, and
+			// a transport error for a dropped connection; neither is when
+			// the content itself changed since it was hashed, which every
+			// retry would send again. A file cut short while being sent
+			// shows up as a transport error (body shorter than its
+			// Content-Length), so both re-hash first.
+			if changedSince(r, size, blob) {
 				return nil, &Error{Code: apierr.InvalidArgument, Local: true, Attempts: attempt,
 					Message: "the content changed while it was being uploaded; run the command again"}
 			}
+		}
+		if attempt > maxRetries || !shouldRetry(apiErr, attempt) {
+			return nil, apiErr
 		}
 		wait := apiErr.RetryAfter
 		if wait <= 0 {
@@ -239,6 +245,15 @@ func (c *Client) putContent(ctx context.Context, draftID, blob string, r io.Read
 			return nil, apiErr
 		}
 	}
+}
+
+// changedSince reports whether the size bytes of r that an upload sends
+// no longer hash to blob, or can no longer be read in full (a file cut
+// short). Bytes past size are never sent, so a file that only grew counts
+// as unchanged.
+func changedSince(r io.ReaderAt, size int64, blob string) bool {
+	now, n, err := HashContent(io.NewSectionReader(r, 0, size))
+	return err != nil || n != size || now != blob
 }
 
 func (c *Client) putOnce(ctx context.Context, target string, r io.ReaderAt, size int64) (*result, *Error) {
