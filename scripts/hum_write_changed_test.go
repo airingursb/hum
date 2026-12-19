@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -388,5 +389,85 @@ func TestWriteChangedRefusesOutsideScope(t *testing.T) {
 	code, stdout, stderr = f.script([]string{"HUM_DRAFT=" + id})
 	if code != 0 || !strings.Contains(stdout, "wrote 2 and removed 0") {
 		t.Fatalf("in scope: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+}
+
+// The scope check runs on its own: in --dry-run and with --no-draft-check
+// too, and a dry run that finds a path outside the scope writes nothing.
+func TestWriteChangedScopeCheckAlwaysRuns(t *testing.T) {
+	need(t, "jq")
+	for _, args := range [][]string{{"--dry-run"}, {"--no-draft-check"}} {
+		t.Run(args[0], func(t *testing.T) {
+			f := newFixture(t)
+			id := f.humJSON("draft", "new", "test", "--paths", "/hum/dir/,/hum/mod.txt")["draft_id"].(string)
+			f.edit()
+			code, stdout, stderr := f.script([]string{"HUM_DRAFT=" + id}, args...)
+			if code != 2 || !strings.Contains(stderr, "outside draft "+id+"'s paths") || !strings.Contains(stderr, "nothing written") {
+				t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+			}
+			if c := f.changes(); len(c) != 0 {
+				t.Errorf("refused run still wrote %v", c)
+			}
+			if strings.Contains(stdout, "hum") && args[0] == "--dry-run" {
+				t.Errorf("dry run printed commands although it refused: %s", stdout)
+			}
+		})
+	}
+}
+
+// pathWithout returns a PATH on which the programs named are not found:
+// PATH directories that hold none of them stay as they are, and each one
+// that holds one is replaced by a directory of symlinks to its other
+// programs.
+func pathWithout(t *testing.T, names ...string) string {
+	t.Helper()
+	var dirs []string
+	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
+		has := false
+		for _, n := range names {
+			if _, err := os.Stat(filepath.Join(d, n)); err == nil {
+				has = true
+			}
+		}
+		if !has {
+			dirs = append(dirs, d)
+			continue
+		}
+		ents, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		shadow := t.TempDir()
+		for _, e := range ents {
+			if !slices.Contains(names, e.Name()) {
+				_ = os.Symlink(filepath.Join(d, e.Name()), filepath.Join(shadow, e.Name()))
+			}
+		}
+		dirs = append(dirs, shadow)
+	}
+	return strings.Join(dirs, string(os.PathListSeparator))
+}
+
+// Without jq both draft checks are skipped, and the warning says so.
+func TestWriteChangedNoJQ(t *testing.T) {
+	f := newFixture(t)
+	id := f.humJSON("draft", "new", "test", "--paths", "/hum/dir/,/hum/mod.txt")["draft_id"].(string)
+	f.edit()
+	noJQ := "PATH=" + pathWithout(t, "jq")
+
+	code, stdout, stderr := f.script([]string{"HUM_DRAFT=" + id, noJQ}, "--dry-run")
+	if code != 0 || !strings.Contains(stderr, "jq not found; skipped checking changed paths against the draft's paths") {
+		t.Fatalf("dry run: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = f.script([]string{"HUM_DRAFT=" + id, noJQ})
+	if !strings.Contains(stderr, "jq not found; skipped both draft checks") ||
+		!strings.Contains(stderr, "comparing the draft base") || !strings.Contains(stderr, "checking changed paths") {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	// With the scope check skipped, hum itself refuses the first path
+	// outside the draft's paths.
+	if code == 0 {
+		t.Fatalf("writing outside the scope succeeded:\n%s", stdout)
 	}
 }

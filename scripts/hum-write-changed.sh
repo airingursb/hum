@@ -27,12 +27,18 @@
 #   - HUM_BASE_COMMIT / --base-commit is set and HEAD is another commit
 #   - jq is installed, a draft is given, and the draft's base is not the
 #     version that hum resolve-git gives for HEAD (skip with --no-draft-check)
-# With that same check it also refuses (exit 2), before writing, changed
-# paths outside the draft's declared paths, and prints the
-# hum draft scope --add that would let them in.
 #   - there is no upstream and no base commit to check against
 # It also refuses (exit 2), before writing, symlinks, submodules, unmerged
 # paths and files over the 1 MiB hum write sends inline.
+#
+# When jq is installed and a draft is given, it also refuses (exit 2),
+# before writing, changed paths outside the draft's declared paths, and
+# prints the hum draft scope --add that would let them in. This scope check
+# runs on its own: also in --dry-run (which then still writes nothing) and
+# with --no-draft-check. Paths are compared byte for byte, while hum stores
+# names in NFC: a file name in NFD (as macOS may give it) can be refused
+# as outside the scope although hum would accept it. Such a path is only
+# refused, never lost; rename it to NFC or widen the scope.
 #
 # Options (environment variable in brackets):
 #   --prefix P        hum path prefix for the clone's root, like /hum/ [HUM_PREFIX]
@@ -40,12 +46,15 @@
 #   --base-commit C   commit the draft was opened at [HUM_BASE_COMMIT]
 #   --repo NAME       repo for hum resolve-git; default: first part of the prefix [HUM_REPO]
 #   --no-draft-check  do not compare the draft's base with hum resolve-git HEAD
+#                     (the scope check still runs)
 #   -m MSG            revision message for every write
-#   --dry-run         print the hum commands, run none (and no draft check)
+#   --dry-run         print the hum commands, write nothing; with a draft it
+#                     still reads it (hum draft show) for the scope check,
+#                     but does not compare the draft's base
 #   -v                print hum's output for every command
 #   -h, --help        this text
 # HUM_BIN picks the hum binary (default: hum on PATH). Needs git and hum;
-# jq only for the draft check.
+# jq only for the draft base and scope checks.
 #
 # Each file is one hum call and one draft revision. If a call fails the
 # script stops, prints hum's error and says which changes went in; deleted
@@ -132,29 +141,41 @@ if [ -n "$(git ls-files -u)" ]; then
 	die 2 "the clone has unmerged paths; finish the git merge first"
 fi
 
+# The draft checks, both from hum draft show: the draft's base must be the
+# version hum resolve-git gives for HEAD (not in --dry-run, off with
+# --no-draft-check), and every changed path must be inside the draft's
+# paths (the scope check, further down; runs whenever a draft is given).
 scope=()
-if [ "$dry_run" = 0 ] && [ "$draft_check" = 1 ] && [ -n "$draft" ]; then
+base_check=0
+if [ "$dry_run" = 0 ] && [ "$draft_check" = 1 ]; then base_check=1; fi
+if [ -n "$draft" ]; then
 	if ! command -v jq >/dev/null 2>&1; then
-		printf '%s: jq not found; skipped comparing the draft base with hum resolve-git HEAD\n' "$prog" >&2
+		if [ "$base_check" = 1 ]; then
+			printf '%s: jq not found; skipped both draft checks: comparing the draft base with hum resolve-git HEAD, and checking changed paths against the draft'"'"'s paths\n' "$prog" >&2
+		else
+			printf '%s: jq not found; skipped checking changed paths against the draft'"'"'s paths\n' "$prog" >&2
+		fi
 	else
 		out=$("$hum" draft show "$draft") || { printf '%s\n' "$out" >&2; die 4 "cannot read draft $draft"; }
-		dref=$(jq -r '.base.ref' <<<"$out")
-		dseq=$(jq -r '.base.seq' <<<"$out")
-		dstate=$(jq -r '.state' <<<"$out")
 		while IFS= read -r sp; do
 			[ -n "$sp" ] && scope+=("$sp")
 		done < <(jq -r '.paths[]?' <<<"$out")
-		case $dstate in open | conflicted) ;; *) die 4 "draft $draft is $dstate, not open" ;; esac
-		out=$("$hum" resolve-git "$repo" "$head") || {
-			printf '%s\n' "$out" >&2
-			die 4 "hum has no version for HEAD ${head:0:12} in repo $repo; pull the clone to an exported commit (or --no-draft-check)"
-		}
-		gref=$(jq -r '.ref' <<<"$out")
-		gseq=$(jq -r '.seq' <<<"$out")
-		if [ "$dref" != "$gref" ] || [ "$dseq" != "$gseq" ]; then
-			die 4 "draft $draft is based on $dref@$dseq but HEAD ${head:0:12} is $gref@$gseq; open the draft with --base $gref@$gseq or check out the matching commit"
+		if [ "$base_check" = 1 ]; then
+			dref=$(jq -r '.base.ref' <<<"$out")
+			dseq=$(jq -r '.base.seq' <<<"$out")
+			dstate=$(jq -r '.state' <<<"$out")
+			case $dstate in open | conflicted) ;; *) die 4 "draft $draft is $dstate, not open" ;; esac
+			out=$("$hum" resolve-git "$repo" "$head") || {
+				printf '%s\n' "$out" >&2
+				die 4 "hum has no version for HEAD ${head:0:12} in repo $repo; pull the clone to an exported commit (or --no-draft-check)"
+			}
+			gref=$(jq -r '.ref' <<<"$out")
+			gseq=$(jq -r '.seq' <<<"$out")
+			if [ "$dref" != "$gref" ] || [ "$dseq" != "$gseq" ]; then
+				die 4 "draft $draft is based on $dref@$dseq but HEAD ${head:0:12} is $gref@$gseq; open the draft with --base $gref@$gseq or check out the matching commit"
+			fi
+			checked="$checked, draft base $dref@$dseq"
 		fi
-		checked="$checked, draft base $dref@$dseq"
 	fi
 fi
 
@@ -199,6 +220,9 @@ done <"$tmp/all"
 
 # Every path must be inside the draft's declared paths, or hum refuses it
 # (OUT_OF_DRAFT_SCOPE) halfway through, after earlier files went in.
+# in_scope compares raw bytes, but hum stores paths in NFC: an NFD file
+# name (macOS) can be refused here although hum would take it. That only
+# refuses a run, it never drops a change.
 in_scope() { # in_scope <hum path>
 	local sp
 	for sp in "${scope[@]}"; do
@@ -218,6 +242,7 @@ if [ "${#scope[@]}" -gt 0 ]; then
 		dirs=$(printf '%s\n' "${outside[@]}" | sed 's|[^/]*$||' | LC_ALL=C sort -u | paste -sd, -)
 		die 2 "${#outside[@]} changed path(s) are outside draft $draft's paths (${scope[*]}), first ${outside[0]}; nothing written. Widen it: hum draft scope $draft --add $dirs"
 	fi
+	checked="${checked:+$checked, }draft scope"
 fi
 
 total=$((${#deletes[@]} + ${#writes[@]}))
