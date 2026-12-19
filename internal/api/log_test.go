@@ -75,7 +75,7 @@ func TestServerErrorsAreLogged(t *testing.T) {
 
 func TestReadyzLogsCause(t *testing.T) {
 	h, buf := newLoggedHarness(t)
-	h.srv = New(Config{Core: h.core, Logger: slog.New(slog.NewTextHandler(buf, nil)),
+	h.srv = New(Config{Core: h.core, MemoryIdem: true, Logger: slog.New(slog.NewTextHandler(buf, nil)),
 		PingDB: func(context.Context) error { return errors.New("dial tcp: connection refused") }})
 	h.do("GET", "/readyz", "", "", nil).errObj(t, 503, apierr.Unavailable)
 	if !strings.Contains(buf.String(), "connection refused") {

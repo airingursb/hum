@@ -152,7 +152,7 @@ func TestHealthNoAuth(t *testing.T) {
 
 func TestReadyzDown(t *testing.T) {
 	h := newHarness(t)
-	h.srv = New(Config{Core: h.core, Logger: quiet, PingDB: func(context.Context) error { return io.EOF }})
+	h.srv = New(Config{Core: h.core, MemoryIdem: true, Logger: quiet, PingDB: func(context.Context) error { return io.EOF }})
 	r := h.do("GET", "/readyz", "", "", nil)
 	r.errObj(t, 503, apierr.Unavailable)
 }
@@ -688,7 +688,7 @@ func TestWriteValidation(t *testing.T) {
 
 func TestBodyTooLarge(t *testing.T) {
 	h := newHarness(t)
-	h.srv = New(Config{Core: h.core, Logger: quiet, MaxBodyBytes: 64})
+	h.srv = New(Config{Core: h.core, MemoryIdem: true, Logger: quiet, MaxBodyBytes: 64})
 	r := h.do("POST", "/api/v1/drafts", secretAdmin, "k", `{"title":"`+strings.Repeat("x", 100)+`","paths":["/hum/"]}`)
 	r.errObj(t, 413, apierr.TooLarge)
 }

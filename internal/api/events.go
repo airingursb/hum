@@ -215,11 +215,15 @@ func (rc *reqCtx) createWebhook() (writeOp, error) {
 	if req.URL == nil {
 		return writeOp{}, badArg("url is required")
 	}
-	// Which schemes a deployment allows (https only, or http for local
-	// tests) and which hosts are refused is the implementation's (15.x).
+	// https only, unless the deployment allows http for local tests
+	// (Config.WebhookAllowHTTP). Which hosts are refused is the
+	// implementation's (15.x).
 	u, err := url.Parse(*req.URL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
-		return writeOp{}, badArg("url must be an absolute http or https URL without credentials")
+	if err != nil || !(u.Scheme == "https" || (u.Scheme == "http" && rc.s.hookHTTP)) || u.Host == "" || u.User != nil {
+		if rc.s.hookHTTP {
+			return writeOp{}, badArg("url must be an absolute http or https URL without credentials")
+		}
+		return writeOp{}, badArg("url must be an absolute https URL without credentials")
 	}
 	types, err := parseEventTypes("types", req.Types)
 	if err != nil {
