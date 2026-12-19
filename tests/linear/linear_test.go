@@ -1,0 +1,296 @@
+// Package linear is the concurrency test of design 17.1 ⑥ with conflicts
+// mixed in: many writers merge into main at once, some on their own files and
+// some rewriting the same one-line file. Afterwards it checks that versions
+// are contiguous, nothing that was acknowledged is lost, nothing that was
+// refused shows up, and that the successful merges of the shared file line up
+// in one order consistent with what every version of main contains
+// (linearizability of the shared file as a register).
+//
+// Needs HUM_TEST_PG_DSN like the other PostgreSQL tests; skipped without it.
+package linear
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"sync"
+	"testing"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/core/pgcore"
+	"github.com/airingursb/hum/internal/merge"
+	"github.com/airingursb/hum/internal/store"
+	"github.com/airingursb/hum/internal/store/pgtest"
+)
+
+const (
+	writers = 12
+	rounds  = 4
+	shared  = "/kb/shared.md"
+	initial = "base\n"
+)
+
+// op is one merge attempt and what came of it.
+type op struct {
+	writer, round int
+	shared        bool   // rewrites the shared file
+	path, content string // what it writes
+	base          int64  // draft base seq
+	seq           int64  // merged seq, when ok
+	ok            bool
+	code          apierr.Code // when refused
+	err           error       // anything else
+}
+
+func TestConcurrentMergesAreLinearizable(t *testing.T) {
+	ctx := context.Background()
+	svc, admin := newService(t)
+	if _, err := svc.CreateRepo(ctx, admin, core.CreateRepoRequest{Name: "kb"}); err != nil {
+		t.Fatal(err)
+	}
+	seed := mergeOnce(ctx, t, svc, admin, core.Change{Path: shared, Op: core.OpAdd, Content: []byte(initial)})
+	if !seed.ok {
+		t.Fatalf("seed: %v %s", seed.err, seed.code)
+	}
+
+	callers := make([]core.Caller, writers)
+	for i := range callers {
+		callers[i] = agent(t, svc, admin)
+	}
+	ops := make([][]*op, writers)
+	var wg sync.WaitGroup
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for r := 0; r < rounds; r++ {
+				o := &op{writer: w, round: r, shared: (w+r)%2 == 1}
+				if o.shared {
+					o.path, o.content = shared, fmt.Sprintf("w%02d-r%d\n", w, r)
+				} else {
+					o.path, o.content = fmt.Sprintf("/kb/own/w%02d/r%d.md", w, r), fmt.Sprintf("own w%02d r%d\n", w, r)
+				}
+				run(ctx, svc, callers[w], o)
+				ops[w] = append(ops[w], o)
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	var all, okShared, refused []*op
+	for _, list := range ops {
+		for _, o := range list {
+			all = append(all, o)
+			switch {
+			case o.err != nil:
+				t.Fatalf("w%02d r%d: unexpected error: %v", o.writer, o.round, o.err)
+			case o.ok && o.shared:
+				okShared = append(okShared, o)
+			case !o.ok:
+				refused = append(refused, o)
+			}
+		}
+	}
+	for _, o := range refused {
+		if !o.shared || o.code != apierr.MergeConflict {
+			t.Fatalf("w%02d r%d refused with %s (shared=%v); only shared-file merges may conflict", o.writer, o.round, o.code, o.shared)
+		}
+	}
+	if len(okShared) == 0 || len(refused) == 0 {
+		t.Fatalf("want both outcomes on the shared file to test anything: %d merged, %d conflicts", len(okShared), len(refused))
+	}
+
+	// 1. Versions: every acknowledged merge has its own seq, and together with
+	// the seed they are exactly 1..head.
+	seqs := map[int64]*op{seed.seq: seed}
+	for _, o := range all {
+		if !o.ok {
+			continue
+		}
+		if prev, dup := seqs[o.seq]; dup {
+			t.Fatalf("seq %d acknowledged twice: w%02d r%d and w%02d r%d", o.seq, prev.writer, prev.round, o.writer, o.round)
+		}
+		seqs[o.seq] = o
+	}
+	head := int64(len(seqs))
+	for s := int64(1); s <= head; s++ {
+		if seqs[s] == nil {
+			t.Fatalf("seq %d missing; acknowledged seqs are not 1..%d", s, head)
+		}
+	}
+	if got := readAt(ctx, t, svc, admin, "main", shared); got.version != head {
+		t.Fatalf("main head %d, acknowledged merges %d", got.version, head)
+	}
+
+	// 2. Nothing acknowledged is lost: every own file is at head with its content.
+	for _, o := range all {
+		if o.ok && !o.shared {
+			if got := readAt(ctx, t, svc, admin, "main", o.path); !got.exists || got.content != o.content {
+				t.Fatalf("w%02d r%d: %s at head is %+v, want %q", o.writer, o.round, o.path, got, o.content)
+			}
+		}
+	}
+
+	// 3. The shared file as a register: at every version it holds the content
+	// of the last acknowledged shared merge at or before that version. Refused
+	// contents therefore never appear.
+	sort.Slice(okShared, func(i, j int) bool { return okShared[i].seq < okShared[j].seq })
+	want, next := initial, 0
+	for v := int64(1); v <= head; v++ {
+		for next < len(okShared) && okShared[next].seq <= v {
+			want = okShared[next].content
+			next++
+		}
+		got := readAt(ctx, t, svc, admin, "main@"+strconv.FormatInt(v, 10), shared)
+		if !got.exists || got.content != want {
+			t.Fatalf("main@%d %s = %q, want %q", v, shared, got.content, want)
+		}
+	}
+
+	// 4. Each acknowledged shared merge acted as if alone: no other
+	// acknowledged shared merge landed between its draft base and its seq.
+	// Each conflict had a reason: some acknowledged shared merge landed after
+	// its base.
+	for _, o := range okShared {
+		for _, x := range okShared {
+			if x != o && x.seq > o.base && x.seq < o.seq {
+				t.Fatalf("w%02d r%d merged at %d from base %d over w%02d r%d at %d without a conflict",
+					o.writer, o.round, o.seq, o.base, x.writer, x.round, x.seq)
+			}
+		}
+	}
+	for _, o := range refused {
+		reason := false
+		for _, x := range okShared {
+			reason = reason || x.seq > o.base
+		}
+		if !reason {
+			t.Fatalf("w%02d r%d: conflict from base %d, but no shared merge landed after it", o.writer, o.round, o.base)
+		}
+	}
+
+	// 5. The audit chain still verifies after the burst.
+	rep, err := svc.VerifyAudit(ctx, admin, core.VerifyOptions{})
+	if err != nil || !rep.OK {
+		t.Fatalf("audit verify: %v %+v", err, rep.FirstFailure)
+	}
+	t.Logf("%d merges: %d own, %d shared merged, %d shared conflicts", len(all), len(all)-len(okShared)-len(refused), len(okShared), len(refused))
+}
+
+// run opens a draft on main, writes the op's file and merges, retrying
+// REF_MOVED like the CLI does (D24).
+func run(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
+	d, err := svc.OpenDraft(ctx, c, core.OpenDraftRequest{Title: fmt.Sprintf("w%02d r%d", o.writer, o.round)})
+	if err != nil {
+		o.err = fmt.Errorf("open: %w", err)
+		return
+	}
+	o.base = d.Draft.BaseSeq
+	ch := core.Change{Path: o.path, Op: core.OpAdd, Content: []byte(o.content)}
+	if o.shared {
+		r, err := svc.ReadFiles(ctx, c, core.ReadFilesRequest{Version: "main@" + strconv.FormatInt(o.base, 10), Files: []core.FileReadSpec{{Path: shared}}})
+		if err != nil || len(r.Files) != 1 || !r.Files[0].Exists {
+			o.err = fmt.Errorf("read base: %v %+v", err, r.Files)
+			return
+		}
+		ch.Op, ch.BaseBlob = core.OpModify, &r.Files[0].Blob
+	}
+	w, err := svc.WriteChanges(ctx, c, core.WriteChangesRequest{DraftID: d.Draft.ID, Changes: []core.Change{ch}})
+	if err != nil {
+		o.err = fmt.Errorf("write: %w", err)
+		return
+	}
+	for try := 0; try < 4; try++ {
+		m, err := svc.Merge(ctx, c, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+		if err == nil {
+			if m.Unchanged {
+				o.err = errors.New("merge came back unchanged")
+				return
+			}
+			o.ok, o.seq = true, m.Seq
+			return
+		}
+		var ce *core.Error
+		if !errors.As(err, &ce) {
+			o.err = err
+			return
+		}
+		if ce.Code != apierr.RefMoved {
+			o.code = ce.Code
+			return
+		}
+	}
+	o.err = errors.New("REF_MOVED after 4 tries")
+}
+
+func mergeOnce(ctx context.Context, t *testing.T, svc *pgcore.Service, c core.Caller, ch core.Change) *op {
+	t.Helper()
+	o := &op{path: ch.Path, content: string(ch.Content)}
+	d, err := svc.OpenDraft(ctx, c, core.OpenDraftRequest{Title: "seed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := svc.WriteChanges(ctx, c, core.WriteChangesRequest{DraftID: d.Draft.ID, Changes: []core.Change{ch}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := svc.Merge(ctx, c, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+	o.ok, o.seq, o.err = err == nil, m.Seq, err
+	return o
+}
+
+type fileAt struct {
+	version int64
+	exists  bool
+	content string
+}
+
+func readAt(ctx context.Context, t *testing.T, svc *pgcore.Service, c core.Caller, version, path string) fileAt {
+	t.Helper()
+	r, err := svc.ReadFiles(ctx, c, core.ReadFilesRequest{Version: version, Files: []core.FileReadSpec{{Path: path}}})
+	if err != nil || len(r.Files) != 1 {
+		t.Fatalf("read %s at %s: %v", path, version, err)
+	}
+	return fileAt{version: r.Version.Seq, exists: r.Files[0].Exists, content: string(r.Files[0].Content)}
+}
+
+func newService(t *testing.T) (*pgcore.Service, core.Caller) {
+	t.Helper()
+	ctx := context.Background()
+	db := pgtest.New(t)
+	objects, err := store.NewFSStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := pgcore.New(pgcore.Config{Pool: db.Pool, Objects: objects, Merger: merge.Merger{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := svc.Bootstrap(ctx, core.BootstrapRequest{Principal: "user:root", AuthorName: "Root", AuthorEmail: "root@example.com", Name: "root"})
+	if err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	admin, err := svc.Authenticate(ctx, issued.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc, admin
+}
+
+func agent(t *testing.T, svc *pgcore.Service, admin core.Caller) core.Caller {
+	t.Helper()
+	ctx := context.Background()
+	k, err := svc.IssueKey(ctx, admin, core.IssueKeyRequest{Name: "writer", Kind: core.KeyService, Paths: []string{"/kb/"},
+		Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := svc.Authenticate(ctx, k.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
