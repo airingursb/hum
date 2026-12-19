@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"math"
 	"strings"
 	"testing"
@@ -117,6 +118,14 @@ func TestFlatFullListingScaling(t *testing.T) {
 		{"missing small timing", 300, 3000, 0, 300, Fail},
 		{"missing large timing", 300, 3000, 30, 0, Fail},
 		{"both timings missing", 300, 3000, 0, 0, Fail},
+		// Below the 20ms floor fixed cost and jitter decide the ratio, so
+		// it is reported but not judged either way.
+		{"small total below floor", 300, 3000, 10, 100, Skipped},
+		{"large total below floor", 300, 3000, 30, 15, Skipped},
+		{"over threshold but small total below floor", 300, 3000, 5, 200, Skipped},
+		{"just below floor", 300, 3000, 19.99, 300, Skipped},
+		{"at floor is judged", 300, 3000, 20, 300, Pass},
+		{"at floor over threshold fails", 300, 3000, 20, 301, Fail},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := fullListingData(tc.smallCount, tc.largeCount, tc.smallMS, tc.largeMS)
@@ -140,12 +149,27 @@ func TestFlatFullListingScaling(t *testing.T) {
 			if r.Pass != (tc.want == Pass) {
 				t.Fatalf("report pass %v, full-list check %s", r.Pass, tc.want)
 			}
+			if tc.want != Skipped {
+				return
+			}
+			// The reason names the floor, the totals and the real sizes,
+			// and only --allow-skip lets such a run pass.
+			for _, want := range []string{"not judged", "--full-list-min-ms 20.00", fmtMS(tc.smallMS) + " ms at 300", "real sizes (300/3000 subdirs)"} {
+				if !strings.Contains(full.Detail, want) {
+					t.Fatalf("detail %q missing %q", full.Detail, want)
+				}
+			}
+			r = &Report{Checks: checks, AllowSkip: true}
+			r.Finish()
+			if !r.Pass || len(r.Skipped) != 1 || r.Skipped[0] != "19.list.full" {
+				t.Fatalf("with --allow-skip: pass %v, skipped %v", r.Pass, r.Skipped)
+			}
 		})
 	}
 }
 
 func fullListingData(smallCount, largeCount int, smallMS, largeMS float64) *flatData {
-	d := &flatData{Threshold: 1.5, WriteRatio: 1, ListRatio: 1,
+	d := &flatData{Threshold: 1.5, FullListMinMS: 20, WriteRatio: 1, ListRatio: 1,
 		Small: sizeResult{Subdirs: 300, FullListCount: smallCount, FullListPages: 1, FullListMS: smallMS,
 			Write: Summary{Count: 1, P99MS: 10}, ListFirstPage: Summary{Count: 1, P99MS: 4}},
 		Large: sizeResult{Subdirs: 3000, FullListCount: largeCount, FullListPages: 3, FullListMS: largeMS,
@@ -172,7 +196,7 @@ func TestPrintFlatFullListing(t *testing.T) {
 		"| subdirs | full-list entries | pages | total ms | ms/entry |",
 		"| 300 | 300 | 1 | 30.00 | 0.100000 |",
 		"| 3000 | 3000 | 3 | 480.00 | 0.160000 |",
-		"Full-list time per entry ratio large/small: 1.60 (threshold 1.50)",
+		"Full-list time per entry ratio large/small: 1.60 (threshold 1.50, judged only when both totals reach 20.00 ms)",
 		"| 19.list |", "| 19.list.full |",
 	} {
 		if !strings.Contains(out.String(), want) {
@@ -207,5 +231,40 @@ func TestReportFinish(t *testing.T) {
 	r.Finish()
 	if r.Pass {
 		t.Fatal("a failure must fail the report")
+	}
+}
+
+func TestFlatFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"zero full-list runs", []string{"--full-list-runs", "0"}, "--full-list-runs >= 1"},
+		{"negative full-list runs", []string{"--full-list-runs", "-3"}, "--full-list-runs >= 1"},
+		{"negative floor", []string{"--full-list-min-ms", "-1"}, "--full-list-min-ms >= 0"},
+		{"acceptance small too small", []string{"--acceptance", "--small", "299"}, "--acceptance requires"},
+		{"acceptance large too small", []string{"--acceptance", "--large", "2999"}, "--acceptance requires"},
+		{"acceptance allow skip", []string{"--acceptance", "--allow-skip"}, "--acceptance requires"},
+		// Missing --repo stops these valid combinations before any
+		// connection or files are created.
+		{"one full-list run", []string{"--full-list-runs", "1"}, "--repo is required"},
+		{"floor off", []string{"--full-list-min-ms", "0"}, "--repo is required"},
+		{"acceptance default", []string{"--acceptance"}, "--repo is required"},
+		{"acceptance larger", []string{"--acceptance", "--small", "500", "--large", "5000"}, "--repo is required"},
+		{"quick run", []string{"--small", "10", "--large", "40", "--allow-skip"}, "--repo is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runFlat(context.Background(), tc.args, func(string) string { return "" }, &stdout, &stderr)
+			if code != 2 || !strings.Contains(stderr.String(), tc.want) {
+				t.Fatalf("exit %d, stderr %q; want exit 2 with %q", code, stderr.String(), tc.want)
+			}
+		})
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runFlat(context.Background(), []string{"-h"}, func(string) string { return "" }, &stdout, &stderr); code != 2 ||
+		!strings.Contains(stderr.String(), "-full-list-min-ms") || !strings.Contains(stderr.String(), "-acceptance") {
+		t.Fatalf("help does not document the floor and acceptance: exit %d, %s", code, &stderr)
 	}
 }

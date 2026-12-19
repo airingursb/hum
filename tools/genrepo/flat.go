@@ -16,6 +16,19 @@ import (
 // with --small subdirectories, grow to --large, measure again, and compare
 // p99. Also compare the time per entry of a full paged listing, so a fixed
 // first page cannot hide a slowdown while walking the entire directory.
+//
+// The full-list ratio is only judged when both median totals reach
+// --full-list-min-ms: below that a few milliseconds of fixed cost and jitter
+// decide the ratio, so 19.list.full is SKIPPED with the reason instead. A
+// skipped check fails the report unless --allow-skip, and --acceptance
+// forbids --allow-skip and requires the real sizes, so an acceptance run
+// passes 19.list.full only by measuring it.
+
+// Row 19 acceptance sizes; --acceptance refuses smaller runs.
+const (
+	flatAcceptanceSmall = 300
+	flatAcceptanceLarge = 3000
+)
 
 type flatOpts struct {
 	commonOpts
@@ -24,7 +37,9 @@ type flatOpts struct {
 	samples, warmup           int
 	listLimit, fullPageLimit  int
 	fullRuns                  int
+	fullMinMS                 float64
 	threshold                 float64
+	acceptance                bool
 }
 
 // sizeResult is one measured size.
@@ -54,6 +69,7 @@ type flatData struct {
 	WriteRatio    float64    `json:"write_p99_ratio"`
 	ListRatio     float64    `json:"list_first_page_p99_ratio"`
 	FullListRatio float64    `json:"full_list_per_entry_ratio"`
+	FullListMinMS float64    `json:"full_list_min_ms"`
 	Threshold     float64    `json:"threshold"`
 	Failures      []string   `json:"failures,omitempty"`
 }
@@ -73,13 +89,19 @@ func runFlat(ctx context.Context, args []string, getenv func(string) string, std
 	fs.IntVar(&o.listLimit, "list-limit", 0, "page size of the measured listing (0 = server default)")
 	fs.IntVar(&o.fullPageLimit, "full-page-limit", 1000, "page size of the full listing measured for time per entry")
 	fs.IntVar(&o.fullRuns, "full-list-runs", 5, "timed full listings at each size after one warm-up; the median total is used")
+	fs.Float64Var(&o.fullMinMS, "full-list-min-ms", 20, "median full-listing total (ms) both sizes must reach before 19.list.full is judged; below it the check is SKIPPED")
 	fs.Float64Var(&o.threshold, "threshold", 1.5, "maximum large/small ratio for write and first-page p99 and full-list time per entry")
+	fs.BoolVar(&o.acceptance, "acceptance", false, fmt.Sprintf("require --small >= %d, --large >= %d and no --allow-skip for row 19 acceptance", flatAcceptanceSmall, flatAcceptanceLarge))
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if o.acceptance && (o.small < flatAcceptanceSmall || o.large < flatAcceptanceLarge || o.allowSkip) {
+		fmt.Fprintf(stderr, "genrepo flat: --acceptance requires --small >= %d, --large >= %d and no --allow-skip\n", flatAcceptanceSmall, flatAcceptanceLarge)
+		return 2
+	}
 	if o.small < 1 || o.large <= o.small || o.filesPerDir < 1 || o.samples < 1 || o.warmup < 0 ||
-		o.batch < 1 || o.batch > 1000 || o.batchesPerDraft < 1 {
-		fmt.Fprintln(stderr, "genrepo flat: need 1 <= --small < --large, --files-per-dir >= 1, --samples >= 1, --warmup >= 0, 1 <= --batch <= 1000")
+		o.batch < 1 || o.batch > 1000 || o.batchesPerDraft < 1 || o.fullRuns < 1 || !(o.fullMinMS >= 0) {
+		fmt.Fprintln(stderr, "genrepo flat: need 1 <= --small < --large, --files-per-dir >= 1, --samples >= 1, --warmup >= 0, 1 <= --batch <= 1000, --full-list-runs >= 1, --full-list-min-ms >= 0")
 		return 2
 	}
 	seedRand(o.seed)
@@ -102,7 +124,8 @@ func runFlat(ctx context.Context, args []string, getenv func(string) string, std
 		Params: map[string]any{
 			"small": o.small, "large": o.large, "files_per_dir": o.filesPerDir, "batch": o.batch,
 			"batches_per_draft": o.batchesPerDraft, "samples": o.samples, "warmup": o.warmup,
-			"list_limit": o.listLimit, "full_page_limit": o.fullPageLimit, "full_list_runs": o.fullRuns, "threshold": o.threshold,
+			"list_limit": o.listLimit, "full_page_limit": o.fullPageLimit, "full_list_runs": o.fullRuns,
+			"full_list_min_ms": o.fullMinMS, "threshold": o.threshold, "acceptance": o.acceptance,
 		},
 	}
 	data, err := f.run(ctx)
@@ -140,7 +163,7 @@ func (f *flatRun) key(tag string) string {
 }
 
 func (f *flatRun) run(ctx context.Context) (*flatData, error) {
-	data := &flatData{Threshold: f.o.threshold}
+	data := &flatData{Threshold: f.o.threshold, FullListMinMS: f.o.fullMinMS}
 	// The directory must be new, or the subdirectory counts are wrong.
 	if t, err := f.k.c.Tree(ctx, client.TreeRequest{Path: f.dirPath(), Limit: 1}); err == nil && len(t.Entries) > 0 {
 		return data, fmt.Errorf("%s already has entries; pick a fresh --dir", f.dirPath())
@@ -353,9 +376,18 @@ func flatChecks(d *flatData) []Check {
 		Detail: fmt.Sprintf("%.6f ms/entry at %d subdirs (%d entries, %s ms) vs %.6f ms/entry at %d (%d entries, %s ms): ratio %s (threshold %.2f)",
 			d.Large.FullListPerEntryMS, d.Large.Subdirs, d.Large.FullListCount, fmtMS(d.Large.FullListMS),
 			d.Small.FullListPerEntryMS, d.Small.Subdirs, d.Small.FullListCount, fmtMS(d.Small.FullListMS), fmtRatio(d.FullListRatio), d.Threshold)}
-	if d.Small.FullListCount <= 0 || d.Large.FullListCount <= 0 || d.Small.FullListPerEntryMS <= 0 || d.Large.FullListPerEntryMS <= 0 {
+	switch {
+	case d.Small.FullListCount <= 0 || d.Large.FullListCount <= 0 || d.Small.FullListPerEntryMS <= 0 || d.Large.FullListPerEntryMS <= 0:
 		fullList.Detail = "no successful full listing with a positive time per entry at one of the sizes"
-	} else if d.FullListRatio <= d.Threshold {
+	case d.Small.FullListMS < d.FullListMinMS || d.Large.FullListMS < d.FullListMinMS:
+		// Fixed cost and jitter dominate a total this small, so the ratio
+		// says nothing about scaling; report it but do not judge it.
+		fullList.Status = Skipped
+		fullList.Detail = fmt.Sprintf("not judged: median full-listing total %s ms at %d subdirs and %s ms at %d, below --full-list-min-ms %s; "+
+			"the %.2f threshold is meant for real sizes (%d/%d subdirs), small runs only check the mechanics (measured ratio %s)",
+			fmtMS(d.Small.FullListMS), d.Small.Subdirs, fmtMS(d.Large.FullListMS), d.Large.Subdirs, fmtMS(d.FullListMinMS),
+			d.Threshold, flatAcceptanceSmall, flatAcceptanceLarge, fmtRatio(d.FullListRatio))
+	case d.FullListRatio <= d.Threshold:
 		fullList.Status = Pass
 	}
 	checks = append(checks, fullList)
@@ -411,7 +443,8 @@ func printFlat(w io.Writer, rep *Report, d *flatData) {
 				fmt.Fprintf(w, "| %d | %d | %d | %s | %.6f |\n", s.Subdirs, s.FullListCount, s.FullListPages, fmtMS(s.FullListMS), s.FullListPerEntryMS)
 			}
 		}
-		fmt.Fprintf(w, "\nFull-list time per entry ratio large/small: %s (threshold %.2f).\n\n", fmtRatio(d.FullListRatio), d.Threshold)
+		fmt.Fprintf(w, "\nFull-list time per entry ratio large/small: %s (threshold %.2f, judged only when both totals reach %s ms).\n\n",
+			fmtRatio(d.FullListRatio), d.Threshold, fmtMS(d.FullListMinMS))
 		fmt.Fprintln(w, "Information only (not judged):")
 		fmt.Fprintln(w)
 		for _, s := range []sizeResult{d.Small, d.Large} {

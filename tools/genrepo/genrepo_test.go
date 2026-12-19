@@ -29,15 +29,29 @@ func TestAgainstRealHumd(t *testing.T) {
 	t.Run("flat", func(t *testing.T) {
 		out := filepath.Join(t.TempDir(), "flat.json")
 		// Tiny sizes are all noise, so the threshold only has to keep the
-		// mechanics honest here; real runs use the default 1.5.
+		// mechanics honest here; real runs use the default 1.5. The full
+		// listing takes a few milliseconds here, so a floor no tiny run can
+		// reach makes 19.list.full skip every time rather than only when
+		// the machine happens to be fast; --allow-skip lets the rest pass.
 		code, stdout, stderr := h.genrepo(ctx, "flat", "--small", "10", "--large", "40", "--files-per-dir", "2",
-			"--batch", "15", "--batches-per-draft", "2", "--samples", "10", "--warmup", "2", "--full-page-limit", "7", "--threshold", "50", "--out", out)
+			"--batch", "15", "--batches-per-draft", "2", "--samples", "10", "--warmup", "2", "--full-page-limit", "7",
+			"--full-list-runs", "3", "--full-list-min-ms", "600000", "--threshold", "50", "--allow-skip", "--out", out)
 		if code != 0 {
 			t.Fatalf("flat exit %d\n%s\n%s", code, stdout, stderr)
 		}
 		rep := readReport(t, out)
-		if !rep.Pass {
-			t.Fatalf("report does not pass: %s", stdout)
+		if !rep.Pass || len(rep.Skipped) != 1 || rep.Skipped[0] != "19.list.full" || !strings.Contains(stdout, "not a full acceptance run") {
+			t.Fatalf("report must pass with only 19.list.full skipped: pass %v, skipped %v\n%s", rep.Pass, rep.Skipped, stdout)
+		}
+		for _, c := range rep.Checks {
+			switch {
+			case c.ID == "19.list.full":
+				if c.Status != Skipped || !strings.Contains(c.Detail, "below --full-list-min-ms 600000.00") {
+					t.Fatalf("19.list.full must skip with the reason: %+v", c)
+				}
+			case c.Status != Pass:
+				t.Errorf("%s %s: %s %s %v", c.ID, c.Name, c.Status, c.Detail, c.Evidence)
+			}
 		}
 		var d flatData
 		remarshal(t, rep.Data, &d)
