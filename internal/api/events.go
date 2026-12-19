@@ -240,7 +240,9 @@ func (rc *reqCtx) createWebhook() (writeOp, error) {
 			in.Idem = idem
 			return rc.s.webhooks.CreateWebhook(ctx, rc.caller, in)
 		},
-		wire: wireAs(func(r CreatedWebhook) any { return wireWebhookCreated{Webhook: toWebhook(r.Webhook), Secret: r.Secret} }),
+		// The signing secret is sent once and never stored for replay (D38, D40).
+		wire:   wireAs(func(r CreatedWebhook) any { return wireWebhookCreated{Webhook: toWebhook(r.Webhook), Secret: r.Secret} }),
+		secret: webhookSecretReply,
 	}, nil
 }
 
