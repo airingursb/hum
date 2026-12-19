@@ -245,14 +245,28 @@ func TestRetentionReclaimIsReadCommitted(t *testing.T) {
 		t.Fatalf("database default isolation %q", iso)
 	}
 
+	// The reference is inserted straight into draft_files on another
+	// connection and committed, not written through WriteChanges: with R4 a
+	// writer reusing marked content first locks the same blobs row FOR
+	// UPDATE and would wait here for the reclaim's commit while the reclaim
+	// waits for this hook to return. A plain row insert stands for "a
+	// reference committed after the rows were locked" with or without R4.
+	var pathID int64
+	must(t, e.pool.QueryRow(e.ctx, `SELECT path_id FROM paths WHERE path = '/kb/state/a.json'`).Scan(&pathID))
+	hh := h(reused)
+	var refErr error
 	e.svc.retentionHook = func(s string) {
 		if s != "reclaim:locked" {
 			return
 		}
 		e.svc.retentionHook = nil
-		e.write(e.admin, d.Draft.ID, 0, put("/kb/reuse.txt", reused))
+		ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+		defer cancel()
+		_, refErr = e.pool.Exec(ctx, `INSERT INTO draft_files (draft_id, path_id, base_blob, base_mode, new_blob, new_mode, rev)
+		  VALUES ($1, $2, NULL, NULL, $3, $4, 1)`, d.Draft.ID, pathID, hh[:], int16(core.ModeFile))
 	}
 	rep := e.reclaim()
+	must(t, refErr)
 	if rep.Kept != 1 || rep.Deleted != 5 {
 		t.Fatalf("reclaim %+v: the reference committed after the lock was not seen", rep)
 	}
