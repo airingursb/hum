@@ -172,7 +172,7 @@ func TestLevelRouterUnknownLevel(t *testing.T) {
 	dir := t.TempDir()
 	r, _ := newFSRouter(t, DefaultLevels(), dir) // levels 0..2
 	h := randHash()
-	for _, k := range []string{BlobKey(3, h, false), StagingLevelKey(7, "d_1", "u_1")} {
+	for _, k := range []string{BlobKey(3, h, false), StagingLevelKey(7, "d_1", "u_1"), BundleLevelKey(3, "edge", "x.bundle")} {
 		if err := r.Put(ctx, k, 1, strings.NewReader("x")); !errors.Is(err, ErrUnknownLevel) {
 			t.Fatalf("Put %s: %v", k, err)
 		}
@@ -206,7 +206,7 @@ func TestLevelRouterUnknownLevel(t *testing.T) {
 		}
 	}
 	// A route for a level the config does not have is refused.
-	if _, err := NewLevelRouter(core.DefaultLevelConfig(), r.main.store, map[core.Level]LevelRoute{5: {Prefix: "x"}}); !errors.Is(err, ErrUnknownLevel) {
+	if _, err := newLevelRouter(core.DefaultLevelConfig(), r.main.store, map[core.Level]LevelRoute{5: {Prefix: "x"}}); !errors.Is(err, ErrUnknownLevel) {
 		t.Fatalf("route for level 5: %v", err)
 	}
 	if _, err := OpenLevelRouter(threeLevels(map[core.Level]LevelStorage{4: {Prefix: "x"}}), MainBackend{FSDir: dir}); !errors.Is(err, ErrUnknownLevel) {
@@ -238,6 +238,17 @@ func TestKeyLevel(t *testing.T) {
 		{"blobs/l32768/x", 0, false, true, "too large"},
 		{"blobs/l1x/x", 0, false, true, "trailing junk"},
 		{"staging/l1x/d", 0, false, true, "staging trailing junk"},
+		{"backup/bundles/l2/edge/2026-12-20.bundle", 2, true, false, "bundle l2"},
+		{"backup/bundles/l0/edge/x/y", 0, true, false, "bundle l0, deeper"},
+		{"backup/bundles/l2/2026-12-20.bundle", 0, false, false, "legacy bundle of repo l2"},
+		{"backup/bundles/edge/2026-12-20.bundle", 0, false, false, "legacy bundle"},
+		{"backup/bundles/l2", 0, false, false, "bundles, level segment only"},
+		{"backup/bundles/lunch/a/b", 0, false, false, "bundle of repo lunch"},
+		{"backup/bundles/l01/edge/x", 0, false, true, "bundle leading zero"},
+		{"backup/bundles/l32768/edge/x", 0, false, true, "bundle too large"},
+		{"backup/bundles/l1x/edge/x", 0, false, true, "bundle trailing junk"},
+		{"backup/l2/edge/x", 0, false, false, "backup, not bundles"},
+		{"backups/bundles/l2/edge/x", 0, false, false, "backups/ root"},
 	}
 	for _, c := range cases {
 		lvl, ok, err := KeyLevel(c.key)
@@ -248,6 +259,114 @@ func TestKeyLevel(t *testing.T) {
 	if got := StagingLevelKey(2, "d_1", "u_2"); got != "staging/l2/d_1/u_2" {
 		t.Fatalf("StagingLevelKey = %s", got)
 	}
+	if got := BundleLevelKey(2, "edge", "2026-12-20.bundle"); got != "backup/bundles/l2/edge/2026-12-20.bundle" {
+		t.Fatalf("BundleLevelKey = %s", got)
+	}
+}
+
+// Cold-backup bundles at a level go where that level's blobs go; bundles
+// from before levels, including those of a repo named "l2", stay on the
+// main backend.
+func TestLevelRouterBundleKeys(t *testing.T) {
+	ctx := context.Background()
+	mainDir, restricted := t.TempDir(), t.TempDir()
+	r, _ := newFSRouter(t, threeLevels(map[core.Level]LevelStorage{
+		0: {Prefix: "pub"},
+		2: {Dir: restricted},
+	}), mainDir)
+	f := func(root, k string) string { return filepath.Join(root, filepath.FromSlash(k)) }
+	put := func(k, body string) {
+		t.Helper()
+		if err := r.Put(ctx, k, int64(len(body)), strings.NewReader(body)); err != nil {
+			t.Fatalf("Put %s: %v", k, err)
+		}
+	}
+
+	b2 := BundleLevelKey(2, "edge", "2026-12-20.bundle")
+	b0 := BundleLevelKey(0, "edge", "2026-12-20.bundle")
+	b1 := BundleLevelKey(1, "edge", "2026-12-20.bundle")
+	legacyL2 := "backup/bundles/l2/2026-12-20.bundle" // repo named l2, pre-level key
+	legacy := "backup/bundles/edge/2026-12-19.bundle"
+	put(b2, "two")
+	put(b0, "zero")
+	put(b1, "one")
+	put(legacyL2, "legacy l2 repo")
+	put(legacy, "legacy")
+
+	if got := fileBytes(t, f(restricted, b2)); string(got) != "two" {
+		t.Fatalf("l2 bundle = %q", got)
+	}
+	noFile(t, f(mainDir, b2))
+	if got := fileBytes(t, f(mainDir, "pub/"+b0)); string(got) != "zero" {
+		t.Fatalf("l0 bundle = %q", got)
+	}
+	noFile(t, f(mainDir, b0))
+	if got := fileBytes(t, f(mainDir, b1)); string(got) != "one" {
+		t.Fatalf("l1 bundle = %q", got)
+	}
+	if got := fileBytes(t, f(mainDir, legacyL2)); string(got) != "legacy l2 repo" {
+		t.Fatalf("legacy bundle of repo l2 = %q", got)
+	}
+	noFile(t, f(restricted, legacyL2))
+	if got := fileBytes(t, f(mainDir, legacy)); string(got) != "legacy" {
+		t.Fatalf("legacy bundle = %q", got)
+	}
+
+	// Route names the backend and key callers used to build by hand.
+	if st, k, err := r.Route(b2); err != nil || st == r.main.store || k != b2 {
+		t.Fatalf("Route(%s) = %v, %s, %v", b2, st, k, err)
+	}
+	if st, k, err := r.Route(b0); err != nil || st != r.main.store || k != "pub/"+b0 {
+		t.Fatalf("Route(%s) = %v, %s, %v", b0, st, k, err)
+	}
+	for _, k := range []string{legacyL2, legacy, "backup/bundles/l2"} {
+		if st, k2, err := r.Route(k); err != nil || st != r.main.store || k2 != k {
+			t.Fatalf("Route(%s) = %v, %s, %v", k, st, k2, err)
+		}
+	}
+
+	// Reads, signed URLs, Exists, Copy and Delete follow the same route.
+	if got := mustRead(t)(r.Get(ctx, b2)); string(got) != "two" {
+		t.Fatalf("Get l2 bundle = %q", got)
+	}
+	if got := mustRead(t)(r.GetRange(ctx, b0, 1, 2)); string(got) != "er" {
+		t.Fatalf("GetRange l0 bundle = %q", got)
+	}
+	if ok, err := r.Exists(ctx, b2); !ok || err != nil {
+		t.Fatalf("Exists l2 bundle = %v, %v", ok, err)
+	}
+	u, err := r.SignGet(ctx, b2, core.DownloadURLLifetime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(u, "/@l2/") {
+		t.Fatalf("SignGet l2 bundle = %s, want the level dir's URL segment", u)
+	}
+	if code, body := httpFetch(t)(u); code != http.StatusOK || string(body) != "two" {
+		t.Fatalf("GET signed l2 bundle = %d %q", code, body)
+	}
+	copied := BundleLevelKey(2, "edge", "copy.bundle")
+	if err := r.Copy(ctx, legacy, copied); err != nil {
+		t.Fatal(err)
+	}
+	if got := fileBytes(t, f(restricted, copied)); string(got) != "legacy" {
+		t.Fatalf("legacy -> l2 bundle copy = %q", got)
+	}
+	noFile(t, f(mainDir, copied))
+	if err := r.Delete(ctx, b2); err != nil {
+		t.Fatal(err)
+	}
+	noFile(t, f(restricted, b2))
+	if got := fileBytes(t, f(mainDir, legacyL2)); string(got) != "legacy l2 repo" {
+		t.Fatal("deleting the l2 bundle touched the legacy bundle of repo l2")
+	}
+
+	// A malformed level segment followed by two segments is a bad key, not
+	// a legacy bundle on the main backend.
+	if err := r.Put(ctx, "backup/bundles/l02/edge/x.bundle", 1, strings.NewReader("x")); !errors.Is(err, ErrBadKey) {
+		t.Fatalf("Put with level l02: %v", err)
+	}
+	noFile(t, f(mainDir, "backup/bundles/l02/edge/x.bundle"))
 }
 
 func TestLevelRouterCopyFS(t *testing.T) {
@@ -349,7 +468,7 @@ func TestLevelRouterCopyChecksLength(t *testing.T) {
 		body string
 		size int64
 	}{{"short", 10}, {"much too long", 4}} {
-		r, err := NewLevelRouter(core.DefaultLevelConfig(), lyingStore{ObjectStore: mainFS, body: c.body, size: c.size},
+		r, err := newLevelRouter(core.DefaultLevelConfig(), lyingStore{ObjectStore: mainFS, body: c.body, size: c.size},
 			map[core.Level]LevelRoute{2: {Store: other}})
 		if err != nil {
 			t.Fatal(err)
@@ -363,7 +482,7 @@ func TestLevelRouterCopyChecksLength(t *testing.T) {
 		}
 	}
 	// A source that cannot report sizes is refused instead of buffered.
-	r, err := NewLevelRouter(core.DefaultLevelConfig(), plainStore{mainFS}, map[core.Level]LevelRoute{2: {Store: other}})
+	r, err := newLevelRouter(core.DefaultLevelConfig(), plainStore{mainFS}, map[core.Level]LevelRoute{2: {Store: other}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +719,7 @@ func TestLevelRouterCopyS3FS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := NewLevelRouter(core.DefaultLevelConfig(), fs, map[core.Level]LevelRoute{2: {Store: s3}})
+	r, err := newLevelRouter(core.DefaultLevelConfig(), fs, map[core.Level]LevelRoute{2: {Store: s3}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -774,13 +893,32 @@ func TestLevelRouterFSSignedURLBypass(t *testing.T) {
 		}
 		b, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		switch resp.StatusCode {
-		case http.StatusForbidden, http.StatusNotFound:
-		case http.StatusMovedPermanently:
-			// The mux's own redirect to the cleaned path: no content, and
-			// the cleaned target is a request of its own.
-			if loc := resp.Header.Get("Location"); strings.Contains(loc, "..") || strings.Contains(loc, "//@") {
+		switch {
+		case resp.StatusCode == http.StatusForbidden, resp.StatusCode == http.StatusNotFound:
+		case resp.StatusCode >= 300 && resp.StatusCode < 400:
+			// The mux's own redirect to the cleaned path (301 on older Go,
+			// 307 on newer): no content, and the cleaned target is a
+			// request of its own. Following it must not give the
+			// restricted content either, unless the request already
+			// carried the level 2 signature (then the target is just the
+			// legit URL).
+			loc := resp.Header.Get("Location")
+			if strings.Contains(loc, "..") || strings.Contains(loc, "//@") {
 				t.Errorf("server %s redirects to %s", p, loc)
+			}
+			target, err := resp.Request.URL.Parse(loc)
+			if err != nil {
+				t.Errorf("server %s redirects to unparsable %q: %v", p, loc, err)
+				break
+			}
+			tr, err := noRedirect.Get(target.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tb, _ := io.ReadAll(tr.Body)
+			tr.Body.Close()
+			if strings.Contains(string(tb), secret) && !strings.HasSuffix(p, l2q) {
+				t.Errorf("server %s redirects to %s, which returns the restricted content", p, loc)
 			}
 		default:
 			t.Errorf("server %s = %d", p, resp.StatusCode)
@@ -826,7 +964,7 @@ func TestLevelRouterPingConcurrentAndNamed(t *testing.T) {
 	mainS := &pingStore{fs, wait(nil)}
 	l0 := &pingStore{fs, wait(nil)}
 	l2 := &pingStore{fs, wait(errors.New("disk gone"))}
-	r, err := NewLevelRouter(core.DefaultLevelConfig(), mainS, map[core.Level]LevelRoute{0: {Store: l0}, 2: {Store: l2}})
+	r, err := newLevelRouter(core.DefaultLevelConfig(), mainS, map[core.Level]LevelRoute{0: {Store: l0}, 2: {Store: l2}})
 	if err != nil {
 		t.Fatal(err)
 	}
