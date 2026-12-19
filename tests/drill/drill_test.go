@@ -9,10 +9,15 @@
 //     line (the same run on the source, to tell a bad source from a bad
 //     restore); it must be all green;
 //  4. a git bundle of every repo from the source and from the restored
-//     database with the same committer; the head commits must be equal;
-//  5. clone the restored database's bundle with plain git and compare the
+//     database with the same committer, at the repo's highest level (the
+//     way tools/humbundle decides it), under backup/bundles/l{level}/; the
+//     head commits must be equal;
+//  5. read the restored database's bundle back by repo, level and day
+//     (gitbridge.OpenRepoBundle), clone it with plain git and compare the
 //     tree of every commit that stands for a hum version with that version
-//     read back through the restored hum.
+//     read back through the restored hum; then check that a bundle under the
+//     key from before levels (backup/bundles/<repo>/<day>.bundle) is still
+//     read back.
 //
 // Each step's time, row counts, object counts and bundle sizes go into a
 // JSON and a Markdown report under t.TempDir() (and, to keep them, under the
@@ -120,6 +125,28 @@ func newHum(t *testing.T, db *pgtest.DB, objects *store.FSStore) *hum {
 	}
 	b := gb.New(svc, gb.Config{WorkDir: t.TempDir(), Committer: committer})
 	return &hum{t: t, ctx: context.Background(), db: db, objects: objects, svc: svc, bridge: b}
+}
+
+// repoLevelSQL is tools/humbundle's: the highest blobs.level of the blobs
+// that interval rows (any line) under a repo's prefix refer to; NULL when
+// there is none. The drill decides a bundle's level the same way.
+const repoLevelSQL = `SELECT max(b.level)
+FROM repos r
+JOIN paths p ON p.path LIKE replace(replace(replace(r.prefix, '\', '\\'), '%', '\%'), '_', '\_') || '%' ESCAPE '\'
+JOIN path_versions pv ON pv.path_id = p.path_id
+JOIN blobs b ON b.sha256 = pv.blob
+WHERE r.name = $1 AND NOT p.is_dir`
+
+// repoLevel is the level a bundle of repo is stored at, as humbundle
+// decides it; the default level when the repo has no interval row.
+func (h *hum) repoLevel(repo string) core.Level {
+	h.t.Helper()
+	var top *int16
+	h.must(h.db.Pool.QueryRow(h.ctx, repoLevelSQL, repo).Scan(&top))
+	if top == nil {
+		return core.DefaultLevelConfig().Default
+	}
+	return core.Level(*top)
 }
 
 func (h *hum) must(err error) {
@@ -620,15 +647,18 @@ type verifyRun struct {
 }
 
 type bundlePair struct {
-	Repo       string `json:"repo"`
-	SourceHead string `json:"source_head"`
-	RestHead   string `json:"restored_head"`
-	Same       bool   `json:"same"`
-	Seq        int64  `json:"seq"`
-	Commits    int    `json:"commits"`
-	SourceSize int64  `json:"source_size"`
-	RestSize   int64  `json:"restored_size"`
-	Imported   string `json:"imported_head,omitempty"`
+	Repo       string     `json:"repo"`
+	Level      core.Level `json:"level"`
+	Key        string     `json:"key"`         // the restored side's bundle
+	LegacyRead bool       `json:"legacy_read"` // an old-format key of the same bytes read back (5b)
+	SourceHead string     `json:"source_head"`
+	RestHead   string     `json:"restored_head"`
+	Same       bool       `json:"same"`
+	Seq        int64      `json:"seq"`
+	Commits    int        `json:"commits"`
+	SourceSize int64      `json:"source_size"`
+	RestSize   int64      `json:"restored_size"`
+	Imported   string     `json:"imported_head,omitempty"`
 }
 
 type cloneCheck struct {
@@ -719,9 +749,9 @@ func (r *report) markdown() string {
 	for _, v := range r.Verify {
 		fmt.Fprintf(&b, "| %s | %s | %s | %v | %.3f | %s |\n", v.DB, v.Ref, v.Checks, v.OK, v.Seconds, strings.ReplaceAll(v.Summary, "|", "\\|"))
 	}
-	b.WriteString("\n## git bundle\n\n| 仓 | 原库头提交 | 新库头提交 | 一致 | 最后涉及该仓的主线版本 | hum 生成的提交 | 原库 bundle 字节 | 新库 bundle 字节 |\n|---|---|---|---|---:|---:|---:|---:|\n")
+	b.WriteString("\n## git bundle\n\n| 仓 | 级别 | 新库 bundle 键 | 原库头提交 | 新库头提交 | 一致 | 最后涉及该仓的主线版本 | hum 生成的提交 | 原库 bundle 字节 | 新库 bundle 字节 | 旧格式键能读回 |\n|---|---:|---|---|---|---|---:|---:|---:|---:|---|\n")
 	for _, p := range r.Bundles {
-		fmt.Fprintf(&b, "| %s | %s | %s | %v | %d | %d | %d | %d |\n", p.Repo, p.SourceHead, p.RestHead, p.Same, p.Seq, p.Commits, p.SourceSize, p.RestSize)
+		fmt.Fprintf(&b, "| %s | %d | `%s` | %s | %s | %v | %d | %d | %d | %d | %v |\n", p.Repo, p.Level, p.Key, p.SourceHead, p.RestHead, p.Same, p.Seq, p.Commits, p.SourceSize, p.RestSize, p.LegacyRead)
 	}
 	b.WriteString("\n## 从新库 bundle 克隆后逐版本比树\n\n| 仓 | 克隆里的提交 | 比过的版本 | 旁支提交（不比） | 比过的文件条目 |\n|---|---:|---:|---:|---:|\n")
 	for _, c := range r.Clones {
@@ -783,7 +813,7 @@ func (r *report) logSummary(t *testing.T) {
 	t.Logf("  export %d files, %d rows, %d bytes; content objects %d (%d bytes)",
 		r.Export.Files, r.Export.Rows, r.Export.Bytes, r.History.ContentObjects, r.History.ContentBytes)
 	for _, p := range r.Bundles {
-		t.Logf("  bundle %-5s head %s same=%v size %d/%d commits %d", p.Repo, p.RestHead, p.Same, p.SourceSize, p.RestSize, p.Commits)
+		t.Logf("  bundle %-5s l%d %s head %s same=%v size %d/%d commits %d legacy_read=%v", p.Repo, p.Level, p.Key, p.RestHead, p.Same, p.SourceSize, p.RestSize, p.Commits, p.LegacyRead)
 	}
 	for _, c := range r.Clones {
 		t.Logf("  clone  %-5s %d commits, %d versions compared, %d side commits, %d file entries", c.Repo, c.Commits, c.Compared, c.SideMerged, c.Files)
@@ -968,7 +998,11 @@ func TestRestoreDrill(t *testing.T) {
 		}
 	}
 
-	// 4. bundles from both databases with the same committer
+	// 4. bundles from both databases with the same committer, each at its
+	// repo's highest level (decided the way humbundle does, on each side's
+	// own database). Both sides share one object store: the restored side
+	// takes the default key of bundleDay, the source side an extra key under
+	// the same level directory.
 	srcBundles := map[string]gb.BundleResult{}
 	dstBundles := map[string]gb.BundleResult{}
 	for _, side := range []struct {
@@ -979,7 +1013,12 @@ func TestRestoreDrill(t *testing.T) {
 		start = time.Now()
 		var total int64
 		for _, repo := range repoNames {
-			res, err := side.h.bridge.Bundle(ctx, side.h.root, objects, gb.BundleRequest{Repo: repo, Key: "drill/" + side.name + "/" + repo + ".bundle"})
+			level := side.h.repoLevel(repo)
+			req := gb.BundleRequest{Repo: repo, Level: &level, Now: bundleDay}
+			if side.name == "source" {
+				req.Key = fmt.Sprintf("backup/bundles/l%d/%s/drill-source.bundle", level, repo)
+			}
+			res, err := side.h.bridge.Bundle(ctx, side.h.root, objects, req)
 			if err != nil {
 				rep.step("4 bundle "+side.name, start, false, repo+": "+err.Error())
 				t.Fatalf("bundle %s from %s: %v", repo, side.name, err)
@@ -991,18 +1030,28 @@ func TestRestoreDrill(t *testing.T) {
 	}
 	for _, repo := range repoNames {
 		s, d := srcBundles[repo], dstBundles[repo]
-		p := bundlePair{Repo: repo, SourceHead: s.Head, RestHead: d.Head, Same: s.Head == d.Head && s.Head != "",
+		p := bundlePair{Repo: repo, Level: d.Level, Key: d.Key, SourceHead: s.Head, RestHead: d.Head, Same: s.Head == d.Head && s.Head != "",
 			Seq: d.Seq, Commits: d.Commits, SourceSize: s.Size, RestSize: d.Size, Imported: d.SourceHead}
 		rep.Bundles = append(rep.Bundles, p)
-		if !p.Same || s.Seq != d.Seq || s.Commits != d.Commits {
+		if !p.Same || s.Seq != d.Seq || s.Commits != d.Commits || s.Level != d.Level {
 			rep.problem(t, "bundle %s: source %+v, restored %+v", repo, s, d)
 		}
 		if d.Commits <= 0 {
 			rep.problem(t, "bundle %s: %d commits built from hum, want > 0", repo, d.Commits)
 		}
+		// the key carries the level: backup/bundles/l{level}/<repo>/<day>.bundle
+		if want := gb.BundleKey(d.Level, repo, bundleDay); d.Key != want {
+			rep.problem(t, "bundle %s: restored key %q, want %q", repo, d.Key, want)
+		}
+		for _, r := range []gb.BundleResult{s, d} {
+			if lvl, ok, err := gb.BundleKeyLevel(r.Key); err != nil || !ok || lvl != r.Level {
+				rep.problem(t, "bundle %s: key %q has level segment %d (ok=%v, err=%v), bundle level %d", repo, r.Key, lvl, ok, err, r.Level)
+			}
+		}
 	}
 
-	// 5. clone each restored bundle and compare every version's tree
+	// 5. clone each restored bundle (read back by repo, level and day, as a
+	// restore would) and compare every version's tree
 	start = time.Now()
 	gitIDs := dst.gitSHA1s()
 	allOK := true
@@ -1023,6 +1072,44 @@ func TestRestoreDrill(t *testing.T) {
 		allOK = allOK && ok
 	}
 	rep.step("5 clone and compare", start, allOK, "")
+
+	// 5b. a bundle written before levels (backup/bundles/<repo>/<day>.bundle,
+	// no level segment, main backend) is still read back by repo, level and
+	// day: put each restored bundle's bytes there for legacyDay, where no
+	// levelled bundle exists, and read it back. A stale old-format key on
+	// bundleDay must not shadow the levelled bundle of that day.
+	start = time.Now()
+	legacyOK := true
+	for i := range rep.Bundles {
+		p := &rep.Bundles[i]
+		repo := p.Repo
+		d := dstBundles[repo]
+		data, _ := readBundle(t, objects, d.Level, repo, bundleDay)
+		ok := true
+		legacy := gb.LegacyBundleKey(repo, legacyDay)
+		if _, levelled, err := gb.BundleKeyLevel(legacy); levelled || err != nil {
+			rep.problem(t, "old-format key %q read as levelled (ok=%v, err=%v)", legacy, levelled, err)
+			ok = false
+		}
+		if err := objects.Put(ctx, legacy, int64(len(data)), bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		if got, key := readBundle(t, objects, d.Level, repo, legacyDay); key != legacy || !bytes.Equal(got, data) {
+			rep.problem(t, "old-format bundle of %s: read %d bytes from %q, wrote %d bytes to %q", repo, len(got), key, len(data), legacy)
+			ok = false
+		}
+		stale := []byte("not a bundle\n")
+		if err := objects.Put(ctx, gb.LegacyBundleKey(repo, bundleDay), int64(len(stale)), bytes.NewReader(stale)); err != nil {
+			t.Fatal(err)
+		}
+		if got, key := readBundle(t, objects, d.Level, repo, bundleDay); key != d.Key || !bytes.Equal(got, data) {
+			rep.problem(t, "bundle of %s on %s: an old-format key shadows the levelled one (read %q, %d bytes)", repo, bundleDay.Format("2006-01-02"), key, len(got))
+			ok = false
+		}
+		p.LegacyRead = ok
+		legacyOK = legacyOK && ok
+	}
+	rep.step("5b read old-format keys", start, legacyOK, "backup/bundles/<repo>/"+legacyDay.Format("2006-01-02")+".bundle")
 
 	// 6. the restored database reads and writes; keys came along
 	start = time.Now()
@@ -1098,6 +1185,29 @@ func readManifest(t *testing.T, objects *store.FSStore, key string) backup.Manif
 	return m
 }
 
+// bundleDay dates the restored side's bundles (their default key);
+// legacyDay is the day an old-format bundle key is planted for (5b).
+var (
+	bundleDay = time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	legacyDay = bundleDay.AddDate(0, 0, -1)
+)
+
+// readBundle opens repo's bundle of day the way a restore does
+// (gitbridge.OpenRepoBundle) and returns its bytes and the key it came from.
+func readBundle(t *testing.T, objects gb.BundleStore, level core.Level, repo string, day time.Time) ([]byte, string) {
+	t.Helper()
+	rc, key, err := gb.OpenRepoBundle(context.Background(), objects, level, repo, day)
+	if err != nil {
+		t.Fatalf("open bundle %s l%d %s: %v", repo, level, day.Format("2006-01-02"), err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data, key
+}
+
 var humChangeset = regexp.MustCompile(`(?m)^Hum-Changeset: (\S+)@(\d+)$`)
 
 // gitMode is the git tree mode of a hum file mode.
@@ -1121,14 +1231,15 @@ func gitMode(m core.Mode) string {
 func compareClone(t *testing.T, rep *report, h *hum, objects *store.FSStore, repo string, res gb.BundleResult, gitIDs map[core.Hash]string) (cloneCheck, bool) {
 	t.Helper()
 	cc := cloneCheck{Repo: repo}
-	rc, err := objects.Get(h.ctx, res.Key)
-	if err != nil {
-		t.Fatal(err)
+	ok := true
+	data, key := readBundle(t, objects, res.Level, repo, bundleDay)
+	if key != res.Key {
+		rep.problem(t, "%s: bundle read back from %q, written to %q", repo, key, res.Key)
+		ok = false
 	}
-	data, err := io.ReadAll(rc)
-	rc.Close()
-	if err != nil {
-		t.Fatal(err)
+	if int64(len(data)) != res.Size {
+		rep.problem(t, "%s: bundle read back %d bytes, wrote %d", repo, len(data), res.Size)
+		ok = false
 	}
 	tmp := t.TempDir()
 	file := filepath.Join(tmp, repo+".bundle")
@@ -1138,7 +1249,6 @@ func compareClone(t *testing.T, rep *report, h *hum, objects *store.FSStore, rep
 	clone := filepath.Join(tmp, "clone")
 	gitRun(t, tmp, "", "clone", "-q", file, clone)
 	gitRun(t, clone, "", "fsck", "--no-dangling", "--strict")
-	ok := true
 	if head := gitRun(t, clone, "", "rev-parse", "HEAD"); head != res.Head {
 		rep.problem(t, "%s: clone HEAD %s, bundle head %s", repo, head, res.Head)
 		ok = false
