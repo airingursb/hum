@@ -1,0 +1,362 @@
+package gitbridge
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/airingursb/hum/internal/core"
+)
+
+// Cold backup git bundle (16.3): the whole history of one repo — the imported
+// history plus the commits hum's export rules give every main changeset after
+// the cutover (12.4, 12.11) — as one `git bundle`, put in object storage, so
+// that plain git can read the history back when hum and PostgreSQL are both
+// gone, and so a restore drill has a head commit to compare against.
+//
+// A bundle is read-only towards core: it builds the same commits Export
+// would, with the same code (exportRun.apply), but never calls RecordExport,
+// so repos.last_exported_*, git_map and export_trees stay as they are and the
+// real export is not affected.
+//
+// The imported history cannot come out of hum: side commits brought in by
+// merges are only git_map rows (their trees and blobs were never stored), so
+// the objects of the history before the cutover are fetched from a git remote
+// that has it (the export remote, normally). Everything after the cutover is
+// built from core.
+
+// BundleObjects is where a bundle is uploaded; core.ObjectStore satisfies it.
+type BundleObjects interface {
+	Put(ctx context.Context, key string, size int64, body io.Reader) error
+}
+
+// BundleRequest is one cold backup of one repo.
+type BundleRequest struct {
+	Repo string
+	// Remote holds the imported history (needed only for an imported repo);
+	// default: the repo's export_remote, then its remote_url.
+	Remote string
+	// Branch is the branch name inside the bundle; default the repo's default
+	// branch, else "main".
+	Branch string
+	// Key is the object key; default BundleKey(Repo, Now).
+	Key string
+	// Now dates the default key; zero means time.Now().
+	Now time.Time
+}
+
+// BundleResult says what was uploaded.
+type BundleResult struct {
+	Repo string `json:"repo"`
+	Key  string `json:"key"`
+	Size int64  `json:"size"`
+	// Head is the bundle's head commit: what an export of the whole of main
+	// would leave on the branch.
+	Head   string `json:"head"`
+	Branch string `json:"branch"`
+	// Seq is the last main changeset examined.
+	Seq int64 `json:"seq"`
+	// Commits is the number of commits built from hum (after the cutover).
+	Commits int `json:"commits"`
+	// SourceHead is the imported head the hum commits start from; empty for a
+	// repo that was never imported.
+	SourceHead string `json:"source_head,omitempty"`
+	Remote     string `json:"remote,omitempty"`
+}
+
+// ErrNothingToBundle: the repo has no exported commit and no imported
+// history, so there is no branch to put in a bundle.
+var ErrNothingToBundle = errors.New("gitbridge: repo has no history to bundle")
+
+// BundleKey is the default object key: backup/bundles/<repo>/<UTC date>.bundle.
+func BundleKey(repo string, now time.Time) string {
+	return "backup/bundles/" + repo + "/" + now.UTC().Format("2006-01-02") + ".bundle"
+}
+
+// bundleReader is what finding the imported head needs beyond Core.
+type bundleReader interface {
+	Refs(ctx context.Context, c core.Caller) ([]core.RefInfo, error)
+	Changeset(ctx context.Context, c core.Caller, ref string, seq int64) (core.Changeset, error)
+}
+
+// Bundle writes the repo's full history into a temporary bare repo, makes a
+// bundle of it (`git bundle create --all`), checks it and uploads it to
+// objects. It never records export progress.
+func (b *Bridge) Bundle(ctx context.Context, c core.Caller, objects BundleObjects, req BundleRequest) (BundleResult, error) {
+	res := BundleResult{Repo: req.Repo}
+	if objects == nil {
+		return res, errors.New("gitbridge: Bundle needs an object store")
+	}
+	if b.cfg.Committer.Name == "" || b.cfg.Committer.Email == "" {
+		return res, errors.New("gitbridge: Config.Committer is required for a bundle (it is part of every exported commit)")
+	}
+	repo, err := findRepo(ctx, b.core, c, req.Repo)
+	if err != nil {
+		return res, err
+	}
+	if err := requireRepoScope(c, repo); err != nil {
+		return res, err
+	}
+	branch := req.Branch
+	if branch == "" {
+		branch = repo.DefaultBranch
+	}
+	if branch == "" {
+		branch = "main"
+	}
+	if err := ValidateBranch(branch); err != nil {
+		return res, err
+	}
+	res.Branch = branch
+	res.Key = req.Key
+	if res.Key == "" {
+		now := req.Now
+		if now.IsZero() {
+			now = time.Now()
+		}
+		res.Key = BundleKey(repo.Name, now)
+	}
+
+	work, err := os.MkdirTemp(b.cfg.WorkDir, "hum-bundle-")
+	if err != nil {
+		return res, err
+	}
+	defer os.RemoveAll(work)
+	g := b.git(work)
+	if _, err := g.run(ctx, work, "", "", nil, "init", "--bare", "-q", "repo.git"); err != nil {
+		return res, err
+	}
+	dir := filepath.Join(work, "repo.git")
+	run := &exportRun{b: b, ctx: ctx, c: c, repo: repo, prefix: repo.Prefix, push: true, objDir: filepath.Join(dir, "objects")}
+
+	var startSeq int64
+	var parent *core.SHA1
+	if repo.CutoverSeq > 0 {
+		src, err := b.importedHead(ctx, c, repo)
+		if err != nil {
+			return res, err
+		}
+		remote := req.Remote
+		if remote == "" {
+			remote = repo.ExportRemote
+		}
+		if remote == "" {
+			remote = repo.RemoteURL
+		}
+		if remote == "" {
+			return res, invalid("repo " + repo.Name + " was imported but has no export_remote; pass the remote that holds the imported history")
+		}
+		remote = NormalizeRemote(remote)
+		if err := ValidateRemote(remote, true); err != nil {
+			return res, err
+		}
+		if err := fetchCommit(ctx, g, dir, remote, src); err != nil {
+			return res, err
+		}
+		res.Remote, res.SourceHead = remote, Hex(src)
+		startSeq, parent = repo.CutoverSeq, &src
+	}
+	res.Seq = startSeq
+
+	rules, err := b.core.RetentionRulesAt(ctx, repo.Name, startSeq)
+	if err != nil {
+		return res, err
+	}
+	model := NewTree()
+	if startSeq > 0 {
+		if model, _, err = coreTree(ctx, b.core, c, mainAt(startSeq), repo.Prefix, run.skipper(rules)); err != nil {
+			return res, err
+		}
+		// The snapshot on main must be the imported head's tree, or the
+		// commits built on top would not belong on that history.
+		root, _ := model.Hash()
+		out, err := g.run(ctx, dir, "", "", nil, "rev-parse", "--verify", "--end-of-options", Hex(*parent)+"^{tree}")
+		if err != nil {
+			return res, err
+		}
+		if got := strings.TrimSpace(string(out)); got != Hex(root) {
+			return res, fmt.Errorf("gitbridge: imported head %s has tree %s, main@%d has %s", Hex(*parent), got, startSeq, Hex(root))
+		}
+	} else {
+		model.Hash()
+	}
+
+	// The commits rebuilt up to repos.last_exported_seq must be the ones the
+	// real export recorded; otherwise this is not the history the export
+	// remote has (same check as Export's anchor).
+	lastSeq, lastSHA := repo.LastExportedSeq, repo.LastExportedSHA
+	anchorChecked := lastSHA == nil || startSeq >= lastSeq
+	checkAnchor := func() error {
+		if anchorChecked {
+			return nil
+		}
+		anchorChecked = true
+		if !sameSHA(parent, lastSHA) {
+			return fmt.Errorf("%w: at main@%d rebuilt %s, recorded %s", ErrNondeterministic, lastSeq, hexOrNone(parent), Hex(*lastSHA))
+		}
+		return nil
+	}
+	after := startSeq
+	for {
+		css, err := b.core.ChangesetsSince(ctx, "main", after, repo.Prefix, b.cfg.BatchSize)
+		if err != nil {
+			return res, err
+		}
+		for _, cs := range css {
+			after = cs.Seq
+			if cs.Seq > lastSeq {
+				if err := checkAnchor(); err != nil {
+					return res, err
+				}
+			}
+			bc, next, err := run.apply(cs, model, rules, parent)
+			if err != nil {
+				return res, err
+			}
+			rules = next
+			res.Seq = cs.Seq
+			if bc == nil {
+				continue // D31: nothing exported in this changeset
+			}
+			id := bc.rec.CommitSHA
+			parent = &id
+			res.Commits++
+		}
+		if len(css) < b.cfg.BatchSize {
+			break
+		}
+	}
+	if err := checkAnchor(); err != nil {
+		return res, err
+	}
+	if parent == nil {
+		return res, fmt.Errorf("%w: %s", ErrNothingToBundle, repo.Name)
+	}
+	res.Head = Hex(*parent)
+
+	// Only our branch: fetchCommit left no refs behind, so --all is the
+	// branch and HEAD.
+	ref := "refs/heads/" + branch
+	if _, err := g.run(ctx, dir, "", "", nil, "update-ref", ref, res.Head); err != nil {
+		return res, err
+	}
+	if _, err := g.run(ctx, dir, "", "", nil, "symbolic-ref", "HEAD", ref); err != nil {
+		return res, err
+	}
+	file := filepath.Join(work, "repo.bundle")
+	if _, err := g.run(ctx, dir, "", "", nil, "bundle", "create", "--quiet", file, "--all"); err != nil {
+		return res, err
+	}
+	if _, err := g.run(ctx, dir, "", "", nil, "bundle", "verify", "--quiet", file); err != nil {
+		return res, err
+	}
+	f, err := os.Open(file)
+	if err != nil {
+		return res, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return res, err
+	}
+	if err := objects.Put(ctx, res.Key, st.Size(), f); err != nil {
+		return res, err
+	}
+	res.Size = st.Size()
+	return res, nil
+}
+
+func hexOrNone(id *core.SHA1) string {
+	if id == nil {
+		return "none"
+	}
+	return Hex(*id)
+}
+
+// importedHead is the source head commit the import snapshot stands for: the
+// parent of the first exported commit (12.4). Right after an import it is
+// repos.last_exported_sha; later it is the commit git_map ties one to one
+// (relation 1) to the head of the legacy line.
+func (b *Bridge) importedHead(ctx context.Context, c core.Caller, repo core.Repo) (core.SHA1, error) {
+	if repo.LastExportedSHA != nil && repo.LastExportedSeq == repo.CutoverSeq {
+		return *repo.LastExportedSHA, nil
+	}
+	if repo.LegacyRef == "" {
+		return core.SHA1{}, ErrNoExportAnchor
+	}
+	rd, ok := b.core.(bundleReader)
+	if !ok {
+		return core.SHA1{}, errors.New("gitbridge: core cannot list refs and changesets; cannot find the imported head")
+	}
+	refs, err := rd.Refs(ctx, c)
+	if err != nil {
+		return core.SHA1{}, err
+	}
+	var head int64
+	for _, r := range refs {
+		if r.Name == repo.LegacyRef {
+			head = r.HeadSeq
+		}
+	}
+	if head == 0 {
+		return core.SHA1{}, fmt.Errorf("gitbridge: legacy line %s of %s is empty or missing", repo.LegacyRef, repo.Name)
+	}
+	cs, err := rd.Changeset(ctx, c, repo.LegacyRef, head)
+	if err != nil {
+		return core.SHA1{}, err
+	}
+	for _, id := range cs.GitCommits {
+		gr, err := b.core.ResolveGit(ctx, c, repo.Name, Hex(id))
+		if err != nil {
+			return core.SHA1{}, err
+		}
+		if gr.Relation == core.GitOneToOne && gr.Ref == repo.LegacyRef && gr.Seq == head {
+			return id, nil
+		}
+	}
+	return core.SHA1{}, fmt.Errorf("gitbridge: no git commit maps one to one to %s@%d", repo.LegacyRef, head)
+}
+
+// fetchRefs is where fetchCommit puts the remote's branches for a moment.
+const fetchRefs = "refs/hum/src/"
+
+// fetchCommit brings commit id and everything it reaches into dir from
+// remote: first every branch (the imported head is normally on one), then,
+// if that did not bring it, the commit by id (needs a server that allows
+// it). It leaves no refs behind, so the bundle holds only what the caller
+// points a ref at; the objects stay (auto gc is off for the fetch, and
+// nothing else here runs gc).
+func fetchCommit(ctx context.Context, g *gitRunner, dir, remote string, id core.SHA1) error {
+	fetch := func(refspec string) error {
+		_, err := g.run(ctx, dir, remote, exportProtocols, nil, "-c", "gc.auto=0", "fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "--",
+			remote, refspec)
+		return err
+	}
+	err := fetch("+refs/heads/*:" + fetchRefs + "*")
+	if err == nil && !hasCommit(ctx, g, dir, id) {
+		if err = fetch("+" + Hex(id) + ":" + fetchRefs + "imported-head"); err == nil && !hasCommit(ctx, g, dir, id) {
+			err = errors.New("commit not found")
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("gitbridge: remote %s does not have the imported head %s: %w", remote, Hex(id), err)
+	}
+	out, err := g.run(ctx, dir, "", "", nil, "for-each-ref", "--format=delete %(refname)", fetchRefs)
+	if err != nil {
+		return err
+	}
+	_, err = g.run(ctx, dir, "", "", bytes.NewReader(out), "update-ref", "--stdin")
+	return err
+}
+
+// hasCommit says whether id is a commit whose whole history is present.
+func hasCommit(ctx context.Context, g *gitRunner, dir string, id core.SHA1) bool {
+	_, err := g.run(ctx, dir, "", "", nil, "rev-list", "--objects", "--quiet", Hex(id), "--")
+	return err == nil
+}
