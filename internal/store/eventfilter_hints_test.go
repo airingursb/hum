@@ -1,0 +1,225 @@
+package store_test
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/airingursb/hum/internal/api"
+	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/core/pgcore"
+	"github.com/airingursb/hum/internal/events"
+	"github.com/airingursb/hum/internal/merge"
+	"github.com/airingursb/hum/internal/store"
+	"github.com/airingursb/hum/internal/store/pgtest"
+)
+
+// L53: draft.created carries active_changes, hints about other drafts with
+// their title, owner and session. A hint's path is the file another draft
+// changed ("modified") or the directory that was asked about ("declared"),
+// so a key that hears the event because something below the draft's scope
+// is readable must still get only the hints on paths it can read itself.
+
+// hintPaths is data.active_changes as "how path" strings, and the raw
+// entries for further checks.
+func hintPaths(t *testing.T, data []byte) ([]string, []map[string]any) {
+	t.Helper()
+	var m struct {
+		ActiveChanges []map[string]any `json:"active_changes"`
+	}
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("data %s: %v", data, err)
+	}
+	var out []string
+	for _, a := range m.ActiveChanges {
+		p, _ := a["path"].(string)
+		how, _ := a["how"].(string)
+		out = append(out, how+" "+p)
+	}
+	return out, m.ActiveChanges
+}
+
+// The three steps of the L53 report, through pgcore, GET /events and
+// webhook delivery.
+func TestEventsFilterActiveChangesScope(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	objects, err := store.NewFSStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := pgcore.New(pgcore.Config{Pool: db.Pool, Objects: objects, Merger: merge.Merger{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	root0, err := svc.Bootstrap(ctx, core.BootstrapRequest{Principal: "user:root", AuthorName: "Root", AuthorEmail: "root@example.com", Name: "root"})
+	must(err)
+	root, err := svc.Authenticate(ctx, root0.Secret)
+	must(err)
+	_, err = svc.CreateRepo(ctx, root, core.CreateRepoRequest{Name: "r"})
+	must(err)
+	issue := func(name string, ops []core.Op, paths ...string) (core.Caller, string) {
+		t.Helper()
+		k, err := svc.IssueKey(ctx, root, core.IssueKeyRequest{Name: name, Kind: core.KeyService, Paths: paths, Ops: ops})
+		must(err)
+		c, err := svc.Authenticate(ctx, k.Secret)
+		must(err)
+		return c, k.Info.KeyID
+	}
+	rw := []core.Op{core.OpRead, core.OpWrite, core.OpMerge}
+	keyA, idA := issue("a", rw, "/r/")
+	keyB, idB := issue("b", []core.Op{core.OpRead}, "/r/pub/")
+	keyP, _ := issue("p", rw, "/r/pub/")
+
+	// 1. A opens a draft titled t5-secret on /r/vault-x/ and writes a file
+	//    there, without merging. P does the same under /r/pub/, which B
+	//    may read: that hint must survive.
+	open := func(c core.Caller, title string, scope []string, file string) {
+		t.Helper()
+		d, err := svc.OpenDraft(ctx, c, core.OpenDraftRequest{Title: title, Paths: scope})
+		must(err)
+		_, err = svc.WriteChanges(ctx, c, core.WriteChangesRequest{DraftID: d.Draft.ID, ExpectedRev: 0,
+			Changes: []core.Change{{Path: file, Op: core.OpAdd, Content: []byte("x\n")}}})
+		must(err)
+	}
+	open(keyA, "t5-secret", []string{"/r/vault-x/"}, "/r/vault-x/draft-x.md")
+	open(keyP, "pub-ok", []string{"/r/pub/"}, "/r/pub/p.md")
+
+	// 2. A opens another draft on /r/; its hints name both drafts.
+	d2, err := svc.OpenDraft(ctx, keyA, core.OpenDraftRequest{Title: "second", Paths: []string{"/r/"}})
+	must(err)
+	if len(d2.Active) < 3 {
+		t.Fatalf("setup: active_changes %+v, want hints on both drafts", d2.Active)
+	}
+
+	es := store.NewEventStore(db.Pool)
+	rows, err := es.OutboxAfter(ctx, 0, 100)
+	must(err)
+	var created events.OutboxEvent
+	for _, ev := range rows {
+		var p struct {
+			DraftID string `json:"draft_id"`
+		}
+		if ev.Type == core.EventDraftCreated && json.Unmarshal(ev.Payload, &p) == nil && p.DraftID == d2.Draft.ID {
+			created = ev
+		}
+	}
+	if created.EventID == 0 {
+		t.Fatalf("no draft.created for %s in %d outbox rows", d2.Draft.ID, len(rows))
+	}
+	stored, _ := hintPaths(t, created.Payload)
+	if !sameStrings(stored, "modified /r/vault-x/draft-x.md", "modified /r/pub/p.md", "declared /r/", "declared /r/") {
+		t.Fatalf("setup: stored hints %v", stored)
+	}
+
+	a, err := store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: xorBox{}, Poll: 50 * time.Millisecond, Policy: svc})
+	must(err)
+	acc := store.NewKeyAccess(db.Pool, store.WithPolicy(svc))
+	deliver := func(c core.Caller, id string) (pulled api.Event, hooked events.OutboxEvent) {
+		t.Helper()
+		list := seen(t, a, c)
+		e, ok := list[created.EventID]
+		if !ok {
+			t.Fatalf("%s: GET /events does not deliver draft.created (delivery must not change)", id)
+		}
+		out, ok, err := acc.Visible(ctx, events.Webhook{KeyID: id}, created)
+		must(err)
+		if !ok {
+			t.Fatalf("%s: webhook does not deliver draft.created (delivery must not change)", id)
+		}
+		if string(out.Payload) != string(e.Data) {
+			t.Errorf("%s: webhook %s, GET /events %s", id, out.Payload, e.Data)
+		}
+		return e, out
+	}
+
+	// 3. B (/r/pub/ only) hears the event, but sees only the /r/pub/ hint.
+	pulled, hooked := deliver(keyB, idB)
+	for name, data := range map[string][]byte{"GET /events": pulled.Data, "webhook": hooked.Payload} {
+		got, entries := hintPaths(t, data)
+		if !sameStrings(got, "modified /r/pub/p.md") {
+			t.Errorf("B %s: active_changes %v, want only the /r/pub/ hint", name, got)
+		}
+		for _, leak := range []string{"vault-x", "t5-secret"} {
+			if strings.Contains(string(data), leak) {
+				t.Errorf("B %s: data leaks %q: %s", name, leak, data)
+			}
+		}
+		for _, e := range entries {
+			if e["title"] != "pub-ok" {
+				t.Errorf("B %s: kept hint %v, want the pub-ok draft's", name, e)
+			}
+		}
+		var m map[string]json.RawMessage
+		must(json.Unmarshal(data, &m))
+		if string(m["paths"]) != `["/r/"]` {
+			t.Errorf("B %s: paths %s, want the draft's own scope", name, m["paths"])
+		}
+	}
+
+	// A reads all of /r/: full list, byte for byte as stored.
+	pulled, hooked = deliver(keyA, idA)
+	if string(pulled.Data) != string(created.Payload) || string(hooked.Payload) != string(created.Payload) {
+		t.Errorf("A: data changed\n got %s\nwant %s", pulled.Data, created.Payload)
+	}
+}
+
+// Hints are judged with the level and agent condition too, not only the
+// key's paths; a hint without a path is dropped (fail closed).
+func TestEventsFilterActiveChangesLevels(t *testing.T) {
+	a, es, db := newFilterAPI(t, kbPolicy(t))
+	filterKey(t, db, "L1", "", core.KeyPerson, lvInternal, []string{"/"})
+	filterKey(t, db, "L3", "", core.KeyPerson, lvRestricted, []string{"/"})
+	filterKey(t, db, "SESS", "L3", core.KeySession, lvRestricted, []string{"/"})
+	filterKey(t, db, "PUB", "", core.KeyPerson, lvRestricted, []string{"/kb/conf/pub/"})
+	payload := `{"draft_id":"d_2","base_seq":1,"stacked_on":null,"paths":["/kb/"],"active_changes":[` +
+		`{"path":"/kb/a.md","draft_id":"d_a","title":"plain","how":"modified"},` +
+		`{"path":"/kb/secret/s.md","draft_id":"d_s","title":"secret-title","how":"modified"},` +
+		`{"path":"/kb/agents/x.md","draft_id":"d_x","title":"agents-title","how":"modified"},` +
+		`{"path":"/kb/conf/pub/p.md","draft_id":"d_p","title":"pub-title","how":"modified"},` +
+		`{"path":"/kb/","draft_id":"d_s","title":"secret-title","how":"declared"},` +
+		`{"draft_id":"d_n","title":"no-path","how":"declared"}]}`
+	id := appendRaw(t, es, core.EventDraftCreated, payload, []string{"/kb/"}, nil)
+	rows, err := es.OutboxAfter(context.Background(), 0, 10)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("outbox %d %v", len(rows), err)
+	}
+	acc := store.NewKeyAccess(db.Pool, store.WithClock(func() time.Time { return filterNow }), store.WithPolicy(kbPolicy(t)))
+	kc := store.NewKeyCaller(db.Pool, store.WithClock(func() time.Time { return filterNow }))
+	want := map[string][]string{
+		"L1":   {"modified /kb/a.md", "modified /kb/agents/x.md", "declared /kb/"},
+		"L3":   {"modified /kb/a.md", "modified /kb/secret/s.md", "modified /kb/agents/x.md", "modified /kb/conf/pub/p.md", "declared /kb/"},
+		"SESS": {"modified /kb/a.md", "modified /kb/secret/s.md", "modified /kb/conf/pub/p.md", "declared /kb/"},
+		"PUB":  {"modified /kb/conf/pub/p.md"},
+	}
+	for key, w := range want {
+		c, err := kc.Caller(context.Background(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, ok := seen(t, a, c)[id]
+		if !ok {
+			t.Errorf("%s: event not delivered", key)
+			continue
+		}
+		got, _ := hintPaths(t, e.Data)
+		if !sameStrings(got, w...) {
+			t.Errorf("%s: active_changes %v, want %v", key, got, w)
+		}
+		if strings.Contains(string(e.Data), "no-path") {
+			t.Errorf("%s: hint without a path kept: %s", key, e.Data)
+		}
+		out, ok, err := acc.Visible(context.Background(), events.Webhook{KeyID: key}, rows[0])
+		if err != nil || !ok || string(out.Payload) != string(e.Data) {
+			t.Errorf("%s: webhook %v %v %s, GET /events %s", key, ok, err, out.Payload, e.Data)
+		}
+	}
+}

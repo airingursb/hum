@@ -215,6 +215,11 @@ func knownLevel(lc core.LevelConfig, l core.Level) bool {
 //     that is an absolute path, or an object whose "path" is one, is
 //     dropped when it is not kept, and an unreadable "other_path" field is
 //     removed.
+//   - "active_changes" entries (draft.created; hints about other drafts)
+//     are stricter: one stays only when the key can read its "path"
+//     itself (policy.CanRead, directory or not), else it goes whole. Its
+//     path is the directory asked about, not the other draft's scope, so
+//     the directory rule above would leak other drafts' titles (L53).
 //   - When anything was dropped, values that would count what was dropped
 //     go too (scrubCounts): retention.pruned keeps only repo, prefixes
 //     and files; changeset.merged gets files_truncated false.
@@ -293,12 +298,21 @@ func visibleTo(r eventReader, ev events.OutboxEvent) (events.OutboxEvent, bool) 
 		}
 		return false
 	}
+	exactMemo := map[string]bool{}
+	hint := func(p string) bool {
+		ok, seen := exactMemo[p]
+		if !seen {
+			ok = r.canReadExact(p)
+			exactMemo[p] = ok
+		}
+		return ok
+	}
 	np, nx := len(ev.Paths), len(ev.Prefixes)
 	ev.Paths = filterKept(ev.Paths, can)
 	ev.Prefixes = filterKept(ev.Prefixes, keep)
 	dropped := len(ev.Paths) != np || len(ev.Prefixes) != nx
 	if data != nil {
-		out, changed := redact(data, keep, can)
+		out, changed := redact(data, redactRules{keep: keep, can: can, hint: hint})
 		dropped = dropped || changed
 		if dropped && scrubCounts(ev.Type, out) {
 			changed = true
@@ -417,22 +431,45 @@ func filterKept(in []string, keep func(string) bool) []string {
 	return out
 }
 
+// redactRules are the read checks redact applies.
+//
+//   - keep: an array element naming this path stays (a file the key can
+//     read, or a directory with a kept path at or below it).
+//   - can: an "other_path" field naming this path stays.
+//   - hint: an "active_changes" entry (7.9) naming this path stays. It is
+//     policy.CanRead on the path itself, directory or not: a "declared"
+//     hint names the directory that was asked about ("/r/"), not the other
+//     draft's scope, so "something below /r/ is readable" would hand a key
+//     on /r/pub/ the title, owner and session of a draft working elsewhere
+//     under /r/ (L53). An entry without an absolute path is dropped too.
+type redactRules struct {
+	keep, can, hint func(string) bool
+}
+
 // redact drops what the key may not see from a decoded data object; see
 // visibleTo. changed reports whether anything was dropped.
-func redact(v any, keep, can func(string) bool) (any, bool) {
+func redact(v any, rr redactRules) (any, bool) {
 	switch x := v.(type) {
 	case map[string]any:
 		changed := false
 		for k, e := range x {
 			if k == "other_path" {
-				if p, ok := e.(string); ok && strings.HasPrefix(p, "/") && !can(p) {
+				if p, ok := e.(string); ok && strings.HasPrefix(p, "/") && !rr.can(p) {
 					delete(x, k)
 					changed = true
 					continue
 				}
 			}
+			if k == "active_changes" {
+				if list, ok := e.([]any); ok {
+					var c bool
+					x[k], c = redactHints(list, rr.hint)
+					changed = changed || c
+					continue
+				}
+			}
 			var c bool
-			x[k], c = redact(e, keep, can)
+			x[k], c = redact(e, rr)
 			changed = changed || c
 		}
 		return x, changed
@@ -440,17 +477,31 @@ func redact(v any, keep, can func(string) bool) (any, bool) {
 		changed := false
 		out := make([]any, 0, len(x))
 		for _, e := range x {
-			if p, ok := elemPath(e); ok && !keep(p) {
+			if p, ok := elemPath(e); ok && !rr.keep(p) {
 				changed = true
 				continue
 			}
-			r, c := redact(e, keep, can)
+			r, c := redact(e, rr)
 			changed = changed || c
 			out = append(out, r)
 		}
 		return out, changed
 	}
 	return v, false
+}
+
+// redactHints keeps the active_changes entries whose "path" the key can
+// read itself (redactRules.hint). Dropped entries go whole, title, owner
+// and session included. changed reports whether any entry was dropped.
+func redactHints(list []any, hint func(string) bool) ([]any, bool) {
+	out := make([]any, 0, len(list))
+	for _, e := range list {
+		m, _ := e.(map[string]any)
+		if p, ok := elemPath(m); ok && m != nil && hint(p) {
+			out = append(out, e)
+		}
+	}
+	return out, len(out) != len(list)
 }
 
 // elemPath is the absolute path an array element stands for, if any.
