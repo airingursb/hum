@@ -2,7 +2,10 @@ module github.com/airingursb/hum
 
 go 1.23.0
 
-require github.com/modelcontextprotocol/go-sdk v1.3.1
+require (
+	github.com/modelcontextprotocol/go-sdk v1.3.1
+	golang.org/x/text v0.27.0
+)
 
 require (
 	github.com/google/jsonschema-go v0.4.2 // indirect
