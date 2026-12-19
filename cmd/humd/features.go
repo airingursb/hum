@@ -15,7 +15,6 @@ import (
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/events"
 	"github.com/airingursb/hum/internal/gitbridge"
-	"github.com/airingursb/hum/internal/merge"
 	"github.com/airingursb/hum/internal/store"
 )
 
@@ -93,9 +92,6 @@ func (f *features) addGit(cfg Config, pool *pgxpool.Pool, svc core.Service, ids 
 		WorkDir:     cfg.Git.WorkDir,
 		Committer:   gitbridge.Identity{Name: cfg.Git.CommitterName, Email: cfg.Git.CommitterEmail},
 		Credentials: gitCredentials(cfg.Git),
-		// The same matcher as the prune job and GET /retention, so export
-		// skips exactly the paths retention limits (D42).
-		Matcher: merge.RetentionMatcher{},
 	})
 	f.runner = gitbridge.NewRunner(bridge, store.NewJobStore(pool, 0), ids, store.NewKeyCaller(pool).JobCaller(), nil)
 	f.jobsAPI = gitbridge.APIJobs{Runner: f.runner}
@@ -106,6 +102,9 @@ func (f *features) addGit(cfg Config, pool *pgxpool.Pool, svc core.Service, ids 
 // is built: no loop runs and the retention-prune lease is never touched.
 func (f *features) addRetention(cfg Config, pool *pgxpool.Pool, jobs core.RetentionJobs, log *slog.Logger) {
 	if cfg.Retention.Enabled {
+		log.Warn("HUM_RETENTION=on: do not enable before R3 (reads of pruned versions answer 410) " +
+			"and R4 (writers re-check content being reclaimed) are merged; until then pruned " +
+			"versions and reclaimed content can still be read or reused")
 		f.retention = newRetentionLoop(jobs, store.NewLeases(pool), log)
 	}
 }

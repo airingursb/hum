@@ -18,8 +18,11 @@ import (
 //  1. take or renew lease retention-prune (store.Leases); not ours: wait
 //     for the next tick
 //  2. EnqueueRetention
-//  3. for each repo from RetentionRepos: PruneBatch until Drained or Held,
-//     all repos together within retentionStepBudget
+//  3. for each repo from RetentionRepos: PruneBatch until Drained, Held
+//     or a batch that deleted no rows, all repos together within
+//     retentionStepBudget. The walk starts where the last round ran out of
+//     budget (next), so a repo with a large backlog early in the list
+//     cannot keep the ones after it waiting forever
 //  4. ReclaimBlobs until nothing more is due, SkippedHeld, or
 //     retentionStepBudget
 //
@@ -27,7 +30,8 @@ import (
 // its own transaction (pgcore); ErrRetentionLeaseLost ends the round at
 // once. Other errors are logged and end the step, never humd. On exit the
 // lease is released so another instance can take over without waiting for
-// it to expire.
+// it to expire; Release only deletes the row while this instance is the
+// holder, so it is called whether or not the lease was ever taken.
 
 const (
 	retentionStepBudget = 30 * time.Second       // prune step, then reclaim step, per round
@@ -55,7 +59,9 @@ type retentionLoop struct {
 
 	enqueueSeqs, pruneLimit, reclaimLimit int
 
-	held bool // the lease was taken at least once: release it on exit
+	// next is the repo the next round's prune step starts at: the first
+	// repo whose name sorts >= next, wrapping round. Empty: the first.
+	next string
 }
 
 // newRetentionLoop returns the loop with the D26 initial values and a holder
@@ -87,10 +93,11 @@ func (l *retentionLoop) Run(ctx context.Context) error {
 	}
 }
 
+// release gives the lease up. It is called even when no Acquire reported
+// success: an Acquire can commit and still return an error (ctx cancelled
+// as it returned), and Release is a no-op unless this instance is the
+// holder.
 func (l *retentionLoop) release(ctx context.Context) {
-	if !l.held {
-		return
-	}
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := l.leases.Release(rctx, pgcore.RetentionLeaseName, l.holder); err != nil {
@@ -145,7 +152,6 @@ func (l *retentionLoop) round(ctx context.Context) {
 		l.log.Debug("retention: lease held by another instance")
 		return
 	}
-	l.held = true
 
 	enq, err := l.jobs.EnqueueRetention(ctx, l.run(), l.enqueueSeqs)
 	if l.stop(ctx, "enqueue", err) {
@@ -162,16 +168,36 @@ func (l *retentionLoop) round(ctx context.Context) {
 }
 
 // prune is step 3; true when the round must stop (lease lost).
+//
+// All repos share one budget. When it runs out, the next round starts at
+// the repo after the one being pruned (at that repo if it got no batch
+// yet), so every due repo gets its turn even when one has more than a
+// budget's worth of queue rows: at worst each is visited once every
+// len(repos) rounds. A walk that reaches every repo resets the start to
+// the first one.
 func (l *retentionLoop) prune(ctx context.Context) bool {
 	repos, err := l.jobs.RetentionRepos(ctx, l.run())
 	if l.stop(ctx, "repos", err) {
 		return true
 	}
+	start := 0
+	for start < len(repos) && repos[start] < l.next {
+		start++
+	}
+	if start == len(repos) {
+		start = 0
+	}
 	deadline := l.now().Add(l.budget)
-	for _, repo := range repos {
-		for {
+	for i := range repos {
+		at := (start + i) % len(repos)
+		repo := repos[at]
+		for batches := 0; ; batches++ {
 			if !l.now().Before(deadline) {
-				l.log.Info("retention: prune budget used, rest next round", "repo", repo)
+				if batches > 0 {
+					at = (at + 1) % len(repos)
+				}
+				l.next = repos[at]
+				l.log.Info("retention: prune budget used, rest next round", "repo", repo, "next", l.next)
 				return false
 			}
 			r, err := l.jobs.PruneBatch(ctx, l.run(), repo, l.pruneLimit)
@@ -185,7 +211,10 @@ func (l *retentionLoop) prune(ctx context.Context) bool {
 			if r.Rows > 0 {
 				l.log.Info("retention: pruned", "repo", repo, "paths", r.Paths, "rows", r.Rows, "ranges", r.Ranges, "bytes", r.Bytes)
 			}
-			if r.Held || r.Drained {
+			// Not drained but nothing deleted: the batch only requeued or
+			// dropped queue rows. Go on to the next repo instead of
+			// spending the budget here; the rest is still due next round.
+			if r.Held || r.Drained || r.Rows == 0 {
 				break
 			}
 			if !sleep(ctx, l.pause) {
@@ -193,6 +222,7 @@ func (l *retentionLoop) prune(ctx context.Context) bool {
 			}
 		}
 	}
+	l.next = ""
 	return false
 }
 

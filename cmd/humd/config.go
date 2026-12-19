@@ -71,6 +71,8 @@ import (
 //	                     duration; default 168h (7 days, D26)
 //	HUM_RETENTION_SWEEP_PATHS paths one rule change sweep call reads;
 //	                     default 10000 (D26)
+//	HUM_RETENTION_MAX_HOLD the longest hold POST /admin/retention:hold may
+//	                     set, a Go duration; default 720h (30 days, #135)
 //
 // Other:
 //
@@ -114,14 +116,19 @@ type GitEnv struct {
 	SSHCommand                    string
 }
 
-// RetentionEnv is the retention part of Config. A zero duration or count
-// means "not set": pgcore then uses the D26 initial value.
+// RetentionEnv is the retention part of Config. For MinAge, Grace and
+// SweepPaths a zero means "not set": pgcore then uses the D26 initial
+// value. MaxHold is always set, defaultRetentionMaxHold when not given.
 type RetentionEnv struct {
 	Enabled    bool
 	MinAge     time.Duration
 	Grace      time.Duration
 	SweepPaths int
+	MaxHold    time.Duration
 }
+
+// defaultRetentionMaxHold is HUM_RETENTION_MAX_HOLD's default (#135).
+const defaultRetentionMaxHold = 30 * 24 * time.Hour
 
 // LoadConfig reads Config from getenv. Every problem is reported at once.
 func LoadConfig(getenv func(string) string) (Config, error) {
@@ -227,10 +234,15 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	default:
 		bad("HUM_RETENTION", "must be on or off")
 	}
+	c.Retention.MaxHold = defaultRetentionMaxHold
 	for _, d := range []struct {
 		name string
 		to   *time.Duration
-	}{{"HUM_RETENTION_MIN_AGE", &c.Retention.MinAge}, {"HUM_RETENTION_GRACE", &c.Retention.Grace}} {
+	}{
+		{"HUM_RETENTION_MIN_AGE", &c.Retention.MinAge},
+		{"HUM_RETENTION_GRACE", &c.Retention.Grace},
+		{"HUM_RETENTION_MAX_HOLD", &c.Retention.MaxHold},
+	} {
 		if v := getenv(d.name); v != "" {
 			x, err := time.ParseDuration(v)
 			if err != nil || x <= 0 {

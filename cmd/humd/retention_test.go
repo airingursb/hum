@@ -28,19 +28,20 @@ func TestLoadConfigRetentionDefaultOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Retention != (RetentionEnv{}) {
+	if c.Retention != (RetentionEnv{MaxHold: 30 * 24 * time.Hour}) {
 		t.Fatalf("retention defaults: %+v", c.Retention)
 	}
 }
 
 func TestLoadConfigRetentionValues(t *testing.T) {
 	base := map[string]string{"HUM_PG_DSN": "x", "HUM_FS_DIR": "/tmp/o",
-		"HUM_RETENTION": "on", "HUM_RETENTION_MIN_AGE": "1h30m", "HUM_RETENTION_GRACE": "168h", "HUM_RETENTION_SWEEP_PATHS": "250"}
+		"HUM_RETENTION": "on", "HUM_RETENTION_MIN_AGE": "1h30m", "HUM_RETENTION_GRACE": "168h", "HUM_RETENTION_SWEEP_PATHS": "250",
+		"HUM_RETENTION_MAX_HOLD": "48h"}
 	c, err := LoadConfig(env(base))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := RetentionEnv{Enabled: true, MinAge: 90 * time.Minute, Grace: 7 * 24 * time.Hour, SweepPaths: 250}
+	want := RetentionEnv{Enabled: true, MinAge: 90 * time.Minute, Grace: 7 * 24 * time.Hour, SweepPaths: 250, MaxHold: 48 * time.Hour}
 	if c.Retention != want {
 		t.Fatalf("retention %+v, want %+v", c.Retention, want)
 	}
@@ -66,6 +67,10 @@ func TestLoadConfigRetentionInvalid(t *testing.T) {
 		{"HUM_RETENTION_SWEEP_PATHS", "-3"},
 		{"HUM_RETENTION_SWEEP_PATHS", "many"},
 		{"HUM_RETENTION_SWEEP_PATHS", "1.5"},
+		{"HUM_RETENTION_MAX_HOLD", "30d"},
+		{"HUM_RETENTION_MAX_HOLD", "forever"},
+		{"HUM_RETENTION_MAX_HOLD", "0"},
+		{"HUM_RETENTION_MAX_HOLD", "-24h"},
 	} {
 		_, err := LoadConfig(env(map[string]string{"HUM_PG_DSN": "x", "HUM_FS_DIR": "/tmp/o", tc.name: tc.value}))
 		if err == nil || !strings.Contains(err.Error(), tc.name) {
@@ -74,8 +79,9 @@ func TestLoadConfigRetentionInvalid(t *testing.T) {
 	}
 	// Every problem at once, like the other settings.
 	_, err := LoadConfig(env(map[string]string{"HUM_PG_DSN": "x", "HUM_FS_DIR": "/tmp/o",
-		"HUM_RETENTION": "maybe", "HUM_RETENTION_MIN_AGE": "x", "HUM_RETENTION_GRACE": "y", "HUM_RETENTION_SWEEP_PATHS": "z"}))
-	for _, name := range []string{"HUM_RETENTION:", "HUM_RETENTION_MIN_AGE", "HUM_RETENTION_GRACE", "HUM_RETENTION_SWEEP_PATHS"} {
+		"HUM_RETENTION": "maybe", "HUM_RETENTION_MIN_AGE": "x", "HUM_RETENTION_GRACE": "y", "HUM_RETENTION_SWEEP_PATHS": "z",
+		"HUM_RETENTION_MAX_HOLD": "w"}))
+	for _, name := range []string{"HUM_RETENTION:", "HUM_RETENTION_MIN_AGE", "HUM_RETENTION_GRACE", "HUM_RETENTION_SWEEP_PATHS", "HUM_RETENTION_MAX_HOLD"} {
 		if err == nil || !strings.Contains(err.Error(), name) {
 			t.Errorf("error does not mention %s: %v", name, err)
 		}
@@ -84,13 +90,22 @@ func TestLoadConfigRetentionInvalid(t *testing.T) {
 
 func TestAddRetentionOnlyWhenEnabled(t *testing.T) {
 	f := &features{}
-	f.addRetention(Config{}, nil, &fakeJobs{}, quietLog())
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	f.addRetention(Config{}, nil, &fakeJobs{}, log)
 	if f.retention != nil || strings.Contains(f.String(), "retention=true") {
 		t.Fatalf("off built a loop: %s", f.String())
 	}
-	f.addRetention(Config{Retention: RetentionEnv{Enabled: true}}, nil, &fakeJobs{}, quietLog())
+	if logs.Len() != 0 {
+		t.Fatalf("off logged: %s", logs.String())
+	}
+	f.addRetention(Config{Retention: RetentionEnv{Enabled: true}}, nil, &fakeJobs{}, log)
 	if f.retention == nil || !strings.Contains(f.String(), "retention=true") {
 		t.Fatalf("on built no loop: %s", f.String())
+	}
+	// On, a warning that R3 and R4 must be merged first.
+	if s := logs.String(); !strings.Contains(s, "level=WARN") || !strings.Contains(s, "R3") || !strings.Contains(s, "R4") {
+		t.Fatalf("no R3/R4 warning when on: %s", s)
 	}
 	if !strings.HasPrefix(f.retention.holder, "humd:") || f.retention.tick != core.RetentionTick || f.retention.ttl != core.RetentionLeaseTTL {
 		t.Fatalf("loop defaults: %+v", f.retention)
@@ -216,14 +231,15 @@ func TestRetentionRoundOrder(t *testing.T) {
 	jobs := &fakeJobs{repos: []string{"a", "b"},
 		prune:   map[string][]core.PruneReport{"a": {{Rows: 2}, {Rows: 1}}, "b": {{Rows: 1, Drained: true}}},
 		reclaim: []core.ReclaimReport{{Deleted: 2}, {Deleted: 1, Kept: 1}, {Deleted: 1}}}
-	l := testLoop(jobs, &fakeLeases{}, "h1")
+	leases := &fakeLeases{}
+	l := testLoop(jobs, leases, "h1")
 	l.round(context.Background())
 	want := "enqueue repos prune:a prune:a prune:a prune:b reclaim reclaim reclaim"
 	if got := jobs.callList(); got != want {
 		t.Fatalf("calls\n got %s\nwant %s", got, want)
 	}
-	if !l.held {
-		t.Fatal("lease not recorded as held")
+	if leases.holder != "h1" {
+		t.Fatalf("lease holder %q", leases.holder)
 	}
 }
 
@@ -308,22 +324,16 @@ func TestRetentionNoLeaseNoWork(t *testing.T) {
 	leases.fail = errors.New("db down")
 	leases.holder = ""
 	l.round(context.Background())
-	if got := jobs.callList(); got != "" || l.held {
-		t.Fatalf("worked without the lease: %q held=%t", got, l.held)
+	if got := jobs.callList(); got != "" {
+		t.Fatalf("worked without the lease: %q", got)
 	}
 }
 
-// The prune budget is shared by all repos of a round; the reclaim step gets
-// its own.
-func TestRetentionPruneBudget(t *testing.T) {
+// budgetLoop is a loop whose clock moves 10s per PruneBatch call, with a
+// 30s prune budget: three batches per round.
+func budgetLoop(jobs *fakeJobs) *retentionLoop {
 	var mu sync.Mutex
 	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
-	endless := make([]core.PruneReport, 100)
-	for i := range endless {
-		endless[i] = core.PruneReport{Rows: 1}
-	}
-	jobs := &fakeJobs{repos: []string{"a", "b"}, prune: map[string][]core.PruneReport{"a": endless},
-		reclaim: []core.ReclaimReport{{Deleted: 1}}}
 	jobs.onCall = func(name string) {
 		if strings.HasPrefix(name, "prune:") {
 			mu.Lock()
@@ -334,8 +344,90 @@ func TestRetentionPruneBudget(t *testing.T) {
 	l := testLoop(jobs, &fakeLeases{}, "h1")
 	l.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
 	l.budget = 30 * time.Second
+	return l
+}
+
+// roundCalls runs one round and returns its calls.
+func roundCalls(l *retentionLoop, jobs *fakeJobs) string {
+	jobs.mu.Lock()
+	jobs.calls = nil
+	jobs.mu.Unlock()
 	l.round(context.Background())
-	if got, want := jobs.callList(), "enqueue repos prune:a prune:a prune:a reclaim"; got != want {
+	return jobs.callList()
+}
+
+// The prune budget is shared by all repos of a round; the reclaim step gets
+// its own. A repo with a backlog larger than the budget sorting first does
+// not starve the others: the next round starts after it, and the round
+// after that starts where that one ran out.
+func TestRetentionPruneBudget(t *testing.T) {
+	endless := make([]core.PruneReport, 100)
+	for i := range endless {
+		endless[i] = core.PruneReport{Rows: 1}
+	}
+	jobs := &fakeJobs{repos: []string{"a", "b", "c"},
+		prune:   map[string][]core.PruneReport{"a": endless, "b": {{Rows: 1}, {Rows: 1}}},
+		reclaim: []core.ReclaimReport{{Deleted: 1}}}
+	l := budgetLoop(jobs)
+	for i, want := range []string{
+		"enqueue repos prune:a prune:a prune:a reclaim", // a uses the whole budget
+		"enqueue repos prune:b prune:b prune:b reclaim", // b gets its turn, drains on the 3rd call; c gets none
+		"enqueue repos prune:c prune:a prune:a reclaim", // c first (it got no batch), then round to a
+		"enqueue repos prune:b prune:c prune:a reclaim", // after a: b and c are drained, back to a
+	} {
+		if got := roundCalls(l, jobs); got != want {
+			t.Fatalf("round %d calls\n got %s\nwant %s", i+1, got, want)
+		}
+	}
+}
+
+// A walk that visits every repo within the budget starts the next round at
+// the first repo again.
+func TestRetentionPruneFullWalkResetsStart(t *testing.T) {
+	jobs := &fakeJobs{repos: []string{"a", "b", "c"},
+		prune: map[string][]core.PruneReport{"a": {{Rows: 1}, {Rows: 1}, {Rows: 1}}}}
+	l := budgetLoop(jobs)
+	if got, want := roundCalls(l, jobs), "enqueue repos prune:a prune:a prune:a reclaim"; got != want {
+		t.Fatalf("round 1 calls %s, want %s", got, want)
+	}
+	if l.next != "b" {
+		t.Fatalf("next after round 1: %q", l.next)
+	}
+	if got, want := roundCalls(l, jobs), "enqueue repos prune:b prune:c prune:a reclaim"; got != want {
+		t.Fatalf("round 2 calls %s, want %s", got, want)
+	}
+	if l.next != "" {
+		t.Fatalf("next after a full walk: %q", l.next)
+	}
+	if got, want := roundCalls(l, jobs), "enqueue repos prune:a prune:b prune:c reclaim"; got != want {
+		t.Fatalf("round 3 calls %s, want %s", got, want)
+	}
+}
+
+// The start repo is found by name, so it holds when the repo list changes
+// between rounds: a vanished start repo is replaced by the next name, and a
+// start past the last name wraps to the first.
+func TestRetentionPruneStartRepoGone(t *testing.T) {
+	jobs := &fakeJobs{repos: []string{"a", "c"}}
+	l := testLoop(jobs, &fakeLeases{}, "h1")
+	l.next = "b"
+	if got, want := roundCalls(l, jobs), "enqueue repos prune:c prune:a reclaim"; got != want {
+		t.Fatalf("calls %s, want %s", got, want)
+	}
+	l.next = "z"
+	if got, want := roundCalls(l, jobs), "enqueue repos prune:a prune:c reclaim"; got != want {
+		t.Fatalf("calls %s, want %s", got, want)
+	}
+}
+
+// A batch that deleted no rows but did not drain the repo (it only
+// requeued or dropped queue rows) ends that repo's turn instead of
+// spinning on it until the budget is gone.
+func TestRetentionPruneNoRowsMovesOn(t *testing.T) {
+	jobs := &fakeJobs{repos: []string{"a", "b"},
+		prune: map[string][]core.PruneReport{"a": {{Requeued: 2}, {Rows: 5}}, "b": {{Rows: 1}, {Drained: true}}}}
+	testLoop(jobs, &fakeLeases{}, "h1").round(context.Background())
+	if got, want := jobs.callList(), "enqueue repos prune:a prune:b prune:b reclaim"; got != want {
 		t.Fatalf("calls\n got %s\nwant %s", got, want)
 	}
 }
@@ -390,8 +482,9 @@ func TestRetentionRunCancel(t *testing.T) {
 	}
 }
 
-// Never holding the lease, Run releases nothing on exit.
-func TestRetentionRunNeverHeldNoRelease(t *testing.T) {
+// Never holding the lease, Run still calls Release on exit, as its own
+// holder; another instance's lease is left alone.
+func TestRetentionRunNeverHeldKeepsOthersLease(t *testing.T) {
 	leases := &fakeLeases{holder: "other"}
 	l := testLoop(&fakeJobs{}, leases, "h1")
 	ctx, cancel := context.WithCancel(context.Background())
@@ -399,8 +492,42 @@ func TestRetentionRunNeverHeldNoRelease(t *testing.T) {
 	if err := l.Run(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run returned %v", err)
 	}
-	if len(leases.releases) != 0 || leases.holder != "other" {
-		t.Fatalf("released someone else's lease: %v %q", leases.releases, leases.holder)
+	if len(leases.releases) != 1 || leases.releases[0] != "h1" || leases.holder != "other" {
+		t.Fatalf("releases %v, holder %q", leases.releases, leases.holder)
+	}
+}
+
+// commitThenCancel takes the lease and then reports ctx's error, as an
+// Acquire whose transaction committed while ctx was being cancelled does.
+type commitThenCancel struct {
+	*fakeLeases
+	cancel context.CancelFunc
+}
+
+func (c commitThenCancel) Acquire(ctx context.Context, name, holder string, ttl time.Duration) (bool, error) {
+	if _, err := c.fakeLeases.Acquire(ctx, name, holder, ttl); err != nil {
+		return false, err
+	}
+	c.cancel()
+	return false, ctx.Err()
+}
+
+// Acquire took the lease but returned an error because ctx ended: Run
+// releases it on exit anyway, so no other instance waits out the TTL.
+func TestRetentionRunReleasesAfterAcquireError(t *testing.T) {
+	leases := &fakeLeases{}
+	ctx, cancel := context.WithCancel(context.Background())
+	jobs := &fakeJobs{}
+	l := testLoop(jobs, commitThenCancel{leases, cancel}, "h1")
+	l.tick = time.Hour
+	if err := l.Run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run returned %v", err)
+	}
+	if leases.holder != "" || len(leases.releases) != 1 || leases.releases[0] != "h1" {
+		t.Fatalf("lease left behind: holder=%q releases=%v", leases.holder, leases.releases)
+	}
+	if got := jobs.callList(); got != "" {
+		t.Fatalf("worked after a failed Acquire: %s", got)
 	}
 }
 
