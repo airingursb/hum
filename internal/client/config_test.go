@@ -149,8 +149,19 @@ func TestLoadConfigWarnsOnOpenKeyFile(t *testing.T) {
 	if err != nil || cfg.Key != "hum_k" {
 		t.Fatalf("mode 644 must still load: %+v %v", cfg, err)
 	}
-	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "mode 0644") || !strings.Contains(cfg.Warnings[0], "chmod 600 "+key) {
+	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "can be accessed by other users (mode 0644)") ||
+		!strings.Contains(cfg.Warnings[0], "chmod 600 "+key) {
 		t.Fatalf("mode 644: warnings %v", cfg.Warnings)
+	}
+
+	// 0620: others cannot read it, but the group can write it; the text
+	// must not claim it is readable.
+	if err := os.Chmod(key, 0o620); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadConfig(env, Overrides{})
+	if err != nil || len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "can be accessed by other users (mode 0620)") {
+		t.Fatalf("mode 620: warnings %v, err %v", cfg.Warnings, err)
 	}
 
 	// HUM_KEY is not a file: nothing to check.

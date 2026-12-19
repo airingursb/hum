@@ -454,3 +454,29 @@ func TestWarnsOnOpenKeyFile(t *testing.T) {
 		t.Fatalf("mode 600: code %d stderr %q", r.code, r.stderr)
 	}
 }
+
+// The key file warning is printed once per process, however many clients
+// one command (or one hum mcp session) builds.
+func TestKeyFileWarningOncePerProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no mode bits on Windows")
+	}
+	key := filepath.Join(t.TempDir(), "siyao.key")
+	if err := os.WriteFile(key, []byte(clienttest.Key+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(key, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	vars := map[string]string{"HOME": t.TempDir(), "HUM_SERVER": "https://h.example", "HUM_KEY_FILE": key}
+	var stderr bytes.Buffer
+	a := &app{stderr: &stderr, getenv: func(k string) string { return vars[k] }}
+	for i := 0; i < 3; i++ {
+		if _, err := a.client(&globals{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(stderr.String(), "hum: warning: key file"); n != 1 {
+		t.Fatalf("warned %d times, want once: %q", n, stderr.String())
+	}
+}

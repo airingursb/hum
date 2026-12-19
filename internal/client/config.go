@@ -115,11 +115,12 @@ func configPath(getenv func(string) string) (string, error) {
 	return filepath.Join(home, ".hum", "config.yaml"), nil
 }
 
-// keyFileModeWarning returns a warning when other users can read or write
-// the key file, which a downloaded or copied file often allows (mode 644).
-// The design asks for mode 600 on key files (10.5); this asks for it the way ssh does
-// for a private key, but only warns: the command still runs. Windows has
-// no such mode bits, so it is not checked there.
+// keyFileModeWarning returns a warning when the group or other users have
+// any permission on the key file (mode & 077, such as the 644 a downloaded
+// or copied file often has, or 620). The design asks for mode 600 on key
+// files (10.5); this asks for it the way ssh does for a private key, but
+// only warns: the command still runs. Windows has no such mode bits, so it
+// is not checked there.
 func keyFileModeWarning(path string) string {
 	if runtime.GOOS == "windows" {
 		return ""
@@ -128,7 +129,7 @@ func keyFileModeWarning(path string) string {
 	if err != nil || fi.Mode().Perm()&0o077 == 0 {
 		return ""
 	}
-	return fmt.Sprintf("key file %s can be read by other users (mode %04o); run: chmod 600 %s",
+	return fmt.Sprintf("key file %s can be accessed by other users (mode %04o); run: chmod 600 %s",
 		path, fi.Mode().Perm(), path)
 }
 
