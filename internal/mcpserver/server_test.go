@@ -244,11 +244,11 @@ func (failing) Submit(context.Context, SubmitRequest) (SubmitResult, error) {
 	return SubmitResult{}, errGone
 }
 
-// TestErrorsHaveNoStructuredOutput: a failed tool call carries the 9.7 object
-// in its text and no structuredContent, for every tool. Before, the SDK
-// wrote the zero output next to the error, so hum_read on a missing path
-// looked like an empty file to a client that prefers structuredContent.
-func TestErrorsHaveNoStructuredOutput(t *testing.T) {
+// TestErrorsCarryErrorObject: a failed tool call carries the 9.7 object in
+// its text and the same object as structuredContent, for every tool. Before,
+// the SDK wrote the zero output there, so hum_read on a missing path looked
+// like an empty file to a client that prefers structuredContent.
+func TestErrorsCarryErrorObject(t *testing.T) {
 	args := map[string]map[string]any{
 		"hum_read":       {"path": "/hum/missing.md"},
 		"hum_draft_open": {"title": "t", "paths": []string{"/hum/"}},
@@ -270,21 +270,39 @@ func TestErrorsHaveNoStructuredOutput(t *testing.T) {
 		if !res.IsError {
 			t.Errorf("%s: IsError = false", tool.Name)
 		}
-		if res.StructuredContent != nil {
-			t.Errorf("%s: structuredContent = %v on an error, want none", tool.Name, res.StructuredContent)
-		}
-		var body struct {
-			Error Error `json:"error"`
-		}
-		if err := json.Unmarshal([]byte(text(res)), &body); err != nil || body.Error.Code != "NOT_FOUND" {
-			t.Errorf("%s: text %q, want the NOT_FOUND error object", tool.Name, text(res))
-		}
+		checkErrorResult(t, tool.Name, res, "NOT_FOUND")
 	}
 
 	// The 1 MB cap fails before the backend is called.
 	res := callRaw(t, connect(t, NewFake(nil)), "hum_write",
 		map[string]any{"draft": "d1", "path": "/hum/big", "content": strings.Repeat("x", maxWrite+1)})
-	if !res.IsError || res.StructuredContent != nil {
-		t.Errorf("over-cap write: IsError=%v structuredContent=%v", res.IsError, res.StructuredContent)
+	if !res.IsError {
+		t.Error("over-cap write: IsError = false")
+	}
+	checkErrorResult(t, "hum_write", res, "TOO_LARGE")
+}
+
+// checkErrorResult checks that res holds {"error": {...code...}} both as
+// text and as structuredContent, and nothing else in structuredContent.
+func checkErrorResult(t *testing.T, tool string, res *mcp.CallToolResult, code string) {
+	t.Helper()
+	var fromText struct {
+		Error Error `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(text(res)), &fromText); err != nil || string(fromText.Error.Code) != code {
+		t.Errorf("%s: text %q, want the %s error object", tool, text(res), code)
+	}
+	raw, err := json.Marshal(res.StructuredContent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &sc); err != nil || len(sc) != 1 || sc["error"] == nil {
+		t.Errorf("%s: structuredContent = %s, want only the error object", tool, raw)
+		return
+	}
+	var e Error
+	if err := json.Unmarshal(sc["error"], &e); err != nil || string(e.Code) != code {
+		t.Errorf("%s: structuredContent error = %s, want code %s", tool, sc["error"], code)
 	}
 }

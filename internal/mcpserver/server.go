@@ -153,9 +153,10 @@ func (s *session) submit(ctx context.Context, _ *mcp.CallToolRequest, in submitI
 
 // toolError turns a backend error into a tool result with IsError set, so the
 // agent sees the 9.7 object (and its "next" commands) instead of a protocol
-// error. Handlers return it with a nil output: the SDK writes any non-nil
-// output into structuredContent, and a zero File next to the error would
-// read as an empty file to a client that prefers structuredContent.
+// error. The same object is the structuredContent, so a client that prefers
+// structuredContent sees the error too. Handlers return it with a nil
+// output: the SDK writes any non-nil output into structuredContent, so a
+// zero File there would replace the error with an empty file.
 func toolError(err error) *mcp.CallToolResult {
 	var e *Error
 	if !errors.As(err, &e) {
@@ -163,7 +164,8 @@ func toolError(err error) *mcp.CallToolResult {
 	}
 	body, _ := json.Marshal(map[string]any{"error": e})
 	return &mcp.CallToolResult{
-		IsError: true,
-		Content: []mcp.Content{&mcp.TextContent{Text: string(body)}},
+		IsError:           true,
+		Content:           []mcp.Content{&mcp.TextContent{Text: string(body)}},
+		StructuredContent: json.RawMessage(body),
 	}
 }
