@@ -10,7 +10,7 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 |---|---|---|
 | 前缀 | 所有接口挂在 `/api/v1` 下；健康检查 `/healthz`、`/readyz` 不带前缀、不要钥匙 | 根路径留给以后的网页和服务端 MCP（`/mcp`） |
 | 身份 | 请求头 `Authorization: Bearer hum_…`。钥匙明文是 `hum_` 加 43 个 base64url 字符（32 字节随机数）；服务端只存整串明文的 sha256，不存明文；另有一个和明文无关的钥匙号 `k_<ULID>`（ULID：一种按时间排序的 26 位 ID），日志和操作记录里用它指代钥匙。不缓存，每个请求查一次库，吊销下一个请求就生效（见 D4）。钥匙的种类（人用的长期钥匙、短期会话钥匙、后台程序的长期服务钥匙、构建用钥匙）、范围和怎么签发见第十三节 | 来源（人、会话、模型、工单）只从钥匙里取，请求头里自报的不信；明文里不放钥匙号，日志里打出钥匙号不会泄露明文 |
-| 格式 | 请求和返回都是 UTF-8 的 JSON。内容哈希一律写成 `sha256:<64 位十六进制>`；git 提交号是 40 位十六进制；时间一律 RFC 3339、UTC | 带前缀是为了以后换哈希算法时不歧义 |
+| 格式 | 请求和返回都是 UTF-8 的 JSON。内容哈希一律写成 `sha256:<64 位十六进制>`；git 提交号是 40 位十六进制；时间一律 RFC 3339、UTC，精确到秒；只有 `GET /audit` 的 `at` 写到微秒，和哈希链里算哈希用的精度一致（D18），客户端拿返回的字段就能自己重算 | 带前缀是为了以后换哈希算法时不歧义 |
 | 路径 | 统一命名空间里的绝对路径，以 `/` 开头（比如 `/hum/docs/a.md`）；目录前缀以 `/` 结尾。服务端收到后先转成 Unicode NFC 再处理，返回的是转换后的路径，规则见 10.4。命令行可以接受相对写法（`docs/`），自己补成 `/<当前仓>/docs/`（见 D23） | macOS 文件名是 NFD，不统一会出现「看着一样的两个文件」 |
 | 仓 | 仓 = 命名空间里的一个顶层目录 `/<名字>/`，在 `repos` 表里登记。所有写入的路径都必须落在某个登记过的仓下面，否则 400 `INVALID_PATH`（`reason: outside_repo`）。v0.1 只允许一层（见 D2） | git 导入导出按仓做，「一个 git 仓 = 一个顶层目录」最简单 |
 | 版本写法 | 凡是收版本的参数（`ref`、`from`、`to`、`base`）v0.1 认这几种：`main`（主线最新）、`main@123456`、`legacy/<仓>` 和 `legacy/<仓>@88`（导入的旧历史线）、`draft/d_01JF…`（草稿最新修订）和 `draft/d_01JF…@r3`、`git:<7～40 位提交号>`（按对照表换成变更集，见第十二节）。`main-green`（绿线：最近一个通过检查的主线版本）、`tag/*`、`release/*` 是以后的写法，v0.1 传了回 400 `INVALID_ARGUMENT`，不悄悄退回主线（见 D3） | 版本号一直往上加，一眼看出新旧；传了不认的名字就报错，免得 agent 以为对着绿线写、其实对着最新主线 |
@@ -350,6 +350,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 1. 写接口必须带 `Idempotency-Key` 头（最长 200 个字符）。不带 → 400 `IDEM_KEY_REQUIRED`。`hum` 命令行和 `hum mcp` 自动生成：有会话时是 `<会话>:<轮次>:<第几次写>`，没有会话时是一个 ULID；重试时用同一个键。不用带的只有两类：只读的 POST（`POST /files:batchGet`、`POST /drafts/{id}/uploads:check`、`POST /audit:verify`），和按内容寻址的上传 `PUT /drafts/{id}/uploads/{sha256}`（同样内容再传一遍本来就只回 200）。
 2. 幂等记录的范围 = sha256(钥匙背后的人或程序 ‖ 方法 ‖ 路由 ‖ `Idempotency-Key`)，另存请求体的 sha256。这样同一个键用在不同接口上不会互相撞，不同的人用了同一个键也互不影响（见 D21）。
 3. 同一个键、同样的请求体 → 直接返回当时的结果（状态码和返回体都一样），响应头带 `Idempotent-Replayed: true`，不再执行一遍；同一个键、请求体不一样 → 422 `IDEM_KEY_REUSED`（这是客户端的 bug）。
+   - **例外：响应里带明文的两个创建接口**（`POST /keys` 的钥匙明文、`POST /webhooks` 的签名密钥）。明文只在第一次的响应里给，幂等记录里存的是去掉明文的结果，`idempotency_keys` 里永远没有能用的密钥（D4、D38 照样成立）。所以第一次已经成功、同一个键同样的请求体再来，不回当时的 201，回 409 `SECRET_NOT_REPLAYABLE`，`details` 是第一次建出来的那一个（`{key_id}` 或 `{webhook_id}`），响应头照样带 `Idempotent-Replayed: true`；调用方吊销那把钥匙（或删掉那个推送地址）再重新建。照样不会建出第二个。第一次没成功（比如 403）存的是错误本身，重放还是逐字节一样（见 D40）。
 4. 同一个键的第一次请求还在处理中，第二次到了 → 立刻回 409 `IDEM_IN_PROGRESS`，带 `Retry-After`；客户端等这么多秒后带同一个键再发。不挂住连接等第一次做完：挂着占连接，还让客户端分不清是不是真的服务不可用（见 D5）。
 5. 谁来写：接口层收到写请求先占一行（状态「处理中」，租约 60 秒）；核心层在业务的同一个数据库事务里写最终结果（提交事务前把结果编码成响应存进去）。结果和业务数据同一事务落库，进程在两者之间崩掉也不会出现「改了但没记」或「记了但没改」（见 D21）。
 6. 保留期：一律 14 天（`idempotency_keys.expires_at` = 创建时间 + 14 天，代码常量 `core.IdempotencyTTL`，见 D1）。过期以后重发也不会多生效，真正的第二道保险是状态检查：往草稿里写带 `expected_rev` 和 `base_blob`，合入带 `rev`；14 天后草稿要么已合入（重发得到 409 `DRAFT_CLOSED`，`details` 里有 `merged_seq`），要么已过期。
@@ -383,7 +384,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | `request_id` | 附加 | 和响应头 `X-Request-Id` 一样，报问题时带上 |
 | `retryable` | 附加 | `true` 表示原样重发（带同一个幂等键）是安全的 |
 
-下表是全部错误码（31 个 v0.1 会返回的、1 个 v0.2 才返回的、8 个预留的），和 `docs/errors.md`、`internal/apierr` 是同一份。「退出码」是命令行 `hum` 遇到这个码时的退出码（9.10）。第 7.12 节早先用过的几个名字和这里的对照，见 `docs/errors.md` 第七节。
+下表是全部错误码（32 个 v0.1 会返回的、1 个 v0.2 才返回的、8 个预留的），和 `docs/errors.md`、`internal/apierr` 是同一份。「退出码」是命令行 `hum` 遇到这个码时的退出码（9.10）。第 7.12 节早先用过的几个名字和这里的对照，见 `docs/errors.md` 第七节。
 
 | HTTP | 错误码 | 什么时候出 | 下一步命令（`next`） | 退出码 | v0.1 |
 |---|---|---|---|---|---|
@@ -407,6 +408,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | 409 | `DRAFT_CLOSED` | 草稿已合入、已放弃或已过期，不能再写、再合。`details` 是 `state`、`merged_seq`、`unchanged`、`restore_until` | `hum draft show <草稿>`；关闭 30 天内可 `hum draft restore <草稿>`；或 `hum draft new …` | 5 | 有 |
 | 409 | `STACK_NOT_READY` | 叠在下面的草稿还没合入，上面这个不能合入；或者下面的有更新，上面的还没跟上 | `hum draft show <下面的草稿>`；先合下面那个：`hum submit <下面的草稿>` | 7 | 有 |
 | 409 | `IDEM_IN_PROGRESS` | 同一个幂等键的上一个请求还在处理，响应头带 `Retry-After`（9.6） | 等 `Retry-After` 秒后原样重发 | 6 | 有 |
+| 409 | `SECRET_NOT_REPLAYABLE` | 建钥匙或建推送地址的请求已经成功过，又用同一个幂等键、同样的请求体重发；明文只给一次，重放拿不回来（9.6 第 3 条的例外，D40）。`details` 是 `key_id` 或 `webhook_id` | `hum key revoke <key_id>` 或 `hum webhook rm <webhook_id>`，再重新建 | 2 | 有（新加） |
 | 412 | `REV_MISMATCH` | `expected_rev` 不是草稿最新的修订号（别的进程刚往这个草稿里写过）。`details` 是 `expected`、`current` | `hum draft show <草稿>` 拿最新修订，再写 | 4 | 有 |
 | 413 | `TOO_LARGE` | 一次写入超过上限：内联内容超过 1 MB、单个上传超过 100 MB（v0.1 没有分片）、一批超过 1000 个文件（都是初值）。`details` 是 `limit`、`actual` | 拆小再写；以后走分片上传 | 2 | 有 |
 | 422 | `IDEM_KEY_REUSED` | 同一个幂等键、请求体不一样 | 换一个新键（这是客户端的 bug，报给 hum） | 2 | 有 |
@@ -433,6 +435,9 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 - **路径撞名分两处报**：路径本身不合法，写入时就回 400 `INVALID_PATH`；和线上已有的名字只差大小写，要到写入或合入时才知道，回 409 `CASE_COLLISION`。
 - **为什么 `VERSION_PRUNED` 是 410 不是 404**：404 的意思是「这里没有」，agent 会以为路径写错了去别处找；410 的意思是「有过、但没了」，下一步命令直接让它去读最早还在的那一版。它和预留的 `PURGED`（也是 410）的区别：`PURGED` 是管理员手动彻底删除，`VERSION_PRUNED` 是规则自动回收；同一份内容两样都碰上时报 `PURGED`。两种都不该重试。
 - **合入时内容和主线完全一样不是错误**，回 200 带 `unchanged: true`（9.4）。
+- **部署没开的功能回 503 `UNAVAILABLE`**：事件（`GET /events`）、推送地址（`/webhooks`）、git 导入导出（`/imports`、`/exports`）不在核心里，由 humd 按部署配置接上（`internal/api` 里的 `Events`、`Webhooks`、`Jobs` 接口）。没接上时这些接口在验完钥匙和权限后回 503 `UNAVAILABLE`，`message` 写「<功能> is not enabled on this server」，`details` 为空，不占用幂等键。没有单独设「未实现」的码，免得多一个码；客户端照 503 退避，管理员从报错和服务端日志看出是配置没开。
+- **路径里的编号格式不对当作找不到**：`/imports/{job_id}`、`/exports/{job_id}`、`DELETE /webhooks/{hook_id}` 的编号不符合格式时直接回 404 `NOT_FOUND`，不调后端、不占用幂等键；`GET /imports/{job_id}` 查到的是导出任务（或反过来）也回 404。
+- **`DELETE /webhooks/{hook_id}` 回 204、没有返回体**；同一个幂等键重放也是 204 空体，幂等记录里的返回体存空。
 - **客户端对没见过的错误码按 HTTP 状态处理**：429 和 503 退避后用同一个幂等键重试；其它 4xx 不重试；5xx 当内部错误。所以 v1 里加新错误码不算破坏兼容。
 
 ## 9.8 分页、限流、接口版本

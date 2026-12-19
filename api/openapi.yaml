@@ -24,6 +24,9 @@ info:
     - Every write needs an `Idempotency-Key` header (7.7). Same key + same body
       replays the stored result with `Idempotent-Replayed: true`; same key +
       different body is 422 IDEM_KEY_REUSED. Records are kept 14 days.
+      Exception: the stored result of POST /keys and POST /webhooks holds no
+      secret, so replaying a create that succeeded answers 409
+      SECRET_NOT_REPLAYABLE with the id it created (D40).
     - Every error is `{"error":{"code","message","next","details",...}}`.
       `next` holds copyable commands.
     - `x-hum-ops` on each operation lists the key operations required; in
@@ -1034,8 +1037,12 @@ paths:
         is returned exactly once. Session keys need `agent_session` and
         `expires_in` (at most 43200 s suggested). The first admin key is
         created on the server with `humd bootstrap`, not via this endpoint.
+        The idempotency record keeps this reply without `secret`: resending
+        a request that succeeded, with the same Idempotency-Key and body,
+        creates no second key and answers 409 SECRET_NOT_REPLAYABLE with
+        `details.key_id`; revoke that key and issue again (D40).
       x-hum-ops: [issue]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1045,14 +1052,14 @@ paths:
             schema: { $ref: '#/components/schemas/IssueKeyRequest' }
       responses:
         '201':
-          description: Issued. Store `secret` now; it is never shown again.
+          description: Issued. Store `secret` now; it is never shown again, not even on a replay.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/KeyIssued' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409': { $ref: '#/components/responses/SecretConflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
@@ -1140,9 +1147,9 @@ paths:
       operationId: startImport
       summary: Import a git repo with its full history (background job)
       description: |
-        The server fetches `remote_url` itself (https URL or a path on the
-        server; credentials come from deployment config, never from the
-        request). First-parent history goes to `legacy/<repo>`, every commit's
+        The server fetches `remote_url` itself (https URL or an absolute path
+        on the server, also written `file:///abs/path`; credentials come from
+        deployment config, never from the request). First-parent history goes to `legacy/<repo>`, every commit's
         tree hash is verified, then an import snapshot changeset is written on
         `main` (12.2). The repo must exist and have no content on main.
       x-hum-ops: [admin]
@@ -1356,9 +1363,13 @@ paths:
         Deliveries start after the current newest event (no backfill), in event
         order, at least once, signed with `Hum-Signature`. Failures back off
         exponentially (capped at 10 minutes, configurable) and later events
-        wait. The signing secret is returned once.
+        wait. The signing secret is returned once. The idempotency record
+        keeps this reply without `secret`: resending a request that
+        succeeded, with the same Idempotency-Key and body, registers no
+        second webhook and answers 409 SECRET_NOT_REPLAYABLE with
+        `details.webhook_id`; delete that webhook and register again (D40).
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1368,14 +1379,14 @@ paths:
             schema: { $ref: '#/components/schemas/CreateWebhookRequest' }
       responses:
         '201':
-          description: Registered.
+          description: Registered. Store `secret` now; it is never shown again, not even on a replay.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/WebhookCreated' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '409': { $ref: '#/components/responses/Conflict' }
+        '409': { $ref: '#/components/responses/SecretConflict' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
@@ -1659,6 +1670,26 @@ components:
                 pruned: { from: main@1003, to: main@1388, changes: 214 }
                 oldest_kept: main@1388
                 rule: { repo: /kb/, pattern: 'topics/*/state/**', keep_versions: 20, keep_days: 7 }
+    SecretConflict:
+      description: |
+        SECRET_NOT_REPLAYABLE (details: SecretNotReplayableDetails): this
+        Idempotency-Key and body already created a key or webhook, whose
+        secret was shown only in that first reply. Sent with
+        `Idempotent-Replayed: true`. Also IDEM_IN_PROGRESS (with Retry-After).
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+          example:
+            error:
+              code: SECRET_NOT_REPLAYABLE
+              message: key k_01JFR3ZB8W1V2Q6X7Y8Z9A0B1C was already issued for this Idempotency-Key; its secret is shown only once
+              next: [hum key revoke k_01JFR3ZB8W1V2Q6X7Y8Z9A0B1C, hum key create --paths <prefix> --ops <ops>]
+              details:
+                key_id: k_01JFR3ZB8W1V2Q6X7Y8Z9A0B1C
+              request_id: req_01JFR3ZC0D1E2F3G4H5J6K7M8N
+              retryable: false
     Unprocessable:
       description: 'IDEM_KEY_REUSED, BLOB_MISSING, HASH_MISMATCH, NOT_TEXT, OUT_OF_DRAFT_SCOPE.'
       content:
@@ -1807,7 +1838,8 @@ components:
         CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, REF_MOVED,
         DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH,
         TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, HASH_MISMATCH, NOT_TEXT,
-        OUT_OF_DRAFT_SCOPE, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE.
+        OUT_OF_DRAFT_SCOPE, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE,
+        SECRET_NOT_REPLAYABLE (409, D40).
         Defined now, first sent in v0.2: VERSION_PRUNED (410).
         Reserved: REVIEW_REQUIRED, CHECKS_REQUIRED, SECRET_BLOCKED, PURGED,
         MOUNT_READ_ONLY, SESSION_PAUSED, CHILD_DRAFTS_OPEN, USE_FOLD.
@@ -1834,7 +1866,11 @@ components:
             OUT_OF_DRAFT_SCOPE -> ScopeDetails; DRAFT_CLOSED -> DraftClosedDetails;
             REF_MOVED -> RefMovedDetails; MERGE_CONFLICT -> ConflictDetails;
             VERSION_PRUNED -> VersionPrunedDetails; INVALID_ARGUMENT on a
-            broken .hum/merge.yaml -> ConfigInvalidDetails.
+            broken .hum/merge.yaml -> ConfigInvalidDetails; HASH_MISMATCH ->
+            HashMismatchDetails; CASE_COLLISION / FILE_DIR_CONFLICT while
+            writing into a draft -> CollisionDetails (at merge time they come
+            inside ConflictDetails); STACK_NOT_READY -> StackDetails;
+            SECRET_NOT_REPLAYABLE -> SecretNotReplayableDetails.
           anyOf:
             - $ref: '#/components/schemas/PathForbiddenDetails'
             - $ref: '#/components/schemas/InvalidPathDetails'
@@ -1847,6 +1883,10 @@ components:
             - $ref: '#/components/schemas/ConflictDetails'
             - $ref: '#/components/schemas/VersionPrunedDetails'
             - $ref: '#/components/schemas/ConfigInvalidDetails'
+            - $ref: '#/components/schemas/HashMismatchDetails'
+            - $ref: '#/components/schemas/CollisionDetails'
+            - $ref: '#/components/schemas/StackDetails'
+            - $ref: '#/components/schemas/SecretNotReplayableDetails'
             - type: object
               additionalProperties: true
         request_id:
@@ -1930,6 +1970,23 @@ components:
         ref: { type: string }
         attempts: { type: integer }
         head_seq: { type: integer, format: int64 }
+    HashMismatchDetails:
+      type: object
+      properties:
+        expected: { $ref: '#/components/schemas/Sha256' }
+        actual: { $ref: '#/components/schemas/Sha256' }
+        size: { type: integer, format: int64, description: 'Bytes received.' }
+    CollisionDetails:
+      type: object
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        other_path: { $ref: '#/components/schemas/Path' }
+    StackDetails:
+      type: object
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        stacked_on: { $ref: '#/components/schemas/DraftId' }
+        below: { $ref: '#/components/schemas/DraftState' }
 
     PrunedRange:
       type: object
@@ -1957,6 +2014,17 @@ components:
         pruned: { $ref: '#/components/schemas/PrunedRange' }
         oldest_kept: { type: string, description: 'Oldest version still readable for this path.' }
         rule: { $ref: '#/components/schemas/RetentionRuleRef' }
+    SecretNotReplayableDetails:
+      type: object
+      description: |
+        What the first request with this Idempotency-Key created (D40):
+        `key_id` on POST /keys, `webhook_id` on POST /webhooks. Exactly one
+        of the two is set.
+      minProperties: 1
+      maxProperties: 1
+      properties:
+        key_id: { $ref: '#/components/schemas/KeyId' }
+        webhook_id: { type: string, pattern: '^wh_[0-9A-HJKMNP-TV-Z]{26}$' }
     ConfigInvalidDetails:
       type: object
       required: [file, line, reason]
@@ -2138,7 +2206,14 @@ components:
         new_blob: { oneOf: [{ $ref: '#/components/schemas/Sha256' }, { type: 'null' }] }
         old_mode: { oneOf: [{ $ref: '#/components/schemas/Mode' }, { type: 'null' }] }
         new_mode: { oneOf: [{ $ref: '#/components/schemas/Mode' }, { type: 'null' }] }
-        unified: { type: string, description: 'format=unified, text files only.' }
+        unified:
+          type: string
+          description: |
+            format=unified, text files only: `diff -u` style with 3 lines of
+            context, headers `--- a<path>` / `+++ b<path>` (`/dev/null` for an
+            added or deleted side) and `\ No newline at end of file` after a
+            last line without one. Left out for binary files, files over 1 MB,
+            pruned sides and mode-only changes.
         pruned: { type: boolean, description: 'One side''s content was reclaimed; no line diff (from v0.2).' }
     DiffResponse:
       type: object
@@ -2166,7 +2241,10 @@ components:
         seq: { type: integer, format: int64 }
         hash: { $ref: '#/components/schemas/Sha256' }
         parent_hash: { $ref: '#/components/schemas/Sha256' }
-        kind: { type: string, enum: [normal, revert, import, cherry_pick, purge] }
+        kind:
+          type: string
+          enum: [normal, revert, import, cherry_pick, purge]
+          description: 'v0.1 produces normal, revert and import; cherry_pick and purge are reserved.'
         message: { type: string }
         by: { $ref: '#/components/schemas/Provenance' }
         draft_id: { type: [string, 'null'] }
@@ -2518,7 +2596,7 @@ components:
     ReasonRequest:
       type: object
       properties:
-        reason: { type: string, maxLength: 500 }
+        reason: { type: string, maxLength: 500, description: 'v0.1 checks the length and does not store it yet.' }
 
     # ---------- admin ----------
     CreateRepoRequest:
@@ -2615,7 +2693,7 @@ components:
       required: [repo, remote_url]
       properties:
         repo: { $ref: '#/components/schemas/RepoName' }
-        remote_url: { type: string, description: 'https URL or a path readable by humd.' }
+        remote_url: { type: string, description: 'https URL or an absolute path readable by humd (plain or file:///abs/path).' }
         branch: { type: string, description: 'Default branch of the source when omitted.' }
     StartExportRequest:
       type: object
@@ -2744,7 +2822,10 @@ components:
         ref: { type: string }
         seq: { type: integer, format: int64 }
         hash: { $ref: '#/components/schemas/Sha256' }
-        kind: { type: string, enum: [normal, revert, import, cherry_pick, purge] }
+        kind:
+          type: string
+          enum: [normal, revert, import, cherry_pick, purge]
+          description: 'v0.1 produces normal, revert and import; cherry_pick and purge are reserved.'
         draft: { type: [object, 'null'], properties: { id: { type: string }, rev: { type: integer } } }
         prefixes: { type: array, items: { $ref: '#/components/schemas/DirPath' } }
         files: { type: array, items: { $ref: '#/components/schemas/ChangesetFile' } }
