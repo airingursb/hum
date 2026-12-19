@@ -175,6 +175,8 @@
 - **建议：接口层收到请求先占一行（状态「处理中」，租约 60 秒）；核心层在业务的同一个数据库事务里写最终结果。** 写法：接口层把一个 `Idempotency` 结构传给核心层的写方法，里面带一个把结果编码成响应的函数，核心层在提交事务前调用它。
 - 理由：结果和业务数据同一事务落库，进程在两者之间崩掉也不会出现「改了但没记」或「记了但没改」。
 - 幂等范围 = sha256(钥匙主体 + 方法 + 路由 + 键)，不同的人用同一个键互不影响。
+- 不经过核心层的写（12-18 补）：`POST /imports`、`POST /exports` 插 `bridge_jobs`，`POST /webhooks`、`DELETE /webhooks/{hook_id}` 改 `webhooks`，由 `internal/store` 在同一个事务里调 `Idempotency.Encode` 写结果（`gitbridge.IdemJobStore`、`store.EventsAPI`），和核心层一样；接口层事后的 `Complete` 就成了空操作。
+- 例外：`POST /keys` 和 `POST /webhooks` 存的结果不带明文，重放回 409 `SECRET_NOT_REPLAYABLE`，见 D40。
 
 ### D22. git 导入导出
 
@@ -329,3 +331,14 @@
 - 变化：MinIO 社区版 2025 年 10 月起不再发安装包和镜像，2026 年仓库归档，安全修复只给商业版。官方下载地址现在回 `410 Gone`（12-19 实测）。
 - **决定：`deploy/docker-compose.yml` 默认用 SeaweedFS**（Apache-2.0，单容器带 S3 接口，项目从 2012 年起一直在维护）。humd 只用标准 S3 接口，换成 Garage、RustFS、Ceph RGW 或云厂商的对象存储只改 `HUM_S3_*` 几个变量。
 - 影响：humd 新增 `HUM_S3_CREATE_BUCKET=true`（启动时桶不存在就建，给 compose 和测试用）和 `humd health`（容器健康检查，运行镜像里没有 curl）。
+
+### D40. 带明文的创建接口，幂等记录里不存明文（#48，Airing 定）
+
+- 分歧：D21 和第 9.6 节要求重放回「和第一次逐字节相同」的响应；`POST /keys` 的响应里有钥匙明文，`POST /webhooks` 的响应里有签名密钥。照原样存，`idempotency_keys.response` 里就有 14 天能用的明文，和 D4「库里只存 sha256」、D38「签名密钥加密存」相抵。
+- **决定（Airing 在 #48 定的 C 方案，两个接口都这样）：**
+  - 幂等记录里存去掉明文的结果（`{"key": {...}}`、`{"webhook": {...}}`，没有 `secret`）。`idempotency_keys` 里任何时候都没有能用的密钥，D4 和 D38 照样成立。
+  - 第一次已经成功、同一个键同样的请求体再来：回 409 `SECRET_NOT_REPLAYABLE`，`details` 是 `{key_id}` 或 `{webhook_id}`（第一次建出来的那一个），响应头带 `Idempotent-Replayed: true`，`next` 是吊销或删掉它的命令。调用方吊销钥匙（或删掉推送地址）后重新建。照样不会建出第二行；请求体不一样还是 422 `IDEM_KEY_REUSED`。
+  - 这是第 9.6 节「逐字节相同」的唯一例外。第一次的结果是错误（比如 403）时存的是错误本身，重放逐字节一样。
+  - 退出码 2：按 HTTP 状态猜码的老客户端遇到不认识的 409 也是 2，新旧一致。命令行看到这个码会提示「钥匙已经建过，先吊销再跑一次」。
+- 编号：D37、D38 在 #48 那一串分支上，D39 在 #49 上，都还没进 `main`，这条接着从 D40 编。
+- 影响：`core.Idempotency.Encode` 给的是**要存的**结果；对这两个接口，它和这次发出去的响应只差 `secret`。核心层和 `internal/store` 照旧把 `Encode` 给的字节在业务事务里存下（D21、D37），不用改。

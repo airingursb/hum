@@ -91,3 +91,57 @@ func TestJobStore(t *testing.T) {
 		t.Fatalf("finish unknown: %v", err)
 	}
 }
+
+// A crash after CreateJobIdem commits but before the HTTP layer stores the
+// 202 reply: the retry with the same Idempotency-Key finds the reply with
+// the first job's id, and bridge_jobs has one row (D21).
+func TestJobStoreCreateJobIdemCrashWindow(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO repos (repo_id, prefix, name, mode, created_at) VALUES (1, '/alpha/', 'alpha', 1, now())`); err != nil {
+		t.Fatal(err)
+	}
+	s := store.NewJobStore(db.Pool, time.Minute)
+	idems := store.NewIdemStore(db.Pool)
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	job := gitbridge.Job{ID: "j_1", Kind: gitbridge.JobImport, Repo: "alpha", State: gitbridge.JobQueued,
+		Params: json.RawMessage(`{"remote_url":"/src"}`), CreatedBy: "user:a", KeyID: "k_a", CreatedAt: t0, UpdatedAt: t0}
+	reply := map[string]string{"job_id": "j_1", "state": "queued"}
+
+	cw, idem := newCrashWindow(t, idems, "imp-1", 202)
+	if err := s.CreateJobIdem(ctx, job, idem, reply); err != nil {
+		t.Fatal(err)
+	}
+	got := cw.replay()
+	if got.StatusCode != 202 || string(got.Response) != `{"job_id":"j_1","state":"queued"}` {
+		t.Fatalf("stored reply %d %s", got.StatusCode, got.Response)
+	}
+	cw.complete(202, []byte(`{"job_id":"j_other"}`))
+	if again := cw.replay(); string(again.Response) != string(got.Response) {
+		t.Fatalf("Complete after the store's write changed the reply to %s", again.Response)
+	}
+	var n int
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM bridge_jobs`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("bridge_jobs rows = %d (%v), want 1", n, err)
+	}
+
+	// A failed insert stores nothing: the key stays in progress for the
+	// HTTP layer to settle.
+	cw2, idem2 := newCrashWindow(t, idems, "imp-2", 202)
+	bad := job
+	bad.ID, bad.Repo = "j_2", "nope"
+	if err := s.CreateJobIdem(ctx, bad, idem2, reply); !isCode(err, apierr.NotFound) {
+		t.Fatalf("unknown repo: %v", err)
+	}
+	cw2.pending()
+
+	// No Idempotency: a plain insert.
+	plain := job
+	plain.ID = "j_3"
+	if err := s.CreateJobIdem(ctx, plain, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetJob(ctx, "j_3"); err != nil {
+		t.Fatal(err)
+	}
+}

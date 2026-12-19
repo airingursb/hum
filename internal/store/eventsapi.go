@@ -198,7 +198,9 @@ const webhookSecretBytes = 32
 // CreateWebhook: see api.Webhooks. The hook belongs to the caller's key and
 // starts after the newest committed event (no backfill, 15.4). The secret
 // is base64url (no padding) of 32 random bytes; its ASCII bytes are the HMAC
-// key, so receivers use the string exactly as returned.
+// key, so receivers use the string exactly as returned. The reply goes into
+// r.Idem's placeholder in the insert's transaction (D21): a crash before the
+// HTTP layer settles the key cannot make a retry register a second hook.
 func (a *EventsAPI) CreateWebhook(ctx context.Context, c core.Caller, r api.CreateWebhookRequest) (api.CreatedWebhook, error) {
 	if err := needAdmin(c, "webhooks"); err != nil {
 		return api.CreatedWebhook{}, err
@@ -227,10 +229,27 @@ func (a *EventsAPI) CreateWebhook(ctx context.Context, c core.Caller, r api.Crea
 	h := events.Webhook{HookID: a.cfg.IDs.New("wh"), KeyID: c.KeyID, URL: r.URL, Types: r.Types,
 		Prefixes: r.Prefixes, SecretEnc: enc, Owner: c.Principal, State: events.HookActive, Cursor: cur,
 		CreatedAt: a.cfg.Now().UTC().Truncate(time.Microsecond)}
-	if err := a.cfg.Store.PutWebhook(ctx, h); err != nil {
+	out := api.CreatedWebhook{Webhook: toAPIWebhook(h), Secret: secret}
+	status, body, ok, err := idemReply(r.Idem, out)
+	if err != nil {
 		return api.CreatedWebhook{}, err
 	}
-	return api.CreatedWebhook{Webhook: toAPIWebhook(h), Secret: secret}, nil
+	if !ok {
+		if err := a.cfg.Store.PutWebhook(ctx, h); err != nil {
+			return api.CreatedWebhook{}, err
+		}
+		return out, nil
+	}
+	err = pgx.BeginFunc(ctx, a.cfg.Store.pool, func(tx pgx.Tx) error {
+		if err := putWebhook(ctx, tx, h); err != nil {
+			return err
+		}
+		return FinishIdempotency(ctx, tx, r.Idem.ScopeHash, status, body)
+	})
+	if err != nil {
+		return api.CreatedWebhook{}, err
+	}
+	return out, nil
 }
 
 // ListWebhooks: see api.Webhooks. Webhooks are an admin feature, so an
@@ -250,19 +269,30 @@ func (a *EventsAPI) ListWebhooks(ctx context.Context, c core.Caller) ([]api.Webh
 	return out, nil
 }
 
-// DeleteWebhook: see api.Webhooks.
-func (a *EventsAPI) DeleteWebhook(ctx context.Context, c core.Caller, hookID string, _ *core.Idempotency) error {
+// DeleteWebhook: see api.Webhooks. The 204 reply goes into idem's
+// placeholder in the delete's transaction (D21), so a retry after a crash
+// replays 204 instead of answering NOT_FOUND.
+func (a *EventsAPI) DeleteWebhook(ctx context.Context, c core.Caller, hookID string, idem *core.Idempotency) error {
 	if err := needAdmin(c, "webhooks"); err != nil {
 		return err
 	}
-	tag, err := a.cfg.Store.pool.Exec(ctx, `DELETE FROM webhooks WHERE hook_id = $1`, hookID)
+	status, body, ok, err := idemReply(idem, nil)
 	if err != nil {
-		return fmt.Errorf("store: delete webhook: %w", err)
+		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return &core.Error{Code: apierr.NotFound, Message: "no webhook " + hookID}
-	}
-	return nil
+	return pgx.BeginFunc(ctx, a.cfg.Store.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `DELETE FROM webhooks WHERE hook_id = $1`, hookID)
+		if err != nil {
+			return fmt.Errorf("store: delete webhook: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return &core.Error{Code: apierr.NotFound, Message: "no webhook " + hookID}
+		}
+		if !ok {
+			return nil
+		}
+		return FinishIdempotency(ctx, tx, idem.ScopeHash, status, body)
+	})
 }
 
 func toAPIWebhook(h events.Webhook) api.Webhook {

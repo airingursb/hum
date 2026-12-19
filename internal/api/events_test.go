@@ -65,7 +65,8 @@ func TestCreateWebhook(t *testing.T) {
 		return CreatedWebhook{Webhook: testHook(), Secret: "whsec_test"}, nil
 	}
 	body := map[string]any{"url": "https://ci.example.com/hum", "types": []string{"changeset.merged"}, "prefixes": []string{"/hum/"}}
-	r := writeTwice(t, h, "CreateWebhook", "POST", "/api/v1/webhooks", secretAdmin, "hook-1", body, 201)
+	// The replay of a create is TestCreateWebhookReplayNeverStoresSecret (D40).
+	r := h.do("POST", "/api/v1/webhooks", secretAdmin, "hook-1", body)
 	m := r.json(t)
 	w := m["webhook"].(map[string]any)
 	if m["secret"] != "whsec_test" || w["hook_id"] != hookID || w["state"] != "retrying" || w["cursor"] != float64(41) ||

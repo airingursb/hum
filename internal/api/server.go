@@ -138,6 +138,9 @@ type writeOp struct {
 	status int
 	run    func(ctx context.Context, idem *core.Idempotency) (any, error)
 	wire   func(result any) (any, error)
+	// secret is set on creates whose reply carries a secret shown once
+	// (D40): the idempotency record keeps the reply without it.
+	secret *secretReply
 }
 
 // reqCtx carries one authenticated request through a handler.
