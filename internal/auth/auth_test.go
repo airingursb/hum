@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/airingursb/hum/internal/apierr"
 )
@@ -178,6 +181,72 @@ func TestCanonical(t *testing.T) {
 		if Canonical(bad) {
 			t.Errorf("Canonical(%q) = true", bad)
 		}
+	}
+}
+
+// coversRef is Covers as first written: canonical checks up front, then
+// string comparison. Covers must answer the same.
+func coversRef(prefixes []string, path string) bool {
+	canon := func(p string) bool {
+		if !strings.HasPrefix(p, "/") || !utf8.ValidString(p) || !norm.NFC.IsNormalString(p) {
+			return false
+		}
+		if p == "/" {
+			return true
+		}
+		if strings.ContainsRune(p, '\\') {
+			return false
+		}
+		for _, seg := range strings.Split(strings.TrimSuffix(p[1:], "/"), "/") {
+			if seg == "" || seg == "." || seg == ".." {
+				return false
+			}
+		}
+		return true
+	}
+	if !canon(path) {
+		return false
+	}
+	for _, p := range prefixes {
+		if canon(p) && coversOne(p, path) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCoversMatchesReference(t *testing.T) {
+	parts := []string{"", "/", "//", "/hum", "/hum/", "/hum/docs", "/hum/docs/", "/hum/docs/a.md",
+		"/hum/docs/../a.md", "/hum/./", "/hum/..", "/hum//a", "hum/a", "/hum/e\u0301/", "/hum/\u00e9/",
+		"/hum/\u00e9/a", "/hum/e\u0301/a", "/hum/a\\b", "/hum/\xff/", "/hum/\xff/a", "/x/", "/hum/docsx/a"}
+	for _, path := range parts {
+		for _, a := range parts {
+			for _, b := range parts {
+				for _, ps := range [][]string{nil, {a}, {a, b}} {
+					if got, want := Covers(ps, path), coversRef(ps, path); got != want {
+						t.Errorf("Covers(%q, %q) = %v, reference %v", ps, path, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestCoversDoesNotAllocate(t *testing.T) {
+	prefixes := []string{"/hum/src/", "/hum/docs/", "/hum/README.md"}
+	if n := testing.AllocsPerRun(100, func() {
+		Covers(prefixes, "/hum/docs/design/15-events-and-adapters.md")
+		Covers(prefixes, "/other/x.go")
+	}); n != 0 {
+		t.Fatalf("Covers allocates %v times per call", n)
+	}
+}
+
+func BenchmarkCovers(b *testing.B) {
+	prefixes := []string{"/hum/src/", "/hum/docs/", "/hum/README.md"}
+	for i := 0; i < b.N; i++ {
+		Covers(prefixes, "/hum/docs/design/15-events-and-adapters.md")
+		Covers(prefixes, "/other/x.go")
 	}
 }
 

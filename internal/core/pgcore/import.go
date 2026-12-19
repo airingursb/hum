@@ -412,12 +412,20 @@ func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string
 			return err
 		}
 		isHead := ok && rel == 1 && refID == *r.legacyRefID && seq == legacyHead && legacyHead > 0
+		// A repo that already has its snapshot can take another one (the
+		// final sync of 12.8 step 3, after new commits were imported onto the
+		// legacy line) as long as nothing else landed on main since: then the
+		// new snapshot replaces nothing anyone wrote in hum. Same tree = the
+		// existing snapshot is returned.
+		resync := false
 		if r.cutoverSeq != nil {
 			if !isHead {
 				return cerrf(apierr.AlreadyExists, "repo %s already has its import snapshot at main@%d", r.name, *r.cutoverSeq)
 			}
-			out, err = s.changesetRefAt(ctx, tx, mainRefID, *r.cutoverSeq)
-			return err
+			if h != *r.cutoverSeq {
+				return cerrf(apierr.AlreadyExists, "repo %s has its import snapshot at main@%d and main has moved to main@%d since; a new snapshot would overwrite those changes", r.name, *r.cutoverSeq, h)
+			}
+			resync = true
 		}
 		if !isHead {
 			return cerrf(apierr.InvalidArgument, "git commit %s is not the head of %s (%s@%d)", shaHex(headGitSHA), legacyName, legacyName, legacyHead)
@@ -449,6 +457,10 @@ func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string
 			}
 		}
 		sort.Slice(ds, func(i, j int) bool { return ds[i].path < ds[j].path })
+		if resync && len(ds) == 0 {
+			out, err = s.changesetRefAt(ctx, tx, mainRefID, *r.cutoverSeq)
+			return err
+		}
 		// .hum/merge.yaml comes with the snapshot: compile it like a merge would.
 		in := mergeInput{repos: repos, configs: map[int16]*core.HumConfig{}}
 		for _, x := range ds {

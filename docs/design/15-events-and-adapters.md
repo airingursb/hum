@@ -172,8 +172,9 @@ CREATE TABLE subscriptions (
 v0.1 的做法（`internal/events`）比上面再紧一步，默认就禁内网：
 
 - **协议**：默认只推 `https://`，每次发送前都查，库里早先存下的 `http://` 地址也推不出去；部署时打开「允许 http」（`Config.AllowHTTP`）才推 `http://`。
-- **地址**：默认的 HTTP 客户端在连接时、按域名解析出来的那个 IP 检查，拒绝回环、链路本地（含云厂商元数据地址 169.254.169.254）、私有网段（10/8、172.16/12、192.168/16、fc00::/7）、未指定地址（0.0.0.0/8、::）和组播；域名解析到内网、或者换着解析也一样拦。接收方在内网的部署打开「允许内网」（`Config.AllowInternal`）。默认客户端不走代理，代理会替 hum 去连、检查看不到；换成自己的客户端就要自己做这层检查。
-- **报错**：`GET /webhooks` 会把 `last_status`、`last_error` 给订阅的人看，所以 `last_error` 只写「refused by policy」「connection failed」「timeout after …」「receiver answered 5xx」这几种，不写「connection refused」「no route to host」这类能看出端口开没开的原文；原文只进服务端日志。
+- **地址**：默认的 HTTP 客户端在连接时、按域名解析出来的那个 IP 检查，拒绝回环、链路本地（含云厂商元数据地址 169.254.169.254）、私有网段（10/8、172.16/12、192.168/16、fc00::/7）、共享地址段 100.64.0.0/10（含部分云厂商的元数据地址 100.100.100.200、Tailscale）、192.0.0.0/24、测试网段 198.18.0.0/15、保留段 240.0.0.0/4（含广播 255.255.255.255）、未指定地址（0.0.0.0/8、::）和组播；域名解析到内网、或者换着解析也一样拦。IPv6 里带着 IPv4 的几种写法（IPv4 映射 `::ffff:a.b.c.d`、IPv4 兼容 `::a.b.c.d`、IPv4 转换 `::ffff:0:a.b.c.d`、NAT64 `64:ff9b::/96`、6to4 `2002::/16`）取出里面的 IPv4 按上面同样的规则查；本地 NAT64 `64:ff9b:1::/48` 和 Teredo `2001::/32` 里的 IPv4 位置不固定或被混淆过，整段拒绝。接收方在内网的部署打开「允许内网」（`Config.AllowInternal`）。默认客户端不走代理，代理会替 hum 去连、检查看不到；换成自己的客户端就要自己做这层检查。
+- **前缀**：订阅的 `prefixes` 和 `GET /events?prefix=` 跟钥匙范围（13.3）一个读法：以 `/` 结尾的是目录，管它下面所有路径；不以 `/` 结尾的只认那一个文件。所以 `"/app"` 不会收到 `/app/` 下面文件的事件，要目录就写 `"/app/"`。注册时不拒不带 `/` 的前缀（它本来就能表示单个文件），v0.1 还没有订阅在用，先在这里写明。
+- **报错**：`GET /webhooks` 会把 `last_status`、`last_error` 给订阅的人看，所以 `last_error` 只写「refused by policy」「delivery failed」「receiver answered 5xx」这几种：超时和连不上一样写「delivery failed」，不写「timeout」「connection refused」「no route to host」这类能看出端口开没开的原文（打开「允许内网」后这些区别就能拿来扫端口）；原文只进服务端日志。
 
 ## 15.5 对接件是什么、怎么写
 
