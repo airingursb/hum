@@ -1,0 +1,66 @@
+package api
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+func TestMemLimiter(t *testing.T) {
+	now := t0
+	m := NewMemLimiter(func() time.Time { return now })
+	ctx := context.Background()
+	a := Subject{SubjectSession, "user:x/s"}
+	b := Subject{SubjectPrincipal, "user:x"}
+	ch := func(s Subject, r Rate, n int64) Charge { return Charge{Subject: s, Class: ClassWrite, Rate: r, N: n} }
+	small := Rate{Limit: 2, Window: time.Second}
+	big := Rate{Limit: 10, Window: time.Second}
+
+	if d := m.Take(ctx, []Charge{ch(a, small, 2), ch(b, big, 2)}); !d.Allowed || d.Subject != a || d.Remaining != 0 || d.Reset != time.Second {
+		t.Fatalf("first take = %+v", d)
+	}
+	// a is empty: nothing is taken from b either.
+	d := m.Take(ctx, []Charge{ch(a, small, 1), ch(b, big, 1)})
+	if d.Allowed || d.Subject != a || d.RetryAfter != 500*time.Millisecond {
+		t.Fatalf("denied take = %+v", d)
+	}
+	if d := m.Take(ctx, []Charge{ch(b, big, 8)}); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("b after a denial = %+v", d)
+	}
+	// Half a window refills half.
+	now = now.Add(500 * time.Millisecond)
+	if d := m.Take(ctx, []Charge{ch(a, small, 1)}); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("after refill = %+v", d)
+	}
+	// Unlimited and zero charges are skipped.
+	if d := m.Take(ctx, []Charge{ch(a, Rate{}, 5), ch(b, big, 0)}); !d.Allowed || d.Limit != 0 {
+		t.Fatalf("no limits = %+v", d)
+	}
+	// A request larger than the bucket drains a full bucket.
+	c := Subject{SubjectKey, "k_big"}
+	if d := m.Take(ctx, []Charge{ch(c, small, 50)}); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("oversized = %+v", d)
+	}
+	if d := m.Take(ctx, []Charge{ch(c, small, 50)}); d.Allowed || d.RetryAfter != time.Second {
+		t.Fatalf("oversized again = %+v", d)
+	}
+	// Idle full buckets are dropped.
+	if m.Len() != 3 {
+		t.Fatalf("buckets = %d", m.Len())
+	}
+	now = now.Add(MemLimiterIdle)
+	m.Take(ctx, nil)
+	if m.Len() != 0 {
+		t.Fatalf("buckets after idle = %d", m.Len())
+	}
+}
+
+// A changed rate starts a fresh bucket.
+func TestMemLimiterRateChange(t *testing.T) {
+	m := NewMemLimiter(func() time.Time { return t0 })
+	s := Subject{SubjectKey, "k"}
+	m.Take(context.Background(), []Charge{{Subject: s, Class: ClassWrite, Rate: Rate{1, time.Minute}, N: 1}})
+	if d := m.Take(context.Background(), []Charge{{Subject: s, Class: ClassWrite, Rate: Rate{5, time.Minute}, N: 1}}); !d.Allowed || d.Remaining != 4 {
+		t.Fatalf("after rate change = %+v", d)
+	}
+}
