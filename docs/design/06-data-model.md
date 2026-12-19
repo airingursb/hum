@@ -450,7 +450,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | state | smallint | 非空 | 1 处理中（占位），2 已完成 |
 | locked_until | timestamptz | 可空 | 处理中的占位最多占到什么时候（建议 60 秒）；过了就当上一次处理已经死掉，可以接手 |
 | status_code | smallint | 可空 | 当时返回的 HTTP 状态 |
-| response | jsonb | 可空 | 当时返回的结果。只存成功和确定性的 4xx；`REF_MOVED`、`IDEM_IN_PROGRESS`、`RATE_LIMITED`、5xx 不存 |
+| response | bytea | 可空 | 当时返回的响应体，按接口层发出的原样字节存，重放时逐字节相同（0001 写的是 jsonb，会重排键、去空白，0002 改成 bytea，见 D37）。只存成功和确定性的 4xx；`REF_MOVED`、`IDEM_IN_PROGRESS`、`RATE_LIMITED`、5xx 不存 |
 | created_at | timestamptz | 非空 | 所有写入一律保留 14 天（和草稿过期时间一样长），之后由每天的清理作业删（见 D1） |
 
 索引：`(created_at)`，清理用。处理流程见 7.7：接口层先占一行，核心层在业务的同一个事务里写最终结果（D21）。
@@ -906,7 +906,7 @@ CREATE TABLE idempotency_keys (
   state          smallint NOT NULL,             -- 1 in progress 2 done
   locked_until   timestamptz,
   status_code    smallint,
-  response       jsonb,
+  response       bytea,                         -- body bytes as sent; jsonb in 0001, bytea since 0002 (D37)
   created_at     timestamptz NOT NULL
 );
 CREATE INDEX idem_gc ON idempotency_keys (created_at);

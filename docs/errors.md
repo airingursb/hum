@@ -77,7 +77,7 @@
 | `IDEM_IN_PROGRESS` | 409 | 6 | 同一个幂等键的上一个请求还在处理，响应头带 `Retry-After` | 等 `Retry-After` 秒后原样重发 | `{}` | 是 |
 | `SECRET_NOT_REPLAYABLE` | 409 | 2 | 建钥匙（`POST /keys`）或建推送地址（`POST /webhooks`）的请求已经成功过一次，又用同一个幂等键、同样的请求体重发。明文（钥匙明文、签名密钥）只在第一次的响应里给，幂等记录里不存，重放拿不回来，所以不回当时的 201，回这个码；不会再建第二个（见 DECISIONS D40） | 钥匙：`hum key revoke <key_id>`；推送地址：`hum webhook rm <webhook_id>`；然后重新创建（命令行会换新的幂等键） | 钥匙：`{key_id}`；推送地址：`{webhook_id}`。是第一次建出来的那一个 | 是（新加） |
 | `REV_MISMATCH` | 412 | 4 | 请求里的 `expected_rev` 不是草稿当前版本：另一个进程先写了 | `hum draft show <草稿>` | `RevMismatchDetails`：`expected`、`current` | 是 |
-| `TOO_LARGE` | 413 | 2 | 一次写入超过上限：内联内容超 1 MB、单个上传超 100 MB、一批超 1000 个文件（都是初值） | 拆小再写 | `{limit, actual}` | 是 |
+| `TOO_LARGE` | 413 | 2 | 一次写入超过上限：内联内容超 1 MB、单个上传超 100 MB、一批超 1000 个文件（都是初值）；整个请求体超过服务端上限（humd 默认 32 MiB）也是它 | 拆小再写 | `{limit, actual}`；请求体上限只有 `{limit}` | 是 |
 | `IDEM_KEY_REUSED` | 422 | 2 | 同一个幂等键配了不同的请求体，是客户端的毛病 | 换一个新键（并报问题） | `{}` | 是 |
 | `BLOB_MISSING` | 422 | 4 | 写入引用的内容没有上传到这个草稿 | `hum write <路径> --draft <草稿>`（会补传） | `BlobMissingDetails`：`missing[]` | 是 |
 | `HASH_MISMATCH` | 422 | 6 | 上传的内容算出来的哈希和地址里的不一样，传坏了 | 重新上传 | `HashMismatchDetails`：`expected`、`actual`、`size`（收到的字节数） | 是 |
@@ -86,7 +86,7 @@
 | `FROZEN` | 423 | 7 | 线被冻结（v0.1 只有导入期间会冻结 `legacy/<仓>`） | `hum refs` | `{ref, reason}` | 是 |
 | `RATE_LIMITED` | 429 | 6 | 请求太快，响应头带 `Retry-After` 和 `RateLimit-*` | 等一会儿原样重发 | `{}` | 是 |
 | `INTERNAL` | 500 | 1 | 服务端出错 | 带 request_id 报问题；写请求可以用同一个幂等键重发一次 | `{}` | 是 |
-| `UNAVAILABLE` | 503 | 6 | 数据库切换、对象存储出错等临时问题 | 退避后原样重发 | `{}` | 是 |
+| `UNAVAILABLE` | 503 | 6 | 数据库切换、对象存储出错等临时问题；部署没开的功能（事件、推送地址、git 导入导出）也回它（09 9.7） | 退避后原样重发 | `{}` | 是 |
 
 说明：
 
