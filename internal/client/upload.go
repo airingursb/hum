@@ -154,7 +154,18 @@ func (c *Client) WriteChangesAfterUpload(ctx context.Context, draftID string, re
 		return nil, err
 	}
 	up.Skipped, up.Reuploaded = false, true
-	return c.WriteChanges(ctx, draftID, req, RetryKey(key))
+	res, err = c.WriteChanges(ctx, draftID, req, RetryKey(key))
+	return res, noteReuploaded(err, up.SHA256)
+}
+
+// noteReuploaded marks a BLOB_MISSING that came back for blob even after
+// it was uploaded once more, so the message says the retry already ran.
+func noteReuploaded(err error, blob string) error {
+	if blobMissingFor(err, blob) {
+		ce, _ := AsError(err)
+		ce.Message += " (already uploaded once more after uploads:check skipped it)"
+	}
+	return err
 }
 
 // blobMissingFor reports whether err is humd's BLOB_MISSING for blob: its
