@@ -42,14 +42,17 @@ var (
 
 // Upper bounds per operation, so a regression that stays constant but jumps
 // (say, one query per directory level turning into ten) is still caught.
-// Generous on purpose: the gate is mainly small == large.
+// Measured on the first CI run (pg / obj, same in both shapes): open 16/0,
+// write 32/1, merge 29/0, read 4/1, listDocs 3/0, listBig 3/0. The bounds
+// leave about 20% room; raise them on purpose, in the same PR as the change
+// that needs it.
 var limits = map[string]counts{
-	"open":     {PG: 40, Obj: 5},
-	"write":    {PG: 60, Obj: 10},
-	"merge":    {PG: 80, Obj: 10},
-	"read":     {PG: 30, Obj: 5},
-	"listDocs": {PG: 30, Obj: 0},
-	"listBig":  {PG: 30, Obj: 0},
+	"open":     {PG: 20, Obj: 0},
+	"write":    {PG: 38, Obj: 1},
+	"merge":    {PG: 35, Obj: 0},
+	"read":     {PG: 5, Obj: 1},
+	"listDocs": {PG: 4, Obj: 0},
+	"listBig":  {PG: 4, Obj: 0},
 }
 
 type counts struct{ PG, Obj int64 }
@@ -76,7 +79,6 @@ func TestAccessCountsDoNotGrowWithRepo(t *testing.T) {
 			t.Errorf("%s: %s is over the limit %s", op, l, lim)
 		}
 	}
-	t.Fatal("TEMP: dump counts")
 }
 
 // measure builds a repo of the given shape, then runs and counts each probed
