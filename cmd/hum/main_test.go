@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -506,5 +507,34 @@ func TestWriteUploadsAfterBlobMissing(t *testing.T) {
 	}
 	if got := run(t, srv, nil, "", "cat", "/hum/same.txt", "--ref", "draft/"+id, "-H"); got.stdout != data {
 		t.Fatalf("read back %d bytes", len(got.stdout))
+	}
+}
+
+// failingReader gives its data, then an error.
+type failingReader struct{ data *strings.Reader }
+
+func (f failingReader) Read(p []byte) (int, error) {
+	if f.data.Len() == 0 {
+		return 0, errors.New("stdin went away")
+	}
+	return f.data.Read(p)
+}
+
+// Failing to read stdin is a usage error (exit 2); the spooled copy of
+// what was read is removed.
+func TestWriteStdinReadError(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	var stdout, stderr bytes.Buffer
+	vars := map[string]string{"HOME": t.TempDir(), "HUM_KEY": clienttest.Key, "HUM_SERVER": "http://127.0.0.1:1", "HUM_DRAFT": "d_x"}
+	a := &app{stdin: failingReader{strings.NewReader(strings.Repeat("x", client.InlineContentLimit+10))},
+		stdout: &stdout, stderr: &stderr, getenv: func(k string) string { return vars[k] }}
+	code := a.run(context.Background(), []string{"write", "/hum/x.bin"})
+	r := result{code, stdout.String(), stderr.String()}
+	if code != apierr.ExitUsage || r.errCode(t) != "INVALID_ARGUMENT" || !strings.Contains(r.stdout, "stdin went away") {
+		t.Fatalf("exit %d: %s", code, r.stdout)
+	}
+	if left, _ := filepath.Glob(filepath.Join(tmp, "hum-write-*")); len(left) != 0 {
+		t.Fatalf("spooled copy left behind: %v", left)
 	}
 }

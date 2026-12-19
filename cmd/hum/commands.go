@@ -381,7 +381,7 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 		return usagef(cmd, "--mode is file or exec")
 	}
 
-	src, err := a.openContent(cmd, path, *from)
+	src, err := a.openContent(ctx, cmd, path, *from)
 	if err != nil {
 		return err
 	}
@@ -503,7 +503,13 @@ func (s *content) close() {
 // file is left on disk to be streamed, and larger stdin is copied to a
 // temporary file first, since an upload is hashed before it is sent. Over
 // one upload's limit is TOO_LARGE before anything is sent.
-func (a *app) openContent(cmd, path, from string) (*content, error) {
+//
+// Failing to read --from or stdin is a usage error; failing to write the
+// temporary copy (a full disk) is a local INTERNAL. The copy is removed by
+// close, also on Ctrl-C or SIGTERM: main turns those into a cancelled ctx
+// (signal.NotifyContext), the copy and the upload stop, and write returns
+// through its deferred close.
+func (a *app) openContent(ctx context.Context, cmd, path, from string) (*content, error) {
 	r := a.stdin
 	if from != "" && from != "-" {
 		f, err := os.Open(from)
@@ -541,10 +547,18 @@ func (a *app) openContent(cmd, path, from string) (*content, error) {
 		return nil, localError(apierr.Internal, "spool content: "+err.Error())
 	}
 	src := &content{file: tmp, temp: true}
-	n, err := io.Copy(tmp, io.MultiReader(bytes.NewReader(head), io.LimitReader(r, client.MaxUploadSize+1-int64(len(head)))))
-	if err != nil {
+	in := &sourceReader{ctx: ctx, r: io.MultiReader(bytes.NewReader(head), io.LimitReader(r, client.MaxUploadSize+1-int64(len(head))))}
+	n, err := io.Copy(tmp, in)
+	switch {
+	case err != nil && in.err != nil && ctx.Err() != nil:
+		src.close()
+		return nil, localError(apierr.Internal, "interrupted while reading the content; nothing was sent")
+	case err != nil && in.err != nil:
 		src.close()
 		return nil, usagef(cmd, "read content: %v", err)
+	case err != nil:
+		src.close()
+		return nil, localError(apierr.Internal, "spool content to "+tmp.Name()+": "+err.Error())
 	}
 	if n > client.MaxUploadSize {
 		src.close()
@@ -552,6 +566,27 @@ func (a *app) openContent(cmd, path, from string) (*content, error) {
 	}
 	src.size = n
 	return src, nil
+}
+
+// sourceReader reads the content hum write was given, stopping when ctx
+// is done, and keeps its read error apart from the temporary file's write
+// errors.
+type sourceReader struct {
+	ctx context.Context
+	r   io.Reader
+	err error // the last read error, io.EOF aside
+}
+
+func (s *sourceReader) Read(p []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		s.err = err
+		return 0, err
+	}
+	n, err := s.r.Read(p)
+	if err != nil && err != io.EOF {
+		s.err = err
+	}
+	return n, err
 }
 
 // submit: POST /drafts/{id}/merge.
