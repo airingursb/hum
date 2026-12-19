@@ -424,3 +424,40 @@ func TestRateLimitPauseWindow(t *testing.T) {
 	}
 	postDraft(h, secretNoSess, "f").errObj(t, 429, apierr.SessionPaused)
 }
+
+// TestRateLimitPersonDenialNoPause: person bucket denial does not count
+// toward pause. A session limited only because its person's bucket is
+// empty is not paused, and person and service keys are never paused.
+func TestRateLimitPersonDenialNoPause(t *testing.T) {
+	pauser := NewMemPauser()
+	cfg := DefaultRateLimit()
+	cfg.Session.WritePerMin = 4
+	cfg.PersonFactor = 1 // person: 4 writes a minute, all sessions together
+	cfg.Service.ReadFilesPerMin = 1
+	cfg.PauseAfter = 2
+	cfg.Pauser = pauser
+	h := rlHarness(t, cfg)
+	for i := 0; i < 4; i++ {
+		if r := postDraft(h, secretS2, "s2-"+strconv.Itoa(i)); r.status != 201 {
+			t.Fatalf("s2 write %d: %d %s", i, r.status, r.body)
+		}
+	}
+	if r := h.do("GET", "/api/v1/keys", secretNoRead, "", nil); r.status != 200 {
+		t.Fatalf("service key: %d %s", r.status, r.body)
+	}
+	// s1 has its own 4 left, but the person has none.
+	for i := 0; i < 5; i++ {
+		checkLimited(t, postDraft(h, secretS1, "s1-"+strconv.Itoa(i)), ClassWrite, SubjectPrincipal, 4, time.Minute)
+		checkLimited(t, postDraft(h, secretDave, "p-"+strconv.Itoa(i)), ClassWrite, SubjectPrincipal, 4, time.Minute)
+		checkLimited(t, h.do("GET", "/api/v1/keys", secretNoRead, "", nil), ClassReadFiles, SubjectKey, 1, time.Minute)
+	}
+	if ps := pauser.Paused(); len(ps) != 0 {
+		t.Fatalf("pauses = %+v", ps)
+	}
+	h.advance(time.Minute)
+	for _, s := range []string{secretS1, secretDave} {
+		if r := postDraft(h, s, "after"+s[4:6]); r.status != 201 {
+			t.Fatalf("write after refill: %d %s", r.status, r.body)
+		}
+	}
+}

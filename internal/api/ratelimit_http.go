@@ -108,13 +108,18 @@ type Pauser interface {
 
 // PauseSubject is the subject a pause is kept under: the agent session for
 // session keys that carry one (so a new key for the same session is paused
-// too, 15.7), else the key.
+// too, 15.7), else the key. It is also the session key's own bucket. Only
+// session keys are ever paused (9.8 pauses sessions); person and service
+// keys have no resume route and are only limited.
 func PauseSubject(c core.Caller) Subject {
 	if c.Kind == core.KeySession && c.AgentSession != "" {
 		return Subject{SubjectSession, c.Principal + "/" + c.AgentSession}
 	}
 	return Subject{SubjectKey, c.KeyID}
 }
+
+// pausable reports whether c's writes can be paused: session keys only.
+func pausable(c core.Caller) bool { return c.Kind == core.KeySession }
 
 // MemPauser is an in-memory Pauser.
 type MemPauser struct {
@@ -220,11 +225,7 @@ func (rl *rateLimit) charges(c core.Caller, costs []cost) []Charge {
 	var owners []owner
 	switch c.Kind {
 	case core.KeySession:
-		own := Subject{SubjectKey, c.KeyID}
-		if c.AgentSession != "" {
-			own = Subject{SubjectSession, c.Principal + "/" + c.AgentSession}
-		}
-		owners = []owner{{own, rl.cfg.Session}, {person, personLimits}}
+		owners = []owner{{PauseSubject(c), rl.cfg.Session}, {person, personLimits}}
 	case core.KeyPerson:
 		owners = []owner{{person, personLimits}}
 	default:
@@ -246,7 +247,7 @@ func (rl *rateLimit) admit(rc *reqCtx, costs []cost) error {
 		return nil
 	}
 	ctx := rc.r.Context()
-	if writes(costs) && rl.cfg.Pauser != nil {
+	if writes(costs) && rl.cfg.Pauser != nil && pausable(rc.caller) {
 		p, err := rl.cfg.Pauser.WritesPaused(ctx, rc.caller)
 		if err != nil {
 			// Fail open: a pause store outage must not stop all writes.
@@ -278,13 +279,18 @@ func (rl *rateLimit) admit(rc *reqCtx, costs []cost) error {
 }
 
 // denied counts a limit against the caller's pause subject and pauses it
-// on the PauseAfter-th within the window.
+// on the PauseAfter-th within the window. Only limits of a session key's
+// own bucket count: a full person bucket is the other sessions' doing, so
+// it must not pause this one (9.8 pauses the session that was too fast).
 func (rl *rateLimit) denied(ctx context.Context, rc *reqCtx, d Decision) {
-	if rl.cfg.PauseAfter <= 0 || rl.cfg.Pauser == nil {
+	if rl.cfg.PauseAfter <= 0 || rl.cfg.Pauser == nil || !pausable(rc.caller) {
+		return
+	}
+	s := PauseSubject(rc.caller)
+	if d.Subject != s {
 		return
 	}
 	now := rl.now()
-	s := PauseSubject(rc.caller)
 	rl.mu.Lock()
 	ts := rl.denials[s]
 	keep := ts[:0]
