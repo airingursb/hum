@@ -77,6 +77,8 @@ scripts/hum-write-changed.sh --prefix /hum/ && hum submit
 | `IDEM_IN_PROGRESS` | 同一个幂等键的上一个请求还在跑 | 等 `Retry-After` 秒，原样重发 |
 | `BASE_MISMATCH`（工作区，#86） | 草稿的基线和工作区不一样 | `hum sync` |
 
+从 hum 读文件改完再写回时用 `hum cat -H <路径>` 拿原样正文；不带 `-H` 打的是一行 JSON，别把它当文件内容写回去。
+
 写请求都带幂等键（命令行自己生成，也可以 `--idempotency-key` 指定）：断网、超时后用同一个键重发，最多生效一次。
 
 ## 五、不要做的事
