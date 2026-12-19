@@ -19,8 +19,8 @@ import (
 	"github.com/airingursb/hum/internal/core"
 )
 
-// ErrUnknownLevel: the key has a level segment (blobs/l{n}/, staging/l{n}/)
-// for a level that is not in the level config. humd refuses to start when
+// ErrUnknownLevel: the key has a level segment (blobs/l{n}/, staging/l{n}/,
+// backup/bundles/l{n}/; see KeyLevel) for a level that is not in the level config. humd refuses to start when
 // the database uses such a level (13.4 startup check), so this means a bug
 // or a config that dropped a level.
 var ErrUnknownLevel = errors.New("store: level not in the level config")
@@ -28,9 +28,10 @@ var ErrUnknownLevel = errors.New("store: level not in the level config")
 var _ core.ObjectStore = (*LevelRouter)(nil)
 
 // LevelRouter is a core.ObjectStore that sends each key to its level's
-// backend (13.4, proposal #130 4.3): keys blobs/l{n}/... and
-// staging/l{n}/... go to level n's route, every other key (staging keys
-// from before levels, readyz probes, backups) goes to the main backend. A
+// backend (13.4, proposal #130 4.3): keys blobs/l{n}/..., staging/l{n}/...
+// and backup/bundles/l{n}/{repo}/{file} (BundleLevelKey) go to level n's
+// route, every other key (staging keys and bundles from before levels,
+// readyz probes, database backups) goes to the main backend. A
 // level with no route of its own uses the main backend under the same key,
 // so with DefaultLevels the router stores exactly what the main backend
 // alone would. A level segment for a level not in the config is
