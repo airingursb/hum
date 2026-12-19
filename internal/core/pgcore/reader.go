@@ -536,10 +536,22 @@ func (s *Service) Changeset(ctx context.Context, c core.Caller, ref string, seq 
 	if err != nil {
 		return core.Changeset{}, err
 	}
+	// Files lists what the caller may read. The counts leave out files on a
+	// concealed level the caller may not read, so a mixed changeset does
+	// not tell how many hidden files it touched (D43); a file denied for
+	// another reason still counts ("N of M files shown"), as it did before
+	// levels.
 	var files []core.ChangesetFile
+	concealed, concealedAuto := 0, 0
 	for _, f := range cs.Files {
-		if ra.file(f.Path).OK {
+		switch d := ra.file(f.Path); {
+		case d.OK:
 			files = append(files, f)
+		case d.Conceal:
+			concealed++
+			if f.MergeKind == core.MergeDiff3 || f.MergeKind == core.MergeAppend {
+				concealedAuto++
+			}
 		}
 	}
 	if len(files) == 0 && cs.FileCount > 0 {
@@ -548,6 +560,8 @@ func (s *Service) Changeset(ctx context.Context, c core.Caller, ref string, seq 
 		return core.Changeset{Hidden: true, Ref: cs.Ref, Seq: cs.Seq, CreatedAt: cs.CreatedAt}, nil
 	}
 	cs.Files = files
+	cs.FileCount = max(cs.FileCount-concealed, len(files))
+	cs.AutoMergedFiles = max(cs.AutoMergedFiles-concealedAuto, 0)
 	if cs.GitCommits, err = changesetGitCommits(ctx, s.pool, refID, seq); err != nil {
 		return core.Changeset{}, err
 	}

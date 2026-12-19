@@ -727,3 +727,36 @@ func TestCopyFromByLevel(t *testing.T) {
 	wantForbidden(t, resolveCopy(m0, id0, rev0, "/kb/README.md", "/kb/int/b.md"), "/kb/int/b.md", lv(1))
 	must(t, resolveCopy(f.m1, id1, rev1, "/kb/pub/a.md", "/kb/int/b.md"))
 }
+
+// A changeset that mixes readable and concealed files lists the readable
+// ones, and its counts leave the concealed ones out; a file denied without
+// concealment still counts ("N of M shown") (#159 review).
+func TestChangesetCountsByLevel(t *testing.T) {
+	f := newMaskFix(t)
+	a2 := f.adminAt(2) // drafts touching /kb/secret/ are visible to their owner at level 2 only
+	d := f.open(a2, "mixed")
+	w := f.write(a2, d.Draft.ID, 0,
+		modify("/kb/secret/s.md", h("s\n"), "s\nA\n"), modify("/kb/pub/a.md", h("a\n"), "a\nA\n"), put("/kb/int/c.md", "c\n"))
+	f.commit(a2, modify("/kb/secret/s.md", h("s\n"), "s\nB\n"), modify("/kb/pub/a.md", h("a\n"), "a\nB\n")) // main@4
+	m, err := f.svc.Merge(f.ctx, a2, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+	must(t, err)
+	if m.Seq != 5 || len(m.AutoMerged) != 2 {
+		t.Fatalf("merge %+v", m)
+	}
+	for _, c := range []struct {
+		name        string
+		who         core.Caller
+		files       []string
+		count, auto int
+	}{
+		{"r2", f.r2, []string{"/kb/int/c.md", "/kb/pub/a.md", "/kb/secret/s.md"}, 3, 2},
+		{"r1", f.r1, []string{"/kb/int/c.md", "/kb/pub/a.md"}, 2, 1},
+		{"r0", f.r0, []string{"/kb/pub/a.md"}, 2, 1}, // int/c.md: level 1, not concealed
+	} {
+		cs, err := f.svc.Changeset(f.ctx, c.who, "main", 5)
+		must(t, err)
+		if got := changesetPaths(cs); cs.Hidden || !slices.Equal(got, c.files) || cs.FileCount != c.count || cs.AutoMergedFiles != c.auto {
+			t.Fatalf("%s: files %v count %d auto %d, want %v %d %d", c.name, got, cs.FileCount, cs.AutoMergedFiles, c.files, c.count, c.auto)
+		}
+	}
+}
