@@ -108,7 +108,7 @@ func (e *env) objectExists(content string) bool {
 func (e *env) onlyRef(content, table string) {
 	e.t.Helper()
 	hh := h(content)
-	since := e.clock.Now().Add(-core.DraftRestoreWindow)
+	since := e.clock.Now().Add(-core.DraftRestoreWindow - day) // the window plus the skew day
 	live := `draft_id IN (SELECT draft_id FROM drafts WHERE state BETWEEN 1 AND 4 OR (state IN (6, 7) AND closed_at > $2))`
 	counts := map[string]int64{
 		"path_versions":   e.count(`SELECT count(*) FROM path_versions WHERE blob = $1 AND $2::timestamptz IS NOT NULL`, hh[:], since),
@@ -170,7 +170,13 @@ func TestRetentionReclaimEachSource(t *testing.T) {
 		if rep := e.reclaim(); rep.Kept != 1 || rep.Deleted != 0 || !e.objectExists(v0) {
 			t.Fatalf("abandoned, within the window: %+v", rep)
 		}
+		// Past the restore window but within the extra skew day: kept.
 		e.advance(core.DraftRestoreWindow + time.Minute)
+		e.remark(v0)
+		if rep := e.reclaim(); rep.Kept != 1 || rep.Deleted != 0 || !e.objectExists(v0) {
+			t.Fatalf("within the skew day: %+v", rep)
+		}
+		e.advance(day)
 		e.remark(v0)
 		if rep := e.reclaim(); rep.Deleted != 1 || e.objectExists(v0) {
 			t.Fatalf("past the window: %+v", rep)

@@ -727,8 +727,8 @@ func TestRetentionReclaim(t *testing.T) {
 	e.checkInvariants()
 }
 
-// Reclaim counts drafts abandoned within the 30-day restore window, not
-// older ones.
+// Reclaim counts drafts abandoned within the 30-day restore window plus
+// one day for clock skew between instances, not older ones.
 func TestRetentionReclaimRestoreWindow(t *testing.T) {
 	e := newRetEnv(t)
 	e.rules("retention:\n  - paths: [\"state/**\"]\n    keep_versions: 1\n")
@@ -746,15 +746,36 @@ func TestRetentionReclaimRestoreWindow(t *testing.T) {
 	if rep.Kept != 1 || rep.Deleted != 0 {
 		t.Fatalf("within window %+v", rep)
 	}
-	// mark it again and come back after the window
+	// The draft was closed 10 days ago. Mark it again and come back one
+	// minute past the restore window: another instance's clock may still
+	// let the draft be restored, so the content is kept.
 	hh := h("/kb/state/a.json v0\n")
-	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaim_after = $2 WHERE sha256 = $1`, hh[:], e.clock.Now())
+	remark := func() {
+		_, err := e.pool.Exec(e.ctx, `UPDATE blobs SET reclaim_after = $2 WHERE sha256 = $1`, hh[:], e.clock.Now())
+		must(t, err)
+	}
+	remark()
+	e.advance(core.DraftRestoreWindow - 10*day + time.Minute)
+	rep, err = e.svc.ReclaimBlobs(e.ctx, e.run(), 0)
 	must(t, err)
-	e.advance(core.DraftRestoreWindow)
+	if rep.Kept != 1 || rep.Deleted != 0 {
+		t.Fatalf("within the skew day %+v", rep)
+	}
+	// One minute before window + 1 day: still kept.
+	remark()
+	e.advance(day - 2*time.Minute)
+	rep, err = e.svc.ReclaimBlobs(e.ctx, e.run(), 0)
+	must(t, err)
+	if rep.Kept != 1 || rep.Deleted != 0 {
+		t.Fatalf("just inside window + 1 day %+v", rep)
+	}
+	// One minute past window + 1 day: deleted.
+	remark()
+	e.advance(2 * time.Minute)
 	rep, err = e.svc.ReclaimBlobs(e.ctx, e.run(), 0)
 	must(t, err)
 	if rep.Deleted != 1 {
-		t.Fatalf("after window %+v", rep)
+		t.Fatalf("after window + 1 day %+v", rep)
 	}
 }
 

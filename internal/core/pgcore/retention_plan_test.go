@@ -1,6 +1,7 @@
 package pgcore
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -145,5 +146,77 @@ func TestPlanHeadRuleDecides(t *testing.T) {
 		sets: []core.RetentionRuleSet{rset(1, core.RetentionRule{Pattern: "a/**", KeepVersions: 1})}, now: now})
 	if !p.noRule {
 		t.Fatalf("a/** matched a: %+v", p)
+	}
+}
+
+// keep_days beyond what a time.Duration holds (106751 days) must still keep
+// every version (Airing's #145 review: 200000 and 1000000 pruned the four
+// versions replaced 26-29 days ago). A stored rule can predate the parser
+// cap (merge.MaxKeepDays), so the plan handles MaxInt32 too; its expiry is
+// saturated to a time retention_queue.due_at can hold.
+func TestPlanKeepDaysHugeKeepsAll(t *testing.T) {
+	// replaced at day 1..4, now day 30: 26-29 days ago.
+	now := planT0.Add(30 * 24 * time.Hour)
+	firstReplaced := planT0.Add(24 * time.Hour)
+	for _, c := range []struct {
+		days int
+		due  time.Time
+	}{
+		{36500, firstReplaced.AddDate(0, 0, 36500)},
+		{200000, firstReplaced.AddDate(0, 0, 200000)},
+		{1000000, firstReplaced.AddDate(0, 0, 1000000)}, // year 4764
+		{math.MaxInt32, maxRetentionDue},
+	} {
+		set := rset(1, core.RetentionRule{Pattern: "state/**", KeepDays: c.days})
+		p := planPath(planInput{rel: "state/a", rows: chain(2, 3, 4, 5, 6), head: set, sets: []core.RetentionRuleSet{set},
+			now: now, minAge: 24 * time.Hour, recheck: time.Hour})
+		if len(p.segments) != 0 {
+			t.Fatalf("keep_days %d pruned %v", c.days, segRanges(p))
+		}
+		if p.nextDue == nil || p.reason != queueTimer || !p.nextDue.Equal(c.due) {
+			t.Fatalf("keep_days %d: next due %v reason %d, want %v", c.days, p.nextDue, p.reason, c.due)
+		}
+		if p.nextDue.After(maxRetentionDue) {
+			t.Fatalf("keep_days %d: due %v past the timestamptz cap", c.days, p.nextDue)
+		}
+	}
+}
+
+// keep_days counts days on the UTC calendar: a row replaced at a time in a
+// zone with DST (as pgx may return) still expires exactly days*24h later.
+func TestPlanKeepDaysUTC(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Skip("no tzdata:", err)
+	}
+	// 2027-03-13 12:00 EST; DST starts on 2027-03-14.
+	replaced := time.Date(2027, 3, 13, 12, 0, 0, 0, loc)
+	want := replaced.Add(2 * 24 * time.Hour)
+	if got := keepDaysUntil(replaced, 2); !got.Equal(want) {
+		t.Fatalf("keepDaysUntil = %v, want %v", got, want)
+	}
+}
+
+// Only a matched rule with export: skip makes a version eligible (12.11
+// item 4): a rule with another export mode means git export may need the
+// content, so nothing is pruned.
+func TestPlanEligibleNeedsExportSkip(t *testing.T) {
+	set := core.RetentionRuleSet{Repo: "/kb/", SourceSeq: 1, Rules: []core.RetentionRule{
+		{Ord: 1, Pattern: "**", KeepVersions: 1}, // Export zero: not skip
+	}}
+	now := planT0.Add(100 * 24 * time.Hour)
+	p := planPath(planInput{rel: "x", rows: chain(2, 3, 4, 5), head: set, sets: []core.RetentionRuleSet{set}, now: now})
+	if len(p.segments) != 0 {
+		t.Fatalf("pruned without export skip: %v", segRanges(p))
+	}
+	// Same rows, the set before them had skip but the later one does not:
+	// a row crossing into it is not eligible either.
+	skip := rset(1, core.RetentionRule{Pattern: "**", KeepVersions: 1})
+	noSkip := core.RetentionRuleSet{Repo: "/kb/", SourceSeq: 4, Rules: []core.RetentionRule{{Ord: 1, Pattern: "**", KeepVersions: 1}}}
+	p = planPath(planInput{rel: "x", rows: chain(2, 3, 4, 5), head: skip, sets: []core.RetentionRuleSet{skip, noSkip}, now: now})
+	// [2,3) is all under set 1 (skip); [3,4) too; [4,5) under set 4: kept.
+	eqRanges(t, p, [3]int64{2, 4, 2})
+	if !eligible([]core.RetentionRuleSet{skip}, "x", 2, 3) || eligible([]core.RetentionRuleSet{noSkip}, "x", 4, 5) {
+		t.Fatal("eligible ignores export mode")
 	}
 }

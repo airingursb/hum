@@ -43,9 +43,13 @@ type RetentionConfig struct {
 	// (RetentionStatus.Enabled); humd decides whether to run the loop (R6).
 	Enabled bool
 	// MinAge is HUM_RETENTION_MIN_AGE: a version replaced less than this ago
-	// is never pruned. Zero is allowed (tests, genrepo soak).
+	// is never pruned. Zero means the D26 initial value
+	// (core.RetentionMinAge), so a config that only sets Enabled does not
+	// prune versions the moment they are replaced. A soak run that wants
+	// (almost) no minimum age passes a tiny positive value such as 1ns.
 	MinAge time.Duration
 	// Grace is HUM_RETENTION_GRACE: interval rows deleted -> object deleted.
+	// Zero means core.RetentionGracePeriod.
 	Grace time.Duration
 	// SweepPaths caps the paths one EnqueueRetention call reads for the rule
 	// change sweep; <= 0 means core.RetentionSweepPaths.
@@ -57,7 +61,33 @@ func DefaultRetentionConfig() RetentionConfig {
 	return RetentionConfig{MinAge: core.RetentionMinAge, Grace: core.RetentionGracePeriod, SweepPaths: core.RetentionSweepPaths}
 }
 
+// withRetentionDefaults fills the zero fields of c with the D26 initial
+// values; negative durations are left for the caller to reject.
+func withRetentionDefaults(c RetentionConfig) RetentionConfig {
+	d := DefaultRetentionConfig()
+	if c.MinAge == 0 {
+		c.MinAge = d.MinAge
+	}
+	if c.Grace == 0 {
+		c.Grace = d.Grace
+	}
+	if c.SweepPaths <= 0 {
+		c.SweepPaths = d.SweepPaths
+	}
+	return c
+}
+
 var _ core.RetentionJobs = (*Service)(nil)
+
+// draftRefWindow is how long after closed_at an abandoned/expired draft's
+// content still counts as referenced for ReclaimBlobs: the restore window
+// plus one day. Restore (POST /drafts/{id}/restore) judges
+// now <= closed_at + DraftRestoreWindow by the clock of whichever humd
+// instance serves it, and the reclaim judges by run.Now from another one;
+// with clock skew between them, an exact 30-day cut could delete the
+// content of a draft that can still be restored. The extra day covers any
+// skew a running deployment can have, and only delays a delete.
+const draftRefWindow = core.DraftRestoreWindow + 24*time.Hour
 
 // RetentionLeaseName is the leases row the prune job holds (6.8).
 const RetentionLeaseName = "retention-prune"
@@ -925,7 +955,7 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 		//     hash used by many rows (an empty file) costs one probe, where
 		//     "blob = ANY($1)" would read every row using it.
 		//   - Drafts that count (Q1): open, or abandoned/expired within the
-		//     restore window. state IN (1, 2, 3, 4) and IN (6, 7) are ranges
+		//     restore window + 1 day (draftRefWindow). state IN (1, 2, 3, 4) and IN (6, 7) are ranges
 		//     of drafts_expiry (state, expires_at); closed_at is a filter, so
 		//     the closed part reads every abandoned/expired draft ever (small
 		//     rows, one per draft).
@@ -933,7 +963,7 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 		//     content columns (0003 header, proposal 3c). The join starts
 		//     from the drafts above and reaches each table through its
 		//     primary key (draft_id, ...); the hash test is a filter on those
-		//     rows only. That is the working set of open drafts plus 30 days
+		//     rows only. That is the working set of open drafts plus 31 days
 		//     of closed ones (a draft touches tens of paths, a few revisions
 		//     each), not the tables' history, which keeps every merged
 		//     draft's rows for a year.
@@ -954,7 +984,7 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 		UNION
 		SELECT u.sha256 FROM uploads u JOIN live USING (draft_id)
 		 WHERE u.sha256 = ANY($1) AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3`,
-			hs, run.Now.Add(-core.DraftRestoreWindow), run.Now)
+			hs, run.Now.Add(-draftRefWindow), run.Now)
 		if err != nil {
 			return internal(err, "check blob references")
 		}

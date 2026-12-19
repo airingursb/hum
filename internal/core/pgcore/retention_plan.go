@@ -79,7 +79,6 @@ func planPath(in planInput) pathPlan {
 		return p
 	}
 	n := len(in.rows)
-	keepDays := time.Duration(rule.KeepDays) * 24 * time.Hour
 	var timerDue *time.Time
 	protectedKept := false
 	prune := make([]bool, n)
@@ -97,7 +96,10 @@ func planPath(in planInput) pathPlan {
 		// Time conditions: kept until the latest of them expires.
 		var until time.Time
 		if rule.KeepDays > 0 {
-			if t := r.replaced.Add(keepDays); t.After(in.now) {
+			// AddDate, not Duration(KeepDays) * 24h: a Duration overflows
+			// past 106751 days and the product wraps negative, which read
+			// as "already expired" and pruned what keep_days had to keep.
+			if t := keepDaysUntil(r.replaced, rule.KeepDays); in.now.Before(t) {
 				until = t
 			}
 		}
@@ -147,6 +149,23 @@ func planPath(in planInput) pathPlan {
 	return p
 }
 
+// maxRetentionDue caps a keep_days expiry. The parsers cap keep_days at
+// merge.MaxKeepDays, but a rule stored before that cap can hold up to
+// MaxInt32 days (year ~5.9 million), past PostgreSQL's timestamptz range
+// (year 294276): written as retention_queue.due_at it would fail the batch
+// on every run. Year 9999 is "never" for the job and fits the column.
+var maxRetentionDue = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+
+// keepDaysUntil is replaced + days days, saturated at maxRetentionDue.
+// days >= 1. In UTC, so a day is 24 hours (no DST in a local zone pgx may
+// return times in).
+func keepDaysUntil(replaced time.Time, days int) time.Time {
+	if t := replaced.UTC().AddDate(0, 0, days); t.Before(maxRetentionDue) {
+		return t
+	}
+	return maxRetentionDue
+}
+
 // eligible: every version in [from, to) was under some retention rule of the
 // rule set in force at it (6.13 step 2, second to last condition; Q5 says
 // eligibility goes by the set of each version, the limits by the head set).
@@ -157,7 +176,10 @@ func eligible(sets []core.RetentionRuleSet, rel string, from, to int64) bool {
 		return false
 	}
 	for ; i < len(sets) && sets[i].SourceSeq < to; i++ {
-		if retentionMatcher.Match(sets[i], rel) == nil {
+		// git export skips the path only when the matched rule says
+		// export: skip; a rule with another export mode (none yet) keeps
+		// the content needed by the export.
+		if r := retentionMatcher.Match(sets[i], rel); r == nil || r.Export != core.ExportSkip {
 			return false
 		}
 	}
