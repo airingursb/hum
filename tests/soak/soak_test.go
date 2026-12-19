@@ -4,14 +4,38 @@
 // main's versions are contiguous.
 //
 // It builds cmd/humd, runs it as a child process on a fresh database of the
-// server in HUM_TEST_PG_DSN (skipped without it) with a temp directory as the
-// object store, and drives it over HTTP with internal/client.
+// server in HUM_TEST_PG_DSN (skipped without it, and with -short) with a temp
+// directory as the object store, and drives it over HTTP with
+// internal/client.
 //
-//	HUM_SOAK_DURATION  how long to keep killing, default 60s (15s with -short)
+// Every kill lands while at least one merge request is in flight (the main
+// loop waits, up to killAim, for one), and the test fails unless enough of
+// them were hit: a merge whose attempt was lost and then acknowledged on a
+// retry ("late") or left unknown. Every lost call (broken connection, 5xx)
+// must come within a few seconds after a kill; anything else is a failure.
+//
+// Duration: CI runs `go test ./...` with the default of 20s of killing (the
+// whole test then takes about 40-60s). For a long soak set the duration and
+// raise go test's own timeout to match, e.g.
+//
+//	HUM_SOAK_DURATION=30m go test -count=1 -timeout 45m -v -run TestSoakKillNine ./tests/soak/
+//
+//	HUM_SOAK_DURATION  how long to keep killing, default 20s
 //	HUM_SOAK_SEED      seed of the kill intervals, default random (printed)
 //	HUM_SOAK_KEEP=1    keep the work directory (humd logs) even on success
 //
 // On failure the work directory with humd.log is kept and its path printed.
+//
+// Leftovers. humd runs in its own process group, and the test kills that
+// whole group (humd and its git children) when it ends, fails or is
+// interrupted by t.Fatal. If the test binary itself dies (go test -timeout
+// panic, kill -9 of go test, Ctrl-C at a bad moment) no cleanup runs; clean
+// up by hand:
+//
+//	pkill -9 -f '/hum-soak-[^/]*/humd serve'            # humd and, via its group, git
+//	psql "$HUM_TEST_PG_DSN" -Atc "SELECT datname FROM pg_database WHERE datname LIKE 'hum\_soak\_%'"
+//	psql "$HUM_TEST_PG_DSN" -c 'DROP DATABASE hum_soak_<id> WITH (FORCE)'   # each one listed
+//	rm -rf "${TMPDIR:-/tmp}"/hum-soak-*
 package soak
 
 import (
@@ -48,6 +72,21 @@ const (
 	workers  = 4
 	repo     = "soak"
 	callWait = 10 * time.Second // HTTP timeout of one call
+
+	defaultDuration = 20 * time.Second // what CI runs; HUM_SOAK_DURATION for more
+	// graceAfter is how long after the killing stops the workers keep
+	// retrying a merge whose outcome they do not know yet (lost, REF_MOVED,
+	// IDEM_IN_PROGRESS). Past it the merge is recorded as unknown and left
+	// to the final check. The lease of a killed request is 60 s
+	// (core.IdempotencyLease), so merges caught by the last kills stay
+	// unknown; that is fine, the final check reads their drafts.
+	graceAfter = 15 * time.Second
+	// killAim bounds how long the main loop waits for a merge in flight
+	// before it kills anyway (and counts a miss).
+	killAim = 5 * time.Second
+	// lostSlack is added to the slowest restart (kill to /readyz 200) to
+	// get the window after a kill in which lost calls are explained by it.
+	lostSlack = 3 * time.Second
 )
 
 // ---------- humd as a child process ----------
@@ -74,6 +113,9 @@ func (h *humd) start() error {
 	h.mu.Lock()
 	cmd := h.command("serve")
 	cmd.Stdout, cmd.Stderr = h.logFile, h.logFile
+	// Its own process group, so kill reaches the git children too and a
+	// Ctrl-C to go test does not reach humd behind the test's back.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		h.mu.Unlock()
 		return err
@@ -102,7 +144,7 @@ func (h *humd) start() error {
 	return errors.New("humd not ready after 60s")
 }
 
-// kill sends SIGKILL and waits for the process to be gone.
+// kill sends SIGKILL to humd's process group and waits for humd to be gone.
 func (h *humd) kill() {
 	h.mu.Lock()
 	cmd, done := h.cmd, h.done
@@ -110,11 +152,12 @@ func (h *humd) kill() {
 	if cmd == nil {
 		return
 	}
-	_ = cmd.Process.Signal(syscall.SIGKILL)
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	<-done
 }
 
-// stop ends humd politely at the end of the test.
+// stop ends humd politely at the end of the test, then kills whatever is
+// left of its process group.
 func (h *humd) stop() {
 	h.mu.Lock()
 	cmd, done := h.cmd, h.done
@@ -126,9 +169,9 @@ func (h *humd) stop() {
 	select {
 	case <-done:
 	case <-time.After(30 * time.Second):
-		_ = cmd.Process.Signal(syscall.SIGKILL)
-		<-done
 	}
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	<-done
 }
 
 // ---------- what the workers saw ----------
@@ -152,11 +195,19 @@ type unknown struct {
 	why     string
 }
 
+// lostCall is one call whose outcome was lost (no reply, broken connection
+// or 5xx). Each must be explained by a kill shortly before it.
+type lostCall struct {
+	at   time.Time
+	what string
+}
+
 type ledger struct {
 	mu        sync.Mutex
 	merged    []merged
 	unknown   []unknown
-	rejected  []string // a merge answered with an error no kill explains
+	lost      []lostCall
+	rejected  []string // a call answered with an error no kill explains
 	abandoned int      // attempts given up before merge was sent
 }
 
@@ -166,8 +217,40 @@ func (l *ledger) addUnknown(u unknown) {
 	l.unknown = append(l.unknown, u)
 	l.mu.Unlock()
 }
+func (l *ledger) addLost(what string, err error) {
+	at := time.Now()
+	l.mu.Lock()
+	l.lost = append(l.lost, lostCall{at, what + ": " + err.Error()})
+	l.mu.Unlock()
+}
 func (l *ledger) reject(s string) { l.mu.Lock(); l.rejected = append(l.rejected, s); l.mu.Unlock() }
 func (l *ledger) giveUp()         { l.mu.Lock(); l.abandoned++; l.mu.Unlock() }
+
+// shared is what the main loop and the workers share.
+type shared struct {
+	stop     atomic.Bool  // no new attempts
+	grace    atomic.Int64 // unix ns after which retries stop; 0 while killing
+	inflight atomic.Int32 // merge requests sent and not answered yet
+	bg       sync.WaitGroup
+	l        ledger
+}
+
+func (s *shared) pastGrace() bool {
+	g := s.grace.Load()
+	return g != 0 && time.Now().UnixNano() > g
+}
+
+// retryAfter waits as long as err's Retry-After (at least 1 s), but no
+// longer than the grace deadline.
+func (s *shared) retryAfter(err error) {
+	d := time.Second
+	if ce, ok := client.AsError(err); ok && ce.RetryAfter > d {
+		d = ce.RetryAfter
+	}
+	for end := time.Now().Add(d); time.Now().Before(end) && !s.pastGrace(); {
+		time.Sleep(100 * time.Millisecond)
+	}
+}
 
 // lost reports whether err means the call's outcome is unknown: the server
 // was not reached, the connection broke, or it answered 5xx.
@@ -196,40 +279,52 @@ func backoff(n int) {
 }
 
 // worker opens a draft, adds one file only it writes, merges, and repeats
-// until stop is set. Every call is retried with its own Idempotency-Key.
-func worker(id int, c *client.Client, stop *atomic.Bool, grace time.Time, runID string, l *ledger) {
-	call := func() (context.Context, context.CancelFunc) {
-		return context.WithTimeout(context.Background(), callWait)
+// until s.stop is set. Every call is retried with its own Idempotency-Key.
+func worker(id int, c *client.Client, s *shared, runID string) {
+	l := &s.l
+	n := 0
+	// send runs one call and records it when its outcome was lost. what
+	// names the attempt ("#n ..."); send may run on a background merge, so
+	// it does not read n itself.
+	send := func(what string, f func(ctx context.Context) error) error {
+		ctx, cancel := context.WithTimeout(context.Background(), callWait)
+		err := f(ctx)
+		cancel()
+		if err != nil && lost(err) {
+			l.addLost(fmt.Sprintf("w%d %s", id, what), err)
+		}
+		return err
 	}
-	// retry runs f with backoff while its outcome is lost; it gives up
-	// after the grace deadline (the soak is over and humd stays up).
-	retry := func(f func(ctx context.Context) error) error {
-		for n := 1; ; n++ {
-			ctx, cancel := call()
-			err := f(ctx)
-			cancel()
-			if err == nil || !lost(err) || time.Now().After(grace) {
-				return err
+	// retry runs f with backoff while its outcome is lost; it stops after
+	// the grace deadline. wasLost tells whether some attempt was lost.
+	retry := func(what string, f func(ctx context.Context) error) (wasLost bool, err error) {
+		for a := 1; ; a++ {
+			if err = send(what, f); err == nil || !lost(err) {
+				return wasLost, err
 			}
-			backoff(n)
+			wasLost = true
+			if s.pastGrace() {
+				return wasLost, err
+			}
+			backoff(a)
 		}
 	}
-	n := 0
 	// giveUp drops an attempt before its merge was sent. Only a kill
-	// explains that: a lost call, or the busy key of a killed one.
-	giveUp := func(what string, err error) {
-		if !lost(err) && code(err) != apierr.IdemInProgress {
-			l.reject(fmt.Sprintf("w%d #%d: %s: %v", id, n, what, err))
+	// explains that: a call lost until the grace deadline, or the busy key
+	// (IDEM_IN_PROGRESS) of an attempt lost to a kill.
+	giveUp := func(what string, err error, wasLost bool) {
+		if !lost(err) && (!wasLost || code(err) != apierr.IdemInProgress) {
+			l.reject(fmt.Sprintf("w%d #%d: %s: code %q (after a lost attempt: %v): %v", id, n, what, code(err), wasLost, err))
 		}
 		l.giveUp()
 	}
-	for n = 1; !stop.Load(); n++ {
+	for n = 1; !s.stop.Load(); n++ {
 		path := fmt.Sprintf("/%s/w%d/%05d.txt", repo, id, n)
 		content := fmt.Sprintf("worker %d merge %d run %s\n", id, n, runID)
 
 		var d *client.DraftOpened
 		openKey := client.NewULID()
-		err := retry(func(ctx context.Context) (err error) {
+		wasLost, err := retry(fmt.Sprintf("#%d open draft", n), func(ctx context.Context) (err error) {
 			d, err = c.OpenDraft(ctx, client.OpenDraftRequest{Title: fmt.Sprintf("w%d #%d", id, n),
 				Paths: []string{fmt.Sprintf("/%s/w%d/", repo, id)}}, openKey)
 			return err
@@ -237,55 +332,100 @@ func worker(id int, c *client.Client, stop *atomic.Bool, grace time.Time, runID 
 		if err != nil {
 			// IDEM_IN_PROGRESS after a kill: the lease of the dead
 			// request runs 60 s. Start over with a fresh draft.
-			giveUp("open draft", err)
+			giveUp("open draft", err, wasLost)
 			continue
 		}
 		var w *client.RevisionResult
 		writeKey := client.NewULID()
-		err = retry(func(ctx context.Context) (err error) {
+		wasLost, err = retry(fmt.Sprintf("#%d write %s", n, d.DraftID), func(ctx context.Context) (err error) {
 			w, err = c.WriteChanges(ctx, d.DraftID, client.ChangesRequest{ExpectedRev: d.Rev,
 				Changes: []client.Change{{Path: path, Op: "add", ContentB64: client.InlineContent([]byte(content))}}}, writeKey)
 			return err
 		})
 		if err != nil {
-			giveUp("write "+d.DraftID, err)
+			giveUp("write "+d.DraftID, err, wasLost)
 			continue
 		}
+		mergeOnce(id, n, c, s, send, d.DraftID, w.Rev, path, content)
+	}
+}
 
-		mergeKey := client.NewULID()
-		wasLost := false
-		for a := 1; ; a++ {
-			ctx, cancel := call()
-			m, err := c.Merge(ctx, d.DraftID, w.Rev, mergeKey)
-			cancel()
-			if err == nil {
-				if !m.Merged || m.Seq <= 0 {
-					l.reject(fmt.Sprintf("w%d #%d draft %s: merge 200 but merged=%v seq=%d: %s", id, n, d.DraftID, m.Merged, m.Seq, m.Raw))
-				} else {
-					l.addMerged(merged{worker: id, n: n, draftID: d.DraftID, path: path, content: content, seq: m.Seq, late: wasLost})
-				}
-				break
+// mergeOnce merges a draft with one Idempotency-Key, retrying until it
+// knows the outcome or the grace deadline passes, and records what it saw.
+func mergeOnce(id, n int, c *client.Client, s *shared, send func(string, func(context.Context) error) error,
+	draftID string, rev int, path, content string) {
+	mergeKey := client.NewULID()
+	s.mergeLoop(1, false, false, id, n, c, send, mergeKey, draftID, rev, path, content)
+}
+
+// mergeLoop is mergeOnce from attempt a on. The worker runs it in the
+// foreground; when the key is busy after a lost attempt (IDEM_IN_PROGRESS,
+// up to the 60 s lease of a killed request) it hands the rest to a
+// background goroutine, so the worker goes on merging and the next kill
+// still finds merges in flight.
+func (s *shared) mergeLoop(a int, wasLost, background bool, id, n int, c *client.Client,
+	send func(string, func(context.Context) error) error,
+	mergeKey, draftID string, rev int, path, content string) {
+	l := &s.l
+	unknownBecause := func(why string) {
+		l.addUnknown(unknown{id, n, draftID, path, content, why})
+	}
+	for ; ; a++ {
+		var m *client.MergeResponse
+		err := send(fmt.Sprintf("#%d merge %s", n, draftID), func(ctx context.Context) (err error) {
+			s.inflight.Add(1)
+			defer s.inflight.Add(-1)
+			m, err = c.Merge(ctx, draftID, rev, mergeKey)
+			return err
+		})
+		if err == nil {
+			if !m.Merged || m.Seq <= 0 {
+				l.reject(fmt.Sprintf("w%d #%d draft %s: merge 200 but merged=%v seq=%d: %s", id, n, draftID, m.Merged, m.Seq, m.Raw))
+			} else {
+				l.addMerged(merged{worker: id, n: n, draftID: draftID, path: path, content: content, seq: m.Seq, late: wasLost})
 			}
-			switch {
-			case lost(err) && !time.Now().After(grace):
-				wasLost = true
+			return
+		}
+		switch cd := code(err); {
+		case lost(err):
+			wasLost = true
+			if !s.pastGrace() {
 				backoff(a)
 				continue
-			case lost(err):
-				l.addUnknown(unknown{id, n, d.DraftID, path, content, "still unreachable at the end: " + err.Error()})
-			case wasLost:
-				// The first attempt may have merged before humd died;
-				// its lease keeps the same key busy for 60 s
-				// (IDEM_IN_PROGRESS), so leave it to the final check.
-				l.addUnknown(unknown{id, n, d.DraftID, path, content, string(code(err))})
-			case code(err) == apierr.RefMoved:
-				backoff(a) // "merge again with the same idempotency key"
-				continue
-			default:
-				l.reject(fmt.Sprintf("w%d #%d draft %s: merge: %v", id, n, d.DraftID, err))
 			}
-			break
+			unknownBecause("still lost at the grace deadline: " + err.Error())
+		case cd == apierr.IdemInProgress && wasLost:
+			// The lost attempt may still be running, or humd died under
+			// it and its lease (60 s) keeps the key busy. Wait as told.
+			if !s.pastGrace() {
+				if !background {
+					s.bg.Add(1)
+					go func() {
+						defer s.bg.Done()
+						s.retryAfter(err)
+						s.mergeLoop(a+1, true, true, id, n, c, send, mergeKey, draftID, rev, path, content)
+					}()
+					return
+				}
+				s.retryAfter(err)
+				continue
+			}
+			unknownBecause("IDEM_IN_PROGRESS at the grace deadline")
+		case cd == apierr.RefMoved:
+			// "merge again with the same idempotency key", until grace.
+			if !s.pastGrace() {
+				backoff(a)
+				continue
+			}
+			if wasLost {
+				unknownBecause("REF_MOVED at the grace deadline after a lost attempt")
+			} else {
+				l.reject(fmt.Sprintf("w%d #%d draft %s: merge still REF_MOVED at the grace deadline: %v", id, n, draftID, err))
+			}
+		default:
+			l.reject(fmt.Sprintf("w%d #%d draft %s: merge: code %q (after a lost attempt: %v): %v", id, n, draftID, cd, wasLost, err))
 		}
+		return
 	}
 }
 
@@ -296,10 +436,10 @@ func TestSoakKillNine(t *testing.T) {
 	if dsn == "" {
 		t.Skip("HUM_TEST_PG_DSN not set")
 	}
-	dur := 60 * time.Second
 	if testing.Short() {
-		dur = 15 * time.Second
+		t.Skip("soak test skipped with -short")
 	}
+	dur := defaultDuration
 	if v := os.Getenv("HUM_SOAK_DURATION"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil || d <= 0 {
@@ -403,10 +543,10 @@ func TestSoakKillNine(t *testing.T) {
 		t.Fatalf("humd bootstrap printed no key:\n%s", out)
 	}
 	h.env = append(h.env, "HUM_MIGRATE=off") // migrated once above; restarts start faster
+	t.Cleanup(h.stop)                        // before the database drop, which Cleanup runs after it
 	if err := h.start(); err != nil {
 		t.Fatalf("start humd: %v (log %s)", err, logFile.Name())
 	}
-	defer h.stop()
 
 	admin := client.New(base, adminKey)
 	admin.HTTP = &http.Client{Timeout: 30 * time.Second}
@@ -415,20 +555,23 @@ func TestSoakKillNine(t *testing.T) {
 	}
 
 	// 3. Workers merge while the main loop kills humd.
-	l := &ledger{}
-	var stop atomic.Bool
+	s := &shared{}
+	l := &s.l
 	var wg sync.WaitGroup
 	start := time.Now()
-	grace := start.Add(dur + 90*time.Second)
 	for i := 0; i < workers; i++ {
 		c := client.New(base, adminKey)
 		c.HTTP = &http.Client{Timeout: callWait}
 		c.MaxRetries = -1 // the worker retries itself, so it sees every lost attempt
 		wg.Add(1)
-		go func() { defer wg.Done(); worker(i, c, &stop, grace, runID, l) }()
+		go func() { defer wg.Done(); worker(i, c, s, runID) }()
 	}
-	kills := 0
-	var restartErr error
+	var (
+		killAt      []time.Time // when each SIGKILL was sent
+		aimed       int         // kills sent while a merge was in flight
+		slowRestart time.Duration
+		restartErr  error
+	)
 	for time.Since(start) < dur {
 		wait := time.Second + time.Duration(rng.Int64N(int64(2*time.Second)))
 		if left := dur - time.Since(start); wait > left {
@@ -438,19 +581,42 @@ func TestSoakKillNine(t *testing.T) {
 		if time.Since(start) >= dur {
 			break
 		}
+		// Aim: wait for a merge in flight, then a few ms more so the kill
+		// lands anywhere from the request's arrival to its commit; if the
+		// merge answered meanwhile, wait for the next one.
+		hit := false
+		for aim := time.Now().Add(killAim); time.Now().Before(aim); {
+			if s.inflight.Load() == 0 {
+				time.Sleep(200 * time.Microsecond)
+				continue
+			}
+			time.Sleep(time.Duration(rng.Int64N(int64(20 * time.Millisecond))))
+			if s.inflight.Load() > 0 {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			aimed++
+		}
+		killAt = append(killAt, time.Now())
 		h.kill()
-		kills++
-		fmt.Fprintf(logFile, "\n=== soak: kill -9 #%d at %s ===\n\n", kills, time.Since(start).Round(time.Millisecond))
+		fmt.Fprintf(logFile, "\n=== soak: kill -9 #%d at %s, merge in flight: %v ===\n\n",
+			len(killAt), killAt[len(killAt)-1].Sub(start).Round(time.Millisecond), hit)
 		if restartErr = h.start(); restartErr != nil {
 			break
 		}
+		slowRestart = max(slowRestart, time.Since(killAt[len(killAt)-1]))
 	}
-	stop.Store(true)
+	kills := len(killAt)
+	s.grace.Store(time.Now().Add(graceAfter).UnixNano())
+	s.stop.Store(true)
 	if restartErr != nil {
 		t.Errorf("restart after kill %d: %v", kills, restartErr)
 		// The workers give up at the grace deadline without a server.
 	}
 	wg.Wait()
+	s.bg.Wait() // background merges waiting out a lease; only workers add to it
 	elapsed := time.Since(start)
 	if restartErr != nil {
 		t.FailNow()
@@ -588,10 +754,47 @@ func TestSoakKillNine(t *testing.T) {
 		t.Errorf("POST /audit:verify failed: %s", rep.Raw)
 	}
 
-	t.Logf("soak: %s, %d kill -9, %d merges acknowledged (%d after a lost attempt), %d unknown (%d merged, %d not), %d attempts given up before merge, head main@%d",
-		elapsed.Round(time.Millisecond), kills, len(l.merged), late, len(l.unknown), unknownMerged, unknownOpen, l.abandoned, head)
+	// The kills hit merges: each merge in flight at a kill ends up late or
+	// unknown. Aiming makes most kills hit; a third is a loose floor.
+	hits := late + len(l.unknown)
+	t.Logf("soak: %s, %d kill -9 (%d aimed at a merge in flight), %d merges hit by a kill (%d acknowledged late, %d unknown: %d merged, %d not), %d merges acknowledged, %d attempts given up before merge, %d lost calls, slowest restart %s, head main@%d",
+		elapsed.Round(time.Millisecond), kills, aimed, hits, late, len(l.unknown), unknownMerged, unknownOpen,
+		len(l.merged), l.abandoned, len(l.lost), slowRestart.Round(time.Millisecond), head)
 	if kills == 0 {
 		t.Errorf("humd was never killed; HUM_SOAK_DURATION %s is too short", dur)
+	}
+	if hits < 1 || hits < kills/3 {
+		t.Errorf("only %d merges were hit by %d kills (%d aimed); want at least 1 and at least kills/3 = %d",
+			hits, kills, aimed, kills/3)
+	}
+	// One kill can leave at most one merge per worker unknown.
+	if len(l.unknown) > kills*workers {
+		t.Errorf("%d merges unknown, more than kills*workers = %d*%d", len(l.unknown), kills, workers)
+	}
+	for _, u := range l.unknown {
+		t.Logf("unknown: w%d #%d draft %s: %s", u.worker, u.n, u.draftID, u.why)
+	}
+	// Every lost call comes within window after some kill; anything else
+	// is a 5xx or a broken connection no kill explains.
+	window := slowRestart + lostSlack
+	unexplained := 0
+	for _, lc := range l.lost {
+		explained := false
+		for _, k := range killAt {
+			if !lc.at.Before(k) && lc.at.Sub(k) <= window {
+				explained = true
+				break
+			}
+		}
+		if !explained {
+			if unexplained++; unexplained <= 20 {
+				t.Errorf("lost call at %s is not within %s after any kill: %s",
+					lc.at.Sub(start).Round(time.Millisecond), window, lc.what)
+			}
+		}
+	}
+	if unexplained > 20 {
+		t.Errorf("... and %d more lost calls no kill explains", unexplained-20)
 	}
 	if len(l.merged) == 0 {
 		t.Errorf("no merge was acknowledged in %s", dur)
@@ -626,6 +829,13 @@ func withDatabase(dsn, db string) (string, error) {
 	return dsn + " dbname=" + db, nil
 }
 
+// freePort asks the kernel for a free port on 127.0.0.1 and closes it again.
+// The port is free only at that moment: between the close and humd's bind,
+// and again in every gap between a kill and the restart, another process can
+// take it. humd then fails to listen, start reports "humd exited during
+// start" and the test fails with that restart error; rerun it. The window is
+// small (ephemeral ports are handed out round-robin), so the test accepts it
+// rather than passing a listening socket into humd.
 func freePort() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
