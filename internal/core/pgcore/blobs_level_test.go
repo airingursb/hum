@@ -492,3 +492,107 @@ func TestReadUsesPathLevelCopy(t *testing.T) {
 		t.Fatalf("level-3 path reads %q", f.Content)
 	}
 }
+
+// copy_from reuses the source's hash; the merge archives it at the level
+// of the destination path (4.2 step 4 of #130), so the destination does not
+// depend on the source level's copy (integration review of #158).
+func TestCopyFromArchivesAtDestLevel(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	e.withLevels()
+	a := e.agent("/kb/")
+	x := "vault only\n"
+	e.commit(a, put("/kb/vault/a.md", x))
+	d := e.open(a, "copy")
+	w := e.write(a, d.Draft.ID, 0, core.Change{Path: "/kb/docs/c.md", Op: core.OpAdd,
+		CopyFrom: &core.CopySource{Path: "/kb/vault/a.md", Version: "main"}})
+	// the draft references the source's copy until it merges (4.3)
+	e.wantStored(h(x), x, 3)
+	if f := e.read(a, "draft/"+d.Draft.ID, "/kb/docs/c.md"); string(f.Content) != x {
+		t.Fatalf("draft reads %q", f.Content)
+	}
+	_, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+	must(t, err)
+	e.wantStored(h(x), x, 1, 3)
+	if got := e.levelsUsed(); !slices.Equal(got, []core.Level{1, 3}) {
+		t.Fatalf("levels_used %v, want [1 3]", got)
+	}
+
+	// the level-3 copy goes away: the level-1 path still reads
+	e.obj.mu.Lock()
+	delete(e.obj.m, blobKey(h(x), 3, 0))
+	e.obj.mu.Unlock()
+	sum := h(x)
+	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1 AND level = 3`, sum[:])
+	must(t, err)
+	if f := e.read(a, "main", "/kb/docs/c.md"); string(f.Content) != x {
+		t.Fatalf("level-1 path reads %q", f.Content)
+	}
+
+	// copy_from in resolve take=content is archived by the merge too
+	base, y := "base\n", "another vault note\n"
+	e.commit(a, put("/kb/docs/r.md", base), put("/kb/vault/y.md", y))
+	other, rd := e.open(a, "other"), e.open(a, "resolve")
+	wo := e.write(a, other.Draft.ID, 0, modify("/kb/docs/r.md", h(base), "theirs\n"))
+	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: other.Draft.ID, Rev: wo.Rev})
+	must(t, err)
+	w = e.write(a, rd.Draft.ID, 0, modify("/kb/docs/r.md", h(base), "mine\n"))
+	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: rd.Draft.ID, Rev: w.Rev})
+	wantCode(t, err, apierr.MergeConflict)
+	cur, err := e.svc.GetDraft(e.ctx, a, rd.Draft.ID)
+	must(t, err)
+	r, err := e.svc.Resolve(e.ctx, a, core.ResolveRequest{DraftID: rd.Draft.ID, ExpectedRev: cur.Rev,
+		Resolutions: []core.Resolution{{Path: "/kb/docs/r.md", Take: core.TakeContent,
+			CopyFrom: &core.CopySource{Path: "/kb/vault/y.md", Version: "main"}}}})
+	must(t, err)
+	e.wantStored(h(y), y, 3)
+	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: rd.Draft.ID, Rev: r.Rev})
+	must(t, err)
+	e.wantStored(h(y), y, 1, 3)
+}
+
+// A copy onto a constant-time level is archived there like any other
+// content: the object is written, the level recorded (13.5 item 5).
+func TestCopyFromToConstantTimeLevel(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	st := e.withLevels()
+	a := e.agent("/kb/")
+	x := "internal, then restricted\n"
+	e.commit(a, put("/kb/docs/a.md", x))
+	e.commit(a, core.Change{Path: "/kb/secret/a.md", Op: core.OpAdd, CopyFrom: &core.CopySource{Path: "/kb/docs/a.md", Version: "main"}})
+	e.wantStored(h(x), x, 1, 2)
+	if n := st.written(blobKey(h(x), 2, 0)); n != 1 {
+		t.Fatalf("restricted object written %d times, want 1", n)
+	}
+	// already held at 2: a second copy writes the object again (constant time)
+	e.commit(a, core.Change{Path: "/kb/secret/b.md", Op: core.OpAdd, CopyFrom: &core.CopySource{Path: "/kb/docs/a.md", Version: "main"}})
+	if n := st.written(blobKey(h(x), 2, 0)); n != 2 {
+		t.Fatalf("restricted object written %d times, want 2", n)
+	}
+	if got := e.levelsUsed(); !slices.Equal(got, []core.Level{1, 2}) {
+		t.Fatalf("levels_used %v, want [1 2]", got)
+	}
+}
+
+// Content written under one level and merged after its path's level
+// changed is archived at the new level by the merge (4.2 of #130).
+func TestMergeArchivesAtLevelCurrentAtMerge(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	e.withLevels()
+	a := e.agent("/kb/")
+	x := "written at 1, merged at 3\n"
+	d := e.open(a, "late")
+	w := e.write(a, d.Draft.ID, 0, put("/kb/docs/a.md", x))
+	e.wantStored(h(x), x, 1)
+	three := core.Level(3)
+	snap, err := policy.Compile(e.svc.levels, 1, []core.HumPolicy{{Repo: "kb", Rules: []core.PolicyRule{
+		{Prefix: "/kb/docs/", Level: &three},
+	}}})
+	must(t, err)
+	e.svc.policy = snap
+	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+	must(t, err)
+	e.wantStored(h(x), x, 1, 3)
+}

@@ -746,8 +746,10 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	}
 	// Content is archived at the level of its path (13.4) under the policy
 	// read here, outside the transaction; a merge archives again at the
-	// level current then (4.2 of #130). copy_from reuses the source's hash
-	// and is not archived here.
+	// level current then (archiveOverlay, 4.2 step 4 of #130). copy_from
+	// reuses the source's hash and is archived at this path's level only by
+	// that merge; until then a read of the draft falls back to the
+	// source's copy (blobMetasAt).
 	levels, err := s.pathLevels(ctx, paths)
 	if err != nil {
 		return res, err

@@ -279,7 +279,9 @@ func (s *Service) putBlobs(ctx context.Context, tx q, contents [][]byte, levels 
 
 // archiveItem is content to archive at one level and where its bytes come
 // from: content in memory, or the object src (a staging upload of the
-// draft). Content is never copied from another level's prefix (13.4).
+// draft, or for archiveRefs another level's object). Only archiveRefs
+// copies from another level's prefix, for content a merged draft already
+// references; new_blob never does (13.4, D41).
 type archiveItem struct {
 	at      blobAt
 	content []byte   // nil when copying from src
@@ -387,6 +389,75 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		return nil, internal(err, "register blobs")
 	}
 	return out, nil
+}
+
+// archiveRefs makes sure content that a draft references is held at the
+// level of its path when the draft merges (4.2 step 4 of #130): each pair
+// (h, L) without a blobs row gets one, its object copied from a live row
+// of h at another level. (A row at L that was reclaimed or purged is left
+// to the retention job, as in ensureBlobsAt.) That covers copy_from, which reuses the
+// source's hash at the source's level, and content archived at write time
+// under a level that has changed since. It goes through ensureBlobsAt, so
+// levels_used and constant-time levels follow the same rules as every
+// other archive: on a constant_time_archive level the object is copied
+// again when another level holds it, even if L holds it already.
+//
+// The caller vouches that the draft may reference h at each path: it is
+// the draft's own content, already checked when written (copy_from reads,
+// new_blob uploads). Content without any live row fails: a reference that
+// no object backs is an internal error, as in contentOf.
+func (s *Service) archiveRefs(ctx context.Context, tx q, ats []blobAt) error {
+	if len(ats) == 0 {
+		return nil
+	}
+	var raw [][]byte
+	seen := map[core.Hash]bool{}
+	for _, at := range ats {
+		if !seen[at.h] {
+			seen[at.h] = true
+			raw = append(raw, append([]byte(nil), at.h[:]...))
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT sha256, level, size, stored_size, is_text, compression, git_sha1
+	  FROM blobs WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL
+	  ORDER BY sha256, level DESC`, raw)
+	if err != nil {
+		return internal(err, "read blobs")
+	}
+	defer rows.Close()
+	live := map[core.Hash][]blobMeta{}
+	for rows.Next() {
+		var h []byte
+		var m blobMeta
+		if err := rows.Scan(&h, &m.level, &m.size, &m.storedSize, &m.isText, &m.compression, &m.gitSHA1); err != nil {
+			return internal(err, "scan blob")
+		}
+		live[mustHash(h)] = append(live[mustHash(h)], m)
+	}
+	if err := rows.Err(); err != nil {
+		return internal(err, "read blobs")
+	}
+	rows.Close()
+	items := make([]archiveItem, 0, len(ats))
+	for _, at := range ats {
+		ms := live[at.h]
+		if len(ms) == 0 {
+			return internal(fmt.Errorf("no stored object for %x", at.h[:4]), "archive content")
+		}
+		// Another level's object first, so that a constant-time level
+		// copies; the level's own object only when it is the sole copy,
+		// and then ensureBlobsAt finds the row and writes nothing.
+		src := ms[0]
+		for _, m := range ms {
+			if core.Level(m.level) != at.lv {
+				src = m
+				break
+			}
+		}
+		items = append(items, archiveItem{at: at, src: blobKey(at.h, src.level, src.compression), meta: src})
+	}
+	_, err = s.ensureBlobsAt(ctx, tx, items)
+	return err
 }
 
 // noteLevels records levels in levels_used (13.4: humd refuses a level
