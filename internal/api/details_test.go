@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 )
 
@@ -118,5 +119,30 @@ func TestRenderDetailsWithoutSchema(t *testing.T) {
 		if err != nil || string(b) != c.want {
 			t.Errorf("renderDetails(%#v) = %s %v, want %s", c.in, b, err, c.want)
 		}
+	}
+}
+
+// SECRET_NOT_REPLAYABLE's details (D40) match SecretNotReplayableDetails:
+// one id, of the right kind, for each create.
+func TestSecretNotReplayableDetailsMatchOpenAPI(t *testing.T) {
+	spec := loadSpec(t)
+	schema := specSchema(t, spec, "SecretNotReplayableDetails")
+	for _, c := range []struct {
+		sr   *secretReply
+		body string
+		want string
+	}{
+		{keySecretReply, `{"key":{"key_id":"k_01JFR3ZB8W1V2Q6X7Y8Z9A0B7Q"}}`, "key_id"},
+		{webhookSecretReply, `{"webhook":{"hook_id":"wh_01JFR3ZB8W1V2Q6X7Y8Z9A0B7Q"}}`, "webhook_id"},
+	} {
+		ce := toCoreError(c.sr.replay([]byte(c.body)))
+		if ce.Code != apierr.SecretNotReplayable {
+			t.Fatalf("%s: code %s", c.body, ce.Code)
+		}
+		got := jsonOf(t, renderDetails(ce.Details)).(map[string]any)
+		if keys := sortedKeys(got); !reflect.DeepEqual(keys, []string{c.want}) {
+			t.Errorf("%s: keys %v, want [%s]", c.body, keys, c.want)
+		}
+		checkShape(t, spec, schema, got, "SecretNotReplayableDetails")
 	}
 }
