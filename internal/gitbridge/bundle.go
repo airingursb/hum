@@ -33,9 +33,9 @@ import (
 // built from core.
 
 // BundleObjects is where a bundle is uploaded; core.ObjectStore and
-// store.LevelRouter satisfy it. When it also has Route (LevelRoutes, as
-// store.LevelRouter does), the bundle goes to its level's backend; a plain
-// store holds every level itself.
+// store.LevelRouter satisfy it. The router sends the bundle to its level's
+// backend by the level segment of the key (BundleKey); a plain store holds
+// every level itself.
 type BundleObjects interface {
 	Put(ctx context.Context, key string, size int64, body io.Reader) error
 }
@@ -131,47 +131,6 @@ func BundleKeyLevel(key string) (level core.Level, ok bool, err error) {
 	return core.Level(n), true, nil
 }
 
-// LevelRoutes is the part of store.LevelRouter a bundle needs: the backend
-// that holds a key, and the key inside it.
-//
-// The router routes by key (store.KeyLevel), and only blobs/l{n}/ and
-// staging/l{n}/ carry a level there; every other key, backup/bundles/
-// included, goes to the main backend. Until the router knows bundle keys,
-// a bundle asks it where level n's blob keys go (levelBackend) and uses that
-// backend and prefix with its own key.
-type LevelRoutes interface {
-	Route(key string) (core.ObjectStore, string, error)
-}
-
-// levelBackend is the backend of level's objects and the key there for
-// key: the route of a blobs/l{level}/ key (only computed, never written),
-// with the route's prefix put in front of key.
-func levelBackend(r LevelRoutes, level core.Level, key string) (core.ObjectStore, string, error) {
-	probe := "blobs/l" + strconv.Itoa(int(level)) + "/" + key
-	st, routed, err := r.Route(probe)
-	if err != nil {
-		return nil, "", fmt.Errorf("gitbridge: backend of level %d: %w", level, err)
-	}
-	prefix, ok := strings.CutSuffix(routed, probe)
-	if !ok || st == nil {
-		return nil, "", fmt.Errorf("gitbridge: backend of level %d: router gave key %q for %q", level, routed, probe)
-	}
-	return st, prefix + key, nil
-}
-
-// putBundle uploads to level's backend when objects routes by level, else
-// to objects itself.
-func putBundle(ctx context.Context, objects BundleObjects, level core.Level, key string, size int64, body io.Reader) error {
-	if r, ok := objects.(LevelRoutes); ok {
-		st, k, err := levelBackend(r, level, key)
-		if err != nil {
-			return err
-		}
-		return st.Put(ctx, k, size, body)
-	}
-	return objects.Put(ctx, key, size, body)
-}
-
 // BundleStore is what reading a bundle back needs; core.ObjectStore and
 // store.LevelRouter satisfy it.
 type BundleStore interface {
@@ -179,29 +138,18 @@ type BundleStore interface {
 	Exists(ctx context.Context, key string) (bool, error)
 }
 
-// bundleTarget is where key is read: a levelled key (BundleKeyLevel) in its
-// level's backend when objects routes by level; any other key, as objects
-// routes it (a key from before levels: the main backend, where it was
-// written).
-func bundleTarget(objects BundleStore, key string) (BundleStore, string, error) {
-	lvl, ok, err := BundleKeyLevel(key)
-	if err != nil {
-		return nil, "", err
-	}
-	if r, isRouter := objects.(LevelRoutes); ok && isRouter {
-		return levelBackend(r, lvl, key)
-	}
-	return objects, key, nil
-}
-
 // OpenBundle opens the bundle at key (a restore drill reads it back with
-// it): see bundleTarget for where it looks.
+// it). Where it is read is up to objects: store.LevelRouter reads a
+// levelled key (BundleKeyLevel) from its level's backend and refuses a
+// level its config does not have, and reads a key from before levels from
+// the main backend, where it was written. A malformed level segment (l01,
+// l1x) is refused here too, so a plain store does not read a key the
+// router would refuse.
 func OpenBundle(ctx context.Context, objects BundleStore, key string) (io.ReadCloser, error) {
-	st, k, err := bundleTarget(objects, key)
-	if err != nil {
+	if _, _, err := BundleKeyLevel(key); err != nil {
 		return nil, err
 	}
-	return st.Get(ctx, k)
+	return objects.Get(ctx, key)
 }
 
 // ErrBundleNotFound: neither the levelled nor the old key of a repo's bundle
@@ -215,18 +163,14 @@ var ErrBundleNotFound = errors.New("gitbridge: no bundle for that repo and day")
 // opened.
 func OpenRepoBundle(ctx context.Context, objects BundleStore, level core.Level, repo string, day time.Time) (io.ReadCloser, string, error) {
 	for _, key := range []string{BundleKey(level, repo, day), LegacyBundleKey(repo, day)} {
-		st, k, err := bundleTarget(objects, key)
-		if err != nil {
-			return nil, "", err
-		}
-		ok, err := st.Exists(ctx, k)
+		ok, err := objects.Exists(ctx, key)
 		if err != nil {
 			return nil, "", err
 		}
 		if !ok {
 			continue
 		}
-		rc, err := st.Get(ctx, k)
+		rc, err := objects.Get(ctx, key)
 		return rc, key, err
 	}
 	return nil, "", fmt.Errorf("%w: %s on %s (level %d)", ErrBundleNotFound, repo, day.UTC().Format("2006-01-02"), level)
@@ -434,7 +378,10 @@ func (b *Bridge) Bundle(ctx context.Context, c core.Caller, objects BundleObject
 	if err != nil {
 		return res, err
 	}
-	if err := putBundle(ctx, objects, res.Level, res.Key, st.Size(), f); err != nil {
+	// store.LevelRouter puts it in its level's backend, under that level's
+	// prefix, by the key's level segment (the same format as
+	// store.BundleLevelKey), and refuses a level its config does not have.
+	if err := objects.Put(ctx, res.Key, st.Size(), f); err != nil {
 		return res, err
 	}
 	res.Size = st.Size()
