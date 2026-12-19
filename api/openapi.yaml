@@ -1834,7 +1834,10 @@ components:
             OUT_OF_DRAFT_SCOPE -> ScopeDetails; DRAFT_CLOSED -> DraftClosedDetails;
             REF_MOVED -> RefMovedDetails; MERGE_CONFLICT -> ConflictDetails;
             VERSION_PRUNED -> VersionPrunedDetails; INVALID_ARGUMENT on a
-            broken .hum/merge.yaml -> ConfigInvalidDetails.
+            broken .hum/merge.yaml -> ConfigInvalidDetails; HASH_MISMATCH ->
+            HashMismatchDetails; CASE_COLLISION / FILE_DIR_CONFLICT while
+            writing into a draft -> CollisionDetails (at merge time they come
+            inside ConflictDetails); STACK_NOT_READY -> StackDetails.
           anyOf:
             - $ref: '#/components/schemas/PathForbiddenDetails'
             - $ref: '#/components/schemas/InvalidPathDetails'
@@ -1847,6 +1850,9 @@ components:
             - $ref: '#/components/schemas/ConflictDetails'
             - $ref: '#/components/schemas/VersionPrunedDetails'
             - $ref: '#/components/schemas/ConfigInvalidDetails'
+            - $ref: '#/components/schemas/HashMismatchDetails'
+            - $ref: '#/components/schemas/CollisionDetails'
+            - $ref: '#/components/schemas/StackDetails'
             - type: object
               additionalProperties: true
         request_id:
@@ -1930,6 +1936,23 @@ components:
         ref: { type: string }
         attempts: { type: integer }
         head_seq: { type: integer, format: int64 }
+    HashMismatchDetails:
+      type: object
+      properties:
+        expected: { $ref: '#/components/schemas/Sha256' }
+        actual: { $ref: '#/components/schemas/Sha256' }
+        size: { type: integer, format: int64, description: 'Bytes received.' }
+    CollisionDetails:
+      type: object
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        other_path: { $ref: '#/components/schemas/Path' }
+    StackDetails:
+      type: object
+      properties:
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        stacked_on: { $ref: '#/components/schemas/DraftId' }
+        below: { $ref: '#/components/schemas/DraftState' }
 
     PrunedRange:
       type: object
@@ -2166,7 +2189,10 @@ components:
         seq: { type: integer, format: int64 }
         hash: { $ref: '#/components/schemas/Sha256' }
         parent_hash: { $ref: '#/components/schemas/Sha256' }
-        kind: { type: string, enum: [normal, revert, import, cherry_pick, purge] }
+        kind:
+          type: string
+          enum: [normal, revert, import, cherry_pick, purge]
+          description: 'v0.1 produces normal, revert and import; cherry_pick and purge are reserved.'
         message: { type: string }
         by: { $ref: '#/components/schemas/Provenance' }
         draft_id: { type: [string, 'null'] }
@@ -2518,7 +2544,7 @@ components:
     ReasonRequest:
       type: object
       properties:
-        reason: { type: string, maxLength: 500 }
+        reason: { type: string, maxLength: 500, description: 'v0.1 checks the length and does not store it yet.' }
 
     # ---------- admin ----------
     CreateRepoRequest:
@@ -2744,7 +2770,10 @@ components:
         ref: { type: string }
         seq: { type: integer, format: int64 }
         hash: { $ref: '#/components/schemas/Sha256' }
-        kind: { type: string, enum: [normal, revert, import, cherry_pick, purge] }
+        kind:
+          type: string
+          enum: [normal, revert, import, cherry_pick, purge]
+          description: 'v0.1 produces normal, revert and import; cherry_pick and purge are reserved.'
         draft: { type: [object, 'null'], properties: { id: { type: string }, rev: { type: integer } } }
         prefixes: { type: array, items: { $ref: '#/components/schemas/DirPath' } }
         files: { type: array, items: { $ref: '#/components/schemas/ChangesetFile' } }
