@@ -25,7 +25,7 @@ hum/
 ├── internal/
 │   ├── core/               ✓ 核心层接口和类型：读、草稿、合入、钥匙、审计、保留策略、事件
 │   ├── apierr/             ✓ 错误码常量和对照表
-│   ├── merge/                三方合并、只追加等按路径的合并方式
+│   ├── merge/              ✓ 三方合并、只追加等按路径的合并方式
 │   ├── api/                  HTTP 接口、幂等
 │   ├── auth/                 访问钥匙
 │   ├── events/               待发事件、webhook
@@ -33,7 +33,7 @@ hum/
 │   ├── gitbridge/            git 导入、导出
 │   └── audit/                操作记录哈希链
 ├── deploy/                   docker compose：humd + PostgreSQL + MinIO
-├── testdata/golden/          三方合并标准用例（保留原许可声明）
+├── testdata/golden/        ✓ 三方合并标准用例（保留原许可声明）
 ├── tests/e2e/                验收清单的自动化脚本
 ├── tools/genrepo/            造数脚本：造一份大知识库仓那样的假数据，模拟多个写入方同时写
 └── docs/
@@ -68,7 +68,11 @@ gofmt -l .                                   # 没有输出才对
 npx @redocly/cli lint api/openapi.yaml       # 校验接口定义
 npx @redocly/cli preview-docs api/openapi.yaml
 
-goose -dir migrations postgres "$HUM_PG_DSN" up     # 建表
+# 存储层测试要连真的 PostgreSQL：起一个临时库，把连接串交给测试；不设 HUM_TEST_PG_DSN 这些测试就跳过
+HUM_TEST_PG_DSN="$(scripts/dev-pg.sh start)" go test ./...
+scripts/dev-pg.sh clean                      # 用完停掉并删数据目录
+
+goose -dir migrations postgres "$HUM_PG_DSN" up     # 建表（humd 也能在启动时调 internal/store.Migrate 自己跑）
 goose -dir migrations postgres "$HUM_PG_DSN" down   # 删光，只在开发时用
 ```
 

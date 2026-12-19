@@ -311,6 +311,12 @@
 - 第 20 条要核「每个幂等键正好对应一个变更集」：内容没变的写入没有变更集，脚本要把 `unchanged: true` 的那部分单独数（对应草稿 `merged_unchanged`、操作记录 `result = unchanged`）。
 - **建议：** 造数脚本只放通用逻辑，规模数字从命令行传，不提交公司的数字和名字（第 19.7 节已经这么写）。第 19 条的阈值「3,000 个目录时 p99 不超过 300 个时的 1.5 倍」是建议值，跑出来再定。
 
+### D37. 幂等记录里的响应体存原样字节
+
+- 分歧：`migrations/0001_init.sql` 和第 6.7 节把 `idempotency_keys.response` 定成 `jsonb`；接口层重放时要回「和第一次逐字节相同」的响应体（`Idempotent-Replayed: true`，`internal/api` 的测试按字节比）。`jsonb` 存进去会重排键（先按长度再按名字）、去掉空白、去掉重复键，读出来的字节和当时发出的不一样。
+- **建议：改成 `bytea`，存接口层发出的原样字节。** 0001 已经在 main 上，不改它，加 `migrations/0002_idempotency_response_bytes.sql`（Up 把列转成 `bytea`，Down 转回 `jsonb`）。
+- 影响：核心层在业务事务里写最终结果时（D21）写的是 `Idempotency.Encode` 给的字节，不要先转成 JSON 值再存；`internal/store` 的 PG 实现按字节读写。
+
 ### D40. 带明文的创建接口，幂等记录里不存明文（#48，Airing 定）
 
 - 分歧：D21 和第 9.6 节要求重放回「和第一次逐字节相同」的响应；`POST /keys` 的响应里有钥匙明文，`POST /webhooks` 的响应里有签名密钥。照原样存，`idempotency_keys.response` 里就有 14 天能用的明文，和 D4「库里只存 sha256」、D38「签名密钥加密存」相抵。
