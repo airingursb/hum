@@ -139,8 +139,9 @@ func TestDispatcherOnPG(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, err := events.New(events.Config{
-		Store:       s,
-		OpenSecret:  func(b []byte) ([]byte, error) { return b, nil },
+		Store:      s,
+		OpenSecret: func(b []byte) ([]byte, error) { return b, nil },
+		Access:     allowAllAccess{}, AllowHTTP: true, AllowInternal: true,
 		BackoffBase: time.Millisecond,
 		BackoffMax:  5 * time.Millisecond,
 		Timeout:     2 * time.Second,
@@ -199,4 +200,12 @@ func TestLeasesHelper(t *testing.T) {
 	if ok, _ := l.Acquire(ctx, "gc:idempotency", "humd-2", time.Minute); !ok {
 		t.Fatal("released lease not free")
 	}
+}
+
+// allowAllAccess sends every event unchanged; these tests check delivery,
+// not path filtering (that is store.NewKeyAccess, tested on its own).
+type allowAllAccess struct{}
+
+func (allowAllAccess) Visible(_ context.Context, _ events.Webhook, ev events.OutboxEvent) (events.OutboxEvent, bool, error) {
+	return ev, true, nil
 }
