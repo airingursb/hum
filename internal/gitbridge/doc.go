@@ -4,7 +4,9 @@
 //
 // It talks to core only in-process, through the Core interface (a subset of
 // core.Service: core.Bridge plus a few Reader and Repos calls). It never
-// touches PostgreSQL or object storage itself.
+// touches PostgreSQL or object storage itself, except that Bundle (bundle.go,
+// the cold backup of 16.3) uploads its file through the BundleObjects the
+// caller passes in.
 //
 // Git objects (blob, tree, commit) are encoded and hashed in pure Go
 // (object.go, tree.go), so export does not depend on a local clone and the
