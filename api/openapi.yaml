@@ -1168,11 +1168,9 @@ paths:
         on the server, also written `file:///abs/path`; credentials come from
         deployment config, never from the request). First-parent history goes to `legacy/<repo>`, every commit's
         tree hash is verified, then an import snapshot changeset is written on
-        `main` (12.2). The repo must exist and have no content on main. The
-        key's paths must cover the whole repo root `/<repo>/` (PATH_FORBIDDEN
-        otherwise; checked again when the job runs, 12.12).
+        `main` (12.2). The repo must exist and have no content on main.
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, ALREADY_EXISTS, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, ALREADY_EXISTS, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1229,10 +1227,8 @@ paths:
         rules of 12.4 (same history -> same commit ids), verifies every tree
         against the interval table, optionally pushes to `export_remote` with
         an expected old head. Push credentials come from deployment config.
-        The key's paths must cover the whole repo root `/<repo>/`
-        (PATH_FORBIDDEN otherwise; checked again when the job runs, 12.12).
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
