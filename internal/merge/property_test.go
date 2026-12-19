@@ -6,6 +6,7 @@ import (
 	"math/rand"
 	"os"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -54,11 +55,18 @@ func propertyReadable(s string) string {
 	return fmt.Sprintf("%q ... (%d bytes omitted) ... %q", s[:limit/2], len(s)-limit, s[len(s)-limit/2:])
 }
 
+var propertyWords = []string{
+	"ash\n", "birch\n", "fir\n", "oak\n", "pine\n",
+	"alder\n", "aspen\n", "beech\n", "cherry\n", "cypress\n",
+	"dogwood\n", "ebony\n", "hemlock\n", "holly\n", "larch\n",
+	"laurel\n", "maple\n", "poplar\n", "redwood\n", "spruce\n",
+	"sycamore\n", "teak\n", "walnut\n", "willow\n", "yew\n",
+}
+
 func propertyBase(r *rand.Rand) []string {
-	words := []string{"ash\n", "birch\n", "fir\n", "oak\n", "pine\n"}
 	lines := make([]string, 10+r.Intn(191))
 	for i := range lines {
-		lines[i] = words[r.Intn(len(words))]
+		lines[i] = propertyWords[r.Intn(len(propertyWords))]
 	}
 	// Explicitly guarantee a repeated line even if the vocabulary changes.
 	lines[len(lines)-1] = lines[0]
@@ -69,9 +77,13 @@ func propertyMutate(r *rand.Rand, base []string, side string) []string {
 	lines := append([]string(nil), base...)
 	for edit, count := 0, 1+r.Intn(8); edit < count; edit++ {
 		position := r.Intn(len(lines) + 1)
-		// Mostly use the same small vocabulary, with some side-specific lines.
-		words := []string{"ash\n", "birch\n", "fir\n", "oak\n", "pine\n", fmt.Sprintf("%s-%d\n", side, edit)}
-		line := words[r.Intn(len(words))]
+		// Retain repeated lines, but make unique LCS alignments frequent
+		// enough to exercise the random disjoint property in every batch.
+		word := r.Intn(len(propertyWords) + 1)
+		line := fmt.Sprintf("%s-%d\n", side, edit)
+		if word < len(propertyWords) {
+			line = propertyWords[word]
+		}
 		switch r.Intn(3) {
 		case 0:
 			lines = append(lines, "")
@@ -114,6 +126,25 @@ func propertyExpect(t *testing.T, c propertyCase, strategy core.Strategy, proper
 	if !ok || out != want || len(hunks) != 0 {
 		c.fail(t, property, "ok=true, no hunks, content="+want, fmt.Sprintf("ok=%v hunks=%+v content=%s", ok, hunks, out))
 	}
+	if strategy == core.StrategyText {
+		// Exercise diff3 itself as well: the Merger shortcuts can otherwise
+		// hide engine bugs in unchanged-side and identical-side properties.
+		propertyExpectEngine(t, c, property, want)
+	}
+}
+
+func propertyExpectEngine(t *testing.T, c propertyCase, property, want string) {
+	t.Helper()
+	// Match mergeText's mapping: ours = draft, theirs = target.
+	res, err := Merge3([]byte(c.base), []byte(c.draft), []byte(c.target))
+	if err != nil || !res.Clean || len(res.Conflicts) != 0 || string(res.Merged) != want {
+		c.fail(t, property+" (diff3 engine)", "clean=true, no conflicts, content="+want,
+			fmt.Sprintf("err=%v clean=%v conflicts=%+v content=%s", err, res.Clean, res.Conflicts, res.Merged))
+	}
+}
+
+type propertyStats struct {
+	clean, conflicts, disjoint, ineligible, commonDeleted int
 }
 
 func TestMergerProperties(t *testing.T) {
@@ -123,7 +154,8 @@ func TestMergerProperties(t *testing.T) {
 	if testing.Short() {
 		count = 200
 	}
-	var clean, conflicts, disjoint, ambiguous, commonDeleted int
+	var random, directed propertyStats
+	var randomTotal, directedCommonEdits int
 	for i := 0; i < count; i++ {
 		base := propertyBase(r)
 		c := propertyCase{seed: seed, index: i, base: strings.Join(base, ""),
@@ -147,16 +179,18 @@ func TestMergerProperties(t *testing.T) {
 			}
 
 			out, ok, _ := propertyCheckText(t, c)
-			if ok {
-				clean++
-				if propertyPreservesDisjoint(t, c, out) {
-					disjoint++
-				} else {
-					ambiguous++
-				}
-				commonDeleted += propertyCheckCommonDeletes(t, c, out)
+			randomTotal++
+			// Eligibility depends only on the reference diffs, never on ok.
+			if propertyPreservesDisjoint(t, c, out, ok) {
+				random.disjoint++
 			} else {
-				conflicts++
+				random.ineligible++
+			}
+			if ok {
+				random.clean++
+				random.commonDeleted += propertyCheckCommonDeletes(t, c, out)
+			} else {
+				random.conflicts++
 			}
 
 			// Every group also exercises a known disjoint mixed edit. Reserve
@@ -175,10 +209,11 @@ func TestMergerProperties(t *testing.T) {
 			draft = append(draft, draftExtra)
 			separate := propertyCase{seed, i, strings.Join(anchored, ""), strings.Join(target, ""), strings.Join(draft, "")}
 			merged, mergedOK, _ := propertyCheckText(t, separate)
-			if !mergedOK || !propertyPreservesDisjoint(t, separate, merged) {
+			if !propertyPreservesDisjoint(t, separate, merged, mergedOK) {
 				separate.fail(t, "directed disjoint edits", "clean merge with independently verified disjoint edits", merged)
 			}
-			disjoint++
+			directed.disjoint++
+			directed.clean++
 
 			// Both delete the unique cedar line, alongside far-apart inserts.
 			deleted := append([]string(nil), anchored[:left]...)
@@ -189,7 +224,27 @@ func TestMergerProperties(t *testing.T) {
 			if !mergedOK {
 				shared.fail(t, "shared deletion with disjoint inserts", "clean merge", "conflict")
 			}
-			commonDeleted += propertyCheckCommonDeletes(t, shared, merged)
+			directed.commonDeleted += propertyCheckCommonDeletes(t, shared, merged)
+			directed.clean++
+
+			// Share a local replacement or insertion, while distinct distant
+			// inserts keep the whole sides unequal and bypass every shortcut.
+			common := append([]string(nil), anchored...)
+			if i%2 == 0 {
+				common[left] = "shared-change\n"
+			} else {
+				common = append(common, "")
+				copy(common[left+1:], common[left:])
+				common[left] = "shared-change\n"
+			}
+			commonText := strings.Join(common, "")
+			sharedEdit := propertyCase{seed, i, separate.base, targetExtra + commonText, commonText + draftExtra}
+			if sharedEdit.target == sharedEdit.base || sharedEdit.draft == sharedEdit.base || sharedEdit.target == sharedEdit.draft {
+				sharedEdit.fail(t, "shared edit bypasses shortcuts", "three different inputs", "shortcut input")
+			}
+			propertyExpect(t, sharedEdit, core.StrategyText, "shared local edit appears once", targetExtra+commonText+draftExtra)
+			directedCommonEdits++
+			directed.clean++
 
 			// Force a genuine conflict instead of relying on its probability.
 			target, draft = append([]string(nil), anchored...), append([]string(nil), anchored...)
@@ -198,7 +253,7 @@ func TestMergerProperties(t *testing.T) {
 			if merged, mergedOK, _ = propertyCheckText(t, clash); mergedOK {
 				clash.fail(t, "different replacements of the same unique line", "conflict", merged)
 			}
-			conflicts++
+			directed.conflicts++
 
 			appendCase := propertyCase{seed, i, c.base, c.base + targetExtra, c.base + draftExtra}
 			propertyExpect(t, appendCase, core.StrategyAppend, "append target before draft", c.base+targetExtra+draftExtra)
@@ -211,8 +266,16 @@ func TestMergerProperties(t *testing.T) {
 			propertyExpect(t, appendCase, core.StrategyAppend, "append supplies target terminator", c.base+targetExtra+draftExtra)
 		})
 	}
-	t.Logf("seed=%d groups=%d random_clean=%d conflicts_checked=%d disjoint_checked=%d random_preservation_ineligible=%d common_deleted_values_checked=%d",
-		seed, count, clean, conflicts, disjoint, ambiguous, commonDeleted)
+	t.Logf("seed=%d random_total=%d random_clean=%d random_conflicts=%d random_disjoint_success=%d random_ineligible=%d random_common_deleted_values=%d",
+		seed, randomTotal, random.clean, random.conflicts, random.disjoint, random.ineligible, random.commonDeleted)
+	t.Logf("seed=%d directed_clean=%d directed_conflicts=%d directed_disjoint_success=%d directed_common_edits=%d directed_common_deleted_values=%d",
+		seed, directed.clean, directed.conflicts, directed.disjoint, directedCommonEdits, directed.commonDeleted)
+	// Gate complete batches, not filtered single-case reproductions: require
+	// 100/2000, or 10/200 in short mode, independent random successes.
+	if minimum := (count + 19) / 20; randomTotal == count && random.disjoint < minimum {
+		t.Fatalf("seed=%d random disjoint successes=%d/%d; need >=%d (5%%); adjust the generator (e.g. expand the vocabulary to 20-50 words to reduce repeated-line LCS ambiguity)",
+			seed, random.disjoint, randomTotal, minimum)
+	}
 }
 
 func propertyCheckText(t *testing.T, c propertyCase) (string, bool, []core.Hunk) {
@@ -345,35 +408,36 @@ func propertyCounts(lines []string) map[string]int {
 	return counts
 }
 
-func propertyPreservesDisjoint(t *testing.T, c propertyCase, out string) bool {
-	t.Helper()
+// propertyDisjointText applies both independent diffs at their base positions.
+// It never consults the production diff or the merge result.
+func propertyDisjointText(c propertyCase) (string, bool) {
 	base := propertyLines(c.base)
 	target, targetCertain := propertyDiff(base, propertyLines(c.target))
 	draft, draftCertain := propertyDiff(base, propertyLines(c.draft))
 	if !targetCertain || !draftCertain || !propertyDisjoint(target, draft) {
+		return "", false
+	}
+	edits := append(target, draft...)
+	sort.Slice(edits, func(i, j int) bool { return edits[i].start < edits[j].start })
+	var want strings.Builder
+	position := 0
+	for _, e := range edits {
+		want.WriteString(strings.Join(base[position:e.start], ""))
+		want.WriteString(strings.Join(e.added, ""))
+		position = e.end
+	}
+	want.WriteString(strings.Join(base[position:], ""))
+	return want.String(), true
+}
+
+func propertyPreservesDisjoint(t *testing.T, c propertyCase, out string, ok bool) bool {
+	t.Helper()
+	want, eligible := propertyDisjointText(c)
+	if !eligible {
 		return false
 	}
-	want := propertyCounts(base)
-	for _, edits := range [][]propertyEdit{target, draft} {
-		for _, e := range edits {
-			for _, line := range base[e.start:e.end] {
-				want[line]--
-			}
-			for _, line := range e.added {
-				want[line]++
-			}
-		}
-	}
-	for line, count := range want {
-		if count == 0 {
-			delete(want, line)
-		}
-	}
-	got := propertyCounts(propertyLines(out))
-	// Multiplicities keep repeated lines honest: a set would miss a lost
-	// copy, and forbidding a deleted value would reject surviving copies.
-	if !reflect.DeepEqual(want, got) {
-		c.fail(t, "disjoint edits preserve line multiplicities", fmt.Sprint(want), fmt.Sprint(got)+" content="+out)
+	if !ok || out != want {
+		c.fail(t, "certain disjoint edits merge to exact text", "ok=true content="+want, fmt.Sprintf("ok=%v content=%s", ok, out))
 	}
 	return true
 }
@@ -432,5 +496,76 @@ func TestMergePropertyDiffCertainty(t *testing.T) {
 		if got := propertyDisjoint([]propertyEdit{tc.a}, []propertyEdit{tc.b}); got != tc.disjoint {
 			t.Errorf("disjoint(%+v, %+v) = %v, want %v", tc.a, tc.b, got, tc.disjoint)
 		}
+	}
+}
+
+func TestMergePropertyDisjointText(t *testing.T) {
+	for _, tc := range []struct {
+		name, base, target, draft, want string
+		eligible                        bool
+	}{
+		{"ordered replacements", "a\nb\nc\nd\ne\n", "a\nx\nc\nd\ne\n", "a\nb\nc\ny\ne\n", "a\nx\nc\ny\ne\n", true},
+		{"inserts around repeated lines", "a\na\n", "x\na\na\n", "a\na\ny\n", "x\na\na\ny\n", true},
+		{"delete and insert", "a\nb\nc\nd\ne\n", "a\nc\nd\ne\n", "a\nb\nc\nd\nx\ne\n", "a\nc\nd\nx\ne\n", true},
+		{"unterminated replacement", "a\nb\nc", "x\nb\nc", "a\nb\ny", "x\nb\ny", true},
+		{"one side unchanged", "a\nb\n", "a\nb\n", "a\nx\n", "a\nx\n", true},
+		{"both unchanged", "a\na\n", "a\na\n", "a\na\n", "a\na\n", true},
+		{"same insertion point", "a\n", "x\na\n", "y\na\n", "", false},
+		{"touching replacements", "a\nb\nc\n", "x\nb\nc\n", "a\ny\nc\n", "", false},
+		{"ambiguous deletion", "a\na\nb\n", "a\nb\n", "a\na\nb\nx\n", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := propertyCase{base: tc.base, target: tc.target, draft: tc.draft}
+			for _, swapped := range []bool{false, true} {
+				if swapped {
+					c.target, c.draft = c.draft, c.target
+				}
+				got, eligible := propertyDisjointText(c)
+				if eligible != tc.eligible || got != tc.want {
+					t.Fatalf("swapped=%v reference(%q, %q, %q) = %q eligible=%v; want %q eligible=%v",
+						swapped, c.base, c.target, c.draft, got, eligible, tc.want, tc.eligible)
+				}
+			}
+		})
+	}
+}
+
+func TestMergerPropertyAppendFallback(t *testing.T) {
+	for i, tc := range []struct {
+		name, base, target, draft, want string
+		clean                           bool
+	}{
+		{"target edits old line", "a\nb\nc\n", "x\nb\nc\n", "a\nb\nc\ny\n", "x\nb\nc\ny\n", true},
+		{"draft edits old line", "a\nb\nc\n", "a\nb\nc\nx\n", "y\nb\nc\n", "y\nb\nc\nx\n", true},
+		{"both edit old line", "a\nb\nc\n", "x\nb\nc\n", "y\nb\nc\n", "", false},
+		// Byte prefixes alone do not make these line appends: the original
+		// unterminated last line is edited by both sides, so diff3 conflicts.
+		{"unterminated base with prefixes", "a\nb", "a\nb\nx\n", "a\nb\ny\n", "", false},
+		{"unterminated base with disjoint edits", "a\nb\nc", "x\nb\nc", "a\nb\ny", "x\nb\ny", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := propertyCase{seed: propertySeed(t), index: i, base: tc.base, target: tc.target, draft: tc.draft}
+			for _, swapped := range []bool{false, true} {
+				if swapped {
+					c.target, c.draft = c.draft, c.target
+				}
+				if c.target == c.base || c.draft == c.base || c.target == c.draft {
+					t.Fatal("fallback fixture must bypass unchanged/identical shortcuts")
+				}
+				if out, ok := appendBoth([]byte(c.base), []byte(c.target), []byte(c.draft)); ok {
+					t.Fatalf("appendBoth accepted fallback fixture: swapped=%v content=%q", swapped, out)
+				}
+				text, textOK, textHunks := propertyCheckText(t, c)
+				if textOK != tc.clean || text != tc.want {
+					t.Fatalf("text baseline: swapped=%v ok=%v content=%q hunks=%+v; want ok=%v content=%q",
+						swapped, textOK, text, textHunks, tc.clean, tc.want)
+				}
+				out, ok, hunks := propertyMerge(t, c, core.StrategyAppend)
+				if ok != textOK || out != text || !reflect.DeepEqual(hunks, textHunks) {
+					t.Fatalf("append fallback: swapped=%v ok=%v content=%q hunks=%+v; text ok=%v content=%q hunks=%+v",
+						swapped, ok, out, hunks, textOK, text, textHunks)
+				}
+			}
+		})
 	}
 }
