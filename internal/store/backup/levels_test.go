@@ -120,3 +120,33 @@ func TestExportRestoreLevelState(t *testing.T) {
 		t.Fatalf("restore into a target with a moved policy head: %v, want a not-empty error", err)
 	}
 }
+
+// policy_head must hold exactly one row after restore. Restore clears the
+// seed row the migration put in the target, so an export made while the
+// source had no row (only possible by hand) is refused instead of leaving
+// a database whose requests have no policy version to compare.
+func TestRestoreRefusesMissingPolicyHead(t *testing.T) {
+	ctx := context.Background()
+	objects, err := store.NewFSStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newWorld(t, pgtest.New(t), objects)
+	buildHistory(t, src)
+	if _, err := src.db.Pool.Exec(ctx, `DELETE FROM policy_head`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Export(ctx, src.db.Pool, objects, "bk", Watermark{}); err != nil {
+		t.Fatal(err)
+	}
+	dst := newWorld(t, pgtest.New(t), objects)
+	err = Restore(ctx, dst.db.Pool, objects, "bk")
+	if err == nil || !strings.Contains(err.Error(), "policy_head has 0 rows") {
+		t.Fatalf("restore without a policy_head row: %v, want refused", err)
+	}
+	// The failed restore rolled back: the target still has its seed row.
+	var n int64
+	if err := dst.db.Pool.QueryRow(ctx, `SELECT count(*) FROM policy_head WHERE version = 0`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("target policy_head after refused restore: %d rows, %v; want the seed row", n, err)
+	}
+}

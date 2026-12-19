@@ -24,25 +24,33 @@ const MaxSessionKeyLifetime = 12 * time.Hour
 // lastUsedEvery throttles access_keys.last_used_at writes (13.1).
 const lastUsedEvery = time.Minute
 
+// keyDefaultLevel is the access_keys.max_level column default (0001):
+// every key is inserted at it until IssueKey takes MaxLevel (#130 K-0
+// to K-5).
+const keyDefaultLevel core.Level = 1
+
 // v01Ops are the ops a bootstrap key gets (D7).
 var v01Ops = []core.Op{core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin, core.OpIssue}
 
 const keyColumns = `key_id, name, principal, author_name, author_email, kind, paths, ops, parent_key_id, issued_by,
 	agent_session, agent_runtime, agent_model, ticket, labels::text, expires_at, revoked_at, revoked_reason,
-	last_used_at, created_at`
+	last_used_at, created_at, max_level`
 
 func scanKey(row pgx.Row) (core.KeyInfo, error) {
 	var k core.KeyInfo
 	var name, parent, session, runtime, model, ticket, labels, reason *string
-	var kind int16
+	var kind, maxLevel int16
 	var ops []string
 	if err := row.Scan(&k.KeyID, &name, &k.Principal, &k.AuthorName, &k.AuthorEmail, &kind, &k.Paths, &ops,
 		&parent, &k.IssuedBy, &session, &runtime, &model, &ticket, &labels, &k.ExpiresAt, &k.RevokedAt,
-		&reason, &k.LastUsedAt, &k.CreatedAt); err != nil {
+		&reason, &k.LastUsedAt, &k.CreatedAt, &maxLevel); err != nil {
 		return k, err
 	}
 	k.Name, k.ParentKeyID = strOr(name), strOr(parent)
 	k.Kind = core.KeyKind(kind)
+	// access_keys.max_level is read as stored so the caller carries the
+	// key's real level the moment decisions start using it (#130).
+	k.MaxLevel = core.Level(maxLevel)
 	k.AgentSession, k.AgentRuntime, k.AgentModel, k.Ticket = strOr(session), strOr(runtime), strOr(model), strOr(ticket)
 	k.RevokedReason = strOr(reason)
 	for _, o := range ops {
@@ -78,7 +86,7 @@ func callerOf(k core.KeyInfo) core.Caller {
 		Kind: k.Kind, ActorKind: actorKindOf(k.Kind),
 		Paths: slices.Clone(k.Paths), Ops: slices.Clone(k.Ops),
 		AgentSession: k.AgentSession, AgentRuntime: k.AgentRuntime, AgentModel: k.AgentModel,
-		Ticket: k.Ticket, Labels: k.Labels, ExpiresAt: k.ExpiresAt,
+		Ticket: k.Ticket, Labels: k.Labels, ExpiresAt: k.ExpiresAt, MaxLevel: k.MaxLevel,
 	}
 }
 
@@ -210,6 +218,13 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 	default:
 		return core.IssuedKey{}, cerr(apierr.InvalidArgument, "kind must be person, service or session")
 	}
+	// Issuing above level 1 needs the D43 rules (caller's level, the admin
+	// exception, the configured top level), which land with the pgcore level
+	// work (#130 K-0 to K-5). Until then refuse the field, like PutBlob does
+	// for levels other than 1, instead of quietly issuing a level-1 key.
+	if req.MaxLevel != nil {
+		return core.IssuedKey{}, cerr(apierr.InvalidArgument, "max_level is not supported yet; leave it out to get the default level")
+	}
 	paths, err := normKeyPaths(req.Paths)
 	if err != nil {
 		return core.IssuedKey{}, err
@@ -310,7 +325,7 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 		KeyID: s.ids.New("k"), Name: req.Name, Kind: req.Kind, Principal: principal,
 		AuthorName: authorName, AuthorEmail: authorEmail, Paths: paths, ParentKeyID: c.KeyID,
 		IssuedBy: c.Principal, AgentSession: session, AgentRuntime: runtime, AgentModel: model,
-		Ticket: ticket, Labels: labels, ExpiresAt: expires, CreatedAt: now,
+		Ticket: ticket, Labels: labels, ExpiresAt: expires, CreatedAt: now, MaxLevel: keyDefaultLevel,
 	}
 	for _, o := range ops {
 		info.Ops = append(info.Ops, core.Op(o))
@@ -526,7 +541,7 @@ func (s *Service) Bootstrap(ctx context.Context, req core.BootstrapRequest) (cor
 	info := core.KeyInfo{
 		KeyID: s.ids.New("k"), Name: req.Name, Kind: core.KeyPerson, Principal: req.Principal,
 		AuthorName: req.AuthorName, AuthorEmail: req.AuthorEmail, Paths: []string{"/"},
-		Ops: slices.Clone(v01Ops), IssuedBy: req.Principal, CreatedAt: now,
+		Ops: slices.Clone(v01Ops), IssuedBy: req.Principal, CreatedAt: now, MaxLevel: keyDefaultLevel,
 	}
 	err = s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
 		if _, err := tx.Exec(ctx, `LOCK TABLE access_keys IN EXCLUSIVE MODE`); err != nil {

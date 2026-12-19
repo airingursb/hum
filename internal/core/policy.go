@@ -103,6 +103,14 @@ type HumPolicyParser interface {
 type PolicySnapshot interface {
 	// LevelOf is the level of a path: the longest matching rule with a
 	// level, else the repo default, else LevelConfig.Default.
+	//
+	// Exception (D43 Q2): the level of /<repo>/.hum/policy.yaml and
+	// /<repo>/.hum/merge.yaml is the highest level that appears in the
+	// repo's current policy file (its classification and every rule's),
+	// and never below what the rules above give. Both files name restricted
+	// directories (policy prefixes, retention patterns), so a key below that
+	// level must not read them, or a low-level key learns where the
+	// restricted directories are.
 	LevelOf(path string) Level
 	// AgentRule is the agent condition of the longest matching rule.
 	AgentRule(path string) (AgentRead, map[string]string)
@@ -127,9 +135,11 @@ const (
 // key cannot probe for concealed directory names outside its paths. Reason
 // DenyLevel or DenyAgent on a level with Conceal is "does not exist" for
 // reads (404 NOT_FOUND without details, exists:false in batch reads, left
-// out of listings); on other levels it is 403 PATH_FORBIDDEN with
-// NeedLevel and PathLevel in the details. Writes never conceal: 403, and
-// on a concealed level the details carry no level (D43).
+// out of listings). Otherwise it is 403 PATH_FORBIDDEN, and only DenyLevel
+// on a level without Conceal puts NeedLevel and PathLevel in the details:
+// DenyAgent never carries them (the key's level is enough, so the levels
+// would not tell the caller what to change). Writes never conceal: 403,
+// and on a concealed level the details carry no level (D43).
 type Decision struct {
 	OK        bool
 	Reason    DenyReason

@@ -69,7 +69,7 @@ func TestMigrate0004UpDownUp(t *testing.T) {
 		"constraint levels_used.levels_used_pkey PRIMARY KEY (level)",
 		"table reclassify_jobs -- Backfill after a level change",
 		"column reclassify_jobs.state smallint NOT NULL -- 1 pending",
-		"column reclassify_jobs.cursor_path bigint NOT NULL DEFAULT 0 -- Last paths.path_id",
+		"column reclassify_jobs.cursor_path bigint NOT NULL DEFAULT 0 -- Resume point of the current phase. Phase 1: last paths.path_id",
 		"index reclassify_open CREATE INDEX reclassify_open ON " + db.Schema + ".reclassify_jobs USING btree (state, created_at) WHERE (state = ANY (ARRAY[1, 2]))",
 		"index reclassify_prefix CREATE INDEX reclassify_prefix ON " + db.Schema + ".reclassify_jobs USING btree (prefix, source_seq)",
 		"column repos.export_max_level smallint -- Highest level a git export",
@@ -148,9 +148,37 @@ func TestMigrate0004UpDownUp(t *testing.T) {
 	if phase != 1 || cursor != 0 || copied != 0 || skipped != 0 {
 		t.Fatalf("new job defaults: phase %d cursor %d copied %d skipped %d", phase, cursor, copied, skipped)
 	}
+	for _, bad := range []struct{ what, sql string }{
+		{"a relative policy prefix", `INSERT INTO policy_rules (repo_id, source_seq, ord, prefix) VALUES (1, 5, 2, 'kb/x/')`},
+		{"a policy prefix without a trailing slash", `INSERT INTO policy_rules (repo_id, source_seq, ord, prefix) VALUES (1, 5, 2, '/kb/x')`},
+		{"a negative rule level", `INSERT INTO policy_rules (repo_id, source_seq, ord, prefix, level) VALUES (1, 5, 2, '/kb/x/', -1)`},
+		{"a negative default level", `INSERT INTO policy_sets (repo_id, source_seq, default_level, rule_count, created_at) VALUES (1, 6, -1, 0, now())`},
+		{"a negative used level", `INSERT INTO levels_used (level, first_used) VALUES (-1, now())`},
+		{"a negative export level", `UPDATE repos SET export_max_level = -1 WHERE repo_id = 1`},
+		{"job state 6", `INSERT INTO reclassify_jobs (job_id, prefix, from_level, to_level, source_seq, state, created_at) VALUES ('j_2', '/kb/a/', 1, 2, 5, 6, now())`},
+		{"job state 0", `INSERT INTO reclassify_jobs (job_id, prefix, from_level, to_level, source_seq, state, created_at) VALUES ('j_2', '/kb/a/', 1, 2, 5, 0, now())`},
+		{"job phase 3", `INSERT INTO reclassify_jobs (job_id, prefix, from_level, to_level, source_seq, state, phase, created_at) VALUES ('j_2', '/kb/a/', 1, 2, 5, 1, 3, now())`},
+		{"a negative job level", `INSERT INTO reclassify_jobs (job_id, prefix, from_level, to_level, source_seq, state, created_at) VALUES ('j_2', '/kb/a/', -1, 2, 5, 1, now())`},
+		{"a job prefix without a trailing slash", `INSERT INTO reclassify_jobs (job_id, prefix, from_level, to_level, source_seq, state, created_at) VALUES ('j_2', '/kb/a', 1, 2, 5, 1, now())`},
+	} {
+		if err := exec(bad.sql); err == nil || !strings.Contains(err.Error(), "violates check constraint") {
+			t.Errorf("%s: %v; want a check constraint violation", bad.what, err)
+		}
+	}
+	mustExec(`UPDATE repos SET export_max_level = 0 WHERE repo_id = 1`)
+	mustExec(`UPDATE repos SET export_max_level = NULL WHERE repo_id = 1`)
 
-	// Down is only safe before any level other than 1 is used; the rows
-	// above live in the dropped tables, so the schema must match 0003.
+	// Down refuses while a compiled policy rule exists.
+	if err := store.MigrateDown(ctx, db.Pool, 3); err == nil || !strings.Contains(err.Error(), "0004 down refused") {
+		t.Fatalf("down with policy_rules rows: %v; want refused", err)
+	}
+	if !hasLine(schemaShape(t, db), "table policy_rules ") {
+		t.Fatal("refused down dropped policy_rules")
+	}
+	mustExec(`DELETE FROM policy_rules`)
+
+	// With every level at 1 and no rules, Down goes through; the remaining
+	// rows live in the dropped tables, so the schema must match 0003.
 	if err := store.MigrateDown(ctx, db.Pool, 3); err != nil {
 		t.Fatal(err)
 	}
@@ -167,5 +195,40 @@ func TestMigrate0004UpDownUp(t *testing.T) {
 	var n int
 	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM levels_used WHERE level = 1`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("levels_used after up again = %d, %v", n, err)
+	}
+}
+
+// TestMigrate0004DownRefusedWhenLevelsUsed: once content or a key sits at a
+// level other than 1, 0004 Down fails and leaves the schema at 0004, because
+// code before 0004 would let every key whose paths cover a restricted path
+// read it.
+func TestMigrate0004DownRefusedWhenLevelsUsed(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct{ name, sql string }{
+		{"blob at level 2", `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, created_at)
+		                     VALUES ('\x03'::bytea, 2, 3, 3, 0, '\x00'::bytea, true, now())`},
+		{"blob at level 0", `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, created_at)
+		                     VALUES ('\x03'::bytea, 0, 3, 3, 0, '\x00'::bytea, true, now())`},
+		{"key at level 2", `INSERT INTO access_keys (key_id, secret_sha256, principal, author_name, author_email, kind, paths, ops, issued_by, max_level, created_at)
+		                    VALUES ('k_1', '\x01'::bytea, 'user:a', 'A', 'a@example.com', 1, '{/}', '{read}', 'user:a', 2, now())`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := pgtest.NewEmpty(t)
+			if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 4 {
+				t.Fatalf("up = %d, %v; want 4", v, err)
+			}
+			if _, err := db.Pool.Exec(ctx, tc.sql); err != nil {
+				t.Fatal(err)
+			}
+			up := schemaShape(t, db)
+			err := store.MigrateDown(ctx, db.Pool, 3)
+			if err == nil || !strings.Contains(err.Error(), "0004 down refused") {
+				t.Fatalf("down = %v; want refused", err)
+			}
+			sameShape(t, "after refused down", up, schemaShape(t, db))
+			if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 4 {
+				t.Fatalf("version after refused down = %d, %v; want 4", v, err)
+			}
+		})
 	}
 }

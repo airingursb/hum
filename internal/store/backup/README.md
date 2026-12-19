@@ -91,7 +91,7 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 
 ## 恢复做了什么
 
-在一个事务里：核 schema 版本、核目标库是空的（只允许迁移的种子行：0001 的 main、根目录、空审计链头，0004 的 `policy_head`（`version = 0`），会被换掉）→ 按依赖顺序导入（整表的取链上最后一次，增量的取链上每一次）→ 重算并核对变更集链和操作记录链 → `Rebuild` → 把 `paths`、`outbox` 的 identity 序列推到已有最大值之后 → 提交。出错整体回滚。
+在一个事务里：核 schema 版本、核目标库是空的（只允许迁移的种子行：0001 的 main、根目录、空审计链头，0004 的 `policy_head`（`version = 0`），会被换掉）→ 按依赖顺序导入（整表的取链上最后一次，增量的取链上每一次）→ 核 `policy_head` 恰好一行 → 重算并核对变更集链和操作记录链 → `Rebuild` → 把 `paths`、`outbox` 的 identity 序列推到已有最大值之后 → 提交。出错整体回滚。
 
 ## 恢复到新机器
 

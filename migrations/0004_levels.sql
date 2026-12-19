@@ -26,7 +26,8 @@ CREATE TABLE policy_sets (
   rule_count    int         NOT NULL,
   file_sha256   bytea,
   created_at    timestamptz NOT NULL,
-  PRIMARY KEY (repo_id, source_seq)
+  PRIMARY KEY (repo_id, source_seq),
+  CHECK (default_level >= 0)
 );
 COMMENT ON TABLE  policy_sets IS 'One row each time <repo>/.hum/policy.yaml is merged with a different compiled result (13.2). Decisions use only the newest set per repo (13.3: current rules); older sets are kept for audit and for computing which prefixes changed level.';
 COMMENT ON COLUMN policy_sets.repo_id IS 'References repos.repo_id.';
@@ -44,6 +45,8 @@ CREATE TABLE policy_rules (
   agent_read   smallint NOT NULL DEFAULT 1,
   agent_labels jsonb,
   PRIMARY KEY (repo_id, source_seq, ord),
+  CHECK (prefix LIKE '/%/'),
+  CHECK (level >= 0),
   CHECK (agent_read IN (1, 2, 3)),
   CHECK (agent_read <> 2 OR agent_labels IS NOT NULL)
 );
@@ -64,10 +67,14 @@ COMMENT ON COLUMN policy_head.version IS 'main seq of the newest policy change; 
 INSERT INTO policy_head (one, version, updated_at) VALUES (true, 0, now());
 
 CREATE TABLE levels_used (
-  level      smallint    PRIMARY KEY,
+  level      smallint    PRIMARY KEY CHECK (level >= 0),
   first_used timestamptz NOT NULL
 );
 COMMENT ON TABLE  levels_used IS 'Level ids that have ever been written to blobs (13.4). humd refuses to start when its level config lacks one of them. Filled once from blobs by migration 0004, then on the first write of each level.';
+-- The backfill reads all of blobs once (sequential scan; blobs has no index
+-- leading with level). It takes only ACCESS SHARE on blobs, so reads and
+-- writes go on, but on a large table the migration takes time in proportion
+-- to the table's size.
 INSERT INTO levels_used (level, first_used)
   SELECT DISTINCT level, now() FROM blobs;
 
@@ -84,7 +91,11 @@ CREATE TABLE reclassify_jobs (
   skipped     bigint      NOT NULL DEFAULT 0,
   last_error  text,
   created_at  timestamptz NOT NULL,
-  finished_at timestamptz
+  finished_at timestamptz,
+  CHECK (from_level >= 0 AND to_level >= 0),
+  CHECK (state IN (1, 2, 3, 4, 5)),
+  CHECK (phase IN (1, 2)),
+  CHECK (prefix LIKE '/%/')
 );
 COMMENT ON TABLE  reclassify_jobs IS 'Backfill after a level change (13.4): copy every historical and draft blob under prefix to to_level. One row per changed prefix per policy change, created in the merge transaction; the worker holds the reclassify lease while running.';
 COMMENT ON COLUMN reclassify_jobs.job_id IS 'j_ + ULID.';
@@ -92,12 +103,12 @@ COMMENT ON COLUMN reclassify_jobs.prefix IS 'Absolute directory prefix whose eff
 COMMENT ON COLUMN reclassify_jobs.source_seq IS 'main seq of the policy change that created the job.';
 COMMENT ON COLUMN reclassify_jobs.state IS '1 pending, 2 running, 3 done, 4 superseded by a newer job on the same prefix, 5 failed.';
 COMMENT ON COLUMN reclassify_jobs.phase IS '1 path_versions on every line, 2 drafts and uploads.';
-COMMENT ON COLUMN reclassify_jobs.cursor_path IS 'Last paths.path_id finished in the current phase; the job resumes after it.';
+COMMENT ON COLUMN reclassify_jobs.cursor_path IS 'Resume point of the current phase. Phase 1: last paths.path_id finished; the job resumes after it. Phase 2 (drafts and uploads) uses upload_id/draft_id, see #130 K-5; those ids are text and do not fit this column, so K-5 has to add its own cursor.';
 COMMENT ON COLUMN reclassify_jobs.skipped IS 'Blobs not copied: already at to_level, reclaimed or purged (13.11: reclaimed versions are not moved).';
 CREATE INDEX reclassify_open ON reclassify_jobs (state, created_at) WHERE state IN (1, 2);
 CREATE INDEX reclassify_prefix ON reclassify_jobs (prefix, source_seq);
 
-ALTER TABLE repos ADD COLUMN export_max_level smallint;
+ALTER TABLE repos ADD COLUMN export_max_level smallint CHECK (export_max_level >= 0);
 COMMENT ON COLUMN repos.export_max_level IS 'Highest level a git export of this repo may contain; an export is refused while any exported path is above it (22, DECISIONS D43). NULL = deployment default.';
 
 COMMENT ON COLUMN access_keys.max_level IS 'Highest confidentiality level the key may read or write (13.4). Enforced from migration 0004; existing keys keep 1.';
@@ -105,9 +116,22 @@ COMMENT ON COLUMN blobs.level IS 'Confidentiality level id from the deployment l
 COMMENT ON COLUMN uploads.staging_key IS 'Object storage key staging/l{level}/{draft_id}/{upload_id}; level = highest level in the draft scope (13.4). Keys written before levels were enforced have no level segment.';
 
 -- +goose Down
--- Safe only while no row with a level other than 1 has been written (blobs,
--- policy_rules, access_keys.max_level) and no staging key carries a level
--- segment; after that, rolling back loses which copy belongs to which level.
+-- Refused once levels are in use: a blob or key at a level other than 1, or
+-- any compiled policy rule. Code before 0004 does not check levels, so after
+-- a rollback restricted content would be readable by every key whose paths
+-- cover it, and which copy belongs to which level would be lost. Staging keys
+-- with a level segment are not checked here.
+-- +goose StatementBegin
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM blobs WHERE level <> 1)
+     OR EXISTS (SELECT 1 FROM access_keys WHERE max_level <> 1)
+     OR EXISTS (SELECT 1 FROM policy_rules) THEN
+    RAISE EXCEPTION 'migration 0004 down refused: levels are in use (blobs.level or access_keys.max_level other than 1, or policy_rules rows); rolling back would stop enforcing them';
+  END IF;
+END
+$$;
+-- +goose StatementEnd
 COMMENT ON COLUMN uploads.staging_key IS 'Object storage key staging/{draft_id}/{upload_id}.';
 COMMENT ON COLUMN blobs.level IS 'Confidentiality level: 0 public, 1 internal, 2 restricted. v0.1 writes 1 for everything (levels are after v0.1, 13.4).';
 COMMENT ON COLUMN access_keys.max_level IS 'Reserved: highest confidentiality level (13.4). Not enforced in v0.1.';

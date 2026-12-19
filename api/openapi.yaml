@@ -53,13 +53,16 @@ info:
       a path only when its `paths` cover it, the path's level is at most the
       key's `max_level`, and (session keys) the agent condition passes.
       Decisions always use the current policy, also for old versions. A
-      path the key's `paths` do not cover is always 403 PATH_FORBIDDEN. A
-      covered path that fails on level or agent condition is, on a level
-      with `conceal`, answered like a path that does not exist (404
-      NOT_FOUND without details, `exists: false` in batch reads, left out of
-      listings, events and hints); on other levels 403 PATH_FORBIDDEN with
-      `need_level` and `path_level`. Writes are never concealed. `admin`
-      does not raise a key's level.
+      path the key's `paths` do not cover is always 403 PATH_FORBIDDEN,
+      except on GET /retention and GET /resolve, which keep answering 404
+      for any path or repo root the key cannot read (13.11). A covered path
+      that fails on level or agent condition is, on a level with `conceal`,
+      answered like a path that does not exist (404 NOT_FOUND without
+      details, `exists: false` in batch reads, left out of listings, events
+      and hints); on other levels 403 PATH_FORBIDDEN. Only a failed level
+      check on a level without `conceal` adds `need_level` and
+      `path_level` to the details; a failed agent condition never does.
+      Writes are never concealed. `admin` does not raise a key's level.
 
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
     GET /snapshots, POST /blobs/{sha256}:uploadUrl (multipart > 100 MB),
@@ -197,7 +200,8 @@ paths:
         oldest version still readable (8.6; from v0.2).
         Levels (v0.2): a path on a concealed level that the key may not read
         answers 404 NOT_FOUND exactly like a missing path; on other levels
-        403 PATH_FORBIDDEN with `need_level` and `path_level`. The level is
+        403 PATH_FORBIDDEN, with `need_level` and `path_level` only when the
+        key's level (not the agent condition) was the reason. The level is
         the path's current level, also when reading an old version.
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, VERSION_PRUNED, NOT_TEXT, RATE_LIMITED, INTERNAL]
@@ -355,7 +359,8 @@ paths:
         by retention are folded into one entry of `kind: pruned` unless
         `expand=true` (8.6; from v0.2). A path on a concealed level the key
         may not read answers 404 NOT_FOUND; on other levels 403
-        PATH_FORBIDDEN with `need_level` and `path_level` (v0.2).
+        PATH_FORBIDDEN, with `need_level` and `path_level` only when the
+        key's level (not the agent condition) was the reason (v0.2).
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:

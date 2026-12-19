@@ -356,7 +356,7 @@
   - **Q6 写入不隐藏**：往隐藏级别写、钥匙不够，回 403 `PATH_FORBIDDEN`，details 不带级别。
   - **Q7**：`constant_time_archive` 的级别归档时已有同样内容也照样拷一次，新旧内容耗时一致（13.5 第 5 条）。隐藏级别的大文件照样签 5 分钟的下载地址；v0.2 不做经 humd 转发的下载。
   - **Q8 不加错误码**（siyao 定细节）：`PathForbiddenDetails` 的 `need` 仍是 `Op`（read/write/issue），级别另放 `need_level`、`path_level`（整数），只在不隐藏的级别上填；隐藏级别读不到回 404，不带 details。
-  - **判定顺序**（siyao 改了提案 4.4 第 4 步）：钥匙路径范围盖不住，一律 403 `PATH_FORBIDDEN`，不论级别，免得只管 `/kb/docs/` 的钥匙拿 404/403 的差别猜出 `/kb/` 下受限目录的名字；盖住了但级别或 agent 条件不过：隐藏级别当作不存在（单读 404、批量 `exists: false`、列目录不出现），其余 403 带 `need_level`、`path_level`。
+  - **判定顺序**（siyao 改了提案 4.4 第 4 步）：钥匙路径范围盖不住，一律 403 `PATH_FORBIDDEN`，不论级别，免得只管 `/kb/docs/` 的钥匙拿 404/403 的差别猜出 `/kb/` 下受限目录的名字；盖住了但级别或 agent 条件不过：隐藏级别当作不存在（单读 404、批量 `exists: false`、列目录不出现），其余 403 `PATH_FORBIDDEN`；只有级别检查不过才带 `need_level`、`path_level`，agent 条件不过不带（级别够，带了也不说明该改什么）。
   - **Q9** 级别上调后低级别里的旧副本 v0.2 不删，归 v0.3 的垃圾回收，按（sha256, level）核引用。上调后一段时间里低级别的桶还留着受限内容的副本（只有服务端读得到），运维要知道。
   - **Q10 导出**：每个仓一个 `repos.export_max_level`（0004 加列），仓里有路径高于它就拒绝导出（403 `PATH_FORBIDDEN`）。不做「导出时跳过受限路径」，那样提交号会随当前级别变（12.4）。设置入口：`POST /repos` 加可选字段 `export_max_level`，以及 `humd repo create --export-max-level`（siyao 做）。
   - **Q11 规则刷新**：每个请求查一次 `policy_head.version`（可以并进 `Authenticate` 那条查询，一次往返），和内存里的不一样就重载；`policy.changed` 事件只用来提前加载。合入在预检时记下 `policy_head.version`，事务里发现变了就回 409 `REF_MOVED`，客户端用同一个幂等键重试。
@@ -364,7 +364,8 @@
   - **Q13 已有钥匙**：迁移不改数据，已有钥匙（包括管理员的）`max_level` 都是 1。为了已有部署能签出第一把 2 级的钥匙（siyao）：带 `admin` 的钥匙可以签高于自己级别的钥匙，上限是配置里最高的一档，记审计；`admin` 钥匙自己仍按自己的 `max_level` 读。不带 `admin` 的，`max_level` 高于自己回 403 `PATH_FORBIDDEN`（`need: issue`、`need_level`）。
   - **管理接口**统一 `/admin/` 前缀（siyao）：补存作业的进度是 `GET /admin/reclassifications`，分页用 `cursor`/`limit`/`next_cursor`（9.8）。
   - **事件**：加 `policy.changed`、`reclassify.done` 两个类型，和别的事件一样按订阅钥匙**现在**能读的路径过滤（D38）。`internal/api/events.go` 的 `eventTypes` 和 `cmd/hum/events.go` 也要加，否则 `types=` 过滤和推送订阅会回 400（siyao 在 I-6 做）。
-  - **限流**：#92 已经按字节计上传（`upload_bytes`），不用改；#94 以后重传变多（D41），按次数计会误伤，所以要一直按字节。
+  - **启动检查**：humd 启动时核对级别配置，库里用到的级别编号有一个不在配置里就拒绝启动：`levels_used`、`access_keys.max_level`、当前生效的策略（每个仓 `source_seq` 最大那一组的 `policy_rules.level`、`policy_sets.default_level`）、`repos.export_max_level`。只查前两处的话，删掉一档后判定和导出会碰到不认识的编号（13.4）。
+  - **限流**：#92 已经按字节计上传（`upload_bytes`），不用改；#108 以后重传变多（D41），按次数计会误伤，所以要一直按字节。
 - 对象 key：`blobs/l{level}/…` 不变；暂存区改成 `staging/l{level}/{draft_id}/{upload_id}`，级别取草稿声明范围里最高的一档（没声明范围或范围里有隐藏级别就取最高档）。由 `internal/store` 按前缀路由到各级别的桶或目录。
-- 编号：D41 在 #94 的分支上还没进 `main`，D42 是回收作业（#129），这条从 D43 编。
-- 影响：0004 迁移、openapi、`docs/errors.md`、`internal/core` 的类型和接口在 #130 C-0 里一起改；pgcore 的实现（K-0～K-5）、接入层（I-6、I-7）、存储（S-1～S-5）各自开 issue。设计稿 8.1、8.3、9.8、13.2、13.3、13.4、13.5、22 节随这一条改了。
+- 编号：D41 在 #108 的分支上还没进 `main`，D42 是回收作业（#129），这条从 D43 编。
+- 影响：0004 迁移、openapi、`docs/errors.md`、`internal/core` 的类型和接口在 #130 C-0 里一起改；pgcore 的实现（K-0～K-5）、接入层（I-6、I-7）、存储（S-1～S-5）各自开 issue。设计稿 6.1、6.5、6.8、7.3、8.1、8.3、9.2、9.3、9.7、9.8、13.2、13.3、13.4、13.5、15.2、22 节随这一条改了。

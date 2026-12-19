@@ -168,8 +168,9 @@ type VerifyFailure struct {
 type Bridge interface {
 	// PutBlob stores content at level and registers it in blobs, computing
 	// sha256, git sha1 and text detection. Content-addressed within a
-	// level; no dedup across levels (13.4). The importer passes LevelOf of
-	// the path, so restricted content never lands at a lower level first.
+	// level; no dedup across levels (13.4). From S-4 on the importer passes
+	// LevelOf of the path, so restricted content never lands at a lower
+	// level first; until then it always passes 1.
 	PutBlob(ctx context.Context, level Level, size int64, body io.Reader) (BlobInfo, error)
 
 	// LevelOf is the level of a path under the current policy of main.

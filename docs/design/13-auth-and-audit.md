@@ -123,7 +123,7 @@ CREATE TABLE policy_head (one boolean PRIMARY KEY, version bigint NOT NULL, upda
 | ② 定来源 | 人、会话、agent 种类、模型、账号类型、工单全从钥匙取；请求头里自报的一概不用 | — |
 | ③ 钥匙范围 | 路径在钥匙的路径前缀里、操作在钥匙的操作列表里 | 路径不在 → 403 `PATH_FORBIDDEN`，不论路径是什么级别；操作不在 → 403 `OP_FORBIDDEN`；有 write 没有 merge 却去合入 → 403 `MERGE_NOT_ALLOWED`。响应里写缺哪一条 |
 | ④ 级别（v0.2） | 按**当前**规则做最长前缀匹配得到路径的级别，级别不能高于钥匙的 `max_level`。`admin` 不越过级别 | 读：这一档隐藏（`conceal`）→ 当作不存在（404 / `exists: false` / 不列出）；其余 → 403 `PATH_FORBIDDEN`，带 `need_level`、`path_level`。写：一律 403，隐藏的档不带级别 |
-| ⑤ agent 读的额外条件（v0.2） | 钥匙是会话钥匙时，再看命中规则的 `agent_read`：允许 / 只许带指定标签 / 不许。人的钥匙、服务钥匙不看这一步 | 同 ④ |
+| ⑤ agent 读的额外条件（v0.2） | 钥匙是会话钥匙时，再看命中规则的 `agent_read`：允许 / 只许带指定标签 / 不许。人的钥匙、服务钥匙不看这一步 | 读：这一档隐藏 → 当作不存在（404 / `exists: false` / 不列出）；其余 → 403 `PATH_FORBIDDEN`，**不带** `need_level`、`path_level`（级别够，带了也不说明该改什么）。写：一律 403，不带级别 |
 | ⑥ 放行 | 最终权限 = 钥匙范围 ∩ 级别 ∩ agent 条件 | — |
 
 ```mermaid
@@ -171,6 +171,7 @@ hum 用一组通用的级别，默认三档，部署的人可以改名、加档�
 - `admin` 不越过级别：`admin` 管操作，不管内容级别。管理员要读受限内容，就给自己签一把 `max_level` 到受限的钥匙（13.3「签钥匙」）。
 - 快照包、本机缓存、派生数据（blame、改名识别）都带级别，按请求方权限过滤。快照包按权限分开打，包名里带级别。
 - 级别只能由规则文件定，客户端上传时声明的级别不算数（见 13.5 上传顺序）。
+- **启动检查**：humd 启动时拿级别配置核对库里用到的级别编号，下面任何一处有配置里没有的编号就拒绝启动，日志写明是哪张表、哪个编号：`levels_used`（写进过 `blobs` 的级别）、`access_keys.max_level`、当前生效的策略（每个仓 `source_seq` 最大那一组的 `policy_rules.level` 和 `policy_sets.default_level`）、`repos.export_max_level`。为什么：判定和导出碰到不认识的编号，不知道这一档隐不隐藏、存哪个桶，只能猜；启动时拒掉比运行中猜错安全（D43）。
 
 **遮蔽**（CarterT27/scion 写明自己没做的两处，正好是受限目录的漏洞）：
 

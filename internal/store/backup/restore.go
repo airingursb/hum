@@ -26,6 +26,7 @@ const restoreBatch = 1000
 // pool must point at an empty database that already ran the migrations of
 // the exports' schema version (only the migrations' seed rows may be there;
 // they are replaced). Everything runs in one transaction: the tables are loaded,
+// policy_head must then hold exactly one row,
 // the changeset chain of every line and the audit chain are recomputed
 // and checked against refs and audit_chain_head (a bucket writer can forge
 // a file and its manifest entry, not the chains), then path_versions and
@@ -101,6 +102,9 @@ func Restore(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, 
 				return err
 			}
 		}
+	}
+	if err := checkPolicyHead(ctx, tx); err != nil {
+		return err
 	}
 	// The manifest sha256 only catches damage; recompute both hash chains
 	// so rows rewritten together with their manifest entry are refused
@@ -183,6 +187,20 @@ func checkEmpty(ctx context.Context, tx pgx.Tx) error {
 	}
 	if refs > 1 || heads != 0 || paths > 1 || audit != 0 || policy != 0 {
 		return fmt.Errorf("backup: target is not empty: refs, paths, the audit chain or the policy head moved past the seed rows")
+	}
+	return nil
+}
+
+// checkPolicyHead: policy_head is a single row every request reads (13.3).
+// The seed row was cleared above, so an export without the row would leave
+// a database where no request can compare its policy version.
+func checkPolicyHead(ctx context.Context, tx pgx.Tx) error {
+	var n int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM policy_head`).Scan(&n); err != nil {
+		return fmt.Errorf("backup: check policy_head: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("backup: policy_head has %d rows after loading, want exactly 1", n)
 	}
 	return nil
 }
