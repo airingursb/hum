@@ -1,0 +1,321 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/client"
+)
+
+const usage = `hum: versioned file store for agents (CLI for humd)
+
+Usage:
+  hum cat <path>... [--ref R] [--lines 10-40,80-] [--no-hints]
+  hum ls [<dir>] [--ref R] [--depth N] [--limit N] [--cursor C] [--jsonl]
+  hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
+  hum draft show [<draft>]
+  hum draft abandon [<draft>] [--reason R]     (also: hum abandon)
+  hum write <path> [--from <file>|-] [--draft <draft>] [--base-blob sha256:...] [--rev N] [-m msg] [--mode file|exec]
+  hum submit [<draft>] [--rev N]
+  hum whoami
+  hum mcp --fake
+
+Flags every command takes:
+  -H                   human-readable output (not stable; do not parse)
+  --server URL         humd address (else HUM_SERVER, else ~/.hum/config.yaml)
+  --key-file FILE      key file (else HUM_KEY, HUM_KEY_FILE, config key_file)
+  -v                   log requests to stderr
+Writes also take --idempotency-key K to reuse a key across runs.
+
+Paths are absolute: /<repo>/dir/file. A draft can also come from HUM_DRAFT.
+Output is one JSON object on stdout ("ok": true|false); exit codes follow 9.10.
+`
+
+// app is one run of the CLI; fields are swapped in tests.
+type app struct {
+	stdin  io.Reader
+	stdout io.Writer
+	stderr io.Writer
+	getenv func(string) string
+	// tune, if set, adjusts each new client (tests shorten retry waits).
+	tune func(*client.Client)
+}
+
+// globals are the flags every command takes (10.1).
+type globals struct {
+	human   bool
+	server  string
+	keyFile string
+	verbose bool
+	idemKey string
+}
+
+// usageError is a bad command line: exit 2, INVALID_ARGUMENT.
+type usageError struct {
+	cmd string
+	msg string
+}
+
+func (e *usageError) Error() string { return e.msg }
+
+func usagef(cmd, format string, args ...any) error {
+	return &usageError{cmd: cmd, msg: fmt.Sprintf(format, args...)}
+}
+
+// localError makes an error object for a failure found before calling humd.
+func localError(code apierr.Code, msg string, next ...string) *client.Error {
+	if next == nil {
+		next = apierr.Specs[code].Next
+	}
+	return &client.Error{Code: code, Message: msg, Next: next, Local: true}
+}
+
+type command struct {
+	name string
+	run  func(a *app, ctx context.Context, cmd string, args []string) error
+}
+
+var commands = map[string]command{
+	"cat":           {"cat", (*app).cat},
+	"ls":            {"ls", (*app).ls},
+	"draft new":     {"draft new", (*app).draftNew},
+	"draft show":    {"draft show", (*app).draftShow},
+	"draft abandon": {"draft abandon", (*app).abandon},
+	"abandon":       {"abandon", (*app).abandon},
+	"write":         {"write", (*app).write},
+	"submit":        {"submit", (*app).submit},
+	"whoami":        {"whoami", (*app).whoami},
+}
+
+// writeCommands send exactly one write and take --idempotency-key.
+var writeCommands = map[string]bool{
+	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true,
+}
+
+func (a *app) run(ctx context.Context, args []string) int {
+	if len(args) == 0 {
+		fmt.Fprint(a.stderr, usage)
+		return apierr.ExitUsage
+	}
+	switch args[0] {
+	case "help", "-h", "--help":
+		fmt.Fprint(a.stdout, usage)
+		return apierr.ExitOK
+	case "mcp":
+		return a.mcp(ctx, args[1:])
+	}
+	name, rest := args[0], args[1:]
+	if name == "draft" {
+		if len(rest) == 0 {
+			return a.fail(false, usagef("draft", "hum draft needs a subcommand: new, show or abandon"))
+		}
+		name, rest = "draft "+rest[0], rest[1:]
+	}
+	cmd, ok := commands[name]
+	if !ok {
+		return a.fail(false, usagef(name, "unknown command %q; run hum help", name))
+	}
+	human := hasHumanFlag(rest)
+	if err := cmd.run(a, ctx, cmd.name, rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(a.stdout, usage)
+			return apierr.ExitOK
+		}
+		return a.fail(human, err)
+	}
+	return apierr.ExitOK
+}
+
+// hasHumanFlag finds -H before flag parsing so even parse errors honour it.
+func hasHumanFlag(args []string) bool {
+	for _, s := range args {
+		if s == "--" {
+			return false
+		}
+		if s == "-H" || s == "--H" {
+			return true
+		}
+	}
+	return false
+}
+
+// flags returns a FlagSet with the global flags already defined.
+func (a *app) flags(cmd string) (*flag.FlagSet, *globals) {
+	g := &globals{}
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&g.human, "H", false, "human-readable output")
+	fs.StringVar(&g.server, "server", "", "humd address")
+	fs.StringVar(&g.keyFile, "key-file", "", "key file")
+	fs.BoolVar(&g.verbose, "v", false, "log requests to stderr")
+	if writeCommands[cmd] {
+		fs.StringVar(&g.idemKey, "idempotency-key", "", "Idempotency-Key for this write")
+	}
+	return fs, g
+}
+
+// parse parses flags anywhere among the arguments (hum cat /a --ref main)
+// and returns the positional arguments. Everything after "--" is positional.
+func parse(fs *flag.FlagSet, cmd string, args []string) ([]string, error) {
+	var tail []string
+	for i, s := range args {
+		if s == "--" {
+			args, tail = args[:i], args[i+1:]
+			break
+		}
+	}
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil, err
+			}
+			return nil, usagef(cmd, "%v", err)
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			return append(pos, tail...), nil
+		}
+		pos, args = append(pos, rest[0]), rest[1:]
+	}
+}
+
+// client builds a client from flags, environment and config file.
+func (a *app) client(g *globals) (*client.Client, error) {
+	cfg, err := client.LoadConfig(a.getenv, client.Overrides{Server: g.server, KeyFile: g.keyFile})
+	switch {
+	case errors.Is(err, client.ErrNoServer):
+		return nil, localError(apierr.InvalidArgument, err.Error(), "export HUM_SERVER=<url>")
+	case errors.Is(err, client.ErrNoKey):
+		return nil, localError(apierr.Unauthenticated, err.Error())
+	case err != nil && strings.Contains(err.Error(), "key file"):
+		return nil, localError(apierr.Unauthenticated, err.Error())
+	case err != nil:
+		return nil, localError(apierr.InvalidArgument, err.Error(), "hum help")
+	}
+	if cfg.Output == "human" {
+		g.human = true
+	}
+	c := client.New(cfg.Server, cfg.Key)
+	if g.verbose {
+		c.Logf = func(format string, args ...any) { fmt.Fprintf(a.stderr, format+"\n", args...) }
+	}
+	if a.tune != nil {
+		a.tune(c)
+	}
+	return c, nil
+}
+
+// emit prints a successful response body with "ok": true added in front,
+// keeping the body otherwise exactly as received (9.10).
+func (a *app) emit(raw json.RawMessage) error {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return localError(apierr.Internal, "server sent invalid JSON: "+err.Error())
+	}
+	b := buf.Bytes()
+	if len(b) < 2 || b[0] != '{' {
+		_, err := fmt.Fprintf(a.stdout, "{\"ok\":true,\"result\":%s}\n", b)
+		return err
+	}
+	sep := ","
+	if string(b) == "{}" {
+		sep = ""
+	}
+	_, err := fmt.Fprintf(a.stdout, "{\"ok\":true%s%s\n", sep, b[1:])
+	return err
+}
+
+// fail prints err and returns its exit code.
+func (a *app) fail(human bool, err error) int {
+	var ce *client.Error
+	var ue *usageError
+	switch {
+	case errors.As(err, &ce):
+	case errors.As(err, &ue):
+		ce = localError(apierr.InvalidArgument, ue.msg, "hum "+ue.cmd+" --help")
+	default:
+		ce = localError(apierr.Internal, err.Error(), "hum help")
+	}
+	code := ce.ExitCode()
+	if human {
+		fmt.Fprintf(a.stdout, "error: %s: %s\n", ce.Code, ce.Message)
+		if len(ce.Next) > 0 {
+			fmt.Fprintln(a.stdout, "next:")
+			for _, n := range ce.Next {
+				fmt.Fprintln(a.stdout, "  "+n)
+			}
+		}
+		if ce.RequestID != "" {
+			fmt.Fprintln(a.stdout, "request id: "+ce.RequestID)
+		}
+		return code
+	}
+	enc := json.NewEncoder(a.stdout)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(struct {
+		OK    bool `json:"ok"`
+		Error any  `json:"error"`
+	}{false, ce.Object()}); err != nil {
+		fmt.Fprintf(a.stderr, "hum: cannot print error: %v\n", err)
+		return apierr.ExitOther
+	}
+	return code
+}
+
+// absPath checks that p is an absolute namespace path. Relative paths need a
+// current repo, which only a workspace has (D23); that comes with
+// hum checkout.
+func absPath(cmd, p string) (string, error) {
+	if !strings.HasPrefix(p, "/") {
+		return "", usagef(cmd, "path %q is relative; write it absolute, like /<repo>/%s (relative paths need a workspace, not supported yet)", p, p)
+	}
+	return p, nil
+}
+
+// draftID picks the draft from the argument, --draft, or HUM_DRAFT.
+func (a *app) draftID(cmd string, pos []string, flagVal string) (string, error) {
+	switch {
+	case len(pos) > 1:
+		return "", usagef(cmd, "too many arguments: %v", pos)
+	case len(pos) == 1:
+		return pos[0], nil
+	case flagVal != "":
+		return flagVal, nil
+	case a.getenv("HUM_DRAFT") != "":
+		return a.getenv("HUM_DRAFT"), nil
+	}
+	return "", usagef(cmd, "no draft: pass it as an argument, --draft, or HUM_DRAFT")
+}
+
+// stringList is a repeatable, comma-separated flag.
+type stringList []string
+
+func (l *stringList) String() string { return strings.Join(*l, ",") }
+func (l *stringList) Set(v string) error {
+	for _, p := range strings.Split(v, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			*l = append(*l, p)
+		}
+	}
+	return nil
+}
+
+// isTerminal reports whether r is an interactive terminal, so hum never
+// waits for typed input (9.10).
+func isTerminal(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	st, err := f.Stat()
+	return err == nil && st.Mode()&os.ModeCharDevice != 0
+}

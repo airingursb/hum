@@ -1,36 +1,18 @@
-// Command hum is the hum CLI (design section 10). For now it only has the
-// "hum mcp" spike: "hum mcp --fake" serves the MCP tools over stdio on an
-// in-memory backend, so it can be mounted in Claude Code before humd exists.
+// Command hum is the hum CLI (design section 10). It talks only to humd's
+// HTTP API (section 9) through internal/client.
+//
+// Output follows 9.10: by default stdout gets one JSON object, the API
+// response body with "ok": true, or the 9.7 error object with "ok": false;
+// -H prints text for people instead. hum never prompts. The exit code is
+// apierr's mapping of the error code.
 package main
 
 import (
 	"context"
-	"flag"
-	"fmt"
 	"os"
-
-	"github.com/airingursb/hum/internal/mcpserver"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func main() {
-	if len(os.Args) < 2 || os.Args[1] != "mcp" {
-		fmt.Fprintln(os.Stderr, "usage: hum mcp --fake")
-		os.Exit(2)
-	}
-	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
-	fake := fs.Bool("fake", false, "serve an in-memory backend instead of humd")
-	_ = fs.Parse(os.Args[2:])
-	if !*fake {
-		fmt.Fprintln(os.Stderr, "hum mcp: the humd backend is not wired yet; run with --fake")
-		os.Exit(2)
-	}
-
-	backend := mcpserver.NewFake(map[string]string{
-		"/hum/README.md": "# hum\n\nfake backend for the hum mcp spike\n",
-	})
-	if err := mcpserver.New(backend, nil).Run(context.Background(), &mcp.StdioTransport{}); err != nil {
-		fmt.Fprintln(os.Stderr, "hum mcp:", err)
-		os.Exit(1)
-	}
+	a := &app{stdin: os.Stdin, stdout: os.Stdout, stderr: os.Stderr, getenv: os.Getenv}
+	os.Exit(a.run(context.Background(), os.Args[1:]))
 }

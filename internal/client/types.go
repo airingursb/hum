@@ -1,0 +1,280 @@
+package client
+
+import "encoding/json"
+
+// The types below follow the schemas in api/openapi.yaml for the endpoints
+// this client calls. Nullable fields are pointers. Every response type keeps
+// the body exactly as received in Raw, so callers can print it unchanged
+// (9.10) and unknown fields are never lost (9.8: v1 only adds).
+
+// ActiveChange is a hint that another draft also touches a path (9.5).
+type ActiveChange struct {
+	Path         string  `json:"path"`
+	DraftID      string  `json:"draft_id"`
+	Title        *string `json:"title,omitempty"`
+	Owner        string  `json:"owner"`
+	AgentSession *string `json:"agent_session,omitempty"`
+	Ticket       *string `json:"ticket,omitempty"`
+	Rev          int     `json:"rev,omitempty"`
+	State        string  `json:"state,omitempty"`
+	How          string  `json:"how"`
+	Scope        *string `json:"scope,omitempty"`
+	LastActiveAt string  `json:"last_active_at"`
+	ExpiresAt    string  `json:"expires_at"`
+}
+
+// LineSlice is one requested line range of a text file.
+type LineSlice struct {
+	From int    `json:"from"`
+	To   int    `json:"to"`
+	Text string `json:"text"`
+}
+
+// FileResult is one file as read (schema FileResult).
+type FileResult struct {
+	Path        string          `json:"path"`
+	Exists      bool            `json:"exists"`
+	Blob        string          `json:"blob,omitempty"`
+	Mode        string          `json:"mode,omitempty"`
+	Size        int64           `json:"size,omitempty"`
+	IsText      bool            `json:"is_text,omitempty"`
+	TotalLines  *int            `json:"total_lines,omitempty"`
+	Content     *string         `json:"content,omitempty"`
+	ContentB64  *string         `json:"content_b64,omitempty"`
+	Ranges      []LineSlice     `json:"ranges,omitempty"`
+	DownloadURL string          `json:"download_url,omitempty"`
+	Truncated   bool            `json:"truncated,omitempty"`
+	Error       string          `json:"error,omitempty"`
+	Pruned      json.RawMessage `json:"pruned,omitempty"`
+}
+
+// FileResponse is the body of GET /files.
+type FileResponse struct {
+	FileResult
+	Ref           string         `json:"ref"`
+	Seq           int64          `json:"seq"`
+	DraftRev      *int           `json:"draft_rev,omitempty"`
+	ActiveChanges []ActiveChange `json:"active_changes,omitempty"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// ReadFileRequest holds the query of GET /files.
+type ReadFileRequest struct {
+	Path  string
+	Ref   string // empty: server default (main)
+	Lines string // e.g. "10-40,80-"
+	Hints *bool  // nil: server default (true)
+}
+
+// BatchFile is one entry of BatchGetRequest.files.
+type BatchFile struct {
+	Path  string `json:"path"`
+	Lines string `json:"lines,omitempty"`
+}
+
+// BatchGetRequest is the body of POST /files:batchGet.
+type BatchGetRequest struct {
+	Ref   string      `json:"ref,omitempty"`
+	Files []BatchFile `json:"files"`
+	Hints *bool       `json:"hints,omitempty"`
+}
+
+// BatchGetResponse is the body of POST /files:batchGet.
+type BatchGetResponse struct {
+	Ref           string         `json:"ref"`
+	Seq           int64          `json:"seq"`
+	DraftRev      *int           `json:"draft_rev,omitempty"`
+	Files         []FileResult   `json:"files"`
+	ActiveChanges []ActiveChange `json:"active_changes,omitempty"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// TreeEntry is one directory entry; Children is set when depth > 1.
+type TreeEntry struct {
+	Name     string      `json:"name"`
+	Type     string      `json:"type"`
+	Mode     string      `json:"mode,omitempty"`
+	Blob     string      `json:"blob,omitempty"`
+	Size     int64       `json:"size,omitempty"`
+	Children []TreeEntry `json:"children,omitempty"`
+	Pruned   bool        `json:"pruned,omitempty"`
+}
+
+// TreeRequest holds the query of GET /tree.
+type TreeRequest struct {
+	Path   string // directory, ending with "/"
+	Ref    string
+	Depth  int // 0: server default (1)
+	Cursor string
+	Limit  int // 0: server default (100)
+}
+
+// TreeResponse is the body of GET /tree.
+type TreeResponse struct {
+	Ref        string      `json:"ref"`
+	Seq        int64       `json:"seq"`
+	DraftRev   *int        `json:"draft_rev,omitempty"`
+	Path       string      `json:"path"`
+	Entries    []TreeEntry `json:"entries"`
+	NextCursor *string     `json:"next_cursor"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// OpenDraftRequest is the body of POST /drafts.
+type OpenDraftRequest struct {
+	Title     string   `json:"title"`
+	Paths     []string `json:"paths"`
+	Base      string   `json:"base,omitempty"`
+	StackedOn *string  `json:"stacked_on,omitempty"`
+	Ticket    string   `json:"ticket,omitempty"`
+}
+
+// DraftBase is the pinned base of a draft.
+type DraftBase struct {
+	Ref          string  `json:"ref"`
+	Seq          int64   `json:"seq"`
+	Requested    string  `json:"requested"`
+	StackedOn    *string `json:"stacked_on,omitempty"`
+	StackedOnRev *int    `json:"stacked_on_rev,omitempty"`
+}
+
+// DraftOpened is the body of a 201 from POST /drafts.
+type DraftOpened struct {
+	DraftID       string         `json:"draft_id"`
+	State         string         `json:"state"`
+	Rev           int            `json:"rev"`
+	Base          DraftBase      `json:"base"`
+	Paths         []string       `json:"paths"`
+	ExpiresAt     string         `json:"expires_at"`
+	ActiveChanges []ActiveChange `json:"active_changes"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// DraftFile is one changed file of a draft or revision.
+type DraftFile struct {
+	Path     string  `json:"path"`
+	Op       string  `json:"op"`
+	BaseBlob *string `json:"base_blob,omitempty"`
+	NewBlob  *string `json:"new_blob,omitempty"`
+	Mode     string  `json:"mode,omitempty"`
+	Rev      int     `json:"rev"`
+}
+
+// Draft is the body of GET /drafts/{id} and POST /drafts/{id}/abandon.
+type Draft struct {
+	DraftID         string          `json:"draft_id"`
+	Ref             string          `json:"ref"`
+	State           string          `json:"state"`
+	Rev             int             `json:"rev"`
+	Base            DraftBase       `json:"base"`
+	Title           *string         `json:"title"`
+	Ticket          *string         `json:"ticket,omitempty"`
+	Owner           string          `json:"owner"`
+	By              json.RawMessage `json:"by,omitempty"`
+	Paths           []string        `json:"paths"`
+	Files           []DraftFile     `json:"files,omitempty"`
+	Conflicts       int             `json:"conflicts"`
+	MergedSeq       *int64          `json:"merged_seq,omitempty"`
+	MergedUnchanged bool            `json:"merged_unchanged,omitempty"`
+	LastActiveAt    string          `json:"last_active_at,omitempty"`
+	ExpiresAt       string          `json:"expires_at"`
+	ClosedAt        *string         `json:"closed_at,omitempty"`
+	RestoreUntil    *string         `json:"restore_until,omitempty"`
+	CreatedAt       string          `json:"created_at"`
+	UpdatedAt       string          `json:"updated_at"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// CopyFrom names a file at a version to copy content from.
+type CopyFrom struct {
+	Path    string `json:"path"`
+	Version string `json:"version"`
+}
+
+// Change is one path of a ChangesRequest. For add/modify give exactly one of
+// ContentB64 (<= 1 MB decoded), NewBlob or CopyFrom; BaseBlob is required
+// for modify/delete/chmod.
+type Change struct {
+	Path       string    `json:"path"`
+	Op         string    `json:"op"`
+	BaseBlob   *string   `json:"base_blob,omitempty"`
+	Mode       string    `json:"mode,omitempty"`
+	ContentB64 *string   `json:"content_b64,omitempty"`
+	NewBlob    string    `json:"new_blob,omitempty"`
+	CopyFrom   *CopyFrom `json:"copy_from,omitempty"`
+	Resolve    bool      `json:"resolve,omitempty"`
+}
+
+// ChangesRequest is the body of POST /drafts/{id}/changes.
+type ChangesRequest struct {
+	ExpectedRev int      `json:"expected_rev"`
+	Message     string   `json:"message,omitempty"`
+	Changes     []Change `json:"changes"`
+}
+
+// AutoMerged lists a file merged three-way with another side.
+type AutoMerged struct {
+	Path     string `json:"path"`
+	With     string `json:"with"`
+	WithSeq  *int64 `json:"with_seq,omitempty"`
+	Strategy string `json:"strategy"`
+}
+
+// RevisionResult is the body of POST /drafts/{id}/changes.
+type RevisionResult struct {
+	DraftID       string         `json:"draft_id"`
+	Rev           int            `json:"rev"`
+	State         string         `json:"state"`
+	BaseSeq       int64          `json:"base_seq,omitempty"`
+	Changed       []DraftFile    `json:"changed"`
+	AutoMerged    []AutoMerged   `json:"auto_merged,omitempty"`
+	ActiveChanges []ActiveChange `json:"active_changes,omitempty"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// MergeRequest is the body of POST /drafts/{id}/merge.
+type MergeRequest struct {
+	Rev int `json:"rev"`
+}
+
+// MergeResponse is the body of a 200 from POST /drafts/{id}/merge.
+type MergeResponse struct {
+	Merged        bool         `json:"merged"`
+	Unchanged     bool         `json:"unchanged"`
+	Ref           string       `json:"ref"`
+	Seq           int64        `json:"seq"`
+	ChangesetHash *string      `json:"changeset_hash"`
+	AutoMerged    []AutoMerged `json:"auto_merged"`
+	Dropped       []string     `json:"dropped,omitempty"`
+	Attempts      int          `json:"attempts"`
+
+	Raw json.RawMessage `json:"-"`
+}
+
+// ReasonRequest is the optional body of POST /drafts/{id}/abandon.
+type ReasonRequest struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// Key is the body of GET /whoami (schema Key, never the secret).
+type Key struct {
+	KeyID        string   `json:"key_id"`
+	Name         *string  `json:"name,omitempty"`
+	Kind         string   `json:"kind"`
+	Principal    string   `json:"principal"`
+	Paths        []string `json:"paths"`
+	Ops          []string `json:"ops"`
+	CanMerge     bool     `json:"can_merge,omitempty"`
+	AgentSession *string  `json:"agent_session,omitempty"`
+	Ticket       *string  `json:"ticket,omitempty"`
+	ExpiresAt    *string  `json:"expires_at,omitempty"`
+	CreatedAt    string   `json:"created_at"`
+
+	Raw json.RawMessage `json:"-"`
+}
