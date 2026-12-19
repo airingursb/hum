@@ -34,10 +34,10 @@ CREATE INDEX retention_queue_due ON retention_queue (repo_id, due_at);
 ALTER TABLE retention_progress
   ADD COLUMN swept_rule_set_seq bigint NOT NULL DEFAULT 0,
   ADD COLUMN sweep_target_seq   bigint,
-  ADD COLUMN sweep_after        text;
+  ADD COLUMN sweep_after_id     bigint;
 COMMENT ON COLUMN retention_progress.swept_rule_set_seq IS 'Newest retention_rule_sets.source_seq whose matching paths were all enqueued (rule change sweep, G2).';
 COMMENT ON COLUMN retention_progress.sweep_target_seq IS 'Rule set the sweep in progress enqueues for; NULL when no sweep is running.';
-COMMENT ON COLUMN retention_progress.sweep_after IS 'Cursor of the sweep in progress: last paths.path enqueued.';
+COMMENT ON COLUMN retention_progress.sweep_after_id IS 'Cursor of the sweep in progress: last paths.path_id read. The sweep reads the repo''s file paths in path_id order (primary key); it only has to visit each path once, the order has no meaning. NULL = start from the first path.';
 
 ALTER TABLE repos
   ADD COLUMN retention_hold_until  timestamptz,
@@ -50,7 +50,7 @@ ALTER TABLE repos
   DROP COLUMN IF EXISTS retention_hold_reason,
   DROP COLUMN IF EXISTS retention_hold_until;
 ALTER TABLE retention_progress
-  DROP COLUMN IF EXISTS sweep_after,
+  DROP COLUMN IF EXISTS sweep_after_id,
   DROP COLUMN IF EXISTS sweep_target_seq,
   DROP COLUMN IF EXISTS swept_rule_set_seq;
 DROP TABLE IF EXISTS retention_queue;
