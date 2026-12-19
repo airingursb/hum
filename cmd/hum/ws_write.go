@@ -333,8 +333,7 @@ type wsSyncReport struct {
 	Updated []string `json:"updated"`
 	// Merged: local edits kept and merged with the new version.
 	Merged []string `json:"merged"`
-	// Kept: local edits kept as they are (the path did not change upstream
-	// in a way that touches them).
+	// Conflicts: paths left for the person or agent to settle.
 	Conflicts []wsConflict `json:"conflicts"`
 
 	rebase *client.RevisionResult
@@ -722,7 +721,7 @@ func (a *app) writeConflict(w *workspace, rel string, base, ours, theirs fetched
 	return "binary"
 }
 
-// syncCmd is hum sync inside a workspace.
+// wsSync is hum sync inside a workspace.
 func (a *app) wsSync(ctx context.Context, g *globals, w *workspace, draftID, to string) error {
 	c, err := a.client(g)
 	if err != nil {
