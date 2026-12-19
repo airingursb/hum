@@ -121,7 +121,7 @@ scripts/hum-write-changed.sh --prefix /hum/
 hum submit
 ```
 
-`scripts/hum-write-changed.sh` 把克隆里比 HEAD 改过、新加、删掉的文件一次写进草稿，没被 `.gitignore` 挡住的新文件也算，所以先 `--dry-run` 看一眼，别把随手建的临时文件交上去。它会先核对草稿的起点是不是克隆的 HEAD，对不上就一个都不写。`--paths` 是这个草稿能改的范围：写 `/hum/` 最省事；写窄了（比如 `/hum/internal/merge/`）而改动碰到别的目录，脚本也是一个都不写，并打出要补的 `hum draft scope <草稿> --add <目录>`。只改一个文件也可以直接 `hum write /hum/<路径> --from <路径>`。
+`scripts/hum-write-changed.sh` 把克隆里比 HEAD 改过、新加、删掉的文件一次写进草稿，没被 `.gitignore` 挡住的新文件也算，所以先 `--dry-run` 看一眼，别把随手建的临时文件交上去。它会先核对草稿的起点是不是克隆的 HEAD，对不上就一个都不写。`--paths` 是这个草稿能改的范围：写 `/hum/` 最省事；写窄了（比如 `/hum/internal/merge/`）而改动碰到别的目录，脚本也是一个都不写，并打出要补的 `hum draft scope <草稿> --add <目录>`。只改一个文件也可以直接 `hum write /hum/<路径> --from <路径>`。要从 hum 读出一个文件改完再写回时，用 `hum cat -H <路径>` 拿原样正文（和第 4 步一样）；`hum cat` 不带 `-H` 打的是一行 JSON，直接写回会把整段 JSON 当成文件内容。
 
 这样合入时，克隆之后别人改过的文件会走三方合并，合不上就回冲突，不会丢。
 
