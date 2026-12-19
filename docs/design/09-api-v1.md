@@ -350,6 +350,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 1. 写接口必须带 `Idempotency-Key` 头（最长 200 个字符）。不带 → 400 `IDEM_KEY_REQUIRED`。`hum` 命令行和 `hum mcp` 自动生成：有会话时是 `<会话>:<轮次>:<第几次写>`，没有会话时是一个 ULID；重试时用同一个键。不用带的只有两类：只读的 POST（`POST /files:batchGet`、`POST /drafts/{id}/uploads:check`、`POST /audit:verify`），和按内容寻址的上传 `PUT /drafts/{id}/uploads/{sha256}`（同样内容再传一遍本来就只回 200）。
 2. 幂等记录的范围 = sha256(钥匙背后的人或程序 ‖ 方法 ‖ 路由 ‖ `Idempotency-Key`)，另存请求体的 sha256。这样同一个键用在不同接口上不会互相撞，不同的人用了同一个键也互不影响（见 D21）。
 3. 同一个键、同样的请求体 → 直接返回当时的结果（状态码和返回体都一样），响应头带 `Idempotent-Replayed: true`，不再执行一遍；同一个键、请求体不一样 → 422 `IDEM_KEY_REUSED`（这是客户端的 bug）。
+   - **例外：响应里带明文的两个创建接口**（`POST /keys` 的钥匙明文、`POST /webhooks` 的签名密钥）。明文只在第一次的响应里给，幂等记录里存的是去掉明文的结果，`idempotency_keys` 里永远没有能用的密钥（D4、D38 照样成立）。所以第一次已经成功、同一个键同样的请求体再来，不回当时的 201，回 409 `SECRET_NOT_REPLAYABLE`，`details` 是第一次建出来的那一个（`{key_id}` 或 `{webhook_id}`），响应头照样带 `Idempotent-Replayed: true`；调用方吊销那把钥匙（或删掉那个推送地址）再重新建。照样不会建出第二个。第一次没成功（比如 403）存的是错误本身，重放还是逐字节一样（见 D40）。
 4. 同一个键的第一次请求还在处理中，第二次到了 → 立刻回 409 `IDEM_IN_PROGRESS`，带 `Retry-After`；客户端等这么多秒后带同一个键再发。不挂住连接等第一次做完：挂着占连接，还让客户端分不清是不是真的服务不可用（见 D5）。
 5. 谁来写：接口层收到写请求先占一行（状态「处理中」，租约 60 秒）；核心层在业务的同一个数据库事务里写最终结果（提交事务前把结果编码成响应存进去）。结果和业务数据同一事务落库，进程在两者之间崩掉也不会出现「改了但没记」或「记了但没改」（见 D21）。
 6. 保留期：一律 14 天（`idempotency_keys.expires_at` = 创建时间 + 14 天，代码常量 `core.IdempotencyTTL`，见 D1）。过期以后重发也不会多生效，真正的第二道保险是状态检查：往草稿里写带 `expected_rev` 和 `base_blob`，合入带 `rev`；14 天后草稿要么已合入（重发得到 409 `DRAFT_CLOSED`，`details` 里有 `merged_seq`），要么已过期。
@@ -383,7 +384,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | `request_id` | 附加 | 和响应头 `X-Request-Id` 一样，报问题时带上 |
 | `retryable` | 附加 | `true` 表示原样重发（带同一个幂等键）是安全的 |
 
-下表是全部错误码（31 个 v0.1 会返回的、1 个 v0.2 才返回的、8 个预留的），和 `docs/errors.md`、`internal/apierr` 是同一份。「退出码」是命令行 `hum` 遇到这个码时的退出码（9.10）。第 7.12 节早先用过的几个名字和这里的对照，见 `docs/errors.md` 第七节。
+下表是全部错误码（32 个 v0.1 会返回的、1 个 v0.2 才返回的、8 个预留的），和 `docs/errors.md`、`internal/apierr` 是同一份。「退出码」是命令行 `hum` 遇到这个码时的退出码（9.10）。第 7.12 节早先用过的几个名字和这里的对照，见 `docs/errors.md` 第七节。
 
 | HTTP | 错误码 | 什么时候出 | 下一步命令（`next`） | 退出码 | v0.1 |
 |---|---|---|---|---|---|
@@ -407,6 +408,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | 409 | `DRAFT_CLOSED` | 草稿已合入、已放弃或已过期，不能再写、再合。`details` 是 `state`、`merged_seq`、`unchanged`、`restore_until` | `hum draft show <草稿>`；关闭 30 天内可 `hum draft restore <草稿>`；或 `hum draft new …` | 5 | 有 |
 | 409 | `STACK_NOT_READY` | 叠在下面的草稿还没合入，上面这个不能合入；或者下面的有更新，上面的还没跟上 | `hum draft show <下面的草稿>`；先合下面那个：`hum submit <下面的草稿>` | 7 | 有 |
 | 409 | `IDEM_IN_PROGRESS` | 同一个幂等键的上一个请求还在处理，响应头带 `Retry-After`（9.6） | 等 `Retry-After` 秒后原样重发 | 6 | 有 |
+| 409 | `SECRET_NOT_REPLAYABLE` | 建钥匙或建推送地址的请求已经成功过，又用同一个幂等键、同样的请求体重发；明文只给一次，重放拿不回来（9.6 第 3 条的例外，D40）。`details` 是 `key_id` 或 `webhook_id` | `hum key revoke <key_id>` 或 `hum webhook rm <webhook_id>`，再重新建 | 2 | 有（新加） |
 | 412 | `REV_MISMATCH` | `expected_rev` 不是草稿最新的修订号（别的进程刚往这个草稿里写过）。`details` 是 `expected`、`current` | `hum draft show <草稿>` 拿最新修订，再写 | 4 | 有 |
 | 413 | `TOO_LARGE` | 一次写入超过上限：内联内容超过 1 MB、单个上传超过 100 MB（v0.1 没有分片）、一批超过 1000 个文件（都是初值）。`details` 是 `limit`、`actual` | 拆小再写；以后走分片上传 | 2 | 有 |
 | 422 | `IDEM_KEY_REUSED` | 同一个幂等键、请求体不一样 | 换一个新键（这是客户端的 bug，报给 hum） | 2 | 有 |
