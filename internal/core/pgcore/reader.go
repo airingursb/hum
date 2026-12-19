@@ -249,11 +249,26 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 		return page, err
 	}
 	page.Version, page.Path = v.rv, dir
+	limit := clampLimit(req.Page.Limit)
+	if v.overlay == nil && depth == 1 {
+		entries, more, err := s.pageLineDir(ctx, c, v, dir, after, limit)
+		if err != nil {
+			return page, err
+		}
+		if more {
+			b, _ := json.Marshal(treeCursor{V: versionName(v.rv), After: entries[len(entries)-1].Name})
+			page.NextCursor = base64.RawURLEncoding.EncodeToString(b)
+		}
+		page.Entries = entries
+		if page.Entries == nil {
+			page.Entries = []core.TreeEntry{}
+		}
+		return page, nil
+	}
 	entries, err := s.listDir(ctx, c, v, dir, depth)
 	if err != nil {
 		return page, err
 	}
-	limit := clampLimit(req.Page.Limit)
 	i := 0
 	if after != "" {
 		i = sort.Search(len(entries), func(k int) bool { return entries[k].Name > after })
