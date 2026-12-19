@@ -86,19 +86,35 @@ check):
 
 | problem kind | when | what is wrong |
 |---|---|---|
-| `blob_reclaimed` | every run, at the rebuilt versions of `--ref`; with `--full` for every `path_versions` row of **every line** | the row names content whose every `blobs` row (any level) has `reclaimed_at` set: a version still shows content that was deleted. A purged row (`purged_at`) is not a retention problem and still counts as not reclaimed; content no row names can be reclaimed freely and is not reported |
-| `interval_in_pruned_range` | `--full`, every line | a `path_versions` row of a file overlaps one of its `pruned_ranges` rows (both `[from_seq, to_seq)`, a live row's NULL `to_seq` counts as infinity) |
+| `blob_reclaimed` | every run, at the rebuilt versions of `--ref`; with `--full` for every `path_versions` row of **every line** (on `--ref`, a file and blob already reported at a rebuilt version is not reported again) | the row names content whose every `blobs` row (any level) has `reclaimed_at` set and `purged_at` NULL: a version still shows content that retention deleted. A row that is not reclaimed, or is purged (an admin hard delete, also one after a reclaim), means it is not a retention problem; content no row names can be reclaimed freely and is not reported |
+| `interval_in_pruned_range` | `--full`, every line | a `path_versions` row of a file overlaps one of its `pruned_ranges` rows (both `[from_seq, to_seq)`, a live row's NULL `to_seq` counts as infinity; an interval ending exactly at the range's `from_seq` does not overlap) |
 | `bad_pruned_range` | `--full`, every line | `from_seq >= to_seq` |
-| `pruned_range_overlap` | `--full`, every line | two ranges of one file overlap (adjacent ones are fine) |
+| `pruned_range_overlap` | `--full`, every line | a range of a file starts before **any** earlier range of the file ends, not only the previous one: `[1,10)`, `[2,3)`, `[5,6)` reports both later ones (adjacent ranges are fine) |
 | `pruned_change_count` | `--full`, every line | `change_count` is not the number of `changeset_files` rows of the file with `seq` in `[from_seq, to_seq)` |
 | `pruned_range_has_delete` | `--full`, every line | the file is deleted (`op = 3`) inside the range; a delete at `to_seq` is fine |
 
 The `--full` ones are not limited to `--ref`: their problems name the line in
 `chain` (summary: `kind line@seq path`). `seq` is the offending row's
-`from_seq`, or the delete's version. Cost: the `pruned_ranges` checks read
-that table in full and, per range, can probe `path_versions` by its primary
-key (`ref_id, path_id, from_seq`) and `changeset_files` by `cf_path_hist`
-(`path_id, ref_id, seq`); with many ranges the planner may hash-join
-`path_versions` instead. `blob_reclaimed` scans `blobs` in full (there is no
-index on `reclaimed_at IS NOT NULL`) for content with only reclaimed rows,
-then looks each one up in `path_versions` through `pv_blob`.
+`from_seq`, or the delete's version. In the summary line a `blob_reclaimed`
+with a line name shows no hash; the hash is in the problem's `blob` in the
+JSON report.
+
+`--full` runs its queries one after another, not in one snapshot. If the
+retention prune or reclaim job runs at the same time, a check can see one
+table before the job's change and another after it and report a problem that
+is not there (for example the interval checks read a file's intervals before
+the prune removed them, and the retention checks read the `pruned_ranges` row
+it wrote after).
+Pause the retention jobs during `--full`, or re-run once to confirm before
+acting on a retention problem.
+
+Cost: the `pruned_ranges` checks read that table in full and, per range, can
+probe `path_versions` by its primary key (`ref_id, path_id, from_seq`) and
+`changeset_files` by `cf_path_hist` (`path_id, ref_id, seq`); with many
+ranges the planner may hash-join `path_versions` instead. `blob_reclaimed`
+under `--full` scans `blobs` in full (there is no index on
+`reclaimed_at IS NOT NULL`) for content with only reclaimed rows, then looks
+each one up in `path_versions` through `pv_blob`. On a large database a
+partial index such as
+`CREATE INDEX … ON blobs (sha256) WHERE reclaimed_at IS NOT NULL` would avoid
+that scan; this build does not add one.

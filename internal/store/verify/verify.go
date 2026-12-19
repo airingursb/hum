@@ -122,8 +122,9 @@ const (
 
 // Retention problem kinds (6.13), part of the tree check. blob_reclaimed is
 // reported at every rebuilt version of Options.Ref (Seq + Path) and, with
-// Full, for every path_versions row of any line; the others only with Full,
-// over every line. The Full ones carry the line name in Chain, Seq + Path
+// Full, for every path_versions row of any line (on Options.Ref only for
+// the (blob, file) pairs not already reported at a rebuilt version, so not
+// twice); the others only with Full, over every line. The Full ones carry the line name in Chain, Seq + Path
 // on that line. See retentionChecks for what each one means.
 const (
 	ProblemInPrunedRange  = "interval_in_pruned_range" // a path_versions row overlaps a pruned_ranges row of the file (Full)

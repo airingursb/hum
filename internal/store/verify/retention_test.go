@@ -1,6 +1,7 @@
 package verify_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -36,9 +37,15 @@ func (e *env) prune(p string, from, to int64, changes int) {
 // addRange inserts a pruned_ranges row for a file of main, nothing else.
 func (e *env) addRange(p string, from, to int64, changes int) {
 	e.t.Helper()
+	e.addRangeOn(1, p, from, to, changes)
+}
+
+// addRangeOn is addRange on the line ref.
+func (e *env) addRangeOn(ref int16, p string, from, to int64, changes int) {
+	e.t.Helper()
 	id, parent, fold := e.fileRow(p)
 	e.exec(`INSERT INTO pruned_ranges (ref_id, path_id, from_seq, to_seq, parent_id, name_fold, change_count, first_at, last_at, rule_set_seq, pruned_at)
-	  VALUES (1, $1, $2, $3, $4, $5, $6, now(), now(), 1, now())`, id, from, to, parent, fold, changes)
+	  VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now(), 1, now())`, ref, id, from, to, parent, fold, changes)
 }
 
 func (e *env) reclaim(content string) {
@@ -146,7 +153,7 @@ func TestPrunedRangeOverlap(t *testing.T) {
 	e.addRange("/kb/docs/b.md", s["chmod"], s["modify2"], 1)
 	rep := e.fullTree()
 	p := wantProblem(t, rep, verify.ProblemPrunedOverlap, "main", s["chmod"], "/kb/docs/b.md")
-	if !strings.Contains(p.Detail, "previous range") {
+	if !strings.Contains(p.Detail, "overlaps an earlier range ending at") {
 		t.Fatalf("detail %q", p.Detail)
 	}
 	if n := len(findProblem(rep, verify.CheckTree, verify.ProblemPrunedOverlap, nil)); n != 1 {
@@ -193,13 +200,18 @@ func TestBlobReclaimedReported(t *testing.T) {
 	e.reclaim("a2\n")
 	e.reclaim("a1\n")
 
+	// Every version rebuilt: both are reported by the rebuild (no Chain), at
+	// the versions showing them, and not again by the whole-table check.
 	rep := e.fullTree()
-	p := wantProblem(t, rep, verify.ProblemBlobReclaimed, "main", s["modify"], "/kb/a.md")
+	p := wantProblem(t, rep, verify.ProblemBlobReclaimed, "", s["modify"], "/kb/a.md")
 	if p.Blob != blobText("a2\n") {
 		t.Fatalf("blob %s:\n%s", p.Blob, dump(t, rep))
 	}
-	if p := wantProblem(t, rep, verify.ProblemBlobReclaimed, "main", s["add"], "/kb/a.md"); p.Blob != blobText("a1\n") {
+	if p := wantProblem(t, rep, verify.ProblemBlobReclaimed, "", s["add"], "/kb/a.md"); p.Blob != blobText("a1\n") {
 		t.Fatalf("blob %s:\n%s", p.Blob, dump(t, rep))
+	}
+	if ps := findProblem(rep, verify.CheckTree, verify.ProblemBlobReclaimed, func(p verify.Problem) bool { return p.Chain != "" }); len(ps) != 0 {
+		t.Fatalf("reported twice:\n%s", dump(t, rep))
 	}
 	noProblem(t, rep, verify.ProblemBlobUnknown)
 
@@ -262,5 +274,155 @@ func TestRetentionProblemsTruncated(t *testing.T) {
 	tr := rep.Check(verify.CheckTree)
 	if tr.Status != verify.StatusFailed || len(tr.Problems) != 2 || tr.Truncated == 0 {
 		t.Fatalf("want 2 problems and some truncated:\n%s", dump(t, rep))
+	}
+}
+
+// 3, purged: content reclaimed and then hard-deleted by an admin (purged_at
+// set on its reclaimed row) is not a retention error, in either mode. a1
+// stays reclaimed only and is still reported.
+func TestBlobReclaimedThenPurged(t *testing.T) {
+	e := newEnv(t)
+	s := e.history()
+	e.reclaim("a2\n")
+	e.reclaim("a1\n")
+	b := h("a2\n")
+	e.exec(`UPDATE blobs SET purged_at = now() WHERE sha256 = $1`, b[:])
+
+	for _, opts := range []verify.Options{
+		{Full: true, Versions: -1, Seed: 5, Checks: []string{verify.CheckTree}},
+		{Full: true, Versions: 1, Seed: 5, Checks: []string{verify.CheckTree}},
+		{Versions: -1, Seed: 5, Checks: []string{verify.CheckTree}},
+	} {
+		rep := e.run(opts)
+		if ps := findProblem(rep, verify.CheckTree, verify.ProblemBlobReclaimed, func(p verify.Problem) bool {
+			return p.Blob == blobText("a2\n")
+		}); len(ps) != 0 {
+			t.Fatalf("purged a2 reported (full=%v versions=%d):\n%s", opts.Full, opts.Versions, dump(t, rep))
+		}
+		if ps := findProblem(rep, verify.CheckTree, verify.ProblemBlobReclaimed, func(p verify.Problem) bool {
+			return p.Blob == blobText("a1\n") && p.Seq == s["add"]
+		}); len(ps) != 1 {
+			t.Fatalf("want a1 once (full=%v versions=%d):\n%s", opts.Full, opts.Versions, dump(t, rep))
+		}
+	}
+
+	// Purging a1 too leaves nothing to report.
+	b = h("a1\n")
+	e.exec(`UPDATE blobs SET purged_at = now() WHERE sha256 = $1`, b[:])
+	wantOK(t, e.fullTree())
+	wantOK(t, e.run(verify.Options{Full: true, Versions: 1, Seed: 5, Checks: []string{verify.CheckTree}}))
+}
+
+// 3, Full with only the head rebuilt: the rebuild reports a2 at the head
+// (no Chain); the whole-table check reports the closed a1 interval that no
+// rebuilt version covers (Chain main), and not a2 again.
+func TestBlobReclaimedFullNotTwice(t *testing.T) {
+	e := newEnv(t)
+	s := e.history()
+	e.reclaim("a2\n")
+	e.reclaim("a1\n")
+
+	rep := e.run(verify.Options{Full: true, Versions: 1, Seed: 5, Checks: []string{verify.CheckTree}})
+	if p := wantProblem(t, rep, verify.ProblemBlobReclaimed, "", e.head, "/kb/a.md"); p.Blob != blobText("a2\n") {
+		t.Fatalf("blob %s:\n%s", p.Blob, dump(t, rep))
+	}
+	if p := wantProblem(t, rep, verify.ProblemBlobReclaimed, "main", s["add"], "/kb/a.md"); p.Blob != blobText("a1\n") {
+		t.Fatalf("blob %s:\n%s", p.Blob, dump(t, rep))
+	}
+	if n := len(findProblem(rep, verify.CheckTree, verify.ProblemBlobReclaimed, nil)); n != 2 {
+		t.Fatalf("want 2 blob_reclaimed, got %d:\n%s", n, dump(t, rep))
+	}
+}
+
+// 2b, against every earlier range, not only the previous one: A=[1,10),
+// B=[2,3), C=[5,6). B ends before C starts, but A covers both: B and C are
+// reported.
+func TestPrunedRangeOverlapAllEarlier(t *testing.T) {
+	e := newEnv(t)
+	e.history()
+	e.addRange("/kb/a.md", 1, 10, 0)
+	e.addRange("/kb/a.md", 2, 3, 0)
+	e.addRange("/kb/a.md", 5, 6, 0)
+	rep := e.fullTree()
+	wantProblem(t, rep, verify.ProblemPrunedOverlap, "main", 2, "/kb/a.md")
+	p := wantProblem(t, rep, verify.ProblemPrunedOverlap, "main", 5, "/kb/a.md")
+	if !strings.Contains(p.Detail, "ending at 10") {
+		t.Fatalf("detail %q", p.Detail)
+	}
+	if n := len(findProblem(rep, verify.CheckTree, verify.ProblemPrunedOverlap, nil)); n != 2 {
+		t.Fatalf("want two overlaps, got %d:\n%s", n, dump(t, rep))
+	}
+}
+
+// 1, bounds: the closed interval whose to_seq is the range's from_seq, and
+// the live one starting at its to_seq, touch the range without overlapping
+// it. b.md: [add, chmod) b1, pruned [chmod, modify2), [modify2, now) b2.
+func TestPrunedRangeTouchingIntervalsPass(t *testing.T) {
+	e := newEnv(t)
+	s := e.history()
+	e.prune("/kb/docs/b.md", s["chmod"], s["modify2"], 1)
+	bID, _, _ := e.fileRow("/kb/docs/b.md")
+	var n int
+	if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM path_versions
+	  WHERE ref_id = 1 AND path_id = $1 AND (to_seq = $2 OR from_seq = $3)`, bID, s["chmod"], s["modify2"]).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("want the two touching intervals, got %d (%v)", n, err)
+	}
+	wantOK(t, e.fullTree())
+}
+
+// Every pruned_ranges check joins on ref_id: a second line (legacy/kb) with
+// the same file (same path_id) and a range over a version main also has is
+// checked against its own intervals and change log only.
+func TestPrunedRangesPerLine(t *testing.T) {
+	e := newEnv(t)
+	s := e.history()
+	if s["add"] >= 2 || s["modify"] <= 1 {
+		t.Fatalf("history: main's a1 interval [%d, %d) must cover version 1", s["add"], s["modify"])
+	}
+	if _, err := e.svc.EnsureLegacyRef(e.ctx, e.admin, "kb"); err != nil {
+		t.Fatalf("legacy ref: %v", err)
+	}
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for i, content := range []string{"legacy 1\n", "legacy 2\n"} {
+		info, err := e.svc.PutBlob(e.ctx, int64(len(content)), strings.NewReader(content))
+		if err != nil {
+			t.Fatalf("put blob: %v", err)
+		}
+		op := core.OpAdd
+		if i > 0 {
+			op = core.OpModify
+		}
+		msg := fmt.Sprintf("l%d", i+1)
+		req := core.ImportedChangeset{Repo: "kb", GitSHA: gitSHA(msg), TreeSHA: gitSHA("tree " + msg),
+			AuthorName: "Ann", AuthorEmail: "ann@example.com", AuthorTime: at, CommitterName: "Ann", CommitterEmail: "ann@example.com",
+			CommitterTime: at, RawMessage: []byte(msg + "\n"),
+			Files: []core.ImportedFile{{Path: "/kb/a.md", Op: op, Blob: &info.SHA256, Mode: core.ModeFile}}}
+		if i > 0 {
+			req.Parents = []core.SHA1{gitSHA(fmt.Sprintf("l%d", i))}
+		}
+		if _, err := e.svc.AppendImported(e.ctx, e.admin, req); err != nil {
+			t.Fatalf("import %s: %v", msg, err)
+		}
+	}
+	var legacy int16
+	if err := e.pool.QueryRow(e.ctx, `SELECT ref_id FROM refs WHERE name = 'legacy/kb'`).Scan(&legacy); err != nil {
+		t.Fatalf("legacy ref_id: %v", err)
+	}
+	aID, _, _ := e.fileRow("/kb/a.md")
+	// Prune legacy's [1, 2): one change (the add). main's a.md has its own
+	// interval and change at version 1, which must not count.
+	e.exec(`DELETE FROM path_versions WHERE ref_id = $1 AND path_id = $2 AND from_seq = 1 AND to_seq = 2`, legacy, aID)
+	e.addRangeOn(legacy, "/kb/a.md", 1, 2, 1)
+	wantOK(t, e.fullTree())
+
+	// A wrong change_count on legacy is reported on legacy, nothing on main.
+	e.exec(`UPDATE pruned_ranges SET change_count = 5 WHERE ref_id = $1`, legacy)
+	rep := e.fullTree()
+	p := wantProblem(t, rep, verify.ProblemPrunedCount, "legacy/kb", 1, "/kb/a.md")
+	if !strings.Contains(p.Detail, "change_count 5, change log 1") {
+		t.Fatalf("detail %q", p.Detail)
+	}
+	if n := len(rep.Check(verify.CheckTree).Problems); n != 1 {
+		t.Fatalf("want only that problem, got %d:\n%s", n, dump(t, rep))
 	}
 }
