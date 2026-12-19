@@ -115,7 +115,7 @@
 | 列某个旧版本的目录（`hum ls --ref main@N`） | 这类文件照样列出来（那时它确实在），标 `"pruned": true`，不给内容哈希和大小 | 6.10 Q3 之外，再按（线, 目录）查 `pruned_ranges` 的 `pr_dir` 索引，把 `from_seq <= N < to_seq` 的补进去 |
 | 看一个文件的历史（`hum log 路径`） | 默认把连续被回收的几次并成一条：`{"kind":"pruned","pruned":{"from":"main@a","to":"main@b","changes":K,"first_at":…,"last_at":…}}`；加 `--expand`（接口 `expand=true`）逐条列出这几次改动是谁、什么时候改的（变更记录都在），只是不给内容 | 历史照旧从 `changeset_files` 读（6.10 Q4），落在 `pruned_ranges` 里的那几条合并 |
 | 两个版本之间的差异（`GET /diff`） | 文件清单照常给（哈希都在）；要逐行 diff 而某一头的内容被回收了，这个文件标 `"pruned": true`、不给逐行差异，别的照常 | — |
-| 开着的草稿的视图 | 正常不会碰到：开着的草稿当前的基线版本上的那一版不回收（6.13 回收第 2 步）。和回收作业同时新开的显式旧基线草稿（`base=main@N`）可能碰到：读这个路径、往这个路径写，回 410 `VERSION_PRUNED`，`next` 是 `hum sync <草稿>`；copy 的源版本已回收也回 410，不回 404 | 区间表三态：有行 / 在 `pruned_ranges` 里 / 都没有 |
+| 开着的草稿的视图 | 正常不会碰到：开着的草稿当前的基线版本上的那一版不回收（6.13 回收第 2 步）。和回收作业同时新开的显式旧基线草稿（`base=main@N`）可能碰到：读这个路径、往这个路径写，回 410 `VERSION_PRUNED`，`next` 是 `hum sync <草稿>`；copy 的源版本已回收也回 410，不回 404；`hum sync <草稿> --to main@N` 而草稿改过的路径在 N 上已回收，回 400 `INVALID_ARGUMENT`（rebase 接口的错误码里没有 `VERSION_PRUNED`），换成 `main` 或更新的版本 | 区间表三态：有行 / 在 `pruned_ranges` 里 / 都没有 |
 | 已关闭草稿的旧修订（`draft/d_…@rN`）、草稿 diff | 修订里的内容被回收了（已合入的草稿、过了 30 天恢复窗口的草稿不再算引用，6.13 回收第 4 步）：单读回 410 `VERSION_PRUNED`，`details` 只有 `path`、`version`（没有对应的回收段，不给 `pruned`、`oldest_kept`），`next` 是 `hum draft show <草稿>`、`hum log <路径>`；草稿 diff 那一头标 `"pruned": true`，不给逐行差异（D42） | `blobs.reclaimed_at` 不为空，不去读对象 |
 | 按内容哈希核对的客户端缓存 | 本机缓存里已有的旧内容照样能用，hum 不追着删（这和彻底删除不同，见 13.11） | — |
 

@@ -40,6 +40,7 @@ type blobMeta struct {
 	level       int16
 	compression int16
 	gitSHA1     []byte
+	reclaimed   bool // reclaimed_at is set: retention deleted the object (G9)
 }
 
 // blobMetas reads blobs rows for the hashes (first level found).
@@ -52,7 +53,7 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 	for i := range hs {
 		raw[i] = append([]byte(nil), hs[i][:]...)
 	}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (sha256) sha256, size, is_text, line_count, level, compression, git_sha1
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (sha256) sha256, size, is_text, line_count, level, compression, git_sha1, reclaimed_at IS NOT NULL
 	  FROM blobs WHERE sha256 = ANY($1) ORDER BY sha256, level`, raw)
 	if err != nil {
 		return nil, internal(err, "read blobs")
@@ -61,7 +62,7 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 	for rows.Next() {
 		var h []byte
 		var m blobMeta
-		if err := rows.Scan(&h, &m.size, &m.isText, &m.lineCount, &m.level, &m.compression, &m.gitSHA1); err != nil {
+		if err := rows.Scan(&h, &m.size, &m.isText, &m.lineCount, &m.level, &m.compression, &m.gitSHA1, &m.reclaimed); err != nil {
 			return nil, internal(err, "scan blob")
 		}
 		out[mustHash(h)] = m
@@ -179,8 +180,12 @@ func registerBlob(ctx context.Context, tx q, h core.Hash, m blobMeta) error {
 	return internal(err, "register blob")
 }
 
-// readBlob returns the whole content of an archived blob.
+// readBlob returns the whole content of an archived blob. An object deleted
+// by retention is not read: 410 VERSION_PRUNED, not a retryable 503 (G9).
 func (s *Service) readBlob(ctx context.Context, h core.Hash, m blobMeta) ([]byte, error) {
+	if m.reclaimed {
+		return nil, errReclaimed(h)
+	}
 	if s.objects == nil {
 		return nil, internal(fmt.Errorf("no object store configured"), "read blob")
 	}

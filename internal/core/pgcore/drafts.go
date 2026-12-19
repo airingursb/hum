@@ -752,6 +752,19 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		if err != nil {
 			return err
 		}
+		// A path whose base version was pruned (G4): only a draft opened on
+		// an explicit old base next to a running prune gets here, since the
+		// job keeps open drafts' bases. Writing it as absent would turn into
+		// an add/add conflict at merge.
+		for i, p := range paths {
+			if pr := cur[ids[i]].pruned; pr != nil {
+				det, err := s.prunedDetails(ctx, tx, v.rv, p, ids[i], pr)
+				if err != nil {
+					return err
+				}
+				return prunedError(det, "hum sync "+d.id, "hum log "+p)
+			}
+		}
 		// The follow this call just ran does not count against expected_rev;
 		// base_blob still guards every file.
 		if req.ExpectedRev != d.rev && !(fr.toRev != fr.fromRev && fr.toRev == d.rev && fr.fromRev == req.ExpectedRev) {
@@ -918,8 +931,24 @@ func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.
 	if err != nil {
 		return fileState{}, err
 	}
+	if pr := sts[id].pruned; pr != nil {
+		det, err := s.prunedDetails(ctx, tx, v.rv, p, id, pr)
+		if err != nil {
+			return fileState{}, err
+		}
+		return fileState{}, prunedError(det)
+	}
 	if !sts[id].exists {
 		return fileState{}, cerrf(apierr.NotFound, "copy source %s not found at %s", p, src.Version)
+	}
+	// A closed draft's content deleted by retention (Q2): the hash alone
+	// would make a version nobody can read.
+	m, err := blobMetas(ctx, tx, []core.Hash{sts[id].blob})
+	if err != nil {
+		return fileState{}, err
+	}
+	if m[sts[id].blob].reclaimed {
+		return fileState{}, prunedError(reclaimedDetails(p, v.rv), reclaimedNext(v.rv, p)...)
 	}
 	return sts[id], nil
 }
@@ -992,7 +1021,7 @@ func (s *Service) checkNames(ctx context.Context, tx q, v *view, entries map[str
 			return err
 		}
 		for p, id := range ids {
-			if sts[id].exists {
+			if sts[id].exists || sts[id].pruned != nil { // a pruned version was a file too
 				return withDetails(cerrf(apierr.FileDirConflict, "%s is a file, so %s cannot be created below it", p, f.path),
 					&core.CollisionDetails{Path: f.path, OtherPath: p})
 			}

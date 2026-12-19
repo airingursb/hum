@@ -392,6 +392,9 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 		}
 		if len(redo) > 0 {
 			cur, err := lineStates(ctx, s.pool, mainRefID, h, redo)
+			if err == nil {
+				err = failIfPruned(cur, "line head")
+			}
 			if err != nil {
 				return res, err
 			}
@@ -980,6 +983,18 @@ func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequ
 	cur, err := lineStates(ctx, s.pool, d.refID, to, ids)
 	if err != nil {
 		return res, err
+	}
+	// An explicit old target (main@N) is not protected; a path pruned there
+	// cannot be rebased onto (G4). rebaseDraft does not list VERSION_PRUNED
+	// in the contract, so this is a bad target, not a 410.
+	for _, o := range ov {
+		if cur[o.pathID].pruned != nil {
+			oldest, err := oldestKept(ctx, s.pool, d.refID, "main", o.pathID)
+			if err != nil {
+				return res, err
+			}
+			return res, cerrf(apierr.InvalidArgument, "cannot rebase onto main@%d: %s was pruned there by retention (oldest kept %s); rebase onto main", to, o.path, oldest)
+		}
 	}
 	var ds []decision
 	for _, o := range ov {

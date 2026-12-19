@@ -45,22 +45,32 @@ WITH RECURSIVE walk(path, direct, live, hits) AS (
 )
 SELECT path FROM walk WHERE live`
 
-// liveSQL: path f.path is a live file, or a directory with live children, at
-// ($1, $2). A path can be registered both as a file and as a directory. Each
-// branch is a correlated scalar subquery with LIMIT 1 rather than EXISTS: the
-// planner may turn EXISTS into a hash of the whole table, which costs
-// O(table) per page; this way every check is one index probe.
+// liveSQL: path f.path is a live file, a pruned file (a pruned_ranges row
+// covers the version, 8.6: it is listed, marked pruned), or a directory with
+// live children, at ($1, $2). A path can be registered both as a file and as
+// a directory. Each branch is a correlated scalar subquery with LIMIT 1
+// rather than EXISTS: the planner may turn EXISTS into a hash of the whole
+// table, which costs O(table) per page; this way every check is one index
+// probe.
 const liveSQL = `(COALESCE((SELECT true FROM paths q JOIN path_versions pv ON pv.ref_id = $1 AND pv.path_id = q.path_id
       AND pv.from_seq <= $2 AND (pv.to_seq IS NULL OR pv.to_seq > $2) WHERE q.path = f.path AND NOT q.is_dir LIMIT 1), false)
+   OR COALESCE((SELECT true FROM paths q JOIN pruned_ranges pr ON pr.ref_id = $1 AND pr.path_id = q.path_id
+      AND pr.from_seq <= $2 AND pr.to_seq > $2 WHERE q.path = f.path AND NOT q.is_dir LIMIT 1), false)
    OR COALESCE((SELECT true FROM paths q JOIN dir_versions dv ON dv.ref_id = $1 AND dv.dir_id = q.path_id
       AND dv.from_seq <= $2 AND (dv.to_seq IS NULL OR dv.to_seq > $2) AND dv.live_children > 0 WHERE q.path = f.path AND q.is_dir LIMIT 1), false))`
 
-// childDetailsSQL turns the walked paths into entries.
+// childDetailsSQL turns the walked paths into entries. A pruned file has no
+// interval row; its mode comes from the last change at or before the
+// version (changesets are never pruned).
 const childDetailsSQL = `
-SELECT p.path, p.name, p.is_dir, pv.blob, pv.mode, pv.size, dv.dir_id IS NOT NULL
+SELECT p.path, p.name, p.is_dir, pv.blob, pv.mode, pv.size, dv.dir_id IS NOT NULL, pr.path_id IS NOT NULL, cf.new_mode
 FROM paths p
 LEFT JOIN path_versions pv ON NOT p.is_dir AND pv.ref_id = $1 AND pv.path_id = p.path_id
   AND pv.from_seq <= $2 AND (pv.to_seq IS NULL OR pv.to_seq > $2)
+LEFT JOIN pruned_ranges pr ON NOT p.is_dir AND pv.path_id IS NULL AND pr.ref_id = $1 AND pr.path_id = p.path_id
+  AND pr.from_seq <= $2 AND pr.to_seq > $2
+LEFT JOIN LATERAL (SELECT f.new_mode FROM changeset_files f
+  WHERE pr.path_id IS NOT NULL AND f.path_id = p.path_id AND f.ref_id = $1 AND f.seq <= $2 ORDER BY f.seq DESC LIMIT 1) cf ON true
 LEFT JOIN dir_versions dv ON p.is_dir AND dv.ref_id = $1 AND dv.dir_id = p.path_id
   AND dv.from_seq <= $2 AND (dv.to_seq IS NULL OR dv.to_seq > $2) AND dv.live_children > 0
 WHERE p.path = ANY($3)`
@@ -131,11 +141,11 @@ func (s *Service) childEntries(ctx context.Context, v *view, paths []string) ([]
 	byPath := map[string]core.TreeEntry{}
 	for rows.Next() {
 		var p, name string
-		var isDir, dirLive bool
+		var isDir, dirLive, pruned bool
 		var blob []byte
-		var mode *int16
+		var mode, prunedMode *int16
 		var size *int64
-		if err := rows.Scan(&p, &name, &isDir, &blob, &mode, &size, &dirLive); err != nil {
+		if err := rows.Scan(&p, &name, &isDir, &blob, &mode, &size, &dirLive, &pruned, &prunedMode); err != nil {
 			return nil, internal(err, "scan directory entry")
 		}
 		switch {
@@ -143,6 +153,8 @@ func (s *Service) childEntries(ctx context.Context, v *view, paths []string) ([]
 			byPath[p] = core.TreeEntry{Name: name, Type: core.EntryDir}
 		case !isDir && blob != nil:
 			byPath[p] = core.TreeEntry{Name: name, Type: entryType(core.Mode(*mode)), Mode: core.Mode(*mode), Blob: mustHash(blob), Size: *size}
+		case !isDir && pruned:
+			byPath[p] = prunedEntry(name, prunedMode)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -163,4 +175,14 @@ func visibleEntry(c core.Caller, dir string, e core.TreeEntry) bool {
 		return dirVisible(c, dir+e.Name+"/")
 	}
 	return auth.Covers(c.Paths, dir+e.Name)
+}
+
+// prunedEntry is a file listed at an old version whose interval row was
+// pruned (8.6): no hash, no size.
+func prunedEntry(name string, mode *int16) core.TreeEntry {
+	m := core.ModeFile
+	if mode != nil {
+		m = core.Mode(*mode)
+	}
+	return core.TreeEntry{Name: name, Type: entryType(m), Mode: m, Pruned: true}
 }

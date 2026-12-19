@@ -265,19 +265,6 @@ func matchSegs(p, s []string) bool {
 	return match(0, 0)
 }
 
-// RetentionMatcher implements core.RetentionMatcher with globMatch.
-type RetentionMatcher struct{}
-
-func (RetentionMatcher) Match(set core.RetentionRuleSet, rel string) *core.RetentionRule {
-	for i := range set.Rules {
-		if globMatch(set.Rules[i].Pattern, rel) {
-			r := set.Rules[i]
-			return &r
-		}
-	}
-	return nil
-}
-
 // strategyFor returns the first matching merge rule's strategy; unmatched
 // paths use text (binary content conflicts inside the merger, 7.5).
 func strategyFor(rules []core.MergeRule, rel string) core.Strategy {
