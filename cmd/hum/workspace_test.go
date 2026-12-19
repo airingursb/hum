@@ -1,12 +1,15 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/client"
 	"github.com/airingursb/hum/internal/client/clienttest"
 )
 
@@ -91,6 +94,122 @@ func fakeWS(t *testing.T, srv *clienttest.Server) string {
 		t.Fatalf("checkout: %d %s", r.code, r.stdout)
 	}
 	return filepath.Join(tmp, "w")
+}
+
+func TestWorkspaceFakeFlow(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "one\n", "/hum/docs/b.md": "two\n", "/hum/c.md": "three\n"})
+	defer srv.Close()
+	dir := fakeWS(t, srv)
+
+	if b, _ := os.ReadFile(filepath.Join(dir, "docs/b.md")); string(b) != "two\n" {
+		t.Fatalf("docs/b.md = %q", b)
+	}
+	var st wsState
+	raw, err := os.ReadFile(filepath.Join(dir, ".hum/local/state.json"))
+	if err != nil || json.Unmarshal(raw, &st) != nil {
+		t.Fatalf("index: %v", err)
+	}
+	if st.Prefix != "/hum/" || st.Line != "main" || st.BaseSeq != 1 || len(st.Files) != 3 || st.Files["a.md"].Blob != clienttest.Blob("one\n") {
+		t.Fatalf("index = %+v", st)
+	}
+
+	// draft view and checkout agree here, so make the draft view differ:
+	// the write must still send the blob recorded at checkout
+	if err := os.WriteFile(filepath.Join(dir, "a.md"), []byte("ONE\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "c.md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "docs/new.md"), []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, srv, env{wdKey: filepath.Join(dir, "docs")}, "", "status")
+	if r.code != 0 {
+		t.Fatalf("status: %s", r.stdout)
+	}
+	got := map[string]string{}
+	for _, x := range r.out(t)["changes"].([]any) {
+		m := x.(map[string]any)
+		got[m["path"].(string)] = m["status"].(string)
+	}
+	if !sameMap(got, map[string]string{"/hum/a.md": "modified", "/hum/c.md": "deleted", "/hum/docs/new.md": "added"}) {
+		t.Fatalf("status = %v", got)
+	}
+
+	r = run(t, srv, env{wdKey: dir}, "", "write", "-m", "ws edit")
+	if r.code != 0 {
+		t.Fatalf("write: %s", r.stdout)
+	}
+	var body struct {
+		ExpectedRev int             `json:"expected_rev"`
+		Changes     []client.Change `json:"changes"`
+	}
+	var open struct {
+		Title string   `json:"title"`
+		Paths []string `json:"paths"`
+		Base  string   `json:"base"`
+	}
+	for _, q := range srv.Requests() {
+		switch {
+		case q.Method == "POST" && q.Path == "/drafts":
+			_ = json.Unmarshal([]byte(q.Body), &open)
+		case strings.HasSuffix(q.Path, "/changes"):
+			_ = json.Unmarshal([]byte(q.Body), &body)
+		}
+	}
+	if open.Title != "ws edit" || open.Base != "main@1" || strings.Join(open.Paths, ",") != "/hum/a.md,/hum/c.md,/hum/docs/new.md" {
+		t.Fatalf("open draft = %+v", open)
+	}
+	ops := map[string]string{}
+	for _, ch := range body.Changes {
+		base := ""
+		if ch.BaseBlob != nil {
+			base = *ch.BaseBlob
+		}
+		ops[ch.Path] = ch.Op + " " + base
+	}
+	want := map[string]string{"/hum/a.md": "modify " + clienttest.Blob("one\n"), "/hum/c.md": "delete " + clienttest.Blob("three\n"), "/hum/docs/new.md": "add "}
+	if !sameMap(ops, want) || body.ExpectedRev != 0 {
+		t.Fatalf("changes = %v (rev %d)", ops, body.ExpectedRev)
+	}
+	// nothing new: no request with changes
+	n := len(srv.Requests())
+	if r := run(t, srv, env{wdKey: dir}, "", "write"); r.code != 0 {
+		t.Fatalf("second write: %s", r.stdout)
+	}
+	for _, q := range srv.Requests()[n:] {
+		if strings.HasSuffix(q.Path, "/changes") {
+			t.Fatal("second write sent changes")
+		}
+	}
+	// a second edit of a.md goes out against what the workspace wrote
+	if err := os.WriteFile(filepath.Join(dir, "a.md"), []byte("ONE!\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := run(t, srv, env{wdKey: dir}, "", "write"); r.code != 0 {
+		t.Fatalf("third write: %s", r.stdout)
+	}
+	last := srv.Requests()[len(srv.Requests())-1]
+	if !strings.Contains(last.Body, `"base_blob":"`+clienttest.Blob("ONE\n")+`"`) {
+		t.Fatalf("third write body: %s", last.Body)
+	}
+
+	r = run(t, srv, env{wdKey: dir}, "", "submit")
+	if r.code != 0 {
+		t.Fatalf("submit: %s", r.stdout)
+	}
+	if c, _ := srv.MainFile("/hum/a.md"); c != "ONE!\n" {
+		t.Fatalf("main a.md = %q", c)
+	}
+	if _, ok := srv.MainFile("/hum/c.md"); ok {
+		t.Fatal("c.md still on main")
+	}
+	r = run(t, srv, env{wdKey: dir}, "", "status")
+	out := r.out(t)
+	if len(out["changes"].([]any)) != 0 || out["base"] != "main@2" || out["draft"] != nil {
+		t.Fatalf("status after submit: %v", out)
+	}
 }
 
 func TestWorkspaceSameSecondEdit(t *testing.T) {

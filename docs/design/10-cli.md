@@ -33,7 +33,7 @@
 | 读 | `hum blame` | 逐行来源 | `hum blame /hum/internal/merge/diff3.go` | 后面 |
 | 工作区 | `hum checkout` | 稀疏检出：只把这些目录的文件摆到本机。`--profile` 按 `.hum/workspace.yaml` 把依赖一起检出（10.6）；本机缓存里有的不下载 | `hum checkout /hum/ --dir ~/work/hum`<br>`hum checkout --profile api` | 有（`--profile`、本机缓存、`--repair` 后面，见 10.2.1） |
 | 工作区 | `hum status` | 本机改了什么（和基线比）、当前草稿和修订号、有没有冲突 | `hum status` | 有（10.2.1） |
-| 工作区 | `hum sync` | 把草稿基线和工作区跟到最新：只下载变了的文件，本机改动保留，合不上的写冲突标记 | `hum sync`<br>`hum sync d_01JFR2 --to main@1240` | 有 |
+| 工作区 | `hum sync` | 把草稿基线和工作区跟到最新：只下载变了的文件，本机改动保留，合不上的写冲突标记 | `hum sync`<br>`hum sync d_01JFR2 --to main@1240` | 有（10.2.1） |
 | 工作区 | `hum follow` | 跟随器：订阅合入事件，一直把一个本地目录更新到最新主线。给还要读本地文件的服务用，目录只读 | `hum follow /kb/ /srv/kb` | 后面 |
 | 草稿 | `hum draft new` | 开草稿，先声明路径范围；返回里带活跃改动提示。`--on` 叠在别的草稿上 | `hum draft new "diff3: keep trailing newline" --paths /hum/internal/merge/`<br>`hum draft new "api for B" --paths /hum/api/ --on d_01JFQ8` | 有（`--on` 周日） |
 | 草稿 | `hum draft list` / `show` | 列我的草稿；看一个草稿的状态、修订、改动、冲突 | `hum draft list --state open` | 有 |
@@ -41,11 +41,11 @@
 | 草稿 | `hum draft abandon` / `restore` | 放弃；关闭后 30 天内恢复 | `hum draft abandon d_01JFR2` | 有 |
 | 草稿 | `hum draft fork` | 从某个修订派生一个平行草稿 | `hum draft fork d_01JFR2@r2 "try plan B"` | 后面 |
 | 草稿 | `hum draft child` | 开子草稿：`hum submit` 子草稿时合进父草稿，不进主线 | `hum draft child d_01JFR2 "frontend part" --paths /app/web/` | 后面 |
-| 草稿 | `hum write` | 写进草稿，生成新修订。带路径：写这几个文件（内容来自工作区的同名文件、`--from` 文件或标准输入）；不带路径：把工作区里改了的文件都写进去。没上传的内容先传进这个草稿的暂存区 | `hum write /hum/internal/merge/diff3.go --from ./diff3.go`<br>`cat x \| hum write /hum/a.md --draft d_01JFR2`<br>`hum write -m "fix eol"` | 有 |
+| 草稿 | `hum write` | 写进草稿，生成新修订。带路径：写这几个文件（内容来自工作区的同名文件、`--from` 文件或标准输入）；不带路径：把工作区里改了的文件都写进去。没上传的内容先传进这个草稿的暂存区 | `hum write /hum/internal/merge/diff3.go --from ./diff3.go`<br>`cat x \| hum write /hum/a.md --draft d_01JFR2`<br>`hum write -m "fix eol"` | 有（不带路径的见 10.2.1；带相对路径、从工作区同名文件取内容的后面） |
 | 草稿 | `hum rm` / `hum mv` | 在草稿里删除、改名（改名 = 删旧 + 从旧路径拷一份加新） | `hum mv d_01JFR2 /hum/Foo.ts /hum/foo2.ts` | 有 |
 | 草稿 | `hum conflicts` | 看草稿里还没解决的冲突：哪个文件、哪几行、两边内容、对面是谁改的 | `hum conflicts d_01JFR2` | 有 |
-| 草稿 | `hum resolve` | 按一种方式解决一个冲突：`--take draft`（用草稿自己的）/ `target`（用要合进去的那一边的）/ `file`（用本地这个文件的内容，配 `--from`）；在工作区里删掉冲突标记后不带参数跑也行 | `hum resolve d_01JFR2 /hum/x.go --take target` | 有 |
-| 合入 | `hum submit` | 合入主线（子草稿合进父草稿）。在工作区里会先把还没写进草稿的改动写进去。合不上返回结构化冲突和下一步命令 | `hum submit`<br>`hum submit d_01JFR2 --rev 3` | 有 |
+| 草稿 | `hum resolve` | 按一种方式解决一个冲突：`--take draft`（用草稿自己的）/ `target`（用要合进去的那一边的）/ `file`（用本地这个文件的内容，配 `--from`）；在工作区里删掉冲突标记后不带参数跑也行 | `hum resolve d_01JFR2 /hum/x.go --take target` | 有（工作区里不带 `--take`：10.2.1） |
+| 合入 | `hum submit` | 合入主线（子草稿合进父草稿）。在工作区里会先把还没写进草稿的改动写进去。合不上返回结构化冲突和下一步命令 | `hum submit`<br>`hum submit d_01JFR2 --rev 3` | 有（工作区里：10.2.1） |
 | 合入 | `hum revert` | 给一个变更集生成回滚草稿 | `hum revert main@1237` | 后面 |
 | 评审 | `hum review status` | 还差谁批、哪些文件规则自动放行、缺什么验证证据 | `hum review status d_01JFR2` | 后面 |
 | 评审 | `hum review approve` / `request-changes` | 批准或要求修改，绑定当前修订 | `hum review approve d_01JFR2 --rev 3` | 后面 |
@@ -103,7 +103,11 @@ v0.1 做到的样子，和上表、10.2、10.3 不一样的地方都写在这里
 - **`hum checkout <前缀> [--dir 目录] [--ref 版本]`**：目录必须不存在或是空的（不给 `--dir` 用前缀最后一段）。第一次 `GET /tree` 定下版本（`main@N`，草稿不能检出），之后逐个目录列到底、`files:batchGet` 每批最多 100 个读内容，超过 1 MB 的按 `download_url` 下载；每个文件都核对 sha256。`exec` 摆成可执行，软链只摆指向工作区里面的，外部子模块不摆（记下原因，以后也不扫）。中途失败时删掉自己建的目录。本机缓存（10.5）还没有，每次检出都从服务端读。
 - **扫描**照 10.3：跳过任何一层的 `.git/`、`.hum/local/`；进版本库的 `.hum/`（`merge.yaml` 这些）照常算文件。`.gitignore`、`.humignore` 支持常用写法（`!`、结尾 `/`、开头或中间的 `/` 锚定、`**`、`*?[]`），索引里有的文件永远不算忽略（和 git 一样）。不带路径的 `hum write` 会把没忽略的新文件都写进去（等于 `git add -A`），构建产物要写进忽略文件。
 - **`hum status`**（和不带参数的 `hum diff`）：每个改动的路径和种类（`modified`、`added`、`deleted`、`mode`），已经写进草稿的标 `written`，`unwritten` 是还没写进草稿的个数，`conflicts` 是还有冲突的路径；草稿取 `--draft`、`HUM_DRAFT`、索引，读得到时带上状态、修订号和基线。不连服务端也能看本机改动。
-- **还没做的**：不带路径的 `hum write`、工作区里的 `hum sync`、`hum resolve`、`hum submit`（下一个提交）、`--profile` 和 `.hum/workspace.yaml`（10.6）、本机内容缓存（10.5）、`hum checkout --repair`、工作区里 `hum diff --patch`、带相对路径的 `hum write <路径>`（D23，内容取工作区同名文件）和其它命令的相对路径、本地 git 外壳（10.7）。
+- **不带路径的 `hum write`**：把相对「干净的一边」（本工作区上次写进草稿的内容，没写过就是基线）改了的文件写成一个修订（超过 1000 个文件或 12 MB 分几批），`base_blob` 取索引里记的，不读草稿视图（07 写入第 7 步）：基线以后别人合入过的文件，合入时走三方合并或 `MERGE_CONFLICT`，不会被盖掉。超过 1 MB 的先 `PUT /drafts/{id}/uploads/{sha256}` 再用 `new_blob`。可执行位变了带 `--mode exec|file`，只变权限位发 `chmod`。没有草稿时开一个：开在工作区基线上，标题取 `-m`，`--paths` 是这次改的这些文件；之后再改到范围外的文件，本工作区自己开的草稿自动 `scope --add`，别人的草稿报 `OUT_OF_DRAFT_SCOPE`。草稿的基线和工作区不一样时报 `BASE_MISMATCH`，下一步 `hum sync`。还有冲突的文件不写：服务端冲突要 `hum resolve`，本机冲突标记没删掉的跳过。
+- **工作区里的 `hum sync`**：有活着的草稿就先 `POST /drafts/{id}/rebase`（`--to` 照传），没有就跟到 `--to` 或 `GET /refs` 给的头版本；再按 `GET /diff`（旧基线到新基线）和草稿改过的文件，只读这些路径：本机没改的直接换成新内容（有草稿时是 rebase 后的草稿视图），本机改了而干净的一边没动的不碰，两边都动了的用 `internal/merge` 三方合并，合不上写冲突标记（`draft` / `base` / `target`，7.5），二进制的本机留自己的、对面存进 `.hum/local/conflicts/`；本机删了而上游改了的把上游的放回来、本机改了而上游删了的留本机的，都报出来。服务端 rebase 合不上的文件也写成冲突标记（草稿一边是本工作区写进去的内容或本机更新的改动）。有冲突时退出码 4、`MERGE_CONFLICT`，`details` 是这次同步的报告。草稿已合入：写过的内容当干净的一边，跟到最新；草稿放弃或过期：写过的内容算回本机改动，不丢。
+- **工作区里的 `hum resolve <路径>`**（不带 `--take`）：文件里没有冲突标记了，就用它的内容 `take=content` 解决服务端冲突；路径可以写相对当前目录的。
+- **工作区里的 `hum submit`**：先做一次不带路径的 `hum write`，有还没解决的冲突就不合入；合入成功后把工作区跟到合入的版本（等于一次没有草稿的 `hum sync`），下次 `hum write` 开新草稿。
+- **还没做的**：`--profile` 和 `.hum/workspace.yaml`（10.6）、本机内容缓存（10.5）、`hum checkout --repair`、工作区里 `hum diff --patch`、带相对路径的 `hum write <路径>`（D23，内容取工作区同名文件）和其它命令的相对路径、超过 1 MB 的文件在工作区里 `hum resolve`、本地 git 外壳（10.7）。
 
 ## 10.3 怎么找出本机改了什么
 

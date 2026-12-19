@@ -1,0 +1,441 @@
+package main
+
+// End-to-end tests of the workspace (#58 step two) against a whole humd in
+// this process (internal/testserver). They need PostgreSQL: set
+// HUM_TEST_PG_DSN (a role that may CREATE DATABASE); without it they skip.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/client"
+	"github.com/airingursb/hum/internal/testserver"
+)
+
+type wsEnv struct {
+	t    *testing.T
+	srv  *testserver.Server
+	c    *client.Client // the admin key
+	home string
+}
+
+func startWS(t *testing.T) *wsEnv {
+	t.Helper()
+	dsn := os.Getenv("HUM_TEST_PG_DSN")
+	if dsn == "" {
+		t.Skip("HUM_TEST_PG_DSN not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	srv, err := testserver.Start(ctx, testserver.Options{DSN: dsn})
+	if err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	t.Cleanup(srv.Close)
+	c := client.New(srv.URL, srv.AdminKey)
+	if _, err := c.CreateRepo(ctx, client.CreateRepoRequest{Name: "ws"}, ""); err != nil {
+		t.Fatalf("create repo: %v", err)
+	}
+	return &wsEnv{t: t, srv: srv, c: c, home: t.TempDir()}
+}
+
+// hum runs one command in dir as the admin key.
+func (e *wsEnv) hum(dir string, args ...string) result {
+	e.t.Helper()
+	vars := map[string]string{"HOME": e.home, "HUM_SERVER": e.srv.URL, "HUM_KEY": e.srv.AdminKey,
+		"HUM_CONFIG": filepath.Join(e.home, "none.yaml")}
+	var stdout, stderr bytes.Buffer
+	a := &app{wd: dir, stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr,
+		getenv: func(k string) string { return vars[k] }}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	code := a.run(ctx, args)
+	r := result{code, stdout.String(), stderr.String()}
+	e.t.Logf("$ hum %s -> %d %s %s", strings.Join(args, " "), code, strings.TrimSpace(r.stdout), strings.TrimSpace(r.stderr))
+	return r
+}
+
+func (e *wsEnv) humOK(dir string, args ...string) map[string]any {
+	e.t.Helper()
+	r := e.hum(dir, args...)
+	if r.code != 0 {
+		e.t.Fatalf("hum %s: exit %d: %s", strings.Join(args, " "), r.code, r.stdout)
+	}
+	return r.out(e.t)
+}
+
+// commit writes files straight to main through the API, as another writer
+// would: path -> content, "" deletes.
+func (e *wsEnv) commit(files map[string]string, exec ...string) int64 {
+	e.t.Helper()
+	ctx := context.Background()
+	var paths []string
+	for p := range files {
+		paths = append(paths, p)
+	}
+	d, err := e.c.OpenDraft(ctx, client.OpenDraftRequest{Title: "other writer", Paths: paths}, "")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var changes []client.Change
+	for p, content := range files {
+		noHints := false
+		f, err := e.c.ReadFile(ctx, client.ReadFileRequest{Path: p, Ref: "draft/" + d.DraftID, Hints: &noHints})
+		exists := err == nil && f.Exists
+		ch := client.Change{Path: p}
+		switch {
+		case content == "":
+			blob := f.Blob
+			ch.Op, ch.BaseBlob = "delete", &blob
+		case exists:
+			blob := f.Blob
+			ch.Op, ch.BaseBlob = "modify", &blob
+		default:
+			ch.Op = "add"
+		}
+		if content != "" {
+			data := []byte(content)
+			if len(data) > client.InlineContentLimit {
+				up, err := e.c.UploadContent(ctx, d.DraftID, data)
+				if err != nil {
+					e.t.Fatal(err)
+				}
+				ch.NewBlob = up.SHA256
+			} else {
+				ch.ContentB64 = client.InlineContent(data)
+			}
+			for _, x := range exec {
+				if x == p {
+					ch.Mode = "exec"
+				}
+			}
+		}
+		changes = append(changes, ch)
+	}
+	r, err := e.c.WriteChanges(ctx, d.DraftID, client.ChangesRequest{ExpectedRev: d.Rev, Changes: changes}, "")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	m, err := e.c.Merge(ctx, d.DraftID, r.Rev, "")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return m.Seq
+}
+
+func (e *wsEnv) mainFile(p string) string {
+	e.t.Helper()
+	noHints := false
+	f, err := e.c.ReadFile(context.Background(), client.ReadFileRequest{Path: p, Hints: &noHints})
+	if err != nil {
+		e.t.Fatalf("read %s: %v", p, err)
+	}
+	if f.Content == nil {
+		e.t.Fatalf("%s has no text content", p)
+	}
+	return *f.Content
+}
+
+func readFileT(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func writeFileT(t *testing.T, p, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func statusPaths(t *testing.T, out map[string]any) map[string]string {
+	t.Helper()
+	got := map[string]string{}
+	for _, x := range out["changes"].([]any) {
+		m := x.(map[string]any)
+		got[m["path"].(string)] = m["status"].(string)
+	}
+	return got
+}
+
+const threeLines = "line1\nline2\nline3\n"
+
+// checkout -> edit -> status -> write -> submit, with an exec file, an
+// ignored file and a file over 1 MB both ways.
+func TestWorkspaceE2ECheckoutWriteSubmit(t *testing.T) {
+	e := startWS(t)
+	big := strings.Repeat("0123456789abcdef", 70000) // 1.1 MB
+	seq := e.commit(map[string]string{
+		"/ws/a.txt": threeLines, "/ws/sub/run.sh": "#!/bin/sh\necho hi\n",
+		"/ws/big.txt": big, "/ws/.gitignore": "*.log\nbuild/\n",
+	}, "/ws/sub/run.sh")
+
+	tmp := t.TempDir()
+	out := e.humOK(tmp, "checkout", "/ws/", "--dir", "w")
+	dir := filepath.Join(tmp, "w")
+	if out["base"] != "main@"+itoa(seq) || out["files"].(float64) != 4 {
+		t.Fatalf("checkout: %v", out)
+	}
+	if readFileT(t, filepath.Join(dir, "a.txt")) != threeLines || readFileT(t, filepath.Join(dir, "big.txt")) != big {
+		t.Fatal("checked-out content differs")
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "sub/run.sh")); err != nil || fi.Mode()&0o111 == 0 {
+		t.Fatalf("run.sh not executable: %v %v", fi, err)
+	}
+	if out := e.humOK(dir, "status"); len(out["changes"].([]any)) != 0 || out["draft"] != nil {
+		t.Fatalf("fresh status: %v", out)
+	}
+
+	// a second checkout into a non-empty directory is refused
+	if r := e.hum(tmp, "checkout", "/ws/", "--dir", "w"); r.code != apierr.ExitUsage {
+		t.Fatalf("checkout into non-empty dir: %d %s", r.code, r.stdout)
+	}
+
+	writeFileT(t, filepath.Join(dir, "a.txt"), "LINE1\nline2\nline3\n")
+	writeFileT(t, filepath.Join(dir, "new/c.txt"), "new file\n")
+	writeFileT(t, filepath.Join(dir, "debug.log"), "ignored\n")
+	writeFileT(t, filepath.Join(dir, "build/out.txt"), "ignored too\n")
+	writeFileT(t, filepath.Join(dir, "big.txt"), big+"tail\n")
+	if err := os.Chmod(filepath.Join(dir, "sub/run.sh"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(dir, "sub")
+	got := statusPaths(t, e.humOK(sub, "status")) // from a subdirectory
+	want := map[string]string{"/ws/a.txt": "modified", "/ws/new/c.txt": "added", "/ws/big.txt": "modified", "/ws/sub/run.sh": "mode"}
+	if !sameMap(got, want) {
+		t.Fatalf("status = %v, want %v", got, want)
+	}
+	if d := statusPaths(t, e.humOK(dir, "diff")); !sameMap(d, want) {
+		t.Fatalf("diff = %v", d)
+	}
+
+	w := e.humOK(dir, "write", "-m", "edit in a workspace")
+	ws := w["workspace"].(map[string]any)
+	if ws["opened"] != true || len(ws["written"].([]any)) != 4 {
+		t.Fatalf("write: %v", w)
+	}
+	id := w["draft_id"].(string)
+	st := e.humOK(dir, "status")
+	if st["unwritten"].(float64) != 0 || st["draft"].(map[string]any)["draft_id"] != id {
+		t.Fatalf("status after write: %v", st)
+	}
+	// writing again with nothing new is a no-op
+	if w2 := e.humOK(dir, "write"); len(w2["workspace"].(map[string]any)["written"].([]any)) != 0 {
+		t.Fatalf("second write: %v", w2)
+	}
+	// one more edit, outside the declared paths: the workspace's own draft grows
+	writeFileT(t, filepath.Join(dir, "d.txt"), "d\n")
+	if err := os.Remove(filepath.Join(dir, "new/c.txt")); err != nil {
+		t.Fatal(err)
+	}
+	e.humOK(dir, "write", "-m", "more")
+
+	s := e.humOK(dir, "submit")
+	if s["merged"] != true {
+		t.Fatalf("submit: %v", s)
+	}
+	if e.mainFile("/ws/a.txt") != "LINE1\nline2\nline3\n" || e.mainFile("/ws/d.txt") != "d\n" {
+		t.Fatal("main lacks the workspace's edits")
+	}
+	noHints := false
+	if f, err := e.c.ReadFile(context.Background(), client.ReadFileRequest{Path: "/ws/sub/run.sh", Hints: &noHints}); err != nil || f.Mode != "file" {
+		t.Fatalf("run.sh on main: %+v %v", f, err)
+	}
+	if f, err := e.c.ReadFile(context.Background(), client.ReadFileRequest{Path: "/ws/big.txt", Hints: &noHints}); err != nil || f.Blob != client.BlobOf([]byte(big+"tail\n")) {
+		t.Fatalf("big.txt on main: %+v %v", f, err)
+	}
+	if f, err := e.c.ReadFile(context.Background(), client.ReadFileRequest{Path: "/ws/new/c.txt", Hints: &noHints}); err == nil && f.Exists {
+		t.Fatal("new/c.txt should be gone after write+rm")
+	}
+	if f, err := e.c.ReadFile(context.Background(), client.ReadFileRequest{Path: "/ws/debug.log", Hints: &noHints}); err == nil && f.Exists {
+		t.Fatal("ignored file was written")
+	}
+	st = e.humOK(dir, "status")
+	if len(st["changes"].([]any)) != 0 || st["draft"] != nil || st["base"] != "main@"+itoa(int64(s["seq"].(float64))) {
+		t.Fatalf("status after submit: %v", st)
+	}
+}
+
+// A stale workspace: another writer changed a file after checkout. The
+// later submit merges three-way, or answers MERGE_CONFLICT; it never
+// overwrites the other change. Then hum sync shows the conflict as markers
+// and hum resolve settles it from the file.
+func TestWorkspaceE2EStaleWorkspace(t *testing.T) {
+	e := startWS(t)
+	e.commit(map[string]string{"/ws/a.txt": threeLines, "/ws/b.txt": threeLines})
+	tmp := t.TempDir()
+	e.humOK(tmp, "checkout", "/ws/", "--dir", "w")
+	dir := filepath.Join(tmp, "w")
+
+	// other writer: line3 of a.txt, line1 of b.txt
+	e.commit(map[string]string{"/ws/a.txt": "line1\nline2\nOTHER3\n", "/ws/b.txt": "OTHER1\nline2\nline3\n"})
+
+	// different lines of a.txt: three-way merge keeps both
+	writeFileT(t, filepath.Join(dir, "a.txt"), "MINE1\nline2\nline3\n")
+	e.humOK(dir, "write", "-m", "a")
+	s := e.humOK(dir, "submit")
+	if s["merged"] != true {
+		t.Fatalf("submit: %v", s)
+	}
+	if got := e.mainFile("/ws/a.txt"); got != "MINE1\nline2\nOTHER3\n" {
+		t.Fatalf("a.txt on main = %q, want both changes", got)
+	}
+	// the workspace moved on and now holds the merged file
+	if got := readFileT(t, filepath.Join(dir, "a.txt")); got != "MINE1\nline2\nOTHER3\n" {
+		t.Fatalf("workspace a.txt after submit = %q", got)
+	}
+
+	// a stale edit of the same line: MERGE_CONFLICT, main keeps the other side
+	e.commit(map[string]string{"/ws/b.txt": "AGAIN1\nline2\nline3\n"})
+	writeFileT(t, filepath.Join(dir, "b.txt"), "MINE1\nline2\nline3\n")
+	r := e.hum(dir, "submit")
+	if r.code != apierr.ExitReread || r.errCode(t) != string(apierr.MergeConflict) {
+		t.Fatalf("stale submit: %d %s", r.code, r.stdout)
+	}
+	if got := e.mainFile("/ws/b.txt"); got != "AGAIN1\nline2\nline3\n" {
+		t.Fatalf("b.txt on main = %q, the other writer's change is lost", got)
+	}
+
+	// hum sync: the draft moves on, the conflict shows as markers
+	r = e.hum(dir, "sync")
+	if r.code != apierr.ExitReread || r.errCode(t) != string(apierr.MergeConflict) {
+		t.Fatalf("sync: %d %s", r.code, r.stdout)
+	}
+	b := readFileT(t, filepath.Join(dir, "b.txt"))
+	if !strings.Contains(b, "<<<<<<< draft\nMINE1\n") || !strings.Contains(b, "=======\nAGAIN1\n>>>>>>> target\n") {
+		t.Fatalf("b.txt markers:\n%s", b)
+	}
+	st := e.humOK(dir, "status")
+	if c := st["conflicts"].([]any); len(c) != 1 || c[0] != "/ws/b.txt" {
+		t.Fatalf("status conflicts: %v", st)
+	}
+	// resolving with markers still in is refused; write skips the file
+	if r := e.hum(dir, "resolve", "b.txt"); r.code == 0 {
+		t.Fatalf("resolve with markers: %s", r.stdout)
+	}
+	writeFileT(t, filepath.Join(dir, "b.txt"), "BOTH1\nline2\nline3\n")
+	e.humOK(dir, "resolve", "b.txt")
+	s = e.humOK(dir, "submit")
+	if s["merged"] != true || e.mainFile("/ws/b.txt") != "BOTH1\nline2\nline3\n" {
+		t.Fatalf("submit after resolve: %v / %q", s, e.mainFile("/ws/b.txt"))
+	}
+}
+
+// hum sync with unwritten local edits and no draft: untouched files are
+// updated, edited ones merged, clashing ones get local markers, and write
+// refuses to send a file that still has them.
+func TestWorkspaceE2ESyncLocalEdits(t *testing.T) {
+	e := startWS(t)
+	e.commit(map[string]string{"/ws/a.txt": threeLines, "/ws/b.txt": threeLines, "/ws/c.txt": threeLines})
+	tmp := t.TempDir()
+	e.humOK(tmp, "checkout", "/ws/", "--dir", "w")
+	dir := filepath.Join(tmp, "w")
+
+	writeFileT(t, filepath.Join(dir, "a.txt"), "MINE1\nline2\nline3\n")
+	writeFileT(t, filepath.Join(dir, "b.txt"), "MINE1\nline2\nline3\n")
+	seq := e.commit(map[string]string{"/ws/a.txt": "line1\nline2\nUP3\n", "/ws/b.txt": "UP1\nline2\nline3\n",
+		"/ws/c.txt": "c changed\n", "/ws/new.txt": "new\n"})
+
+	r := e.hum(dir, "sync")
+	if r.code != apierr.ExitReread {
+		t.Fatalf("sync: %d %s", r.code, r.stdout)
+	}
+	var det wsSyncReport
+	ce := r.out(t)["error"].(map[string]any)
+	raw, _ := json.Marshal(ce["details"])
+	_ = json.Unmarshal(raw, &det)
+	if det.To != "main@"+itoa(seq) || len(det.Conflicts) != 1 || det.Conflicts[0].Path != "/ws/b.txt" || det.Conflicts[0].Where != "local" {
+		t.Fatalf("sync report: %+v", det)
+	}
+	if got := readFileT(t, filepath.Join(dir, "a.txt")); got != "MINE1\nline2\nUP3\n" {
+		t.Fatalf("a.txt = %q", got)
+	}
+	if readFileT(t, filepath.Join(dir, "c.txt")) != "c changed\n" || readFileT(t, filepath.Join(dir, "new.txt")) != "new\n" {
+		t.Fatal("untouched files were not updated")
+	}
+	got := statusPaths(t, e.humOK(dir, "status"))
+	if !sameMap(got, map[string]string{"/ws/a.txt": "modified", "/ws/b.txt": "modified"}) {
+		t.Fatalf("status after sync: %v", got)
+	}
+	w := e.humOK(dir, "write")
+	ws := w["workspace"].(map[string]any)
+	if len(ws["written"].([]any)) != 1 || len(ws["skipped"].([]any)) != 1 {
+		t.Fatalf("write with markers: %v", w)
+	}
+	writeFileT(t, filepath.Join(dir, "b.txt"), "UP1+MINE1\nline2\nline3\n")
+	e.humOK(dir, "write")
+	if s := e.humOK(dir, "submit"); s["merged"] != true {
+		t.Fatalf("submit: %v", s)
+	}
+	if e.mainFile("/ws/b.txt") != "UP1+MINE1\nline2\nline3\n" || e.mainFile("/ws/a.txt") != "MINE1\nline2\nUP3\n" {
+		t.Fatal("main lacks the merged edits")
+	}
+}
+
+// hum sync with a live draft: the server rebases the draft (auto-merging
+// what it wrote), the workspace takes the merged content, and an unwritten
+// edit on top of a written file is merged locally.
+func TestWorkspaceE2ESyncLiveDraft(t *testing.T) {
+	e := startWS(t)
+	five := "l1\nl2\nl3\nl4\nl5\n"
+	e.commit(map[string]string{"/ws/a.txt": five, "/ws/b.txt": five})
+	tmp := t.TempDir()
+	e.humOK(tmp, "checkout", "/ws/", "--dir", "w")
+	dir := filepath.Join(tmp, "w")
+
+	writeFileT(t, filepath.Join(dir, "a.txt"), "MINE1\nl2\nl3\nl4\nl5\n")
+	id := e.humOK(dir, "write", "-m", "a")["draft_id"].(string)
+	writeFileT(t, filepath.Join(dir, "a.txt"), "MINE1\nl2\nMINE3\nl4\nl5\n") // not written
+	seq := e.commit(map[string]string{"/ws/a.txt": "l1\nl2\nl3\nl4\nUP5\n", "/ws/b.txt": "b up\n"})
+
+	s := e.humOK(dir, "sync")
+	ws := s["workspace"].(map[string]any)
+	if ws["to"] != "main@"+itoa(seq) || ws["draft_id"] != id || len(ws["merged"].([]any)) != 1 {
+		t.Fatalf("sync: %v", s)
+	}
+	if got := readFileT(t, filepath.Join(dir, "a.txt")); got != "MINE1\nl2\nMINE3\nl4\nUP5\n" {
+		t.Fatalf("a.txt = %q", got)
+	}
+	if readFileT(t, filepath.Join(dir, "b.txt")) != "b up\n" {
+		t.Fatal("b.txt not updated")
+	}
+	st := e.humOK(dir, "status")
+	if st["unwritten"].(float64) != 1 || st["base"] != "main@"+itoa(seq) {
+		t.Fatalf("status: %v", st)
+	}
+	if s := e.humOK(dir, "submit"); s["merged"] != true {
+		t.Fatalf("submit: %v", s)
+	}
+	if got := e.mainFile("/ws/a.txt"); got != "MINE1\nl2\nMINE3\nl4\nUP5\n" {
+		t.Fatalf("main a.txt = %q", got)
+	}
+}
+
+func sameMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+func itoa(n int64) string { return strconv.FormatInt(n, 10) }

@@ -36,12 +36,14 @@ Usage:
   hum draft abandon [<draft>] [--reason R]     (also: hum abandon)
   hum draft restore [<draft>]
   hum write <path> [--from <file>|-] [--draft <draft>] [--base-blob sha256:...] [--rev N] [-m msg] [--mode file|exec]
+  hum write [-m msg] [--draft <draft>]          (in a workspace: every changed file)
   hum rm [<draft>] <path>... [--rev N] [-m msg]
   hum mv [<draft>] <from> <to> [--rev N] [-m msg]
   hum conflicts [<draft>]
-  hum sync [<draft>] [--to main@N] [--rev N]   (no workspace: moves the draft's base)
+  hum sync [<draft>] [--to main@N] [--rev N]   (in a workspace: also its files; else the draft's base)
   hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
-  hum submit [<draft>] [--rev N]
+  hum resolve <path>...                        (in a workspace: the file, markers removed)
+  hum submit [<draft>] [--rev N]               (in a workspace: writes unwritten changes first)
   hum checkout <prefix> [--dir <dir>] [--ref V] (files under prefix into a new workspace)
   hum status                                   (also: hum diff with no arguments)
   hum auth set [--server URL] [--key-file FILE] [--output json|human]
