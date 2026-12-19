@@ -22,7 +22,9 @@ HUM_TEST_PG_DSN=... HUM_DRILL_FULL=1 go test -count=1 -v ./tests/drill/ -args -d
 
 `-short` 时跳过。它生成的 JSON 和 Markdown 报告（报告里记了用的规模）可以当作下面演练记录的格式参考。
 
-演练测试直接调库函数（`backup.Export`/`Restore`、`verify.Run`、`gitbridge` 的 `Bundle`/`OpenRepoBundle`），bundle 的级别用和 humbundle 相同的口径在各自的库上算（见第 4 步），不经过命令行；`tools/humbackup`、`tools/humverify`、`tools/humbundle` 的参数接线只在各 tools 自己的测试和下面的手工演练里覆盖。
+演练测试覆盖多级别存放：对象存储用 `store.OpenLevelRouter` 打开，主目录之外给级别 2 单独一个目录（相当于 `HUM_FS_DIR` 加级别配置里级别 2 的 `storage.dir`）；造完历史、导出之前，把只有 `kb` 仓引用的内容对象移到级别 2（`blobs.level` 改成 2，对象搬到级别 2 的键、落在级别 2 的目录里）。于是 `kb` 的最高级别是 2，`app`、`edge` 是默认级别 1。演练核：主目录里没有级别 2 的内容对象；两边库上 `kb` 的 `RepoLevel` 都是 2，bundle 键在 `backup/bundles/l2/` 下，文件只在级别 2 的目录里、主目录里没有；`app`、`edge` 的是 1，键在 `backup/bundles/l1/` 下，文件只在主目录里；校验读 `kb` 的内容、打 bundle、按仓/级别/日期读回克隆比树都要从各自的目录读到。报告的 bundle 表多一列「所在目录」。
+
+演练测试直接调库函数（`backup.Export`/`Restore`、`verify.Run`、`gitbridge` 的 `Bundle`/`OpenRepoBundle`），bundle 的级别用和 humbundle 相同的口径在各自的库上算（`store.RepoLevel`，见第 4 步），不经过命令行；`tools/humbackup`、`tools/humverify`、`tools/humbundle` 的参数接线只在各 tools 自己的测试和下面的手工演练里覆盖。
 
 ## 准备
 

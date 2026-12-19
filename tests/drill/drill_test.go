@@ -19,6 +19,16 @@
 //     key from before levels (backup/bundles/<repo>/<day>.bundle) is still
 //     read back.
 //
+// Content is stored at two levels: the object store is a store.LevelRouter
+// (OpenLevelRouter) on a main directory with level 2 in a directory of its
+// own, and before the export every blob that only kb refers to is moved to
+// level 2 (its blobs row and its object; restrictRepo). So kb's highest
+// level is 2 and the other repos' is the default level 1: verify reads kb's
+// content from the level 2 directory, kb's bundle is stored under
+// backup/bundles/l2/ in that directory and nowhere in the main one, the
+// other repos' bundles under backup/bundles/l1/ in the main directory and
+// nowhere in the level 2 one, and both are read back from where they are.
+//
 // Each step's time, row counts, object counts and bundle sizes go into a
 // JSON and a Markdown report under t.TempDir() (and, to keep them, under the
 // directory given with -drill.out or $HUM_DRILL_OUT); the summary is logged
@@ -102,6 +112,15 @@ var committer = gb.Identity{Name: "hum", Email: "hum@noreply.example.com"}
 
 var repoNames = []string{"kb", "app", "edge"} // edge is imported from git
 
+// restrictedRepo's own content is moved to restrictedLevel before the
+// export (restrictRepo); restrictedLevel has a directory of its own in the
+// drill's object store. The other repos stay at the default level, on the
+// main directory.
+const (
+	restrictedRepo  = "kb"
+	restrictedLevel = core.Level(2)
+)
+
 var drillOut = flag.String("drill.out", "", "also write the drill report into this directory (default $HUM_DRILL_OUT)")
 
 // ---------------------------------------------------------------------------
@@ -111,13 +130,13 @@ type hum struct {
 	t       *testing.T
 	ctx     context.Context
 	db      *pgtest.DB
-	objects *store.FSStore
+	objects *store.LevelRouter
 	svc     *pgcore.Service
 	bridge  *gb.Bridge
 	root    core.Caller
 }
 
-func newHum(t *testing.T, db *pgtest.DB, objects *store.FSStore) *hum {
+func newHum(t *testing.T, db *pgtest.DB, objects *store.LevelRouter) *hum {
 	t.Helper()
 	svc, err := pgcore.New(pgcore.Config{Pool: db.Pool, Objects: objects, Merger: merge.Merger{}})
 	if err != nil {
@@ -137,6 +156,56 @@ func (h *hum) repoLevel(repo string) core.Level {
 	level, err := store.RepoLevel(h.ctx, h.db.Pool, prefix, core.DefaultLevelConfig().Default)
 	h.must(err)
 	return level
+}
+
+// restrictRepo moves every blob that only repo's files refer to (interval
+// rows of any line, open or closed) from the default level to level, the
+// way a reclassify of the whole repo would leave it: the blobs row gets the
+// new level and the object moves to the new level's key, which the router
+// puts in that level's backend. Blobs that files of another repo refer to
+// as well stay where they are. Returns how many blobs moved.
+func (h *hum) restrictRepo(repo string, level core.Level) int {
+	h.t.Helper()
+	def := core.DefaultLevelConfig().Default
+	var prefix string
+	h.must(h.db.Pool.QueryRow(h.ctx, `SELECT prefix FROM repos WHERE name = $1`, repo).Scan(&prefix))
+	like := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(prefix) + "%"
+	rows, err := h.db.Pool.Query(h.ctx, `SELECT b.sha256, b.compression FROM blobs b
+	  WHERE b.level = $2
+	    AND EXISTS (SELECT 1 FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
+	                WHERE pv.blob = b.sha256 AND p.path LIKE $1 ESCAPE '\')
+	    AND NOT EXISTS (SELECT 1 FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
+	                    WHERE pv.blob = b.sha256 AND p.path NOT LIKE $1 ESCAPE '\')
+	    AND NOT EXISTS (SELECT 1 FROM blobs o WHERE o.sha256 = b.sha256 AND o.level <> b.level)
+	  ORDER BY b.sha256`, like, int16(def))
+	h.must(err)
+	type blob struct {
+		sum  core.Hash
+		zstd bool
+	}
+	var move []blob
+	for rows.Next() {
+		var raw []byte
+		var comp int16
+		h.must(rows.Scan(&raw, &comp))
+		var b blob
+		copy(b.sum[:], raw)
+		b.zstd = comp == 1
+		move = append(move, b)
+	}
+	h.must(rows.Err())
+	rows.Close()
+	for _, b := range move {
+		from, to := store.BlobKey(int16(def), b.sum, b.zstd), store.BlobKey(int16(level), b.sum, b.zstd)
+		h.must(h.objects.Copy(h.ctx, from, to))
+		tag, err := h.db.Pool.Exec(h.ctx, `UPDATE blobs SET level = $2 WHERE sha256 = $1 AND level = $3`, b.sum[:], int16(level), int16(def))
+		h.must(err)
+		if tag.RowsAffected() != 1 {
+			h.t.Fatalf("restrict %s: blob %x: %d rows updated", repo, b.sum[:6], tag.RowsAffected())
+		}
+		h.must(h.objects.Delete(h.ctx, from))
+	}
+	return len(move)
 }
 
 func (h *hum) must(err error) {
@@ -640,6 +709,7 @@ type bundlePair struct {
 	Repo       string     `json:"repo"`
 	Level      core.Level `json:"level"`
 	Key        string     `json:"key"`         // the restored side's bundle
+	Dir        string     `json:"dir"`         // the object directory that holds it: "main" or "level N"
 	LegacyRead bool       `json:"legacy_read"` // an old-format key of the same bytes read back (5b)
 	SourceHead string     `json:"source_head"`
 	RestHead   string     `json:"restored_head"`
@@ -674,6 +744,12 @@ type report struct {
 		Imported       gb.ImportResult  `json:"imported"`
 		ContentObjects int              `json:"content_objects"`
 		ContentBytes   int64            `json:"content_bytes"`
+		// RestrictedRepo's blobs moved to RestrictedLevel; of the content
+		// objects above, RestrictedObjects are in that level's directory.
+		RestrictedRepo    string     `json:"restricted_repo"`
+		RestrictedLevel   core.Level `json:"restricted_level"`
+		RestrictedBlobs   int        `json:"restricted_blobs"`
+		RestrictedObjects int        `json:"restricted_objects"`
 	} `json:"history"`
 	Steps  []step `json:"steps"`
 	Export struct {
@@ -715,9 +791,10 @@ func (r *report) markdown() string {
 	}
 	sort.Strings(lines)
 	fmt.Fprintf(&b, "## 历史\n\n- 规模：%s（%d 个 agent × 每个 %d 笔）\n", h.Scale.Name, h.Scale.Workers, h.Scale.MergesPerWorker)
-	fmt.Fprintf(&b, "- 仓：%s\n- 线：%s\n- 主线合入 %d 笔（并发 %d 笔，REF_MOVED 重试 %d 次）\n- 开着的草稿 %d 份，冲突草稿 %d 份\n- git 导入：%d 个提交，%d 个旁支提交，legacy 线 %s@%d\n- 内容对象 %d 个，共 %d 字节\n\n",
+	fmt.Fprintf(&b, "- 仓：%s\n- 线：%s\n- 主线合入 %d 笔（并发 %d 笔，REF_MOVED 重试 %d 次）\n- 开着的草稿 %d 份，冲突草稿 %d 份\n- git 导入：%d 个提交，%d 个旁支提交，legacy 线 %s@%d\n- 内容对象 %d 个，共 %d 字节；其中 %s 仓独有的 %d 个移到级别 %d，级别 %d 目录里有 %d 个\n\n",
 		strings.Join(h.Repos, ", "), strings.Join(lines, ", "), h.Merges, h.Concurrent, h.RefMovedRetry, h.OpenDrafts, h.ConflictDrafts,
-		h.Imported.CommitsImported, h.Imported.SideCommitsMapped, h.Imported.LegacyRef, h.Imported.LegacyHeadSeq, h.ContentObjects, h.ContentBytes)
+		h.Imported.CommitsImported, h.Imported.SideCommitsMapped, h.Imported.LegacyRef, h.Imported.LegacyHeadSeq, h.ContentObjects, h.ContentBytes,
+		h.RestrictedRepo, h.RestrictedBlobs, h.RestrictedLevel, h.RestrictedLevel, h.RestrictedObjects)
 	b.WriteString("## 步骤\n\n| 步骤 | 耗时（秒） | 结果 | 说明 |\n|---|---:|---|---|\n")
 	for _, s := range r.Steps {
 		ok := "ok"
@@ -739,9 +816,9 @@ func (r *report) markdown() string {
 	for _, v := range r.Verify {
 		fmt.Fprintf(&b, "| %s | %s | %s | %v | %.3f | %s |\n", v.DB, v.Ref, v.Checks, v.OK, v.Seconds, strings.ReplaceAll(v.Summary, "|", "\\|"))
 	}
-	b.WriteString("\n## git bundle\n\n| 仓 | 级别 | 新库 bundle 键 | 原库头提交 | 新库头提交 | 一致 | 最后涉及该仓的主线版本 | hum 生成的提交 | 原库 bundle 字节 | 新库 bundle 字节 | 旧格式键能读回 |\n|---|---:|---|---|---|---|---:|---:|---:|---:|---|\n")
+	b.WriteString("\n## git bundle\n\n| 仓 | 级别 | 新库 bundle 键 | 所在目录 | 原库头提交 | 新库头提交 | 一致 | 最后涉及该仓的主线版本 | hum 生成的提交 | 原库 bundle 字节 | 新库 bundle 字节 | 旧格式键能读回 |\n|---|---:|---|---|---|---|---|---:|---:|---:|---:|---|\n")
 	for _, p := range r.Bundles {
-		fmt.Fprintf(&b, "| %s | %d | `%s` | %s | %s | %v | %d | %d | %d | %d | %v |\n", p.Repo, p.Level, p.Key, p.SourceHead, p.RestHead, p.Same, p.Seq, p.Commits, p.SourceSize, p.RestSize, p.LegacyRead)
+		fmt.Fprintf(&b, "| %s | %d | `%s` | %s | %s | %s | %v | %d | %d | %d | %d | %v |\n", p.Repo, p.Level, p.Key, p.Dir, p.SourceHead, p.RestHead, p.Same, p.Seq, p.Commits, p.SourceSize, p.RestSize, p.LegacyRead)
 	}
 	b.WriteString("\n## 从新库 bundle 克隆后逐版本比树\n\n| 仓 | 克隆里的提交 | 比过的版本 | 旁支提交（不比） | 比过的文件条目 |\n|---|---:|---:|---:|---:|\n")
 	for _, c := range r.Clones {
@@ -800,10 +877,11 @@ func (r *report) logSummary(t *testing.T) {
 	for _, s := range r.Steps {
 		t.Logf("  %-28s %8.3fs  ok=%v  %s", s.Name, s.Seconds, s.OK, s.Note)
 	}
-	t.Logf("  export %d files, %d rows, %d bytes; content objects %d (%d bytes)",
-		r.Export.Files, r.Export.Rows, r.Export.Bytes, r.History.ContentObjects, r.History.ContentBytes)
+	t.Logf("  export %d files, %d rows, %d bytes; content objects %d (%d bytes), %s: %d blobs moved to level %d, %d objects in its dir",
+		r.Export.Files, r.Export.Rows, r.Export.Bytes, r.History.ContentObjects, r.History.ContentBytes,
+		r.History.RestrictedRepo, r.History.RestrictedBlobs, r.History.RestrictedLevel, r.History.RestrictedObjects)
 	for _, p := range r.Bundles {
-		t.Logf("  bundle %-5s l%d %s head %s same=%v size %d/%d commits %d legacy_read=%v", p.Repo, p.Level, p.Key, p.RestHead, p.Same, p.SourceSize, p.RestSize, p.Commits, p.LegacyRead)
+		t.Logf("  bundle %-5s l%d %s in %s head %s same=%v size %d/%d commits %d legacy_read=%v", p.Repo, p.Level, p.Key, p.Dir, p.RestHead, p.Same, p.SourceSize, p.RestSize, p.Commits, p.LegacyRead)
 	}
 	for _, c := range r.Clones {
 		t.Logf("  clone  %-5s %d commits, %d versions compared, %d side commits, %d file entries", c.Repo, c.Commits, c.Compared, c.SideMerged, c.Files)
@@ -848,10 +926,31 @@ func TestRestoreDrill(t *testing.T) {
 		t.Skip("git binary not installed")
 	}
 	ctx := context.Background()
-	objRoot := t.TempDir()
-	objects, err := store.NewFSStore(objRoot)
+	// the object store: a main directory, and restrictedLevel in a
+	// directory of its own (HUM_FS_DIR plus storage.dir in the level config)
+	objRoot, restrictedRoot := t.TempDir(), t.TempDir()
+	objects, err := store.OpenLevelRouter(store.Levels{
+		Config:  core.DefaultLevelConfig(),
+		Storage: map[core.Level]store.LevelStorage{restrictedLevel: {Dir: restrictedRoot}},
+	}, store.MainBackend{FSDir: objRoot})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// dirOf names the object directory that holds key, as the report shows
+	// it; "" when neither does, "both" when both do.
+	dirOf := func(key string) string {
+		var in []string
+		for _, d := range []struct{ name, root string }{{"main", objRoot}, {fmt.Sprintf("level %d", restrictedLevel), restrictedRoot}} {
+			if _, err := os.Stat(filepath.Join(d.root, filepath.FromSlash(key))); err == nil {
+				in = append(in, d.name)
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+		if len(in) == 2 {
+			return "both"
+		}
+		return strings.Join(in, "")
 	}
 	src := newHum(t, pgtest.New(t), objects)
 
@@ -870,10 +969,30 @@ func TestRestoreDrill(t *testing.T) {
 	rep.History.Lines = src.refs()
 	rep.History.Merges, rep.History.Concurrent, rep.History.RefMovedRetry = hs.merges, hs.concurrent, hs.retries
 	rep.History.OpenDrafts, rep.History.ConflictDrafts, rep.History.Imported = hs.openDrafts, hs.conflictDrafts, hs.importResult
-	rep.History.ContentObjects, rep.History.ContentBytes = contentObjects(t, objRoot)
-	rep.step("0 build history", start, true, fmt.Sprintf("%d merges, %d lines", hs.merges, len(rep.History.Lines)))
+	rep.History.RestrictedRepo, rep.History.RestrictedLevel = restrictedRepo, restrictedLevel
+	rep.History.RestrictedBlobs = src.restrictRepo(restrictedRepo, restrictedLevel)
+	mainObjs, mainBytes := contentObjects(t, objRoot)
+	resObjs, resBytes := contentObjects(t, restrictedRoot)
+	rep.History.ContentObjects, rep.History.ContentBytes = mainObjs+resObjs, mainBytes+resBytes
+	rep.History.RestrictedObjects = resObjs
+	rep.step("0 build history", start, true, fmt.Sprintf("%d merges, %d lines; %d %s blobs at level %d", hs.merges, len(rep.History.Lines),
+		rep.History.RestrictedBlobs, restrictedRepo, restrictedLevel))
 	if main := rep.History.Lines["main"]; main < int64(hs.merges) {
 		t.Fatalf("main@%d after %d merges", main, hs.merges)
+	}
+	// the restricted repo's own content is at its level, in its directory
+	// and only there; the main directory holds no object of that level
+	if rep.History.RestrictedBlobs <= 0 || resObjs != rep.History.RestrictedBlobs {
+		t.Fatalf("%s: %d blobs moved to level %d, %d objects in its directory; want the same, > 0",
+			restrictedRepo, rep.History.RestrictedBlobs, restrictedLevel, resObjs)
+	}
+	if _, err := os.Stat(filepath.Join(objRoot, "blobs", fmt.Sprintf("l%d", restrictedLevel))); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("main directory has level %d blobs (stat: %v)", restrictedLevel, err)
+	}
+	var levelRows int64
+	src.must(src.db.Pool.QueryRow(ctx, `SELECT count(*) FROM blobs WHERE level = $1`, int16(restrictedLevel)).Scan(&levelRows))
+	if levelRows != int64(rep.History.RestrictedBlobs) {
+		t.Fatalf("%d blobs rows at level %d, moved %d", levelRows, restrictedLevel, rep.History.RestrictedBlobs)
 	}
 
 	// 1. logical export
@@ -1029,14 +1148,35 @@ func TestRestoreDrill(t *testing.T) {
 		if d.Commits <= 0 {
 			rep.problem(t, "bundle %s: %d commits built from hum, want > 0", repo, d.Commits)
 		}
-		// the key carries the level: backup/bundles/l{level}/<repo>/<day>.bundle
-		if want := gb.BundleKey(d.Level, repo, bundleDay); d.Key != want {
-			rep.problem(t, "bundle %s: restored key %q, want %q", repo, d.Key, want)
+		// the restricted repo at its level, the others at the default one
+		wantLevel, wantDir := core.DefaultLevelConfig().Default, "main"
+		if repo == restrictedRepo {
+			wantLevel, wantDir = restrictedLevel, fmt.Sprintf("level %d", restrictedLevel)
 		}
-		for _, r := range []gb.BundleResult{s, d} {
-			if lvl, ok, err := gb.BundleKeyLevel(r.Key); err != nil || !ok || lvl != r.Level {
-				rep.problem(t, "bundle %s: key %q has level segment %d (ok=%v, err=%v), bundle level %d", repo, r.Key, lvl, ok, err, r.Level)
+		for _, side := range []struct {
+			name string
+			h    *hum
+			r    gb.BundleResult
+		}{{"source", src, s}, {"restored", dst, d}} {
+			if lvl := side.h.repoLevel(repo); lvl != wantLevel || side.r.Level != wantLevel {
+				rep.problem(t, "bundle %s from %s: RepoLevel %d, bundle level %d, want %d", repo, side.name, lvl, side.r.Level, wantLevel)
 			}
+			// the key carries the level, and the file is in that level's
+			// directory and not in the other one
+			if lvl, ok, err := gb.BundleKeyLevel(side.r.Key); err != nil || !ok || lvl != side.r.Level {
+				rep.problem(t, "bundle %s from %s: key %q has level segment %d (ok=%v, err=%v), bundle level %d", repo, side.name, side.r.Key, lvl, ok, err, side.r.Level)
+			}
+			if !strings.HasPrefix(side.r.Key, fmt.Sprintf("backup/bundles/l%d/", wantLevel)) {
+				rep.problem(t, "bundle %s from %s: key %q, want it under backup/bundles/l%d/", repo, side.name, side.r.Key, wantLevel)
+			}
+			if got := dirOf(side.r.Key); got != wantDir {
+				rep.problem(t, "bundle %s from %s: key %q is in %q, want only in %q", repo, side.name, side.r.Key, got, wantDir)
+			}
+		}
+		rep.Bundles[len(rep.Bundles)-1].Dir = dirOf(d.Key)
+		// backup/bundles/l{level}/<repo>/<day>.bundle
+		if want := gb.BundleKey(wantLevel, repo, bundleDay); d.Key != want {
+			rep.problem(t, "bundle %s: restored key %q, want %q", repo, d.Key, want)
 		}
 	}
 
@@ -1161,7 +1301,7 @@ func TestRestoreDrill(t *testing.T) {
 	rep.step("7 detector self-check", start, caught, "corrupted one live path_versions row of the restored db: "+vr.Summary)
 }
 
-func readManifest(t *testing.T, objects *store.FSStore, key string) backup.Manifest {
+func readManifest(t *testing.T, objects core.ObjectStore, key string) backup.Manifest {
 	t.Helper()
 	rc, err := objects.Get(context.Background(), key)
 	if err != nil {
@@ -1218,7 +1358,7 @@ func gitMode(m core.Mode) string {
 // commit that stands for a hum version (built from main, Hum-Changeset
 // trailer; or imported, one to one with a legacy line version) with that
 // version under the repo's directory, read through the restored hum.
-func compareClone(t *testing.T, rep *report, h *hum, objects *store.FSStore, repo string, res gb.BundleResult, gitIDs map[core.Hash]string) (cloneCheck, bool) {
+func compareClone(t *testing.T, rep *report, h *hum, objects gb.BundleStore, repo string, res gb.BundleResult, gitIDs map[core.Hash]string) (cloneCheck, bool) {
 	t.Helper()
 	cc := cloneCheck{Repo: repo}
 	ok := true
