@@ -173,7 +173,11 @@ func TestEventsFilterActiveChangesScope(t *testing.T) {
 }
 
 // Hints are judged with the level and agent condition too, not only the
-// key's paths; a hint without a path is dropped (fail closed).
+// key's paths; a hint without a path is dropped (fail closed). A declared
+// hint names the directory asked about (/kb/), while the draft behind it
+// works below it (d_s in /kb/secret/, d_x in /kb/agents/): it stays only
+// for a key that reads all of /kb/, else the draft's title and id leak to a
+// key that cannot read where it works.
 func TestEventsFilterActiveChangesLevels(t *testing.T) {
 	a, es, db := newFilterAPI(t, kbPolicy(t))
 	filterKey(t, db, "L1", "", core.KeyPerson, lvInternal, []string{"/"})
@@ -186,6 +190,7 @@ func TestEventsFilterActiveChangesLevels(t *testing.T) {
 		`{"path":"/kb/agents/x.md","draft_id":"d_x","title":"agents-title","how":"modified"},` +
 		`{"path":"/kb/conf/pub/p.md","draft_id":"d_p","title":"pub-title","how":"modified"},` +
 		`{"path":"/kb/","draft_id":"d_s","title":"secret-title","how":"declared"},` +
+		`{"path":"/kb/","draft_id":"d_x","title":"agents-title","how":"declared"},` +
 		`{"draft_id":"d_n","title":"no-path","how":"declared"}]}`
 	id := appendRaw(t, es, core.EventDraftCreated, payload, []string{"/kb/"}, nil)
 	rows, err := es.OutboxAfter(context.Background(), 0, 10)
@@ -195,10 +200,21 @@ func TestEventsFilterActiveChangesLevels(t *testing.T) {
 	acc := store.NewKeyAccess(db.Pool, store.WithClock(func() time.Time { return filterNow }), store.WithPolicy(kbPolicy(t)))
 	kc := store.NewKeyCaller(db.Pool, store.WithClock(func() time.Time { return filterNow }))
 	want := map[string][]string{
-		"L1":   {"modified /kb/a.md", "modified /kb/agents/x.md", "declared /kb/"},
-		"L3":   {"modified /kb/a.md", "modified /kb/secret/s.md", "modified /kb/agents/x.md", "modified /kb/conf/pub/p.md", "declared /kb/"},
-		"SESS": {"modified /kb/a.md", "modified /kb/secret/s.md", "modified /kb/conf/pub/p.md", "declared /kb/"},
+		// L1 reads /kb/ itself, but not /kb/conf/ or /kb/secret/.
+		"L1": {"modified /kb/a.md", "modified /kb/agents/x.md"},
+		// L3 reads everything below /kb/: both declared hints stay.
+		"L3": {"modified /kb/a.md", "modified /kb/secret/s.md", "modified /kb/agents/x.md", "modified /kb/conf/pub/p.md", "declared /kb/", "declared /kb/"},
+		// SESS cannot read /kb/agents/.
+		"SESS": {"modified /kb/a.md", "modified /kb/secret/s.md", "modified /kb/conf/pub/p.md"},
 		"PUB":  {"modified /kb/conf/pub/p.md"},
+	}
+	// What each key must not learn at all: a draft working where it cannot
+	// read, by title and by id. SESS may read /kb/secret/, so d_s is no
+	// secret to it (its modified hint is kept); d_x in /kb/agents/ is.
+	never := map[string][]string{
+		"L1":   {"secret-title", `"d_s"`},
+		"SESS": {"agents-title", `"d_x"`},
+		"PUB":  {"secret-title", `"d_s"`, "agents-title", `"d_x"`},
 	}
 	for key, w := range want {
 		c, err := kc.Caller(context.Background(), key)
@@ -217,9 +233,60 @@ func TestEventsFilterActiveChangesLevels(t *testing.T) {
 		if strings.Contains(string(e.Data), "no-path") {
 			t.Errorf("%s: hint without a path kept: %s", key, e.Data)
 		}
+		for _, leak := range never[key] {
+			if strings.Contains(string(e.Data), leak) {
+				t.Errorf("%s: data leaks %s: %s", key, leak, e.Data)
+			}
+		}
 		out, ok, err := acc.Visible(context.Background(), events.Webhook{KeyID: key}, rows[0])
 		if err != nil || !ok || string(out.Payload) != string(e.Data) {
 			t.Errorf("%s: webhook %v %v %s, GET /events %s", key, ok, err, out.Payload, e.Data)
 		}
+	}
+}
+
+// An active_changes value that is not an array is not the 7.9 shape: the
+// filter cannot tell which parts are hints, so the whole key goes. null is
+// left as it is.
+func TestEventsFilterActiveChangesNotArray(t *testing.T) {
+	a, es, db := newFilterAPI(t, kbPolicy(t))
+	filterKey(t, db, "L1", "", core.KeyPerson, lvInternal, []string{"/"})
+	values := map[string]string{
+		"object": `{"path":"/kb/secret/s.md","draft_id":"d_s","title":"secret-title","how":"modified"}`,
+		"nested": `{"list":[{"path":"/kb/","draft_id":"d_s","title":"secret-title","how":"declared"}]}`,
+		"string": `"secret-title d_s"`,
+	}
+	ids := map[string]int64{}
+	for name, v := range values {
+		ids[name] = appendRaw(t, es, core.EventDraftCreated,
+			`{"draft_id":"d_2","paths":["/kb/"],"active_changes":`+v+`}`, []string{"/kb/"}, nil)
+	}
+	const nullData = `{"draft_id":"d_2","paths":["/kb/"],"active_changes":null}`
+	nullID := appendRaw(t, es, core.EventDraftCreated, nullData, []string{"/kb/"}, nil)
+	c, err := store.NewKeyCaller(db.Pool, store.WithClock(func() time.Time { return filterNow })).Caller(context.Background(), "L1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := seen(t, a, c)
+	for name, id := range ids {
+		e, ok := got[id]
+		if !ok {
+			t.Errorf("%s: event not delivered", name)
+			continue
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(e.Data, &m); err != nil {
+			t.Fatal(err)
+		}
+		if _, has := m["active_changes"]; has || strings.Contains(string(e.Data), "secret-title") {
+			t.Errorf("%s: active_changes kept: %s", name, e.Data)
+		}
+		if string(m["draft_id"]) != `"d_2"` {
+			t.Errorf("%s: rest of data lost: %s", name, e.Data)
+		}
+	}
+	var m map[string]json.RawMessage
+	if e := got[nullID]; json.Unmarshal(e.Data, &m) != nil || string(m["active_changes"]) != "null" {
+		t.Errorf("null: data %s, want active_changes kept as null", e.Data)
 	}
 }
