@@ -589,3 +589,48 @@ func TestRun(t *testing.T) {
 		}
 	}
 }
+
+// TestEventCommittedLateIsNotLost is the case from design 6.7: A takes
+// event_id 2, B takes 3 and commits first. The store holds 3 back while 2 is
+// open (the OutboxAfter contract), so the cursor never passes 2 and both are
+// delivered, in order, once A commits.
+func TestEventCommittedLateIsNotLost(t *testing.T) {
+	ctx := context.Background()
+	clk := newClock()
+	m := NewMemStore(clk.Now)
+	rcv := newReceiver(t, clk.Now, nil)
+	hookRow(m, "wh_1", rcv.URL)
+	d := newDispatcher(t, m, clk, nil)
+
+	appendMerged(m, "/app/a.go") // 1
+	a := m.Begin()               // 2, open
+	appendMerged(m, "/app/b.go") // 3, committed first
+	if err := d.DeliverOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(rcv.deliveries()); !equalIDs(got, []int64{1}) {
+		t.Fatalf("delivered %v while 2 is open, want [1]", got)
+	}
+	if h, _ := m.Webhook("wh_1"); h.Cursor != 1 {
+		t.Fatalf("cursor = %d while 2 is open, want 1", h.Cursor)
+	}
+
+	a.Commit(OutboxEvent{Type: core.EventDraftConflict, Paths: []string{"/app/a.go"}})
+	if err := d.DeliverOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(rcv.deliveries()); !equalIDs(got, []int64{1, 2, 3}) {
+		t.Fatalf("delivered %v, want [1 2 3]", got)
+	}
+
+	// A rolled-back id is a gap that never fills: delivery goes past it.
+	b := m.Begin()               // 4
+	appendMerged(m, "/app/c.go") // 5
+	b.Rollback()
+	if err := d.DeliverOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := ids(rcv.deliveries()); !equalIDs(got, []int64{1, 2, 3, 5}) {
+		t.Fatalf("delivered %v, want [1 2 3 5]", got)
+	}
+}

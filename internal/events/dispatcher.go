@@ -82,6 +82,10 @@ type Config struct {
 // event_id order, at least once, one worker per hook across instances (lease
 // "webhook:<hook_id>"). A failed event blocks the events after it until it is
 // delivered or the hook is paused.
+//
+// The cursor only ever moves to an id OutboxAfter returned, and the Store
+// contract says OutboxAfter never returns an id while a lower one can still
+// commit, so an event that commits after a higher one is not skipped.
 type Dispatcher struct {
 	cfg  Config
 	wake chan struct{}
