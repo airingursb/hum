@@ -161,3 +161,15 @@ func TestConflictedVerdictIgnoresEarlierRuns(t *testing.T) {
 		t.Fatalf("with ours=nil every found draft counts: %+v", c)
 	}
 }
+
+func TestCheckDuration(t *testing.T) {
+	if c := checkDuration(30 * 60); c.Status != Pass {
+		t.Fatalf("30m: %+v", c)
+	}
+	if c := checkDuration(29*60 + 59); c.Status != Skipped || !strings.Contains(c.Detail, "29m59s") {
+		t.Fatalf("29m59s: %+v", c)
+	}
+	if c := checkDuration(4); c.Status != Skipped {
+		t.Fatalf("4s: %+v", c)
+	}
+}

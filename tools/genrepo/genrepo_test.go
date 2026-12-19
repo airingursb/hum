@@ -56,13 +56,16 @@ func TestAgainstRealHumd(t *testing.T) {
 			"--appenders", "3", "--append-files", "2", "--append-rate", "8", "--append-max-bytes", "1500",
 			"--doc-writers", "1", "--doc-files", "2", "--doc-rate", "2",
 			"--conflict-writers", "1", "--conflict-files", "2", "--conflict-rate", "2",
-			"--unchanged-writers", "1", "--unchanged-rate", "4", "--replay-sample", "20", "--out", out)
+			"--unchanged-writers", "1", "--unchanged-rate", "4", "--replay-sample", "20", "--allow-skip", "--out", out)
 		if code != 0 {
 			t.Fatalf("soak exit %d\n%s\n%s", code, stdout, stderr)
 		}
 		rep := readReport(t, out)
+		if len(rep.Skipped) != 1 || rep.Skipped[0] != "20.duration" || !strings.Contains(stdout, "not a full acceptance run") {
+			t.Fatalf("a 4s run must skip only 20.duration and say so: %v\n%s", rep.Skipped, stdout)
+		}
 		for _, c := range rep.Checks {
-			if c.Status != Pass {
+			if c.Status != Pass && c.ID != "20.duration" {
 				t.Errorf("%s %s: %s %s %v", c.ID, c.Name, c.Status, c.Detail, c.Evidence)
 			}
 		}

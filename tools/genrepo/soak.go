@@ -61,7 +61,7 @@ func runSoak(ctx context.Context, args []string, getenv func(string) string, std
 	fs := flag.NewFlagSet("genrepo soak", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	o.register(fs, "soak")
-	fs.DurationVar(&o.duration, "duration", 30*time.Second, "how long the writers run")
+	fs.DurationVar(&o.duration, "duration", soakAcceptance, "how long the writers run; row 20 needs 30m, shorter runs skip 20.duration")
 	fs.IntVar(&o.jsonWriters, "json-writers", 4, "writers rewriting small JSON files (path with a retention rule)")
 	fs.IntVar(&o.jsonFiles, "json-files", 40, "small JSON files, split among the JSON writers")
 	fs.Float64Var(&o.jsonRate, "json-rate", 5, "writes per second per JSON writer (0 = as fast as possible)")

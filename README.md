@@ -115,8 +115,12 @@ export HUM_SERVER=http://127.0.0.1:8080 HUM_KEY_FILE=./admin.key
 # 再加到 3000 个子目录量一遍，比两次的 p99（默认不超过 1.5 倍算过）
 go run ./tools/genrepo flat --repo demo --small 300 --large 3000 --samples 300
 
-# 第 20 条：几类写入方同时写 30 分钟，写完逐条核对
+# 第 20 条（验收用这一条，不要改短）：几类写入方同时写 30 分钟，写完逐条核对。
+# --pg-dsn 要指向同一个 humd 的库，少了它 20.a.server、20.f.server 跑不了，报告判 FAIL
 go run ./tools/genrepo soak --repo demo --duration 30m --pg-dsn "$HUM_PG_DSN"
+
+# 只想试一下机制：跑 30 秒，20.duration 会是 SKIPPED，要加 --allow-skip 才退出 0，结果不算第 20 条通过
+go run ./tools/genrepo soak --repo demo --duration 30s --pg-dsn "$HUM_PG_DSN" --allow-skip
 ```
 
 - 两个命令都在屏幕上打一份 Markdown 小结，另把完整结果写成 JSON（`--out`，默认放临时目录）；`soak` 还把每次写入的结果逐行记进 `.outcomes.jsonl`。全部检查通过才退出 0。

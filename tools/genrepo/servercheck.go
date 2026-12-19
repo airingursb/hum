@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -25,7 +26,7 @@ import (
 func (s *soakRun) checks(ctx context.Context, d *soakData) []Check {
 	ctx = context.WithoutCancel(ctx) // finish checking even after Ctrl-C
 	outs := d.outcomes
-	checks := []Check{checkKeys(outs), checkSeqClaims(outs), s.checkReplay(ctx, outs)}
+	checks := []Check{checkDuration(d.WriteSeconds), checkKeys(outs), checkSeqClaims(outs), s.checkReplay(ctx, outs)}
 
 	var pool *pgxpool.Pool
 	pgWhy := "no --pg-dsn given"
@@ -54,6 +55,23 @@ func (s *soakRun) checks(ctx context.Context, d *soakData) []Check {
 	checks = append(checks, checkUnchanged(outs, d.StartHead, d.EndHead), pg.unchanged(ctx, outs))
 	checks = append(checks, pg.rules(ctx))
 	return checks
+}
+
+// soakAcceptance is how long row 20 says the writers must run.
+const soakAcceptance = 30 * time.Minute
+
+// checkDuration: the writers ran for the whole of row 20's 30 minutes. A
+// shorter run (a smaller --duration, or Ctrl-C) is SKIPPED, which fails the
+// report unless --allow-skip.
+func checkDuration(writeSeconds float64) Check {
+	c := Check{ID: "20.duration", Name: "writers ran for at least 30 minutes", Via: "client", Status: Pass}
+	ran := time.Duration(writeSeconds * float64(time.Second)).Round(time.Second)
+	c.Detail = fmt.Sprintf("writers ran %s", ran)
+	if ran < soakAcceptance {
+		c.Status = Skipped
+		c.Detail = fmt.Sprintf("writers ran %s; row 20 needs %s (--duration 30m)", ran, soakAcceptance)
+	}
+	return c
 }
 
 // checkReplay re-sends a sample of merges with their original keys: each
