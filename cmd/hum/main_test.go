@@ -46,6 +46,11 @@ type env map[string]string
 
 func run(t *testing.T, srv *clienttest.Server, e env, stdin string, args ...string) result {
 	t.Helper()
+	return runCtx(t, context.Background(), srv, e, stdin, args...)
+}
+
+func runCtx(t *testing.T, ctx context.Context, srv *clienttest.Server, e env, stdin string, args ...string) result {
+	t.Helper()
 	vars := map[string]string{"HOME": t.TempDir(), "HUM_KEY": clienttest.Key}
 	if srv != nil {
 		vars["HUM_SERVER"] = srv.URL
@@ -60,8 +65,9 @@ func run(t *testing.T, srv *clienttest.Server, e env, stdin string, args ...stri
 		tune: func(c *client.Client) {
 			c.Sleep = func(context.Context, time.Duration) error { return nil }
 		},
+		sleepFn: func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
 	}
-	code := a.run(context.Background(), args)
+	code := a.run(ctx, args)
 	return result{code, stdout.String(), stderr.String()}
 }
 
