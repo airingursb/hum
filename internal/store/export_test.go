@@ -23,3 +23,6 @@ func MigrateUpTo(ctx context.Context, pool *pgxpool.Pool, version int64) error {
 	}
 	return nil
 }
+
+// LikePrefix exposes likePrefix to the external tests.
+var LikePrefix = likePrefix

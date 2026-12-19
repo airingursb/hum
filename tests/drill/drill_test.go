@@ -127,26 +127,16 @@ func newHum(t *testing.T, db *pgtest.DB, objects *store.FSStore) *hum {
 	return &hum{t: t, ctx: context.Background(), db: db, objects: objects, svc: svc, bridge: b}
 }
 
-// repoLevelSQL is tools/humbundle's: the highest blobs.level of the blobs
-// that interval rows (any line) under a repo's prefix refer to; NULL when
-// there is none. The drill decides a bundle's level the same way.
-const repoLevelSQL = `SELECT max(b.level)
-FROM repos r
-JOIN paths p ON p.path LIKE replace(replace(replace(r.prefix, '\', '\\'), '%', '\%'), '_', '\_') || '%' ESCAPE '\'
-JOIN path_versions pv ON pv.path_id = p.path_id
-JOIN blobs b ON b.sha256 = pv.blob
-WHERE r.name = $1 AND NOT p.is_dir`
-
-// repoLevel is the level a bundle of repo is stored at, as humbundle
-// decides it; the default level when the repo has no interval row.
+// repoLevel is the level a bundle of repo is stored at, decided as
+// tools/humbundle does (store.RepoLevel on the repo's prefix); the default
+// level when the repo has no interval row.
 func (h *hum) repoLevel(repo string) core.Level {
 	h.t.Helper()
-	var top *int16
-	h.must(h.db.Pool.QueryRow(h.ctx, repoLevelSQL, repo).Scan(&top))
-	if top == nil {
-		return core.DefaultLevelConfig().Default
-	}
-	return core.Level(*top)
+	var prefix string
+	h.must(h.db.Pool.QueryRow(h.ctx, `SELECT prefix FROM repos WHERE name = $1`, repo).Scan(&prefix))
+	level, err := store.RepoLevel(h.ctx, h.db.Pool, prefix, core.DefaultLevelConfig().Default)
+	h.must(err)
+	return level
 }
 
 func (h *hum) must(err error) {

@@ -63,7 +63,7 @@ func TestImportLinePasses(t *testing.T) {
 		t.Fatalf("legacy ref: %v", err)
 	}
 	blob := func(content string) *core.Hash {
-		info, err := e.svc.PutBlob(e.ctx, int64(len(content)), strings.NewReader(content))
+		info, err := e.svc.PutBlob(e.ctx, 1, int64(len(content)), strings.NewReader(content))
 		if err != nil {
 			t.Fatalf("put blob: %v", err)
 		}

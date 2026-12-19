@@ -110,19 +110,6 @@ func TestParseUsage(t *testing.T) {
 	}
 }
 
-func TestLikePrefix(t *testing.T) {
-	for in, want := range map[string]string{
-		"/cli/":    "/cli/%",
-		"/a_b/":    `/a\_b/%`,
-		"/100%/":   `/100\%/%`,
-		`/back\x/`: `/back\\x/%`,
-	} {
-		if got := likePrefix(in); got != want {
-			t.Errorf("likePrefix(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 // raiseToLevel2 stores the current content of path at level 2 as well: a
 // second blobs row (sha256, 2) and the object copied to its level 2 key,
 // which the router puts in level 2's backend.

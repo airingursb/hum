@@ -82,7 +82,8 @@
 // 16.3, #148): the highest blobs.level of any blob an interval row
 // (path_versions, on any line) under the repo's prefix refers to. A blob
 // stored at several levels counts with the highest one. A repo with no
-// such row gets the config's default level. One bundle per repo, not one
+// such row gets the config's default level (store.RepoLevel, which the
+// restore drill uses too). One bundle per repo, not one
 // per level: splitting the history would change its commit ids.
 //
 // The key carries the level (backup/bundles/l{level}/...); the bundle is put
@@ -367,14 +368,14 @@ func bundleAll(ctx context.Context, o options, now time.Time) ([]line, error) {
 	return out, nil
 }
 
-// bundleOne decides the repo's level (repoLevel) and bundles it there.
+// bundleOne decides the repo's level (store.RepoLevel) and bundles it there.
 func bundleOne(ctx context.Context, bridge *gitbridge.Bridge, caller core.Caller, objects *store.LevelRouter, q store.Querier,
 	o options, lv store.Levels, prefixes map[string]string, name string, now time.Time) (gitbridge.BundleResult, error) {
 	prefix, ok := prefixes[name]
 	if !ok {
 		return gitbridge.BundleResult{}, fmt.Errorf("repo %s not found", name)
 	}
-	level, err := repoLevel(ctx, q, prefix, lv.Config.Default)
+	level, err := store.RepoLevel(ctx, q, prefix, lv.Config.Default)
 	if err != nil {
 		return gitbridge.BundleResult{}, fmt.Errorf("level of repo %s: %w", name, err)
 	}
@@ -382,38 +383,6 @@ func bundleOne(ctx context.Context, bridge *gitbridge.Bridge, caller core.Caller
 		Repo: name, Level: &level, Remote: o.remote, Branch: o.branch, Key: o.key, Now: now,
 	})
 }
-
-// repoLevelSQL: the highest level of the blobs that interval rows (any line)
-// of the files under a prefix refer to; NULL when there is none.
-const repoLevelSQL = `SELECT max(b.level)
-FROM paths p
-JOIN path_versions pv ON pv.path_id = p.path_id
-JOIN blobs b ON b.sha256 = pv.blob
-WHERE p.path LIKE $1 ESCAPE '\' AND NOT p.is_dir`
-
-// repoLevel is the level a repo's bundle is stored at: the highest
-// blobs.level of the blobs that interval rows of any line under prefix
-// refer to. path_versions names a blob by sha256 only, and the same content
-// can be stored at several levels, so a blob counts with its highest level:
-// this can put a bundle higher than needed, never lower. def (the config's
-// default level) when the repo has no such row.
-func repoLevel(ctx context.Context, q store.Querier, prefix string, def core.Level) (core.Level, error) {
-	var top *int16
-	if err := q.QueryRow(ctx, repoLevelSQL, likePrefix(prefix)).Scan(&top); err != nil {
-		return 0, err
-	}
-	if top == nil {
-		return def, nil
-	}
-	return core.Level(*top), nil
-}
-
-// likeEscaper escapes the LIKE wildcards and the escape character itself.
-var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-
-// likePrefix is a LIKE pattern (ESCAPE '\') matching every string that
-// starts with s.
-func likePrefix(s string) string { return likeEscaper.Replace(s) + "%" }
 
 // openObjects opens object storage as humd does: the main backend and each
 // level's backend from the level config, behind a store.LevelRouter. A
