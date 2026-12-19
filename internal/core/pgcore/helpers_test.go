@@ -25,36 +25,45 @@ import (
 )
 
 // Tests need a PostgreSQL 16 server: HUM_TEST_PG_DSN is a DSN for a role that
-// may create databases. Each test gets a fresh database with every migration
-// applied in order and dropped afterwards. Without the variable the tests are
-// skipped.
+// may create databases. Each test gets a fresh database with every
+// migrations/*.sql applied in file-name order, and drops it afterwards.
+// Without the variable the tests are skipped.
 
-// migrationUp returns the Up sections of migrations/*.sql in file order, so
-// tests see the same schema humd runs on.
+// migrationUp joins the goose Up section of each migration, oldest first, so
+// the tests run on the schema humd migrates to rather than on 0001 alone.
 func migrationUp(t *testing.T) string {
 	t.Helper()
 	_, file, _, _ := runtime.Caller(0)
-	files, err := filepath.Glob(filepath.Join(filepath.Dir(file), "..", "..", "..", "migrations", "*.sql"))
-	if err != nil || len(files) == 0 {
-		t.Fatalf("no migrations found: %v", err)
+	dir := filepath.Join(filepath.Dir(file), "..", "..", "..", "migrations")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
 	}
-	sort.Strings(files)
-	var all strings.Builder
-	for _, f := range files {
-		b, err := os.ReadFile(f)
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			names = append(names, e.Name())
+		}
+	}
+	if len(names) == 0 {
+		t.Fatalf("no migrations in %s", dir)
+	}
+	sort.Strings(names)
+	var up strings.Builder
+	for _, name := range names {
+		b, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
 			t.Fatal(err)
 		}
 		s := string(b)
 		i := strings.Index(s, "-- +goose Up")
 		j := strings.Index(s, "-- +goose Down")
-		if i < 0 || j < 0 {
-			t.Fatalf("%s: migration markers not found", filepath.Base(f))
+		if i < 0 || j < i {
+			t.Fatalf("%s: goose Up/Down markers not found", name)
 		}
-		all.WriteString(s[i:j])
-		all.WriteString("\n")
+		fmt.Fprintf(&up, "-- %s\n%s\n", name, s[i:j])
 	}
-	return all.String()
+	return up.String()
 }
 
 type env struct {

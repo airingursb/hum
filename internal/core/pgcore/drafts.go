@@ -570,6 +570,20 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 		return res, withDetails(cerr(apierr.HashMismatch, "uploaded content does not match its sha256 or size"),
 			&core.HashMismatchDetails{Declared: sum, Actual: actual, Size: int64(len(buf))})
 	}
+	// 9.2: the same content already verified in this draft's staging area
+	// (state 3) or already attached to a write (4) is not stored again; the
+	// existing upload answers, and the API says 200 instead of 201.
+	var prev string
+	var prevText bool
+	var prevState int16
+	err = s.pool.QueryRow(ctx, `SELECT upload_id, is_text, state FROM uploads WHERE draft_id = $1 AND sha256 = $2 AND state IN (3, 4)
+	  ORDER BY created_at DESC LIMIT 1`, d.id, sum[:]).Scan(&prev, &prevText, &prevState)
+	switch {
+	case err == nil:
+		return core.UploadResult{UploadID: prev, SHA256: sum, Size: size, IsText: prevText, State: prevState, AlreadyStaged: true}, nil
+	case !isNoRows(err):
+		return res, internal(err, "find staged upload")
+	}
 	id := s.ids.New("u")
 	key := stagingKey(d.id, id)
 	if s.objects == nil {
@@ -673,16 +687,23 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	}
 	// Content given inline is archived before the transaction too.
 	inline := map[int]core.Hash{}
+	var idx []int
+	var contents [][]byte
 	for i, ch := range req.Changes {
 		if ch.Content != nil && (ch.Op == core.OpAdd || ch.Op == core.OpModify) {
 			if int64(len(ch.Content)) > core.InlineContentLimit {
 				return res, cerrf(apierr.TooLarge, "inline content for %s is over 1 MB; upload it", paths[i])
 			}
-			h, _, err := s.putBlob(ctx, s.pool, ch.Content)
-			if err != nil {
-				return res, err
-			}
-			inline[i] = h
+			idx, contents = append(idx, i), append(contents, ch.Content)
+		}
+	}
+	if len(contents) > 0 {
+		hs, err := s.putBlobs(ctx, s.pool, contents)
+		if err != nil {
+			return res, err
+		}
+		for k, i := range idx {
+			inline[i] = hs[k]
 		}
 	}
 	// A stacked draft catches up with the draft below first (7.6 step 1).
@@ -1326,6 +1347,20 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return internal(err, "expire drafts")
+		}
+		// Lock order (see followStack): every draft stacked on an expired one
+		// is locked here, before the first audit row takes audit_chain_head.
+		// A write or follow on a stacked draft holds its row and then waits
+		// for the chain head; taking the head first and the stacked rows
+		// later (in unstackChildren) deadlocked against it.
+		ids := make([]string, len(done))
+		for i, e := range done {
+			ids[i] = e.id
+		}
+		if len(ids) > 0 {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM drafts WHERE stacked_on = ANY($1) AND state IN (1, 4) ORDER BY draft_id FOR UPDATE`, ids); err != nil {
+				return internal(err, "lock stacked drafts")
+			}
 		}
 		for _, e := range done {
 			if err := s.emit(ctx, tx, st, systemCaller, now, outboxEvent{typ: core.EventDraftStateChanged, refID: e.refID, draftID: e.id,

@@ -129,6 +129,17 @@ type followResult struct {
 // revision is written only when a row changed. An explicit rebase passes
 // expectRev >= 0 and its idempotency key, and its outcome and audit row are
 // saved here; a follow before a write passes -1.
+//
+// Lock order. followStack locks only the stacked draft (B) FOR UPDATE; the
+// draft below (A) and its view are read without a lock, so a follow never
+// waits on A's row while holding B's. The transactions that lock both lock
+// A first: a merge of A updates A and then the drafts stacked on it
+// (unstackMerged), an abandon or expiry locks A and then them
+// (unstackChildren, ExpireDrafts). The global locks come after every draft
+// row: audit_chain_head (appendAudit), then the outbox lock, taken at
+// commit (flushOutbox). So the order everywhere is refs, the draft below,
+// the drafts stacked on it, audit_chain_head, outbox; the
+// TestStackLockOrder tests run the pairs concurrently.
 func (s *Service) followStack(ctx context.Context, c core.Caller, id string, idem *core.Idempotency, expectRev int) (followResult, error) {
 	explicit := expectRev >= 0
 	var fr followResult
@@ -335,7 +346,9 @@ func unstackMerged(ctx context.Context, tx q, below string, seq int64, now time.
 }
 
 // unstackChildren detaches the live drafts stacked on below, which was
-// abandoned or expired.
+// abandoned or expired. The caller holds below's row; the stacked rows are
+// locked here in draft_id order, before this transaction's audit row
+// (ExpireDrafts locks them earlier, before its own audit rows).
 func (s *Service) unstackChildren(ctx context.Context, tx pgx.Tx, st *txState, c core.Caller, below draftRow, now time.Time) error {
 	rows, err := tx.Query(ctx, `SELECT draft_id FROM drafts WHERE stacked_on = $1 AND state IN (1, 4) ORDER BY draft_id FOR UPDATE`, below.id)
 	if err != nil {

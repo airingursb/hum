@@ -60,6 +60,9 @@ type draft struct {
 	// seen maps a resolved path to the target blob it was resolved
 	// against, so the same target change does not conflict again.
 	seen map[string]string
+	// closed is when the draft was abandoned, "" while live.
+	closed    string
+	mergedSeq int64
 }
 
 // live reports whether the draft can still be written to.
@@ -81,10 +84,11 @@ type changedFile struct {
 
 // changeset is one version of main: what changed against the one before.
 type changeset struct {
-	seq     int64
-	draftID string
-	message string
-	files   []map[string]any
+	seq      int64
+	draftID  string
+	draftRev int
+	message  string
+	files    []map[string]any
 }
 
 type idemRecord struct {
@@ -115,21 +119,43 @@ type Server struct {
 	auditHead string // audit_chain_head.hash
 	keys      map[string]*issuedKey
 	keyOrder  []string
+
+	// NoAdmin makes admin routes (repos create, imports, exports,
+	// webhooks, audit) answer 403 OP_FORBIDDEN, as for a key without admin.
+	NoAdmin bool
+	// JobFailure, when set, makes every import and export job end failed
+	// with this code.
+	JobFailure apierr.Code
+
+	repos     map[string]map[string]any
+	repoOrder []string
+	retention map[string]int   // prefix -> keep_versions
+	gitMap    map[string]int64 // git sha -> main seq
+	jobs      map[string]*job
+	events    []map[string]any
+	hooks     map[string]map[string]any
+	hookOrder []string
 }
 
 // New starts a fake humd with the given files on main at seq 1.
 func New(files map[string]string) *Server {
 	s := &Server{
-		CanMerge: true,
-		seq:      1,
-		main:     map[string]string{},
-		versions: map[int64]map[string]string{},
-		csets:    map[int64]changeset{},
-		drafts:   map[string]*draft{},
-		failures: map[string][]Failure{},
-		idem:     map[string]idemRecord{},
-		keys:     map[string]*issuedKey{},
+		CanMerge:  true,
+		seq:       1,
+		main:      map[string]string{},
+		versions:  map[int64]map[string]string{},
+		csets:     map[int64]changeset{},
+		drafts:    map[string]*draft{},
+		failures:  map[string][]Failure{},
+		idem:      map[string]idemRecord{},
+		keys:      map[string]*issuedKey{},
+		repos:     map[string]map[string]any{},
+		retention: map[string]int{},
+		gitMap:    map[string]int64{},
+		jobs:      map[string]*job{},
+		hooks:     map[string]map[string]any{},
 	}
+	s.addRepo("hum", "")
 	for p, c := range files {
 		s.main[p] = c
 	}
@@ -223,7 +249,8 @@ func diffViews(from, to map[string]string, prefix string) []map[string]any {
 			continue
 		}
 		out = append(out, map[string]any{"path": p, "op": op,
-			"old_blob": nullable(blobOf(from, p)), "new_blob": nullable(blobOf(to, p))})
+			"old_blob": nullable(blobOf(from, p)), "new_blob": nullable(blobOf(to, p)),
+			"old_mode": modeOf(from, p), "new_mode": modeOf(to, p)})
 	}
 	return out
 }
@@ -284,6 +311,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		rw := &recorder{ResponseWriter: w}
 		s.route(rw, r, path, body)
 		s.recordAudit(r.Method, path, k, rw.status, rw.body)
+		s.recordEvent(r.Method, path, rw.status, rw.body)
 		if rw.status < 500 {
 			s.idem[idemID] = idemRecord{bodyHash: string(h[:]), status: rw.status, body: rw.body}
 		}
@@ -320,7 +348,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 	case r.Method == "GET" && path == "/diff":
 		s.diff(w, r)
 	case r.Method == "GET" && strings.HasPrefix(path, "/changesets/"):
-		s.changesetJSON(w, strings.TrimPrefix(path, "/changesets/"))
+		s.changesetJSON(w, r, strings.TrimPrefix(path, "/changesets/"))
 	case r.Method == "GET" && path == "/active-changes":
 		s.activeChanges(w, r)
 	case r.Method == "GET" && path == "/whoami":
@@ -337,6 +365,27 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.keysRoute(w, r, path)
 	case r.Method == "POST" && path == "/drafts":
 		s.openDraft(w, body)
+	case r.Method == "GET" && path == "/drafts":
+		s.listDrafts(w, r)
+	case r.Method == "GET" && path == "/retention":
+		s.getRetention(w, r)
+	case r.Method == "GET" && path == "/resolve":
+		s.resolveGit(w, r)
+	case r.Method == "GET" && path == "/repos":
+		s.listRepos(w)
+	case r.Method == "GET" && path == "/events":
+		s.listEvents(w, r)
+	case isAdminRoute(r.Method, path) && s.NoAdmin:
+		s.writeError(w, 403, apierr.OpForbidden, "the key has no admin", []string{"hum key show"})
+	case r.Method == "POST" && path == "/repos":
+		s.createRepo(w, body)
+	case r.Method == "POST" && (path == "/imports" || path == "/exports"):
+		s.startJob(w, strings.TrimSuffix(strings.TrimPrefix(path, "/"), "s"), body)
+	case r.Method == "GET" && (strings.HasPrefix(path, "/imports/") || strings.HasPrefix(path, "/exports/")):
+		kind, id, _ := strings.Cut(strings.TrimPrefix(path, "/"), "/")
+		s.getJob(w, strings.TrimSuffix(kind, "s"), id)
+	case path == "/webhooks" || strings.HasPrefix(path, "/webhooks/"):
+		s.webhooksRoute(w, r, path, body)
 	case strings.HasPrefix(path, "/drafts/"):
 		rest := strings.TrimPrefix(path, "/drafts/")
 		id, action, _ := strings.Cut(rest, "/")
@@ -352,6 +401,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 			s.draftDiff(w, d)
 		case r.Method == "GET" && action == "conflicts":
 			writeJSON(w, 200, s.conflictDetails(d))
+		case r.Method == "POST" && action == "scope":
+			s.scope(w, d, body)
+		case r.Method == "POST" && action == "restore":
+			s.restore(w, d)
 		case r.Method == "POST" && action == "rebase":
 			s.rebase(w, d, body)
 		case r.Method == "POST" && action == "resolve":
@@ -365,7 +418,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 				s.writeError(w, 409, apierr.DraftClosed, "draft is "+d.state, nil)
 				return
 			}
-			d.state = "abandoned"
+			d.state, d.closed = "abandoned", "2026-12-18T02:00:00Z"
 			writeJSON(w, 200, s.draftJSON(d))
 		default:
 			s.writeError(w, 404, apierr.NotFound, "no route", nil)
@@ -552,10 +605,23 @@ func (s *Server) draftJSON(d *draft) map[string]any {
 		files = append(files, map[string]any{"path": p, "op": f.op, "base_blob": nullable(f.base),
 			"new_blob": nullable(f.newBlob), "mode": "file", "rev": f.rev})
 	}
+	out := s.draftListJSON(d)
+	out["files"] = files
+	return out
+}
+
+// draftListJSON is a draft as GET /drafts lists it: everything but files.
+func (s *Server) draftListJSON(d *draft) map[string]any {
+	var merged any
+	if d.state == "merged" {
+		merged = d.mergedSeq
+	}
 	return map[string]any{"draft_id": d.id, "ref": "main", "state": d.state, "rev": d.rev,
-		"base":  map[string]any{"ref": "main", "seq": d.baseSeq, "requested": "main"},
-		"title": d.title, "owner": "user:tester", "paths": d.paths, "files": files, "conflicts": len(d.conflicts),
-		"merged_seq": nil, "expires_at": "2027-01-01T00:00:00Z",
+		"base":  map[string]any{"ref": "main", "seq": d.baseSeq, "requested": "main", "stacked_on": nil, "stacked_on_rev": nil},
+		"title": d.title, "ticket": nil, "owner": "user:tester", "by": provenance(), "paths": d.paths,
+		"conflicts": len(d.conflicts), "merged_seq": merged, "merged_unchanged": false,
+		"last_active_at": "2026-12-18T00:00:00Z", "expires_at": "2027-01-01T00:00:00Z",
+		"closed_at": nullable(d.closed), "restore_until": nullable(restoreUntil(d.closed)),
 		"created_at": "2026-12-18T00:00:00Z", "updated_at": "2026-12-18T00:00:00Z"}
 }
 
@@ -567,7 +633,11 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 			Op         string  `json:"op"`
 			BaseBlob   *string `json:"base_blob"`
 			ContentB64 *string `json:"content_b64"`
-			Resolve    bool    `json:"resolve"`
+			CopyFrom   *struct {
+				Path    string `json:"path"`
+				Version string `json:"version"`
+			} `json:"copy_from"`
+			Resolve bool `json:"resolve"`
 		} `json:"changes"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil || req.ExpectedRev == nil || len(req.Changes) == 0 {
@@ -625,9 +695,37 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 			return
 		}
 	}
+	// Every copy_from is read before anything is applied, so a rename
+	// (delete old + add new copied from old) works in one write.
+	contents := make([]string, len(req.Changes))
+	for i, c := range req.Changes {
+		if c.Op == "delete" {
+			continue
+		}
+		if c.CopyFrom != nil {
+			src, _, err := s.view(c.CopyFrom.Version)
+			if err != nil {
+				s.writeError(w, 404, apierr.NotFound, err.Error(), nil)
+				return
+			}
+			data, ok := src[c.CopyFrom.Path]
+			if !ok {
+				s.writeError(w, 404, apierr.NotFound, "copy source "+c.CopyFrom.Path+" not found at "+c.CopyFrom.Version, nil)
+				return
+			}
+			contents[i] = data
+			continue
+		}
+		data, err := base64.StdEncoding.DecodeString(deref(c.ContentB64))
+		if err != nil {
+			s.writeError(w, 400, apierr.InvalidArgument, "bad content_b64", nil)
+			return
+		}
+		contents[i] = string(data)
+	}
 	d.rev++
 	changed := []any{}
-	for _, c := range req.Changes {
+	for i, c := range req.Changes {
 		var base, nb string
 		if cur, ok := view[c.Path]; ok {
 			base = Blob(cur)
@@ -636,14 +734,9 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 			delete(d.files, c.Path)
 			d.deleted[c.Path] = true
 		} else {
-			data, err := base64.StdEncoding.DecodeString(deref(c.ContentB64))
-			if err != nil {
-				s.writeError(w, 400, apierr.InvalidArgument, "bad content_b64", nil)
-				return
-			}
-			d.files[c.Path] = string(data)
+			d.files[c.Path] = contents[i]
 			delete(d.deleted, c.Path)
-			nb = Blob(string(data))
+			nb = Blob(contents[i])
 		}
 		d.changed[c.Path] = changedFile{op: c.Op, base: base, newBlob: nb, rev: d.rev}
 		d.dropConflict(c.Path)
@@ -702,13 +795,15 @@ func (s *Server) merge(w http.ResponseWriter, d *draft, body []byte) {
 		}
 		s.main[p] = c
 	}
-	d.state = "merged"
+	d.state, d.mergedSeq = "merged", s.seq
 	var hash any
 	if !unchanged {
 		s.seq++
 		hash = Blob(fmt.Sprintf("changeset %d", s.seq))
 		s.snapshot(d.id, d.title, prev)
+		s.csets[s.seq] = changeset{seq: s.seq, draftID: d.id, draftRev: d.rev, message: d.title, files: s.csets[s.seq].files}
 	}
+	d.mergedSeq = s.seq
 	writeJSON(w, 200, map[string]any{"merged": true, "unchanged": unchanged, "ref": "main", "seq": s.seq,
 		"changeset_hash": hash, "auto_merged": []any{}, "dropped": []any{}, "attempts": 1})
 }
@@ -799,7 +894,7 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 			}
 			e := map[string]any{"kind": "change", "ref": "main", "seq": seq, "op": f["op"],
 				"old_blob": f["old_blob"], "new_blob": f["new_blob"], "message": cs.message,
-				"draft_id": nullable(cs.draftID), "by": map[string]any{"author": "user:tester"},
+				"draft_id": nullable(cs.draftID), "by": provenance(),
 				"created_at": "2026-12-18T00:00:00Z"}
 			entries = append(entries, e)
 		}
@@ -833,21 +928,38 @@ func (s *Server) resolved(ref string) string {
 	return ref
 }
 
-func (s *Server) changesetJSON(w http.ResponseWriter, seqText string) {
+func (s *Server) changesetJSON(w http.ResponseWriter, r *http.Request, seqText string) {
 	seq, err := strconv.ParseInt(seqText, 10, 64)
+	if err != nil || seq < 1 {
+		s.writeError(w, 400, apierr.InvalidArgument, "seq must be an integer of 1 or more", nil)
+		return
+	}
 	cs, ok := s.csets[seq]
-	if err != nil || !ok {
-		s.writeError(w, 404, apierr.NotFound, "no changeset "+seqText, nil)
+	if ref := r.URL.Query().Get("ref"); !ok || (ref != "" && ref != "main") {
+		s.writeError(w, 404, apierr.NotFound, "no changeset "+seqText, []string{"hum refs"})
 		return
 	}
 	kind := "normal"
 	if cs.draftID == "" {
 		kind = "import"
 	}
+	var draftRev any
+	if cs.draftRev > 0 {
+		draftRev = cs.draftRev
+	}
+	files := []any{}
+	for _, f := range cs.files {
+		cf := map[string]any{}
+		for k, v := range f {
+			cf[k] = v
+		}
+		cf["merge_kind"] = "as_is"
+		files = append(files, cf)
+	}
 	writeJSON(w, 200, map[string]any{"ref": "main", "seq": seq, "hash": Blob(fmt.Sprintf("changeset %d", seq)),
 		"parent_hash": Blob(fmt.Sprintf("changeset %d", seq-1)), "kind": kind, "message": cs.message,
-		"by": map[string]any{"author": "user:tester"}, "draft_id": nullable(cs.draftID),
-		"file_count": len(cs.files), "files": cs.files, "created_at": "2026-12-18T00:00:00Z"})
+		"by": provenance(), "draft_id": nullable(cs.draftID), "draft_rev": draftRev, "auto_merged_files": 0,
+		"file_count": len(files), "files": files, "created_at": "2026-12-18T00:00:00Z"})
 }
 
 // activeChanges reports open drafts that changed or declared the paths.
@@ -938,19 +1050,21 @@ func (s *Server) conflictsWith(d *draft, target map[string]string) []map[string]
 		}
 		out = append(out, map[string]any{"path": p, "kind": kind, "strategy": "text",
 			"base": nullable(blobOf(base, p)), "target": nullable(blobOf(target, p)), "draft": nullable(blobOf(view, p)),
-			"target_changes": []any{map[string]any{"seq": s.seq, "author": "user:other"}},
-			"resolve":        []string{"draft", "target", "content"}})
+			"target_changes": []any{map[string]any{"seq": s.seq, "author": "user:other", "agent_session": nil,
+				"draft_id": nil, "ticket": nil}},
+			"resolve": []string{"draft", "target", "content"}})
 	}
 	return out
 }
 
 func (s *Server) conflictDetails(d *draft) map[string]any {
-	conflicts := d.conflicts
-	if conflicts == nil {
-		conflicts = []map[string]any{}
+	conflicts, against := d.conflicts, fmt.Sprintf("main@%d", d.conflictSeq)
+	if len(conflicts) == 0 {
+		// as humd: the same object with an empty list and no "against"
+		conflicts, against = []map[string]any{}, ""
 	}
 	return map[string]any{"draft_id": d.id, "rev": d.rev, "base_seq": d.baseSeq,
-		"against": fmt.Sprintf("main@%d", d.conflictSeq), "conflicts": conflicts}
+		"against": against, "conflicts": conflicts}
 }
 
 func (s *Server) writeMergeConflict(w http.ResponseWriter, d *draft) {

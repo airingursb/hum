@@ -7,7 +7,8 @@ import (
 )
 
 // ErrTooLarge means a side differs from the base by more than
-// MaxEditDistance lines, so no line-level merge is attempted.
+// MaxEditDistance lines, or has MaxLines lines or more, so no line-level
+// merge is attempted.
 var ErrTooLarge = errors.New("merge: edit distance too large for a line merge")
 
 // ConflictHunk is one conflicting region of a three-way merge, as half-open
@@ -44,6 +45,11 @@ type sideHunk struct {
 
 // analyze runs line-diff3-v1 section 6 and returns the output pieces.
 func analyze(base, ours, theirs []byte) ([]piece, error) {
+	for _, s := range [][]byte{base, ours, theirs} {
+		if bytes.Count(s, []byte{'\n'}) >= MaxLines {
+			return nil, ErrTooLarge
+		}
+	}
 	b, o, t := SplitLines(base), SplitLines(ours), SplitLines(theirs)
 	ho, ok := DiffLines(b, o)
 	if !ok {
