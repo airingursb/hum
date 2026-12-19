@@ -1,0 +1,310 @@
+// Package pgcore implements core.Service on PostgreSQL (pgx/v5) and an
+// injected core.ObjectStore. It follows plan sections 6-8 and 13 and the
+// schema in migrations/0001_init.sql; section numbers in comments refer to
+// docs/design.
+//
+// It lives in its own package so internal/core keeps only interfaces and
+// types, and so the implementation can be replaced without touching them.
+// Collaborators are injected through Config: the object store and the id
+// generator (internal/store), the three-way FileMerger (internal/merge), an
+// optional HumConfigParser and an in-process Notifier.
+//
+// Transactions: every state change writes its outbox rows, its idempotent
+// result (core.Idempotency, D21) and its audit row (13.7, D18) in the same
+// transaction. The audit row is appended last in the transaction's own
+// work because it locks audit_chain_head; the outbox rows are written after
+// it, at commit, under the outbox advisory lock (flushOutbox). Draft rows
+// are always locked before either.
+package pgcore
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/auth"
+	"github.com/airingursb/hum/internal/core"
+)
+
+// Config wires a Service.
+type Config struct {
+	// Pool is the PostgreSQL pool. Required.
+	Pool *pgxpool.Pool
+	// Objects stores file content (blobs/..., staging/...). Required for
+	// anything that reads or writes content.
+	Objects core.ObjectStore
+	// IDs generates "<prefix>_" + ULID ids. nil means a built-in ULID
+	// generator (internal/auth.NewULID).
+	IDs core.IDs
+	// Merger is the pure three-way merge (internal/merge). nil means every
+	// merge that needs a real three-way merge reports a conflict.
+	Merger core.FileMerger
+	// ConfigParser parses /<repo>/.hum/merge.yaml. nil means the built-in
+	// parser of this package.
+	ConfigParser core.HumConfigParser
+	// Notifier is told about outbox rows after commit. Optional.
+	Notifier core.Notifier
+	// Clock pins time in tests. nil means time.Now.
+	Clock core.Clock
+	// Rand is the randomness source for key secrets and ids. nil means
+	// crypto/rand.
+	Rand io.Reader
+}
+
+// Service implements core.Service.
+type Service struct {
+	pool    *pgxpool.Pool
+	objects core.ObjectStore
+	ids     core.IDs
+	merger  core.FileMerger
+	parser  core.HumConfigParser
+	notify  core.Notifier
+	clock   core.Clock
+	rand    io.Reader
+
+	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
+	pathIDs sync.Map
+}
+
+var _ core.Service = (*Service)(nil)
+
+// New builds a Service.
+func New(cfg Config) (*Service, error) {
+	if cfg.Pool == nil {
+		return nil, errors.New("pgcore: Config.Pool is required")
+	}
+	s := &Service{
+		pool:    cfg.Pool,
+		objects: cfg.Objects,
+		ids:     cfg.IDs,
+		merger:  cfg.Merger,
+		parser:  cfg.ConfigParser,
+		notify:  cfg.Notifier,
+		clock:   cfg.Clock,
+		rand:    cfg.Rand,
+	}
+	if s.rand == nil {
+		s.rand = rand.Reader
+	}
+	if s.ids == nil {
+		s.ids = ulidIDs{s}
+	}
+	if s.parser == nil {
+		s.parser = ConfigParser{}
+	}
+	return s, nil
+}
+
+// now returns the current time in UTC truncated to microseconds, the
+// precision PostgreSQL keeps; hashed timestamps must survive a round trip.
+func (s *Service) now() time.Time {
+	var t time.Time
+	if s.clock != nil {
+		t = s.clock.Now()
+	} else {
+		t = time.Now()
+	}
+	return t.UTC().Truncate(time.Microsecond)
+}
+
+type ulidIDs struct{ s *Service }
+
+func (u ulidIDs) New(prefix string) string {
+	id, err := auth.NewULID(time.Now(), u.s.rand)
+	if err != nil {
+		panic(fmt.Sprintf("pgcore: reading randomness: %v", err))
+	}
+	return prefix + "_" + id
+}
+
+// ---------- errors ----------
+
+func cerr(code apierr.Code, msg string) *core.Error {
+	return &core.Error{Code: code, Message: msg}
+}
+
+func cerrf(code apierr.Code, format string, args ...any) *core.Error {
+	return &core.Error{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+func withDetails(e *core.Error, d any) *core.Error {
+	e.Details = d
+	return e
+}
+
+// internal wraps an unexpected error. The HTTP layer renders any non-*Error
+// as INTERNAL anyway; wrapping keeps the cause for logs.
+func internal(err error, what string) error {
+	if err == nil {
+		return nil
+	}
+	var ce *core.Error
+	if errors.As(err, &ce) {
+		return err
+	}
+	return &core.Error{Code: apierr.Internal, Message: "internal error", Cause: fmt.Errorf("%s: %w", what, err)}
+}
+
+func notImplemented(what string) error {
+	return &core.Error{Code: apierr.Internal, Message: what + " is not implemented in this core yet",
+		Cause: errors.New("pgcore: not implemented: " + what)}
+}
+
+func isUniqueViolation(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "23505"
+}
+
+func isNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
+
+func coreCode(err error) apierr.Code {
+	var ce *core.Error
+	if errors.As(err, &ce) {
+		return ce.Code
+	}
+	return apierr.Internal
+}
+
+// ---------- transactions ----------
+
+// q is what both a pool and a transaction offer.
+type q interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
+}
+
+// txState collects what to do after a successful commit.
+type txState struct {
+	pending []pendingEvent // outbox rows emit queued, written by flushOutbox
+	events  []int64        // their event_ids, for the Notifier after commit
+}
+
+// inTx runs fn in a read-committed transaction, writes the outbox rows fn
+// emitted (flushOutbox, under the outbox lock) and commits. fn's error
+// rolls back. After commit the Notifier hears about outbox rows.
+func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, st *txState) error) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return internal(err, "begin")
+	}
+	st := &txState{}
+	if err := fn(tx, st); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return err
+	}
+	if err := flushOutbox(ctx, tx, st); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return internal(err, "commit")
+	}
+	if s.notify != nil {
+		for _, id := range st.events {
+			s.notify.Notify(id)
+		}
+	}
+	return nil
+}
+
+// ---------- idempotency (D21) ----------
+
+// finalOutcome mirrors internal/api: 2xx and deterministic 4xx are stored;
+// REF_MOVED, IDEM_IN_PROGRESS, RATE_LIMITED and 5xx are not.
+func finalOutcome(status int, err error) bool {
+	if status >= 500 || status < 200 {
+		return false
+	}
+	if err != nil {
+		switch coreCode(err) {
+		case apierr.RefMoved, apierr.IdemInProgress, apierr.RateLimited:
+			return false
+		}
+	}
+	return true
+}
+
+// saveIdem writes the final result of a write into the placeholder row the
+// HTTP layer reserved, inside the business transaction (D21). nil idem (git
+// bridge, tests) does nothing. A row that is missing or already done is left
+// alone. The body is stored as the exact bytes Encode returned: the column is
+// bytea since migration 0002, so a replay sends what the first call sent.
+func saveIdem(ctx context.Context, tx q, idem *core.Idempotency, result any, callErr error) error {
+	if idem == nil || idem.Encode == nil || len(idem.ScopeHash) == 0 {
+		return nil
+	}
+	status, body, err := idem.Encode(result, callErr)
+	if err != nil {
+		return internal(err, "encode idempotent result")
+	}
+	if !finalOutcome(status, callErr) {
+		return nil
+	}
+	_, err = tx.Exec(ctx, `UPDATE idempotency_keys
+	   SET state = 2, status_code = $2, response = $3, locked_until = NULL
+	 WHERE scope_hash = $1 AND state = 1`, idem.ScopeHash, int16(status), body)
+	return internal(err, "store idempotent result")
+}
+
+func idemKey(idem *core.Idempotency) string {
+	if idem == nil {
+		return ""
+	}
+	return idem.Key
+}
+
+// ---------- small helpers ----------
+
+func nullStr(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+func strOr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func hashBytes(h *core.Hash) []byte {
+	if h == nil {
+		return nil
+	}
+	return h[:]
+}
+
+func toHash(b []byte) *core.Hash {
+	if len(b) != 32 {
+		return nil
+	}
+	var h core.Hash
+	copy(h[:], b)
+	return &h
+}
+
+func mustHash(b []byte) core.Hash {
+	var h core.Hash
+	copy(h[:], b)
+	return h
+}
+
+func hashEq(a, b *core.Hash) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}

@@ -1,0 +1,459 @@
+package pgcore
+
+import (
+	"context"
+	"encoding/hex"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/auth"
+	"github.com/airingursb/hum/internal/core"
+)
+
+const mainRefID int16 = 1
+
+// fileState is one file in a view; exists=false means absent.
+type fileState struct {
+	exists bool
+	blob   core.Hash
+	mode   core.Mode
+	size   int64
+}
+
+func (f fileState) blobPtr() *core.Hash {
+	if !f.exists {
+		return nil
+	}
+	b := f.blob
+	return &b
+}
+
+func (f fileState) same(o fileState) bool {
+	if !f.exists || !o.exists {
+		return f.exists == o.exists
+	}
+	return f.blob == o.blob && f.mode == o.mode
+}
+
+var (
+	refSeqRE    = regexp.MustCompile(`^(main|legacy/[a-z0-9][a-z0-9._-]{0,62})(?:@([0-9]+))?$`)
+	draftSpecRE = regexp.MustCompile(`^draft/(d_[0-9A-Za-z]+)(?:@r([0-9]+))?$`)
+	gitSpecRE   = regexp.MustCompile(`^git:([0-9a-f]{7,40})$`)
+)
+
+// draftRow is the drafts columns the read and write paths need.
+type draftRow struct {
+	id           string
+	refID        int16
+	baseSeq      int64
+	baseFrom     int16
+	stackedOn    string
+	stackedRev   int
+	rev          int
+	state        core.DraftState
+	title        string
+	owner        string
+	keyID        string
+	session      string
+	runtime      string
+	model        string
+	ticket       string
+	lastActive   time.Time
+	expiresAt    time.Time
+	mergedSeq    int64
+	unchanged    bool
+	closedAt     *time.Time
+	createdAt    time.Time
+	updatedAt    time.Time
+	scope        []string
+	conflictsCnt int
+}
+
+const draftColumns = `d.draft_id, d.ref_id, d.base_seq, d.base_from, d.stacked_on, d.stacked_on_rev, d.rev, d.state,
+	d.title, d.owner, d.key_id, d.agent_session, d.agent_runtime, d.agent_model, d.ticket, d.last_active_at,
+	d.expires_at, d.merged_seq, d.merged_unchanged, d.closed_at, d.created_at, d.updated_at,
+	COALESCE((SELECT array_agg(prefix ORDER BY prefix) FROM draft_scopes s WHERE s.draft_id = d.draft_id), '{}'),
+	(SELECT count(*) FROM draft_conflicts x WHERE x.draft_id = d.draft_id)`
+
+func scanDraft(row scanner) (draftRow, error) {
+	var d draftRow
+	var stacked, title, session, runtime, model, ticket *string
+	var stackedRev *int32
+	var state int16
+	var merged *int64
+	var cnt int64
+	err := row.Scan(&d.id, &d.refID, &d.baseSeq, &d.baseFrom, &stacked, &stackedRev, &d.rev, &state,
+		&title, &d.owner, &d.keyID, &session, &runtime, &model, &ticket, &d.lastActive,
+		&d.expiresAt, &merged, &d.unchanged, &d.closedAt, &d.createdAt, &d.updatedAt, &d.scope, &cnt)
+	if err != nil {
+		return d, err
+	}
+	d.stackedOn, d.title, d.session, d.runtime, d.model, d.ticket = strOr(stacked), strOr(title), strOr(session), strOr(runtime), strOr(model), strOr(ticket)
+	if stackedRev != nil {
+		d.stackedRev = int(*stackedRev)
+	}
+	if merged != nil {
+		d.mergedSeq = *merged
+	}
+	d.state = core.DraftState(state)
+	d.conflictsCnt = int(cnt)
+	return d, nil
+}
+
+// loadDraft reads a draft; forUpdate locks the row.
+func (s *Service) loadDraft(ctx context.Context, tx q, id string, forUpdate bool) (draftRow, error) {
+	sql := `SELECT ` + draftColumns + ` FROM drafts d WHERE d.draft_id = $1`
+	if forUpdate {
+		sql += ` FOR UPDATE OF d`
+	}
+	d, err := scanDraft(tx.QueryRow(ctx, sql, id))
+	if isNoRows(err) {
+		return d, cerrf(apierr.NotFound, "draft %s not found", id)
+	}
+	if err != nil {
+		return d, internal(err, "read draft")
+	}
+	return d, nil
+}
+
+// draftPaths returns the paths the draft changed (current overlay).
+func (s *Service) draftPaths(ctx context.Context, tx q, id string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT p.path FROM draft_files f JOIN paths p ON p.path_id = f.path_id WHERE f.draft_id = $1 ORDER BY p.path`, id)
+	if err != nil {
+		return nil, internal(err, "read draft files")
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, internal(err, "scan draft file")
+		}
+		out = append(out, p)
+	}
+	return out, internal(rows.Err(), "read draft files")
+}
+
+// canSeeDraft: the owner, or a key with merge on every path of the draft
+// (declared scope and changed files), or an admin.
+func (s *Service) canSeeDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
+	if c.Principal == d.owner || hasOp(c, core.OpAdmin) {
+		return true, nil
+	}
+	if !hasOp(c, core.OpMerge) {
+		return false, nil
+	}
+	files, err := s.draftPaths(ctx, tx, d.id)
+	if err != nil {
+		return false, err
+	}
+	all := append(slices.Clone(d.scope), files...)
+	return auth.CheckPaths(scopeOf(c), auth.OpMerge, all...) == nil, nil
+}
+
+func (s *Service) refByName(ctx context.Context, tx q, name string) (int16, core.RefInfo, error) {
+	var id, kind int16
+	var info core.RefInfo
+	var hash []byte
+	var reason *string
+	err := tx.QueryRow(ctx, `SELECT ref_id, name, kind, head_seq, head_hash, frozen, frozen_reason, created_at FROM refs WHERE name = $1`, name).
+		Scan(&id, &info.Name, &kind, &info.HeadSeq, &hash, &info.Frozen, &reason, &info.CreatedAt)
+	if isNoRows(err) {
+		return 0, info, cerrf(apierr.NotFound, "line %s not found", name)
+	}
+	if err != nil {
+		return 0, info, internal(err, "read ref")
+	}
+	info.Kind, info.HeadHash, info.Reason, info.CreatedAt = core.RefKind(kind), mustHash(hash), strOr(reason), info.CreatedAt.UTC()
+	return id, info, nil
+}
+
+func (s *Service) refName(ctx context.Context, tx q, id int16) (string, error) {
+	if id == mainRefID {
+		return "main", nil
+	}
+	var n string
+	if err := tx.QueryRow(ctx, `SELECT name FROM refs WHERE ref_id = $1`, id).Scan(&n); err != nil {
+		return "", internal(err, "read ref name")
+	}
+	return n, nil
+}
+
+// ResolveVersion parses a version string (8.1, 9.1, D3).
+func (s *Service) ResolveVersion(ctx context.Context, c core.Caller, spec string) (core.ResolvedVersion, error) {
+	if d := auth.CheckOp(scopeOf(c), auth.OpRead); d != nil {
+		return core.ResolvedVersion{}, denied(d)
+	}
+	rv, _, err := s.resolve(ctx, s.pool, c, spec)
+	return rv, err
+}
+
+// resolve returns the resolved version and, for draft versions, the draft.
+func (s *Service) resolve(ctx context.Context, tx q, c core.Caller, spec string) (core.ResolvedVersion, *draftRow, error) {
+	rv := core.ResolvedVersion{Requested: spec}
+	if spec == "" {
+		spec = "main"
+	}
+	switch {
+	case spec == "main-green" || strings.HasPrefix(spec, "tag:") || strings.HasPrefix(spec, "release/") || strings.HasPrefix(spec, "tags/"):
+		return rv, nil, cerrf(apierr.InvalidArgument, "version %q is not supported in v0.1 (use main, main@N, draft/<id> or git:<sha>)", spec)
+	case refSeqRE.MatchString(spec):
+		m := refSeqRE.FindStringSubmatch(spec)
+		id, info, err := s.refByName(ctx, tx, m[1])
+		if err != nil {
+			return rv, nil, err
+		}
+		rv.Ref, rv.RefID = info.Name, id
+		if m[2] == "" {
+			rv.Kind, rv.Seq = core.VersionRefHead, info.HeadSeq
+			return rv, nil, nil
+		}
+		n, err := strconv.ParseInt(m[2], 10, 64)
+		if err != nil || n > info.HeadSeq {
+			return rv, nil, cerrf(apierr.NotFound, "version %s does not exist (head is %s@%d)", spec, info.Name, info.HeadSeq)
+		}
+		rv.Kind, rv.Seq = core.VersionRefSeq, n
+		return rv, nil, nil
+	case draftSpecRE.MatchString(spec):
+		m := draftSpecRE.FindStringSubmatch(spec)
+		d, err := s.loadDraft(ctx, tx, m[1], false)
+		if err != nil {
+			return rv, nil, err
+		}
+		ok, err := s.canSeeDraft(ctx, tx, c, d)
+		if err != nil {
+			return rv, nil, err
+		}
+		if !ok {
+			return rv, nil, cerrf(apierr.NotFound, "draft %s not found", d.id)
+		}
+		name, err := s.refName(ctx, tx, d.refID)
+		if err != nil {
+			return rv, nil, err
+		}
+		rv.Ref, rv.RefID, rv.DraftID = name, d.refID, d.id
+		if m[2] == "" {
+			rv.Kind, rv.Seq, rv.DraftRev = core.VersionDraft, d.baseSeq, d.rev
+			return rv, &d, nil
+		}
+		r, _ := strconv.Atoi(m[2])
+		if r > d.rev {
+			return rv, nil, cerrf(apierr.NotFound, "draft %s has no revision %d (current %d)", d.id, r, d.rev)
+		}
+		seq, err := s.baseSeqAtRev(ctx, tx, d, r)
+		if err != nil {
+			return rv, nil, err
+		}
+		rv.Kind, rv.Seq, rv.DraftRev = core.VersionDraftRev, seq, r
+		return rv, &d, nil
+	case gitSpecRE.MatchString(spec):
+		prefix := gitSpecRE.FindStringSubmatch(spec)[1]
+		lo, hi := gitRange(prefix)
+		rows, err := tx.Query(ctx, `SELECT ref_id, seq FROM git_map WHERE git_sha >= $1 AND git_sha <= $2 LIMIT 2`, lo, hi)
+		if err != nil {
+			return rv, nil, internal(err, "resolve git sha")
+		}
+		var found [][2]int64
+		for rows.Next() {
+			var r int16
+			var seq int64
+			if err := rows.Scan(&r, &seq); err != nil {
+				rows.Close()
+				return rv, nil, internal(err, "scan git map")
+			}
+			found = append(found, [2]int64{int64(r), seq})
+		}
+		rows.Close()
+		if len(found) == 0 {
+			return rv, nil, cerrf(apierr.NotFound, "git commit %s is not known", prefix)
+		}
+		if len(found) > 1 {
+			return rv, nil, cerrf(apierr.InvalidArgument, "git prefix %s is ambiguous; give more characters", prefix)
+		}
+		name, err := s.refName(ctx, tx, int16(found[0][0]))
+		if err != nil {
+			return rv, nil, err
+		}
+		rv.Kind, rv.Ref, rv.RefID, rv.Seq = core.VersionRefSeq, name, int16(found[0][0]), found[0][1]
+		return rv, nil, nil
+	}
+	return rv, nil, cerrf(apierr.InvalidArgument, "cannot parse version %q", spec)
+}
+
+// gitRange turns a hex prefix into the [lo, hi] byte range of 20-byte shas.
+func gitRange(prefix string) ([]byte, []byte) {
+	lo := prefix + strings.Repeat("0", 40-len(prefix))
+	hi := prefix + strings.Repeat("f", 40-len(prefix))
+	if len(prefix)%2 == 1 {
+		lo = prefix + strings.Repeat("0", 40-len(prefix))
+	}
+	a, _ := hex.DecodeString(lo)
+	b, _ := hex.DecodeString(hi)
+	return a, b
+}
+
+// baseSeqAtRev is the draft's base at revision r.
+func (s *Service) baseSeqAtRev(ctx context.Context, tx q, d draftRow, r int) (int64, error) {
+	if r == d.rev {
+		return d.baseSeq, nil
+	}
+	var seq int64
+	err := tx.QueryRow(ctx, `SELECT base_seq FROM draft_revisions WHERE draft_id = $1 AND rev <= $2 ORDER BY rev DESC LIMIT 1`, d.id, r).Scan(&seq)
+	if isNoRows(err) {
+		err = tx.QueryRow(ctx, `SELECT base_seq FROM draft_revisions WHERE draft_id = $1 ORDER BY rev LIMIT 1`, d.id).Scan(&seq)
+		if isNoRows(err) {
+			return d.baseSeq, nil
+		}
+	}
+	if err != nil {
+		return 0, internal(err, "read draft revision")
+	}
+	return seq, nil
+}
+
+// lineStates is Q1 batched: the state of files at refID@seq.
+func lineStates(ctx context.Context, tx q, refID int16, seq int64, ids []int64) (map[int64]fileState, error) {
+	out := make(map[int64]fileState, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT path_id, blob, mode, size FROM path_versions
+	 WHERE ref_id = $1 AND path_id = ANY($2) AND from_seq <= $3 AND (to_seq IS NULL OR to_seq > $3)`, refID, ids, seq)
+	if err != nil {
+		return nil, internal(err, "read file versions")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var blob []byte
+		var mode int16
+		var f fileState
+		if err := rows.Scan(&id, &blob, &mode, &f.size); err != nil {
+			return nil, internal(err, "scan file version")
+		}
+		f.exists, f.blob, f.mode = true, mustHash(blob), core.Mode(mode)
+		out[id] = f
+	}
+	return out, internal(rows.Err(), "read file versions")
+}
+
+// overlayRow is a draft's change to one path at some revision.
+type overlayRow struct {
+	pathID   int64
+	path     string
+	baseBlob *core.Hash
+	baseMode core.Mode
+	newBlob  *core.Hash
+	newMode  core.Mode
+	rev      int
+}
+
+// draftOverlay returns the draft's changes: current (rev <= 0 or == d.rev)
+// from draft_files, older revisions from draft_file_revs.
+func (s *Service) draftOverlay(ctx context.Context, tx q, d draftRow, rev int, prefix string) ([]overlayRow, error) {
+	var sql string
+	args := []any{d.id}
+	if rev <= 0 || rev >= d.rev {
+		sql = `SELECT f.path_id, p.path, f.base_blob, f.base_mode, f.new_blob, f.new_mode, f.rev
+		  FROM draft_files f JOIN paths p ON p.path_id = f.path_id WHERE f.draft_id = $1`
+	} else {
+		sql = `SELECT DISTINCT ON (f.path_id) f.path_id, p.path, f.base_blob, f.base_mode, f.new_blob, f.new_mode, f.rev
+		  FROM draft_file_revs f JOIN paths p ON p.path_id = f.path_id WHERE f.draft_id = $1 AND f.rev <= $2`
+		args = append(args, rev)
+	}
+	if prefix != "" && prefix != "/" {
+		sql += ` AND p.path LIKE $` + strconv.Itoa(len(args)+1)
+		args = append(args, likePrefix(prefix))
+	}
+	if rev > 0 && rev < d.rev {
+		sql += ` ORDER BY f.path_id, f.rev DESC`
+	}
+	rows, err := tx.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, internal(err, "read draft overlay")
+	}
+	defer rows.Close()
+	var out []overlayRow
+	for rows.Next() {
+		var o overlayRow
+		var bb, nb []byte
+		var bm, nm *int16
+		if err := rows.Scan(&o.pathID, &o.path, &bb, &bm, &nb, &nm, &o.rev); err != nil {
+			return nil, internal(err, "scan draft overlay")
+		}
+		o.baseBlob, o.newBlob = toHash(bb), toHash(nb)
+		if bm != nil {
+			o.baseMode = core.Mode(*bm)
+		}
+		if nm != nil {
+			o.newMode = core.Mode(*nm)
+		}
+		out = append(out, o)
+	}
+	slices.SortFunc(out, func(a, b overlayRow) int { return strings.Compare(a.path, b.path) })
+	return out, internal(rows.Err(), "read draft overlay")
+}
+
+func likePrefix(p string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(p) + "%"
+}
+
+// view is a resolved version ready for lookups.
+type view struct {
+	rv      core.ResolvedVersion
+	draft   *draftRow
+	overlay map[int64]overlayRow // draft versions only; a stacked draft's includes the drafts below
+	byPath  map[string]overlayRow
+	own     map[string]overlayRow // the draft's own rows (draft versions only)
+	below   *view                 // stacked drafts: the current view of the draft below
+}
+
+func (s *Service) openView(ctx context.Context, tx q, c core.Caller, spec string) (*view, error) {
+	rv, d, err := s.resolve(ctx, tx, c, spec)
+	if err != nil {
+		return nil, err
+	}
+	if d == nil {
+		return &view{rv: rv}, nil
+	}
+	rev := 0
+	if rv.Kind == core.VersionDraftRev {
+		rev = rv.DraftRev
+	}
+	return s.draftView(ctx, tx, rv, *d, rev)
+}
+
+// states returns file states for path ids in the view.
+func (v *view) states(ctx context.Context, tx q, ids []int64) (map[int64]fileState, error) {
+	out, err := lineStates(ctx, tx, v.rv.RefID, v.rv.Seq, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if o, ok := v.overlay[id]; ok {
+			out[id] = o.state()
+		}
+	}
+	return out, nil
+}
+
+func (o overlayRow) state() fileState {
+	if o.newBlob == nil {
+		return fileState{}
+	}
+	return fileState{exists: true, blob: *o.newBlob, mode: o.newMode}
+}
+
+// versionName renders a resolved version as a fixed version string.
+func versionName(rv core.ResolvedVersion) string {
+	switch rv.Kind {
+	case core.VersionDraft, core.VersionDraftRev:
+		return "draft/" + rv.DraftID + "@r" + strconv.Itoa(rv.DraftRev)
+	}
+	return rv.Ref + "@" + strconv.FormatInt(rv.Seq, 10)
+}
