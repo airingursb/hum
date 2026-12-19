@@ -93,7 +93,23 @@ func TestParseLevelsRejects(t *testing.T) {
 		{"missing name", "default: 0\nkey_default: 0\nlevels: [{id: 0}]", "is required"},
 		{"duplicate name", two + "  - { id: 1, name: a }\n", "already used by level 0"},
 		{"name differs only in case", two + "  - { id: 1, name: A }\n", "already used by level 0"},
-		{"numeric name", "default: 0\nkey_default: 0\nlevels: [{id: 0, name: \"7\"}]", "all digits"},
+		{"numeric name", "default: 0\nkey_default: 0\nlevels: [{id: 0, name: \"7\"}]", "reads as a number"},
+		{"name +1", "default: 0\nkey_default: 0\nlevels: [{id: 0, name: \"+1\"}]", "reads as a number"},
+		{"name -1", "default: 0\nkey_default: 0\nlevels: [{id: 0, name: \"-1\"}]", "reads as a number"},
+		{"name 007", "default: 0\nkey_default: 0\nlevels: [{id: 0, name: \"007\"}]", "reads as a number"},
+		{"name -0", "default: 0\nkey_default: 0\nlevels: [{id: 0, name: \"-0\"}]", "reads as a number"},
+		{"bucket too short", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: ab}}]", "3 to 63"},
+		{"bucket too long", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: " + strings.Repeat("b", 64) + "}}]", "3 to 63"},
+		{"bucket upper case", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: Hum-Restricted}}]", "lower-case"},
+		{"bucket underscore", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: hum_restricted}}]", "lower-case"},
+		{"bucket slash", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: hum/restricted}}]", "lower-case"},
+		{"bucket host injection", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: \"evil.com:80#\"}}]", "lower-case"},
+		{"bucket leading dash", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: -hum}}]", "start and end"},
+		{"bucket trailing dot", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: hum.}}]", "start and end"},
+		{"bucket leading dot", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: .hum}}]", "start and end"},
+		{"bucket double dot", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: hum..r}}]", `".."`},
+		{"bucket ip", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: 192.168.5.4}}]", "IP address"},
+		{"bucket ip out of range", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: 999.0.0.1}}]", "IP address"},
 		{"name with space", "default: 0\nkey_default: 0\nlevels: [{id: 0, name: \"a b\"}]", "spaces"},
 		{"missing default", "key_default: a\nlevels: [{id: 0, name: a}]", "default: required"},
 		{"missing key_default", "default: a\nlevels: [{id: 0, name: a}]", "key_default: required"},
@@ -119,6 +135,23 @@ func TestParseLevelsRejects(t *testing.T) {
 				t.Fatalf("error %q does not mention %q", err, c.want)
 			}
 		})
+	}
+}
+
+// Names that only look like numbers, and buckets at the edges of the S3
+// naming rules, are accepted.
+func TestParseLevelsAccepts(t *testing.T) {
+	for _, name := range []string{"l1", "1a", "0x1", "1e3", "1.0", "٣"} {
+		y := "default: \"" + name + "\"\nkey_default: \"" + name + "\"\nlevels: [{id: 0, name: \"" + name + "\"}]"
+		if _, err := ParseLevels([]byte(y)); err != nil {
+			t.Errorf("name %q: %v", name, err)
+		}
+	}
+	for _, b := range []string{"abc", strings.Repeat("b", 63), "hum-restricted", "hum.restricted.2", "123", "1.2.3", "1.2.3.4.5", "1.2.3.a", "a-.b"} {
+		y := "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: \"" + b + "\"}}]"
+		if lv, err := ParseLevels([]byte(y)); err != nil || lv.Storage[0].Bucket != b {
+			t.Errorf("bucket %q: %v", b, err)
+		}
 	}
 }
 
@@ -164,5 +197,16 @@ func TestLoadLevels(t *testing.T) {
 	_ = os.WriteFile(big, []byte("# "+strings.Repeat("x", MaxLevelsFileSize)+"\n"), 0o600)
 	if _, err := LoadLevels(big); err == nil || !strings.Contains(err.Error(), "larger") {
 		t.Fatalf("big file: %v", err)
+	}
+	if _, err := LoadLevels(dir); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("directory: %v", err)
+	}
+	// A symlink to a regular file is fine (Stat follows it).
+	link := filepath.Join(dir, "link.yaml")
+	if err := os.Symlink(p, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadLevels(link); err != nil {
+		t.Fatalf("symlink: %v", err)
 	}
 }

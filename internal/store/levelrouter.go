@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/airingursb/hum/internal/core"
@@ -131,19 +132,28 @@ type MainBackend struct {
 //     main one) gets a store that writes with that encryption. dir is an
 //     error.
 //   - FS main: a level with dir gets an FSStore there; bucket, sse and
-//     kms_key_id are errors.
+//     kms_key_id are errors. Level dirs must differ from the main
+//     directory and from each other and must not be nested in one another
+//     (checkFSDirs).
 //   - prefix applies on top of either.
 //
-// Levels with the same bucket and encryption (or the same dir) share one
-// store, so Copy between them stays inside the backend. Nothing is
-// contacted; call Ping or EnsureBuckets for that.
+// Levels with the same bucket and encryption share one store, so Copy
+// between them stays inside the backend. All S3 stores share one HTTP
+// client (mb.S3.Client, or one made here), so the buckets of one endpoint
+// share a connection pool. Nothing is contacted; call Ping or
+// EnsureBuckets for that.
 func OpenLevelRouter(lv Levels, mb MainBackend) (*LevelRouter, error) {
 	if (mb.S3 == nil) == (mb.FSDir == "") {
 		return nil, errors.New("store: set exactly one of the S3 and FS main backends")
 	}
 	var main core.ObjectStore
 	if mb.S3 != nil {
-		s, err := NewS3Store(*mb.S3)
+		cfg := *mb.S3
+		if cfg.Client == nil {
+			cfg.Client = newS3HTTPClient()
+		}
+		mb.S3 = &cfg
+		s, err := NewS3Store(cfg)
 		if err != nil {
 			return nil, err
 		}
@@ -160,23 +170,22 @@ func OpenLevelRouter(lv Levels, mb MainBackend) (*LevelRouter, error) {
 		main = fs
 	}
 
-	type s3Key struct{ bucket, sse, kms string }
-	s3s := map[s3Key]core.ObjectStore{}
-	fss := map[string]*FSStore{}
-	fsSeg := map[*FSStore]string{}
-	if mb.S3 != nil {
-		s3s[s3Key{mb.S3.Bucket, mb.S3.SSE, mb.S3.SSEKMSKeyID}] = main
-	} else {
-		abs, _ := filepath.Abs(mb.FSDir)
-		fss[abs] = main.(*FSStore)
-	}
-
-	routes := map[core.Level]LevelRoute{}
 	ids := make([]core.Level, 0, len(lv.Storage))
 	for id := range lv.Storage {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	type s3Key struct{ bucket, sse, kms string }
+	s3s := map[s3Key]core.ObjectStore{}
+	fsSeg := map[*FSStore]string{}
+	if mb.S3 != nil {
+		s3s[s3Key{mb.S3.Bucket, mb.S3.SSE, mb.S3.SSEKMSKeyID}] = main
+	} else if err := checkFSDirs(mb.FSDir, lv.Storage, ids); err != nil {
+		return nil, err
+	}
+
+	routes := map[core.Level]LevelRoute{}
 	for _, id := range ids {
 		st := lv.Storage[id]
 		lr := LevelRoute{Prefix: st.Prefix}
@@ -208,25 +217,21 @@ func OpenLevelRouter(lv Levels, mb MainBackend) (*LevelRouter, error) {
 				return nil, fmt.Errorf("store: level %d: storage bucket, sse and kms_key_id need an S3 main backend (HUM_S3_ENDPOINT)", id)
 			}
 			if st.Dir != "" {
-				abs, err := filepath.Abs(st.Dir)
+				// checkFSDirs made every level dir distinct, so each
+				// gets its own store, URL segment and signing secret.
+				seg := "@l" + strconv.Itoa(int(id))
+				var opts []FSOption
+				if mb.FSSign != nil {
+					opts = append(opts, WithSigning(SignConfig{
+						BaseURL: strings.TrimRight(mb.FSSign.BaseURL, "/") + "/" + seg,
+						Secret:  deriveSignSecret(mb.FSSign.Secret, seg),
+					}))
+				}
+				fs, err := NewFSStore(st.Dir, opts...)
 				if err != nil {
 					return nil, fmt.Errorf("store: level %d: %w", id, err)
 				}
-				fs, ok := fss[abs]
-				if !ok {
-					seg := "@l" + strconv.Itoa(int(id))
-					var opts []FSOption
-					if mb.FSSign != nil {
-						opts = append(opts, WithSigning(SignConfig{
-							BaseURL: strings.TrimRight(mb.FSSign.BaseURL, "/") + "/" + seg,
-							Secret:  deriveSignSecret(mb.FSSign.Secret, seg),
-						}))
-					}
-					if fs, err = NewFSStore(abs, opts...); err != nil {
-						return nil, fmt.Errorf("store: level %d: %w", id, err)
-					}
-					fss[abs], fsSeg[fs] = fs, seg
-				}
+				fsSeg[fs] = seg
 				lr.Store = fs
 			}
 		}
@@ -248,6 +253,94 @@ func deriveSignSecret(secret []byte, seg string) []byte {
 	m := hmac.New(sha256.New, secret)
 	m.Write([]byte("hum-fs-level-dir-v1\n" + seg))
 	return m.Sum(nil)
+}
+
+// checkFSDirs refuses level dirs that are the same as, or nested in or
+// around, the main directory or another level's dir.
+//
+// Why: each FS backend serves its whole directory through its own signed
+// URL handler with its own secret. If a restricted level's dir sat inside
+// the main directory (or inside a lower level's dir), the outer handler
+// would serve the restricted files under keys like
+// "restricted/blobs/l2/...", accepting URLs signed with the main secret
+// (or the lower level's), and backups or sweeps of the outer directory
+// would also walk the restricted one. Separate, disjoint directories keep
+// each level's files reachable only through its own secret.
+//
+// Paths are compared after filepath.Abs (which cleans them) and, where
+// the directory or one of its ancestors exists, after EvalSymlinks too, so
+// a symlink cannot hide the nesting.
+func checkFSDirs(mainDir string, storage map[core.Level]LevelStorage, ids []core.Level) error {
+	type dir struct {
+		what  string
+		paths []string
+	}
+	mainPaths, err := dirAliases(mainDir)
+	if err != nil {
+		return fmt.Errorf("store: main directory: %w", err)
+	}
+	dirs := []dir{{"the main directory (HUM_FS_DIR)", mainPaths}}
+	for _, id := range ids {
+		d := storage[id].Dir
+		if d == "" {
+			continue
+		}
+		ps, err := dirAliases(d)
+		if err != nil {
+			return fmt.Errorf("store: level %d: dir: %w", id, err)
+		}
+		dirs = append(dirs, dir{fmt.Sprintf("level %d dir", id), ps})
+	}
+	for i := 1; i < len(dirs); i++ {
+		for j := 0; j < i; j++ {
+			for _, p := range dirs[i].paths {
+				for _, q := range dirs[j].paths {
+					if pathsOverlap(p, q) {
+						return fmt.Errorf("store: %s %s and %s %s are the same directory or nested in one another; give each level a separate directory outside the others",
+							dirs[i].what, dirs[i].paths[0], dirs[j].what, dirs[j].paths[0])
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// dirAliases is the absolute clean path of d and, when it differs, the path
+// with symlinks resolved. For a directory that does not exist yet the
+// deepest existing ancestor is resolved and the rest appended.
+func dirAliases(d string) ([]string, error) {
+	abs, err := filepath.Abs(d)
+	if err != nil {
+		return nil, err
+	}
+	out := []string{abs}
+	existing, rest := abs, ""
+	for {
+		resolved, err := filepath.EvalSymlinks(existing)
+		if err == nil {
+			if r := filepath.Join(resolved, rest); r != abs {
+				out = append(out, r)
+			}
+			return out, nil
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			return out, nil
+		}
+		rest = filepath.Join(filepath.Base(existing), rest)
+		existing = parent
+	}
+}
+
+// pathsOverlap reports whether two clean absolute paths are equal or one
+// is inside the other.
+func pathsOverlap(a, b string) bool {
+	in := func(parent, child string) bool {
+		rel, err := filepath.Rel(parent, child)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	}
+	return in(a, b) || in(b, a)
 }
 
 // Route returns the backend and the key in it for key.
@@ -420,18 +513,66 @@ func (r *LevelRouter) Handler() http.Handler {
 }
 
 // Ping checks every backend (GET /readyz): HEAD on each S3 bucket, a probe
-// Exists on each other store.
+// Exists on each other store. The backends are probed at the same time, so
+// one slow bucket does not add up with the others; each error names the
+// backend (bucket or directory) and the levels it holds.
 func (r *LevelRouter) Ping(ctx context.Context) error {
-	var errs []error
-	for _, s := range r.stores {
-		if p, ok := s.(interface{ Ping(context.Context) error }); ok {
-			errs = append(errs, p.Ping(ctx))
-			continue
-		}
-		_, err := s.Exists(ctx, "readyz/probe")
-		errs = append(errs, err)
+	errs := make([]error, len(r.stores))
+	var wg sync.WaitGroup
+	for i, s := range r.stores {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var err error
+			if p, ok := s.(interface{ Ping(context.Context) error }); ok {
+				err = p.Ping(ctx)
+			} else {
+				_, err = s.Exists(ctx, "readyz/probe")
+			}
+			if err != nil {
+				errs[i] = fmt.Errorf("store: ping %s: %w", r.describe(s), err)
+			}
+		}()
 	}
+	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// describe names a backend for error messages: "main backend" when it is
+// the main one, its bucket or directory, and the levels routed to it.
+func (r *LevelRouter) describe(s core.ObjectStore) string {
+	var parts []string
+	if s == r.main.store {
+		parts = append(parts, "main backend")
+	}
+	switch b := s.(type) {
+	case *S3Store:
+		parts = append(parts, "bucket "+b.cfg.Bucket)
+	case *FSStore:
+		parts = append(parts, "dir "+b.root)
+	}
+	var lv []string
+	for id, rt := range r.levels {
+		if rt.store == s {
+			lv = append(lv, strconv.Itoa(int(id)))
+		}
+	}
+	sort.Slice(lv, func(i, j int) bool {
+		a, _ := strconv.Atoi(lv[i])
+		b, _ := strconv.Atoi(lv[j])
+		return a < b
+	})
+	switch len(lv) {
+	case 0:
+	case 1:
+		parts = append(parts, "(level "+lv[0]+")")
+	default:
+		parts = append(parts, "(levels "+strings.Join(lv, ", ")+")")
+	}
+	if len(parts) == 0 {
+		return "backend"
+	}
+	return strings.Join(parts, " ")
 }
 
 // EnsureBuckets creates every S3 bucket the router writes to that is

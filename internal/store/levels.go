@@ -71,11 +71,25 @@ func LoadLevels(path string) (Levels, error) {
 	if path == "" {
 		return DefaultLevels(), nil
 	}
+	// Stat before opening: opening a FIFO for reading blocks until a
+	// writer shows up, which would hang humd's startup, and a directory or
+	// device is never a config file.
+	st, err := os.Stat(path)
+	if err != nil {
+		return Levels{}, fmt.Errorf("%s: %w", LevelsFileEnv, err)
+	}
+	if !st.Mode().IsRegular() {
+		return Levels{}, fmt.Errorf("%s: %s is not a regular file (%s)", LevelsFileEnv, path, st.Mode().Type())
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return Levels{}, fmt.Errorf("%s: %w", LevelsFileEnv, err)
 	}
 	defer f.Close()
+	// The path may have been replaced between Stat and Open.
+	if fst, err := f.Stat(); err != nil || !os.SameFile(st, fst) {
+		return Levels{}, fmt.Errorf("%s: %s changed while being opened", LevelsFileEnv, path)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, MaxLevelsFileSize+1))
 	if err != nil {
 		return Levels{}, fmt.Errorf("%s: %w", LevelsFileEnv, err)
@@ -150,10 +164,14 @@ func decodeStrict(n *yaml.Node, v any) error {
 //   - levels is not empty; ids are 0..N-1, each once (any order in the
 //     file; Config.Levels comes out sorted by id);
 //   - names are unique (also ignoring case), non-empty, at most 64 bytes,
-//     no spaces or control characters, not all digits (default: and
-//     key_default: take a name or an id);
+//     no spaces or control characters, not something strconv.Atoi reads
+//     as a number ("7", "+1", "-1", "007"; default: and key_default: take
+//     a name or an id, and such a name would be taken for an id);
 //   - default and key_default are required and name a level;
-//   - storage: bucket and dir are not both set; prefix is a clean
+//   - storage: bucket and dir are not both set; bucket follows the S3
+//     bucket naming rules (3-63 characters of a-z, 0-9, "." and "-",
+//     starting and ending with a letter or digit, no "..", not formatted
+//     as an IP address); prefix is a clean
 //     relative path; sse is empty, AES256 or aws:kms; kms_key_id needs
 //     sse aws:kms; dir is absolute after cleaning (relative is refused so
 //     the meaning does not depend on humd's working directory);
@@ -273,8 +291,9 @@ func badLevelName(name string) string {
 		return "is required"
 	case len(name) > 64:
 		return "is longer than 64 bytes"
-	case strings.TrimFunc(name, func(r rune) bool { return r >= '0' && r <= '9' }) == "":
-		return "is all digits (it would read as an id)"
+	}
+	if _, err := strconv.Atoi(name); err == nil {
+		return "reads as a number (it would be taken for an id)"
 	}
 	for _, r := range name {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
@@ -287,6 +306,11 @@ func badLevelName(name string) string {
 func checkLevelStorage(s LevelStorage) (LevelStorage, error) {
 	if s.Bucket != "" && s.Dir != "" {
 		return s, errors.New("set bucket or dir, not both")
+	}
+	if s.Bucket != "" {
+		if why := badBucketName(s.Bucket); why != "" {
+			return s, fmt.Errorf("bucket %q %s", s.Bucket, why)
+		}
 	}
 	if s.Prefix != "" {
 		s.Prefix = strings.TrimSuffix(s.Prefix, "/")
@@ -309,4 +333,43 @@ func checkLevelStorage(s LevelStorage) (LevelStorage, error) {
 		return s, fmt.Errorf("kms_key_id needs sse %s", SSEKMS)
 	}
 	return s, nil
+}
+
+// badBucketName checks the S3 bucket naming rules. A name that breaks them
+// would only fail at the first request, or (virtual-host style) put a
+// different host name in the URL.
+func badBucketName(b string) string {
+	if len(b) < 3 || len(b) > 63 {
+		return "must be 3 to 63 characters long"
+	}
+	alnum := func(c byte) bool { return c >= 'a' && c <= 'z' || c >= '0' && c <= '9' }
+	dots := 0
+	allDigitsOrDots := true
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		switch {
+		case alnum(c):
+			if c > '9' {
+				allDigitsOrDots = false
+			}
+		case c == '.':
+			dots++
+		case c == '-':
+			allDigitsOrDots = false
+		default:
+			return "may only use lower-case letters, digits, '.' and '-'"
+		}
+	}
+	if !alnum(b[0]) || !alnum(b[len(b)-1]) {
+		return "must start and end with a letter or digit"
+	}
+	if strings.Contains(b, "..") {
+		return `must not contain ".."`
+	}
+	// Four dot-separated runs of digits, e.g. 192.168.5.4 (no ".." and
+	// digits at both ends, so every run is non-empty).
+	if allDigitsOrDots && dots == 3 {
+		return "must not be formatted as an IP address"
+	}
+	return ""
 }

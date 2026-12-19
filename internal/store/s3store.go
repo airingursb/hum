@@ -102,9 +102,7 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 	}
 	client := cfg.Client
 	if client == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.ResponseHeaderTimeout = 60 * time.Second
-		client = &http.Client{Transport: tr}
+		client = newS3HTTPClient()
 	}
 	now := cfg.Now
 	if now == nil {
@@ -123,6 +121,14 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 		client: client,
 		now:    now,
 	}, nil
+}
+
+// newS3HTTPClient is the client of an S3Config without Client: its own
+// connection pool and a 60 s response-header timeout.
+func newS3HTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 60 * time.Second
+	return &http.Client{Transport: tr}
 }
 
 func parseEndpoint(s string) (*url.URL, error) {

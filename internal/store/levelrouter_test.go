@@ -8,10 +8,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/airingursb/hum/internal/core"
 )
@@ -504,8 +507,43 @@ func TestLevelRouterS3(t *testing.T) {
 	}
 	f.mu.Unlock()
 	// Same bucket, different SSE: still server-side, SSE of the target.
-	if err := r.Copy(ctx, src, BlobKey(0, randHash(), false)); err != nil {
+	dst0 := BlobKey(0, randHash(), false)
+	if err := r.Copy(ctx, src, dst0); err != nil {
 		t.Fatal(err)
+	}
+	// Inside one store (src.store == dst.store): the store's own Copy,
+	// which still sends that store's SSE headers.
+	dst2b := StagingLevelKey(2, "d_2", "u_2")
+	dst1 := BlobKey(1, randHash(), false)
+	before = f.copies
+	if err := r.Copy(ctx, dst, dst2b); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Copy(ctx, src, dst1); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	if f.copies != before+2 {
+		t.Errorf("copies %d -> %d, want two server-side copies", before, f.copies)
+	}
+	for k, want := range map[string]string{
+		"hum-test/" + dst0:          SSES3,
+		"hum-restricted/r/" + dst2b: SSEKMS + "|key-1",
+		"hum-test/" + dst1:          "",
+	} {
+		if got, ok := f.sse[k]; !ok || got != want {
+			t.Errorf("SSE of %s = %q (written %v), want %q", k, got, ok, want)
+		}
+	}
+	if got := string(f.extra["hum-restricted"]["r/"+dst2b]); got != "hello" {
+		t.Errorf("same-store copy in the restricted bucket has %q", got)
+	}
+	f.mu.Unlock()
+	// One HTTP client for every bucket of the endpoint.
+	for _, s := range r.stores[1:] {
+		if s.(*S3Store).client != r.stores[0].(*S3Store).client {
+			t.Fatal("S3 stores of one endpoint do not share an HTTP client")
+		}
 	}
 	if got := mustRead(t)(r.Get(ctx, dst)); string(got) != "hello" {
 		t.Fatalf("Get l2 = %q", got)
@@ -530,8 +568,25 @@ func TestLevelRouterS3(t *testing.T) {
 	f.mu.Lock()
 	delete(f.extra, "hum-restricted")
 	f.mu.Unlock()
-	if err := r.Ping(ctx); err == nil {
+	err = r.Ping(ctx)
+	if err == nil {
 		t.Fatal("Ping with a missing level bucket succeeded")
+	}
+	if msg := err.Error(); !strings.Contains(msg, "bucket hum-restricted (level 2)") || strings.Contains(msg, "hum-test") {
+		t.Fatalf("Ping error %q should name the restricted bucket and level only", msg)
+	}
+
+	// A client passed in S3Config.Client is the one every bucket uses.
+	own := &http.Client{}
+	mainCfg.Client = own
+	r2, err := OpenLevelRouter(lv, MainBackend{S3: &mainCfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range r2.stores {
+		if s.(*S3Store).client != own {
+			t.Fatal("S3Config.Client not used for every bucket")
+		}
 	}
 }
 
@@ -577,5 +632,211 @@ func TestLevelRouterCopyS3FS(t *testing.T) {
 	}
 	if err := r.Copy(ctx, BlobKey(2, randHash(), false), BlobKey(1, randHash(), false)); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("S3 -> FS missing source: %v", err)
+	}
+}
+
+// Level dirs may not be the main directory, inside it, around it, or
+// overlap each other, also through symlinks or unclean paths; the outer
+// directory's handler would serve the inner level's files with the outer
+// secret.
+func TestOpenLevelRouterFSDirOverlap(t *testing.T) {
+	root := t.TempDir()
+	mainDir := filepath.Join(root, "main")
+	if err := os.MkdirAll(filepath.Join(mainDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(root, "other")
+	linkToMainSub := filepath.Join(root, "link")
+	if err := os.Symlink(filepath.Join(mainDir, "sub"), linkToMainSub); err != nil {
+		t.Fatal(err)
+	}
+	linkToMain := filepath.Join(root, "mainlink")
+	if err := os.Symlink(mainDir, linkToMain); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		mainDir string
+		st      map[core.Level]LevelStorage
+	}{
+		{"same as main", mainDir, map[core.Level]LevelStorage{2: {Dir: mainDir}}},
+		{"same as main, unclean", mainDir, map[core.Level]LevelStorage{2: {Dir: mainDir + "/x/../"}}},
+		{"inside main", mainDir, map[core.Level]LevelStorage{2: {Dir: filepath.Join(mainDir, "restricted")}}},
+		{"inside main as its URL segment", mainDir, map[core.Level]LevelStorage{2: {Dir: filepath.Join(mainDir, "@l2")}}},
+		{"around main", mainDir, map[core.Level]LevelStorage{2: {Dir: root}}},
+		{"root dir", mainDir, map[core.Level]LevelStorage{2: {Dir: "/"}}},
+		{"symlink into main", mainDir, map[core.Level]LevelStorage{2: {Dir: linkToMainSub}}},
+		{"missing dir under a symlink into main", mainDir, map[core.Level]LevelStorage{2: {Dir: filepath.Join(linkToMainSub, "new", "l2")}}},
+		{"main through a symlink", linkToMain, map[core.Level]LevelStorage{2: {Dir: filepath.Join(mainDir, "r")}}},
+		{"two levels, same dir", mainDir, map[core.Level]LevelStorage{1: {Dir: other}, 2: {Dir: other}}},
+		{"two levels, nested", mainDir, map[core.Level]LevelStorage{1: {Dir: other}, 2: {Dir: filepath.Join(other, "l2")}}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := OpenLevelRouter(threeLevels(c.st), MainBackend{FSDir: c.mainDir, FSSign: &SignConfig{BaseURL: "http://x/_objects", Secret: testSign}})
+			if err == nil || !strings.Contains(err.Error(), "nested") {
+				t.Fatalf("accepted (or other error): %v", err)
+			}
+		})
+	}
+	// Refused before any level directory is created.
+	noFile(t, filepath.Join(mainDir, "restricted"))
+	noFile(t, filepath.Join(mainDir, "@l2"))
+	noFile(t, filepath.Join(mainDir, "sub", "new"))
+	noFile(t, other)
+
+	// Siblings, including ones whose names extend the other's, are fine.
+	r, err := OpenLevelRouter(threeLevels(map[core.Level]LevelStorage{
+		1: {Dir: mainDir + "-l1"},
+		2: {Dir: filepath.Join(root, "mai")},
+	}), MainBackend{FSDir: mainDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.stores) != 3 {
+		t.Fatalf("%d backends, want 3", len(r.stores))
+	}
+}
+
+// Requests that try to reach the restricted directory through the main
+// handler, a path trick or the wrong secret get 403 or 404 and none of its
+// content: on the handler directly, and through a server mux that cleans
+// paths (its redirects carry no content).
+func TestLevelRouterFSSignedURLBypass(t *testing.T) {
+	ctx := context.Background()
+	mainDir, restricted := t.TempDir(), t.TempDir()
+	r, srv := newFSRouter(t, threeLevels(map[core.Level]LevelStorage{2: {Dir: restricted}}), mainDir)
+	const secret = "TOP-SECRET-L2"
+	k2 := BlobKey(2, randHash(), false)
+	if err := r.Put(ctx, k2, int64(len(secret)), strings.NewReader(secret)); err != nil {
+		t.Fatal(err)
+	}
+	u2, err := r.SignGet(ctx, k2, core.DownloadURLLifetime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, b := httpFetch(t)(u2); st != http.StatusOK || string(b) != secret {
+		t.Fatalf("legit l2 URL = %d %q", st, b)
+	}
+	_, rawQ, _ := strings.Cut(u2, "?")
+	q, err := url.ParseQuery(rawQ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2q, exp := "?"+rawQ, q.Get("exp")
+	mainFS := r.fs[""]
+	// mainQ signs key with the main directory's secret.
+	mainQ := func(key string) string { return "?exp=" + exp + "&sig=" + mainFS.mac(key, exp) }
+	ek := escapeKey(k2)
+
+	paths := []string{
+		// The segment percent-encoded: the main handler sees key "@l2/...".
+		"/%40l2/" + ek + l2q,
+		"/%40l2/" + ek + mainQ("@l2/"+k2),
+		// A doubled slash before the segment.
+		"//@l2/" + ek + l2q,
+		"//@l2/" + ek + mainQ("@l2/"+k2),
+		"//@l2/" + ek + mainQ("/@l2/"+k2),
+		// Dot segments out of the level segment, plain and encoded.
+		"/@l2/../" + ek + l2q,
+		"/@l2/../" + ek + mainQ(k2),
+		"/@l2/%2e%2e/" + ek + l2q,
+		"/@l2/%2e%2e/" + ek + mainQ(k2),
+		"/@l2/%2E%2E/" + ek + mainQ("../"+k2),
+		"/@l2/./" + ek + mainQ(k2),
+		// The slash after the segment encoded.
+		"/@l2%2f" + ek + l2q,
+		"/@l2%2f" + ek + mainQ("@l2/"+k2),
+		"/@l2%2F" + ek + mainQ(k2),
+		// The right path, signed with the main secret.
+		"/@l2/" + ek + mainQ(k2),
+		"/@l2/" + ek + mainQ("@l2/"+k2),
+		// The main path with the l2 signature.
+		"/" + ek + l2q,
+	}
+	// The client does not follow redirects: following the mux's redirect of
+	// "//@l2/<key>" with the l2 signature would just be the legit URL.
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	h := r.Handler()
+	for _, p := range paths {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://hum.test"+p, nil))
+		if rec.Code != http.StatusForbidden && rec.Code != http.StatusNotFound {
+			t.Errorf("handler %s = %d", p, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), secret) {
+			t.Errorf("handler %s returned the restricted content", p)
+		}
+
+		resp, err := noRedirect.Get(srv.URL + "/_objects" + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		switch resp.StatusCode {
+		case http.StatusForbidden, http.StatusNotFound:
+		case http.StatusMovedPermanently:
+			// The mux's own redirect to the cleaned path: no content, and
+			// the cleaned target is a request of its own.
+			if loc := resp.Header.Get("Location"); strings.Contains(loc, "..") || strings.Contains(loc, "//@") {
+				t.Errorf("server %s redirects to %s", p, loc)
+			}
+		default:
+			t.Errorf("server %s = %d", p, resp.StatusCode)
+		}
+		if strings.Contains(string(b), secret) {
+			t.Errorf("server %s returned the restricted content", p)
+		}
+	}
+}
+
+// pingStore is a backend whose Ping runs f.
+type pingStore struct {
+	core.ObjectStore
+	f func(context.Context) error
+}
+
+func (p *pingStore) Ping(ctx context.Context) error { return p.f(ctx) }
+
+// Ping probes the backends at the same time and names the failing one.
+func TestLevelRouterPingConcurrentAndNamed(t *testing.T) {
+	fs, err := NewFSStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each Ping waits until all three have started: probed one after the
+	// other, the first would wait until the deadline.
+	var started sync.WaitGroup
+	started.Add(3)
+	all := make(chan struct{})
+	go func() { started.Wait(); close(all) }()
+	wait := func(fail error) func(context.Context) error {
+		var once sync.Once
+		return func(ctx context.Context) error {
+			once.Do(started.Done)
+			select {
+			case <-all:
+				return fail
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	mainS := &pingStore{fs, wait(nil)}
+	l0 := &pingStore{fs, wait(nil)}
+	l2 := &pingStore{fs, wait(errors.New("disk gone"))}
+	r, err := NewLevelRouter(core.DefaultLevelConfig(), mainS, map[core.Level]LevelRoute{0: {Store: l0}, 2: {Store: l2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = r.Ping(ctx)
+	if err == nil || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Ping = %v, want the level 2 error before the deadline", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "(level 2)") || !strings.Contains(msg, "disk gone") || strings.Contains(msg, "level 0") || strings.Contains(msg, "main") {
+		t.Fatalf("Ping error %q should name level 2 only", msg)
 	}
 }
