@@ -88,6 +88,10 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 	if err != nil {
 		return res, err
 	}
+	// Checked again here, not only when the job was queued (see Import).
+	if err := requireRepoScope(c, repo); err != nil {
+		return res, err
+	}
 	lastSeq, lastSHA := repo.LastExportedSeq, repo.LastExportedSHA
 	if lastSHA == nil && repo.CutoverSeq > 0 {
 		return res, ErrNoExportAnchor
