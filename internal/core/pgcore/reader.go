@@ -249,11 +249,26 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 		return page, err
 	}
 	page.Version, page.Path = v.rv, dir
+	limit := clampLimit(req.Page.Limit)
+	if v.overlay == nil && depth == 1 {
+		entries, more, err := s.pageLineDir(ctx, c, v, dir, after, limit)
+		if err != nil {
+			return page, err
+		}
+		if more {
+			b, _ := json.Marshal(treeCursor{V: versionName(v.rv), After: entries[len(entries)-1].Name})
+			page.NextCursor = base64.RawURLEncoding.EncodeToString(b)
+		}
+		page.Entries = entries
+		if page.Entries == nil {
+			page.Entries = []core.TreeEntry{}
+		}
+		return page, nil
+	}
 	entries, err := s.listDir(ctx, c, v, dir, depth)
 	if err != nil {
 		return page, err
 	}
-	limit := clampLimit(req.Page.Limit)
 	i := 0
 	if after != "" {
 		i = sort.Search(len(entries), func(k int) bool { return entries[k].Name > after })
@@ -503,7 +518,37 @@ func (s *Service) Changeset(ctx context.Context, c core.Caller, ref string, seq 
 		return core.Changeset{}, cerrf(apierr.NotFound, "changeset %s@%d not found", ref, seq)
 	}
 	cs.Files = files
+	if cs.GitCommits, err = changesetGitCommits(ctx, s.pool, refID, seq); err != nil {
+		return core.Changeset{}, err
+	}
 	return cs, nil
+}
+
+// changesetGitCommits lists the git commits git_map ties to ref_id@seq
+// (12.12 item 5): the imported commit (relation 1), side commits its merge
+// brought in (2) and the commit export generated (3), sorted by sha. A
+// changeset export skipped has none (D31); draft previews (4) are not
+// listed.
+func changesetGitCommits(ctx context.Context, tx q, refID int16, seq int64) ([]core.SHA1, error) {
+	rows, err := tx.Query(ctx, `SELECT git_sha FROM git_map WHERE ref_id = $1 AND seq = $2 AND relation IN (1, 2, 3) ORDER BY git_sha`, refID, seq)
+	if err != nil {
+		return nil, internal(err, "read git commits")
+	}
+	defer rows.Close()
+	out := []core.SHA1{}
+	for rows.Next() {
+		var b []byte
+		if err := rows.Scan(&b); err != nil {
+			return nil, internal(err, "scan git commit")
+		}
+		var sha core.SHA1
+		copy(sha[:], b)
+		out = append(out, sha)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, internal(err, "read git commits")
+	}
+	return out, nil
 }
 
 // Diff returns per-path net changes between two versions under a prefix.
@@ -627,21 +672,47 @@ func (s *Service) ResolveGit(ctx context.Context, c core.Caller, repo string, gi
 		return res, err
 	}
 	name := strings.Trim(repo, "/")
-	raw, err := hex.DecodeString(gitSHA)
-	if err != nil || len(raw) != 20 {
-		return res, cerr(apierr.InvalidArgument, "git sha must be 40 hex characters")
+	lo, hi, ok := shaRange(gitSHA)
+	if !ok {
+		return res, cerr(apierr.InvalidArgument, "git sha must be 7 to 40 hex characters")
 	}
-	var repoID, refID, rel int16
-	var prefix string
-	var seq int64
-	err = s.pool.QueryRow(ctx, `SELECT r.repo_id, r.prefix, g.ref_id, g.seq, g.relation FROM repos r JOIN git_map g ON g.repo_id = r.repo_id
-	 WHERE r.name = $1 AND g.git_sha = $2`, name, raw).Scan(&repoID, &prefix, &refID, &seq, &rel)
-	if isNoRows(err) || (err == nil && !hasOp(c, core.OpAdmin) && !canSeePrefix(c, prefix)) {
-		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
-	}
+	// A prefix is the byte range [prefix 00…, prefix ff…] on the primary key
+	// (repo_id, git_sha); two rows mean it is ambiguous.
+	rows, err := s.pool.Query(ctx, `SELECT r.prefix, g.git_sha, g.ref_id, g.seq, g.relation FROM repos r JOIN git_map g ON g.repo_id = r.repo_id
+	 WHERE r.name = $1 AND g.git_sha BETWEEN $2 AND $3 ORDER BY g.git_sha LIMIT 2`, name, lo, hi)
 	if err != nil {
 		return res, internal(err, "resolve git")
 	}
+	type hit struct {
+		prefix   string
+		sha      []byte
+		refID    int16
+		seq      int64
+		relation int16
+	}
+	var hits []hit
+	for rows.Next() {
+		var h hit
+		if err := rows.Scan(&h.prefix, &h.sha, &h.refID, &h.seq, &h.relation); err != nil {
+			rows.Close()
+			return res, internal(err, "resolve git")
+		}
+		hits = append(hits, h)
+	}
+	if err := rows.Err(); err != nil {
+		return res, internal(err, "resolve git")
+	}
+	// The repo's prefix is the same on every row, so one visibility check
+	// covers both: a caller who cannot see the repo learns nothing, not even
+	// that a prefix is ambiguous.
+	if len(hits) == 0 || (!hasOp(c, core.OpAdmin) && !canSeePrefix(c, hits[0].prefix)) {
+		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
+	}
+	if len(hits) > 1 {
+		return res, cerrf(apierr.InvalidArgument, "git sha %s matches more than one commit in repo %s; give more characters", gitSHA, name)
+	}
+	h := hits[0]
+	raw, refID, seq, rel := h.sha, h.refID, h.seq, h.relation
 	ref, err := s.refName(ctx, s.pool, refID)
 	if err != nil {
 		return res, err
@@ -832,4 +903,22 @@ func (s *Service) ruleSetAt(ctx context.Context, tx q, r repoRow, seq int64) (co
 	}
 	set.CreatedAt = set.CreatedAt.UTC()
 	return set, internal(rows.Err(), "read retention rules")
+}
+
+// shaRange turns a 7 to 40 character hex prefix of a git sha1 into the
+// lowest and highest 20-byte ids that start with it.
+func shaRange(prefix string) (lo, hi []byte, ok bool) {
+	if len(prefix) < 7 || len(prefix) > 40 {
+		return nil, nil, false
+	}
+	p := strings.ToLower(prefix)
+	l, err := hex.DecodeString(p + strings.Repeat("0", 40-len(p)))
+	if err != nil {
+		return nil, nil, false
+	}
+	h, err := hex.DecodeString(p + strings.Repeat("f", 40-len(p)))
+	if err != nil {
+		return nil, nil, false
+	}
+	return l, h, true
 }

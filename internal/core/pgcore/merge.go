@@ -365,11 +365,20 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	decided := map[int64]decision{}
 	var lastH int64 = -1
 	for attempt := 1; attempt <= core.MergeCASAttempts; attempt++ {
-		// 3 head
+		// 3 head. frozen is read with it on every attempt, not only in the
+		// precheck: a freeze that lands mid-merge makes the CAS below lose
+		// (AND NOT frozen), and the retry must answer FROZEN rather than spin
+		// into REF_MOVED.
 		var h, version int64
 		var hh []byte
-		if err := s.pool.QueryRow(ctx, `SELECT head_seq, version, head_hash FROM refs WHERE ref_id = 1`).Scan(&h, &version, &hh); err != nil {
+		var frozen bool
+		var reason *string
+		if err := s.pool.QueryRow(ctx, `SELECT head_seq, version, head_hash, frozen, frozen_reason FROM refs WHERE ref_id = 1`).
+			Scan(&h, &version, &hh, &frozen, &reason); err != nil {
 			return res, internal(err, "read head")
+		}
+		if frozen {
+			return res, cerrf(apierr.Frozen, "main is frozen: %s", strOr(reason))
 		}
 		// 4 per file, only for paths touched since the last attempt
 		redo := ids
@@ -451,7 +460,13 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 		}
 	}
 	var h int64
-	_ = s.pool.QueryRow(ctx, `SELECT head_seq FROM refs WHERE ref_id = 1`).Scan(&h)
+	var frozen bool
+	var reason *string
+	_ = s.pool.QueryRow(ctx, `SELECT head_seq, frozen, frozen_reason FROM refs WHERE ref_id = 1`).Scan(&h, &frozen, &reason)
+	if frozen {
+		// the last attempt lost to a freeze
+		return core.MergeResult{}, cerrf(apierr.Frozen, "main is frozen: %s", strOr(reason))
+	}
 	return core.MergeResult{}, withDetails(cerrf(apierr.RefMoved, "main kept moving; merge again with the same idempotency key"),
 		&core.RefMovedDetails{Ref: "main", Attempts: core.MergeCASAttempts, HeadSeq: h})
 }

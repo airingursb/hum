@@ -10,6 +10,8 @@ import (
 	"io"
 	"strconv"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 )
@@ -104,6 +106,71 @@ func (s *Service) putBlob(ctx context.Context, tx q, content []byte) (core.Hash,
 		return h, m, err
 	}
 	return h, m, nil
+}
+
+// putParallel bounds concurrent object store writes in putBlobs. Against S3
+// each write is a network round trip, so a batch of inline changes written
+// one by one costs a round trip per file.
+const putParallel = 16
+
+// putBlobs is putBlob for many contents: one lookup for all hashes, the
+// missing objects written in parallel, then one insert for their rows. The
+// result is in the order of contents; equal contents share a hash.
+func (s *Service) putBlobs(ctx context.Context, tx q, contents [][]byte) ([]core.Hash, error) {
+	hs := make([]core.Hash, len(contents))
+	for i, c := range contents {
+		hs[i] = core.Hash(sha256.Sum256(c))
+	}
+	metas, err := blobMetas(ctx, tx, hs)
+	if err != nil {
+		return nil, err
+	}
+	type newBlob struct {
+		h core.Hash
+		m blobMeta
+		c []byte
+	}
+	var todo []newBlob
+	seen := map[core.Hash]bool{}
+	for i, c := range contents {
+		h := hs[i]
+		if _, ok := metas[h]; ok || seen[h] {
+			continue
+		}
+		seen[h] = true
+		todo = append(todo, newBlob{h: h, c: c, m: blobMeta{size: int64(len(c)), isText: isText(c), level: blobLevel, gitSHA1: gitBlobSHA1(c)}})
+	}
+	if len(todo) == 0 {
+		return hs, nil
+	}
+	if s.objects == nil {
+		return nil, internal(fmt.Errorf("no object store configured"), "store blob")
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(putParallel)
+	for _, b := range todo {
+		g.Go(func() error {
+			if err := s.objects.Put(gctx, blobKey(b.h, b.m.level, 0), b.m.size, bytes.NewReader(b.c)); err != nil {
+				return &core.Error{Code: apierr.Unavailable, Message: "object storage write failed", Cause: err}
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	// Rows only after every object is stored: a blobs row promises content.
+	raw, level, size, git, text := make([][]byte, len(todo)), make([]int16, len(todo)), make([]int64, len(todo)), make([][]byte, len(todo)), make([]bool, len(todo))
+	for i, b := range todo {
+		raw[i], level[i], size[i], git[i], text[i] = append([]byte(nil), b.h[:]...), b.m.level, b.m.size, b.m.gitSHA1, b.m.isText
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, created_at)
+	  SELECT h, l, n, n, 0, g, t, now() FROM unnest($1::bytea[], $2::int2[], $3::int8[], $4::bytea[], $5::bool[]) AS x(h, l, n, g, t)
+	  ON CONFLICT DO NOTHING`, raw, level, size, git, text)
+	if err != nil {
+		return nil, internal(err, "register blobs")
+	}
+	return hs, nil
 }
 
 func registerBlob(ctx context.Context, tx q, h core.Hash, m blobMeta) error {
