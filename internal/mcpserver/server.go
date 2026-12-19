@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 
 	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/client"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -38,7 +39,7 @@ type Options struct {
 // New builds the MCP server with the spike's tools on top of b.
 func New(b Backend, opts *Options) *mcp.Server {
 	s := &session{backend: b, lastRead: map[string]string{}}
-	s.prefix = fmt.Sprintf("mcp-%d-%s", os.Getpid(), newULID())
+	s.prefix = fmt.Sprintf("mcp-%d-%s", os.Getpid(), client.NewULID())
 	if opts != nil && opts.KeyPrefix != "" {
 		s.prefix = opts.KeyPrefix
 	}
