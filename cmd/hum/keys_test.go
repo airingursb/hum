@@ -151,3 +151,42 @@ func TestAuthStatus(t *testing.T) {
 		t.Fatalf("auth set: exit %d: %s", r.code, r.stdout)
 	}
 }
+
+// A create whose first try already succeeded answers SECRET_NOT_REPLAYABLE
+// (D40); hum says which key or webhook to remove before running again.
+func TestSecretNotReplayableHint(t *testing.T) {
+	srv := clienttest.New(nil)
+	defer srv.Close()
+	const kid, wid = "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B7Q", "wh_01JFR3ZB8W1V2Q6X7Y8Z9A0B7Q"
+	envelope := func(details, next string) clienttest.Failure {
+		return clienttest.Failure{Status: 409, RawBody: `{"error":{"code":"SECRET_NOT_REPLAYABLE","message":"already created",` +
+			`"next":["` + next + `"],"details":` + details + `,"request_id":"req_1","retryable":false}}`}
+	}
+
+	srv.Fail("POST /keys", envelope(`{"key_id":"`+kid+`"}`, "hum key revoke "+kid))
+	r := run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/")
+	if r.code != apierr.ExitUsage || r.errCode(t) != "SECRET_NOT_REPLAYABLE" ||
+		!strings.Contains(r.stderr, "key "+kid+" was already created") || !strings.Contains(r.stderr, "hum key revoke "+kid) {
+		t.Fatalf("json: exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+
+	srv.Fail("POST /keys", envelope(`{"key_id":"`+kid+`"}`, "hum key revoke "+kid))
+	r = run(t, srv, nil, "", "key", "create", "-H", "--paths", "/hum/docs/")
+	if r.code != apierr.ExitUsage || !strings.Contains(r.stdout, "hint: key "+kid+" was already created") ||
+		!strings.Contains(r.stdout, "run hum key create again") || r.stderr != "" {
+		t.Fatalf("-H: exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+
+	srv.Fail("POST /webhooks", envelope(`{"webhook_id":"`+wid+`"}`, "hum webhook rm "+wid))
+	r = run(t, srv, nil, "", "webhook", "add", "https://ci.example.com/hum")
+	if r.code != apierr.ExitUsage || r.errCode(t) != "SECRET_NOT_REPLAYABLE" ||
+		!strings.Contains(r.stderr, "webhook "+wid+" was already registered") || !strings.Contains(r.stderr, "hum webhook rm "+wid) {
+		t.Fatalf("webhook: exit %d\n%s\n%s", r.code, r.stdout, r.stderr)
+	}
+
+	// Other errors get no hint.
+	srv.Fail("POST /keys", clienttest.Failure{Status: 403, Code: apierr.OpForbidden})
+	if r = run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/"); r.stderr != "" {
+		t.Fatalf("hint on another error: %s", r.stderr)
+	}
+}
