@@ -190,7 +190,10 @@ func leaks(body []byte, echo string) []string {
 	raw := strings.TrimPrefix(secretHash, "sha256:")
 	var out []string
 	markers := []string{strings.TrimSpace(secretContent), secretHash, raw, "VE9QLVNFQ1JFVC1QTEFO", // base64 of the content's start
-		"next.md", "plan-v2.md", "plan.md", "rework the plan", "/kb/secret", "secret/"}
+		"next.md", "plan-v2.md", "plan.md", "/kb/secret", "secret/"}
+	// The admin draft's title is not a marker: that draft declares all of
+	// /kb/, which covers /kb/docs/, so a hint naming it to the docs key is
+	// what 7.9 asks for. What it changes under /kb/secret/ must not show.
 	for _, m := range markers {
 		if bytes.Contains(body, []byte(m)) {
 			out = append(out, m)
@@ -247,7 +250,7 @@ func TestNoNamesLeak(t *testing.T) {
 		{"GET", "/api/v1/refs", nil, "", ok},
 		{"GET", "/api/v1/repos", nil, "", ok},
 		{"GET", "/api/v1/whoami", nil, "", ok},
-		{"GET", "/api/v1/keys", nil, "", ok},
+		{"GET", "/api/v1/keys", nil, "", denied}, // listing keys needs admin
 		{"GET", "/api/v1/audit", nil, "", denied},
 		{"GET", "/api/v1/retention?path=" + q(secretPath), nil, secretPath, denied},
 		{"GET", "/api/v1/files?path=" + q(secretPath), nil, secretPath, denied},
