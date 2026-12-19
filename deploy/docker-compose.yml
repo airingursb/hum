@@ -75,7 +75,11 @@ services:
       HUM_GIT_COMMITTER_EMAIL: ${HUM_GIT_COMMITTER_EMAIL:-hum@localhost}
       HUM_GIT_HOST: ${HUM_GIT_HOST:-}
       HUM_GIT_USERNAME: ${HUM_GIT_USERNAME:-}
-      HUM_GIT_PASSWORD: ${HUM_GIT_PASSWORD:-}
+      # The token is a file mounted as a secret, not an environment variable,
+      # so `docker inspect` doesn't show it. Empty file = no credentials.
+      HUM_GIT_PASSWORD_FILE: /run/secrets/git_password
+    secrets:
+      - git_password
     ports:
       - "${HUM_PORT:-8080}:8080"
     healthcheck:
@@ -85,6 +89,12 @@ services:
       retries: 20
       start_period: 5s
     restart: unless-stopped
+
+secrets:
+  git_password:
+    # A host file holding only the token; humd runs as uid 65532 and must be
+    # able to read it (see .env.example). /dev/null means no credentials.
+    file: ${HUM_GIT_PASSWORD_FILE_HOST:-/dev/null}
 
 configs:
   s3_identities:
