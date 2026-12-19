@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -42,7 +43,12 @@ type op struct {
 	seq           int64  // merged seq, when ok
 	ok            bool
 	code          apierr.Code // when refused
-	err           error       // anything else
+	against       int64       // MERGE_CONFLICT: the main seq it conflicted with
+	conflict      core.Conflict
+	err           error // anything else
+
+	draftID string // set by prepare
+	rev     int
 }
 
 func TestConcurrentMergesAreLinearizable(t *testing.T) {
@@ -53,7 +59,7 @@ func TestConcurrentMergesAreLinearizable(t *testing.T) {
 	}
 	seed := mergeOnce(ctx, t, svc, admin, core.Change{Path: shared, Op: core.OpAdd, Content: []byte(initial)})
 	if !seed.ok {
-		t.Fatalf("seed: %v %s", seed.err, seed.code)
+		t.Fatalf("seed: %v", seed.err)
 	}
 
 	callers := make([]core.Caller, writers)
@@ -61,6 +67,12 @@ func TestConcurrentMergesAreLinearizable(t *testing.T) {
 		callers[i] = agent(t, svc, admin)
 	}
 	ops := make([][]*op, writers)
+	// Round 0 waits for every writer to have its draft written before anyone
+	// merges, so the six shared drafts of round 0 share one base: exactly one
+	// of them can merge cleanly and the rest must conflict. Later rounds run
+	// free.
+	var ready sync.WaitGroup
+	ready.Add(writers)
 	var wg sync.WaitGroup
 	for w := 0; w < writers; w++ {
 		wg.Add(1)
@@ -73,7 +85,14 @@ func TestConcurrentMergesAreLinearizable(t *testing.T) {
 				} else {
 					o.path, o.content = fmt.Sprintf("/kb/own/w%02d/r%d.md", w, r), fmt.Sprintf("own w%02d r%d\n", w, r)
 				}
-				run(ctx, svc, callers[w], o)
+				prepare(ctx, svc, callers[w], o)
+				if r == 0 {
+					ready.Done()
+					ready.Wait()
+				}
+				if o.err == nil {
+					mergeOp(ctx, svc, callers[w], o)
+				}
 				ops[w] = append(ops[w], o)
 			}
 		}(w)
@@ -163,12 +182,16 @@ func TestConcurrentMergesAreLinearizable(t *testing.T) {
 		}
 	}
 	for _, o := range refused {
+		if o.conflict.Path != shared || o.conflict.Kind != core.ConflictBothModified || o.against <= o.base {
+			t.Fatalf("w%02d r%d: conflict %+v against main@%d from base %d; want both_modified on %s after the base",
+				o.writer, o.round, o.conflict, o.against, o.base, shared)
+		}
 		reason := false
 		for _, x := range okShared {
-			reason = reason || x.seq > o.base
+			reason = reason || (x.seq > o.base && x.seq <= o.against)
 		}
 		if !reason {
-			t.Fatalf("w%02d r%d: conflict from base %d, but no shared merge landed after it", o.writer, o.round, o.base)
+			t.Fatalf("w%02d r%d: conflict against main@%d from base %d, but no shared merge landed in between", o.writer, o.round, o.against, o.base)
 		}
 	}
 
@@ -180,9 +203,8 @@ func TestConcurrentMergesAreLinearizable(t *testing.T) {
 	t.Logf("%d merges: %d own, %d shared merged, %d shared conflicts", len(all), len(all)-len(okShared)-len(refused), len(okShared), len(refused))
 }
 
-// run opens a draft on main, writes the op's file and merges, retrying
-// REF_MOVED like the CLI does (D24).
-func run(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
+// prepare opens a draft on main and writes the op's file.
+func prepare(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
 	d, err := svc.OpenDraft(ctx, c, core.OpenDraftRequest{Title: fmt.Sprintf("w%02d r%d", o.writer, o.round)})
 	if err != nil {
 		o.err = fmt.Errorf("open: %w", err)
@@ -192,8 +214,12 @@ func run(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
 	ch := core.Change{Path: o.path, Op: core.OpAdd, Content: []byte(o.content)}
 	if o.shared {
 		r, err := svc.ReadFiles(ctx, c, core.ReadFilesRequest{Version: "main@" + strconv.FormatInt(o.base, 10), Files: []core.FileReadSpec{{Path: shared}}})
-		if err != nil || len(r.Files) != 1 || !r.Files[0].Exists {
-			o.err = fmt.Errorf("read base: %v %+v", err, r.Files)
+		if err != nil {
+			o.err = fmt.Errorf("read base: %w", err)
+			return
+		}
+		if len(r.Files) != 1 || !r.Files[0].Exists {
+			o.err = fmt.Errorf("read base: %+v", r.Files)
 			return
 		}
 		ch.Op, ch.BaseBlob = core.OpModify, &r.Files[0].Blob
@@ -203,8 +229,14 @@ func run(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
 		o.err = fmt.Errorf("write: %w", err)
 		return
 	}
+	o.draftID, o.rev = d.Draft.ID, w.Rev
+}
+
+// mergeOp merges the prepared draft, retrying REF_MOVED like the CLI does
+// (D24), and records a conflict's details.
+func mergeOp(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
 	for try := 0; try < 4; try++ {
-		m, err := svc.Merge(ctx, c, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+		m, err := svc.Merge(ctx, c, core.MergeRequest{DraftID: o.draftID, Rev: o.rev})
 		if err == nil {
 			if m.Unchanged {
 				o.err = errors.New("merge came back unchanged")
@@ -218,10 +250,19 @@ func run(ctx context.Context, svc *pgcore.Service, c core.Caller, o *op) {
 			o.err = err
 			return
 		}
-		if ce.Code != apierr.RefMoved {
-			o.code = ce.Code
-			return
+		if ce.Code == apierr.RefMoved {
+			continue
 		}
+		o.code = ce.Code
+		if cd, ok := ce.Details.(*core.ConflictDetails); ok && ce.Code == apierr.MergeConflict {
+			n, perr := strconv.ParseInt(strings.TrimPrefix(cd.Against, "main@"), 10, 64)
+			if perr != nil || len(cd.Conflicts) != 1 {
+				o.err = fmt.Errorf("conflict details %+v", cd)
+				return
+			}
+			o.against, o.conflict = n, cd.Conflicts[0]
+		}
+		return
 	}
 	o.err = errors.New("REF_MOVED after 4 tries")
 }
