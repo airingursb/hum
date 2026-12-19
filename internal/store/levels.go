@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,6 +68,11 @@ func DefaultLevels() Levels {
 
 // LoadLevels reads the level config file at path; path "" (HUM_LEVELS_FILE
 // not set) gives DefaultLevels.
+//
+// A file that its group or other users may write (mode & 0o022) is
+// refused: whoever can write it can move a restricted level's storage back
+// to the main backend, or lower its flags, at the next start. Not checked
+// on Windows, where the mode bits do not describe who may write.
 func LoadLevels(path string) (Levels, error) {
 	if path == "" {
 		return DefaultLevels(), nil
@@ -90,6 +96,9 @@ func LoadLevels(path string) (Levels, error) {
 	if fst, err := f.Stat(); err != nil || !os.SameFile(st, fst) {
 		return Levels{}, fmt.Errorf("%s: %s changed while being opened", LevelsFileEnv, path)
 	}
+	if err := checkLevelsFileMode(path, st.Mode()); err != nil {
+		return Levels{}, err
+	}
 	data, err := io.ReadAll(io.LimitReader(f, MaxLevelsFileSize+1))
 	if err != nil {
 		return Levels{}, fmt.Errorf("%s: %w", LevelsFileEnv, err)
@@ -102,6 +111,18 @@ func LoadLevels(path string) (Levels, error) {
 		return Levels{}, fmt.Errorf("%s: %s: %w", LevelsFileEnv, path, err)
 	}
 	return lv, nil
+}
+
+func checkLevelsFileMode(path string, m os.FileMode) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	if perm := m.Perm(); perm&0o022 != 0 {
+		return fmt.Errorf("%s: %s is writable by its group or other users (mode %04o); "+
+			"whoever can write it can route a restricted level back to the main storage: "+
+			"chmod go-w it (e.g. 0600 or 0644)", LevelsFileEnv, path, perm)
+	}
+	return nil
 }
 
 // levelsYAML is the file format (13.4):
@@ -175,7 +196,11 @@ func decodeStrict(n *yaml.Node, v any) error {
 //     relative path; sse is empty, AES256 or aws:kms; kms_key_id needs
 //     sse aws:kms; dir is absolute after cleaning (relative is refused so
 //     the meaning does not depend on humd's working directory);
-//   - unknown fields anywhere are refused.
+//   - prefix does not start with a segment the main backend's own keys use
+//     (blobs, staging, readyz; see reservedPrefixes);
+//   - unknown fields anywhere are refused;
+//   - the file holds one YAML document ("---" starting a second one is
+//     refused, not silently ignored).
 //
 // Whether a bucket or dir fits the main backend (S3 or FS) is checked by
 // OpenLevelRouter; reachability is not checked here.
@@ -188,6 +213,14 @@ func ParseLevels(data []byte) (Levels, error) {
 			return Levels{}, errors.New("empty level config")
 		}
 		return Levels{}, err
+	}
+	var extra yaml.Node
+	switch err := d.Decode(&extra); {
+	case errors.Is(err, io.EOF):
+	case err == nil:
+		return Levels{}, fmt.Errorf("line %d: more than one YAML document (\"---\"); put the whole config in one document", extra.Line)
+	default:
+		return Levels{}, fmt.Errorf("after the first YAML document: %w", err)
 	}
 	if len(y.Levels) == 0 {
 		return Levels{}, errors.New("levels: at least one level is required")
@@ -317,6 +350,12 @@ func checkLevelStorage(s LevelStorage) (LevelStorage, error) {
 		if !ValidKey(s.Prefix) {
 			return s, fmt.Errorf("prefix %q must be a clean relative path", s.Prefix)
 		}
+		first, _, _ := strings.Cut(s.Prefix, "/")
+		for _, r := range reservedPrefixes {
+			if strings.EqualFold(first, r) {
+				return s, fmt.Errorf("prefix %q must not start with %s/: keys there belong to the main backend's own layout (a level's objects could land in another level's key space)", s.Prefix, r)
+			}
+		}
 	}
 	if s.Dir != "" {
 		if !strings.HasPrefix(s.Dir, "/") {
@@ -334,6 +373,14 @@ func checkLevelStorage(s LevelStorage) (LevelStorage, error) {
 	}
 	return s, nil
 }
+
+// reservedPrefixes are the first key segments of the main backend's own
+// layout: level keys (blobs/l{n}/, staging/l{n}/), staging keys from before
+// levels and the readyz probe. A level prefix starting with one of them
+// would put that level's objects among those keys, e.g. level 1 with
+// prefix blobs/l0 writes blobs/l0/blobs/l1/..., inside level 0's key
+// space. Compared ignoring case for case-insensitive file systems.
+var reservedPrefixes = []string{"blobs", "staging", "readyz"}
 
 // badBucketName checks the S3 bucket naming rules. A name that breaks them
 // would only fail at the first request, or (virtual-host style) put a
