@@ -29,9 +29,21 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 | `HUM_TEST_PG_DSN` | 在这个 PG 上建一个新库 `hum_e2e_<随机>`，进程内起 humd（`internal/testserver`），跑完删库 |
 | 都没设 | `run.sh` 用 `scripts/dev-pg.sh` 起临时 PG：端口 `HUM_DEV_PG_PORT`（默认 55441），目录 `HUM_DEV_PG_DIR`（默认 `/tmp/hum-e2e-pg`），跑完停掉；设 `HUM_E2E_KEEP_PG=1` 不停 |
 
-其它变量：`HUM_BIN` 用现成的 `hum` 二进制（默认现编 `./cmd/hum`）；`HUM_E2E_IMPORT_REPO` 给第 3 条换一个本地 git 仓当导入源（要完整历史，比如 hum 自己的克隆；默认在临时目录造一个小仓）；`HUM_E2E_IMPORT_BRANCH` 指定第 3 条导入源的哪个分支（不设就导源仓的默认分支；源仓 HEAD 是游离的，比如 CI 里的检出，没有默认分支，要设这个）；`HUM_E2E_SERVER_LOG=1` 把进程内服务端的日志打到 stderr；`HUM_E2E_REPORT` 是结果表写到哪个文件（`run.sh` 自己设）。
+其它变量：`HUM_BIN` 用现成的 `hum` 二进制（默认现编 `./cmd/hum`）；`HUM_E2E_IMPORT_REPO` 给第 3 条换一个本地 git 仓当导入源（要完整历史）；`HUM_E2E_IMPORT_BRANCH` 指定第 3 条导入源的哪个本地分支（不设就导源仓当前 HEAD）；`HUM_E2E_SERVER_LOG=1` 把进程内服务端的日志打到 stderr；`HUM_E2E_REPORT` 是结果表写到哪个文件（`run.sh` 自己设）。
 
-直接 `go test ./tests/e2e/` 也行：不设上面任何一个变量，所有条都跳过，不连库、不编 `hum`。
+第 3 条默认导入仓根下 hum 自己的完整 git 历史（`git rev-parse --is-shallow-repository` 为 `false`）。浅克隆或没有 git 仓时，在临时目录造一个 4 提交的小仓，结果的 `note:` 会注明退回原因，明确这次没有验证 hum 的完整历史。显式设置 `HUM_E2E_IMPORT_REPO` 优先于默认选择。CI 的 checkout 用 `fetch-depth: 0`；若 HEAD 是游离的，测试会把当前 HEAD 的全部可达历史拉到临时裸仓的 `e2e-import` 分支，再交给只接受分支名的导入器，无需设置 `HUM_E2E_IMPORT_BRANCH`，源仓不增加分支。
+
+提交计数核对两项：首父链提交数等于导入变更集数；`git rev-list --count <源提交>` 的全部可达提交数等于首父链提交数加导入结果里的 `side_commits_mapped`（旁支提交的 `git_map` 关系 2）。导入器逐个首父提交从核心重算树哈希，测试保持 `tree_mismatches = 0` 的断言，并逐个提交、逐个文件经 HTTP 读回原内容，最后核对主线快照。结果还记录导入任务用时与含文件读回的整条用时。
+
+在开发机上验证指定的完整克隆（源仓的 remote 可以是本机裸仓，测试只读取本地历史）：
+
+```sh
+export HUM_TEST_PG_DSN="$(cat ~/.hum-pg-dsn)"
+HUM_E2E_IMPORT_REPO="$HOME/hum" go test -count=1 -v ./tests/e2e/ -run '^TestRow03Import$'
+go test -count=1 ./...
+```
+
+直接 `go test ./tests/e2e/` 也行：不设上面任何一个变量，所有验收条都跳过，不连库、不编 `hum`；源仓选择回归测试仍会运行。
 
 ## 三种结果怎么读
 

@@ -34,6 +34,8 @@ jobs:
       HUM_TEST_PG_DSN: postgres://hum:hum@localhost:5432/hum_test?sslmode=disable
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-go@v7
         with:

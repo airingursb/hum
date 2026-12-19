@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,57 +33,56 @@ import (
 // Row 3: import git history. 19.7: import hum's own GitHub repo with its
 // whole history; the commit count and every file's content match.
 //
-// The source is a small repo built here (adds, edits, a delete, a nested
-// directory, an executable bit), or HUM_E2E_IMPORT_REPO (a local clone with
-// full history, e.g. of hum itself). HUM_E2E_IMPORT_BRANCH picks the branch
-// to import; without it the server imports the source's default branch, which
-// a clone with a detached HEAD (a CI checkout) does not have. The import runs
-// on the server through POST /imports, so the source path must be readable by
-// the server.
+// The source defaults to this module's own repository with full history.
+// A shallow or non-git checkout falls back to a small generated repository;
+// HUM_E2E_IMPORT_REPO overrides the source. HUM_E2E_IMPORT_BRANCH picks a
+// branch, otherwise HEAD is used. A detached HEAD is exposed as a branch in
+// a temporary bare repository without changing the source checkout. The
+// import runs through POST /imports, so the server must be able to read it.
 func TestRow03Import(t *testing.T) {
 	r := row(t, 3, "import git history: commit count and every file match")
-	src := os.Getenv("HUM_E2E_IMPORT_REPO")
-	if src == "" {
-		src = makeGitRepo(r)
-	} else {
-		r.note("source repo from HUM_E2E_IMPORT_REPO")
+	started := time.Now()
+	src, branch := row3ImportBranch(r, row3ImportSource(r, E.root))
+	head := strings.TrimSpace(git(r, src, "rev-parse", "refs/heads/"+branch))
+	shas := gitLines(r, src, "rev-list", "--first-parent", "--reverse", head)
+	total, err := strconv.Atoi(strings.TrimSpace(git(r, src, "rev-list", "--count", head)))
+	if err != nil || len(shas) == 0 {
+		r.Fatalf("invalid source history: total count error %v, first-parent commits %d", err, len(shas))
 	}
+	r.note("source history at %s: %d total commits, %d first-parent commits", head, total, len(shas))
 	if E.srv == nil {
 		r.note("external server: it must be able to read %s", src)
-	}
-	head := "HEAD"
-	branch := os.Getenv("HUM_E2E_IMPORT_BRANCH")
-	if branch != "" {
-		head = "refs/heads/" + branch
-		r.note("branch %s from HUM_E2E_IMPORT_BRANCH", branch)
 	}
 	repo := repoName(3)
 	E.createRepo(r, repo)
 	E.cliNote(r, "import-git", "POST /imports")
-	body := map[string]any{"repo": repo, "remote_url": src}
-	if branch != "" {
-		body["branch"] = branch
-	}
+	body := map[string]any{"repo": repo, "remote_url": src, "branch": branch}
+	importStarted := time.Now()
 	job := E.startJob(r, "imports", body, "imp-"+repo)
 	if again := E.startJob(r, "imports", body, "imp-"+repo); again.JobID != job.JobID || !again.replayed {
 		r.Fatalf("POST /imports replayed with the same Idempotency-Key gave job %s (replayed %v), want %s", again.JobID, again.replayed, job.JobID)
 	}
 	job = E.waitJob(r, "imports", job.JobID)
+	r.note("POST /imports completed in %s", time.Since(importStarted).Round(time.Millisecond))
 	var res struct {
-		CommitsImported int    `json:"commits_imported"`
-		FilesVerified   int    `json:"files_verified"`
-		TreeMismatches  int    `json:"tree_mismatches"`
-		LegacyRef       string `json:"legacy_ref"`
-		SnapshotSeq     int64  `json:"snapshot_seq"`
-		SourceHead      string `json:"source_head"`
+		CommitsImported   int    `json:"commits_imported"`
+		SideCommitsMapped *int   `json:"side_commits_mapped"`
+		FilesVerified     int    `json:"files_verified"`
+		TreeMismatches    int    `json:"tree_mismatches"`
+		LegacyRef         string `json:"legacy_ref"`
+		SnapshotSeq       int64  `json:"snapshot_seq"`
+		SourceHead        string `json:"source_head"`
 	}
 	decode(r, job.Result, &res)
-	shas := gitLines(r, src, "rev-list", "--first-parent", "--reverse", head)
-	if res.CommitsImported != len(shas) || res.TreeMismatches != 0 || res.SourceHead != shas[len(shas)-1] {
-		r.Fatalf("import result %s: git has %d commits on the first-parent chain, head %s", job.Result, len(shas), shas[len(shas)-1])
+	if res.CommitsImported != len(shas) || res.TreeMismatches != 0 || res.SourceHead != head {
+		r.Fatalf("import result %s: git has %d commits on the first-parent chain, head %s", job.Result, len(shas), head)
+	}
+	if res.SideCommitsMapped == nil || *res.SideCommitsMapped < 0 || total != len(shas)+*res.SideCommitsMapped {
+		r.Fatalf("import result %s: git rev-list --count is %d, want %d first-parent commits + side_commits_mapped", job.Result, total, len(shas))
 	}
 	r.ok("POST /imports job %s succeeded: %d commits imported, as many as git rev-list --first-parent, 0 tree mismatches, %d files verified by the server; the same Idempotency-Key replays the job",
 		job.JobID, res.CommitsImported, res.FilesVerified)
+	r.ok("all %d reachable git commits accounted for: %d first-parent changesets + %d side commits mapped", total, len(shas), *res.SideCommitsMapped)
 
 	key := E.writerKey(r, repo)
 	c := E.client(key)
@@ -103,7 +103,50 @@ func TestRow03Import(t *testing.T) {
 		}
 	}
 	r.ok("every file of every imported commit reads back identical by git sha (%d reads), and main equals %s", checked, head)
+	r.note("row 3 completed in %s including file readback", time.Since(started).Round(time.Millisecond))
 	r.finish()
+}
+
+func row3ImportSource(r *R, root string) string {
+	r.Helper()
+	if src := os.Getenv("HUM_E2E_IMPORT_REPO"); src != "" {
+		r.note("source repo from HUM_E2E_IMPORT_REPO: %s", src)
+		return src
+	}
+	cmd := exec.Command("git", "-C", root, "rev-parse", "--is-shallow-repository")
+	out, err := cmd.Output()
+	if err == nil && strings.TrimSpace(string(out)) == "false" {
+		r.note("source is hum's own repository with full history: %s", root)
+		return root
+	}
+	if err == nil && strings.TrimSpace(string(out)) == "true" {
+		r.note("module checkout is shallow: falling back to a generated 4-commit repo; hum's full history is not verified")
+	} else {
+		r.note("module root is not an available git repository: falling back to a generated 4-commit repo; hum's full history is not verified")
+	}
+	return makeGitRepo(r)
+}
+
+// row3ImportBranch picks the branch of src to import: HUM_E2E_IMPORT_BRANCH,
+// else the checked-out branch. The importer only fetches refs/heads/<branch>,
+// so a detached HEAD (a CI checkout) is fetched into a temporary bare repo as
+// branch e2e-import, with all of its history and without touching src.
+func row3ImportBranch(r *R, src string) (string, string) {
+	r.Helper()
+	if branch := os.Getenv("HUM_E2E_IMPORT_BRANCH"); branch != "" {
+		r.note("branch %s from HUM_E2E_IMPORT_BRANCH", branch)
+		return src, branch
+	}
+	branch := strings.TrimSpace(git(r, src, "rev-parse", "--abbrev-ref", "HEAD"))
+	if branch != "HEAD" {
+		return src, branch
+	}
+	bare := r.TempDir()
+	branch = "e2e-import"
+	git(r, "", "init", "-q", "--bare", "-b", branch, bare)
+	git(r, bare, "fetch", "--no-tags", "--quiet", "--", src, "HEAD:refs/heads/"+branch)
+	r.note("detached source HEAD exposed as %s in a temporary bare repo", branch)
+	return bare, branch
 }
 
 // jobReply is a bridge job as GET /imports|exports/{job_id} returns it.
@@ -178,7 +221,7 @@ func (e *env) cliNote(r *R, cmd, route string) {
 // makeGitRepo builds a small first-parent history and returns its path.
 func makeGitRepo(r *R) string {
 	r.Helper()
-	dir := filepath.Join(E.tmp, "src-"+runID)
+	dir := r.TempDir()
 	steps := []struct {
 		msg   string
 		write map[string]string
