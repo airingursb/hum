@@ -14,6 +14,7 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/merge"
 )
 
 // decision is the outcome of the per-file three-way step (7.4 step 4).
@@ -55,7 +56,7 @@ func pathStrategy(repos []repoRow, rules map[int16][]core.MergeRule, p string) c
 	if r == nil {
 		return core.StrategyText
 	}
-	return strategyFor(rules[r.id], strings.TrimPrefix(p, r.prefix))
+	return merge.StrategyFor(rules[r.id], strings.TrimPrefix(p, r.prefix))
 }
 
 func allTakes() []core.Take { return []core.Take{core.TakeDraft, core.TakeTarget, core.TakeContent} }
