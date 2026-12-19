@@ -1,0 +1,134 @@
+package merge
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+
+	"github.com/airingursb/hum/internal/core"
+)
+
+const (
+	// BinarySniffLen is how many leading bytes IsBinary looks at (git's
+	// heuristic, as in scion).
+	BinarySniffLen = 8000
+	// MaxTextBytes is the largest side that is merged line by line; larger
+	// files are treated like binary ones (whole-file conflict).
+	MaxTextBytes = 8 << 20
+	// HunkTextLimit caps the base + target + draft text inlined in one
+	// conflict hunk; past it the text is dropped and Truncated is set, and
+	// agents read the line ranges instead (design 7.5, 8.1).
+	HunkTextLimit = 16 << 10
+)
+
+// IsBinary reports whether b has a NUL byte in its first BinarySniffLen
+// bytes.
+func IsBinary(b []byte) bool {
+	if len(b) > BinarySniffLen {
+		b = b[:BinarySniffLen]
+	}
+	return bytes.IndexByte(b, 0) >= 0
+}
+
+// Merger is the core.FileMerger used by the merge engine.
+type Merger struct{}
+
+var _ core.FileMerger = Merger{}
+
+// Merge3 merges base->target and base->draft for one file.
+//
+// Trivial cases first, for every strategy: target == base gives draft,
+// draft == base gives target, target == draft gives target. Otherwise:
+//
+//   - text (and the reserved json and ast): line-based diff3. Binary or
+//     oversized content, or sides too far apart for a line diff, is a
+//     whole-file conflict.
+//   - append: when both sides only appended to the base (target = base+X,
+//     draft = base+Y) the result is base+X+Y, with a '\n' added after X if X
+//     does not end in one; anything else falls back to text.
+//   - none and the reserved regenerate: a conflict.
+//
+// ok=false with no hunks is a whole-file conflict (report it as kind
+// binary for binary content, otherwise as both_modified). Hunk line numbers
+// are 1-based and inclusive; an empty range has To = From-1 and From is the
+// line before which the change sits.
+func (Merger) Merge3(strategy core.Strategy, base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
+	switch {
+	case bytes.Equal(target, base):
+		return draft, true, nil, nil
+	case bytes.Equal(draft, base), bytes.Equal(target, draft):
+		return target, true, nil, nil
+	}
+	switch strategy {
+	case core.StrategyNone, core.StrategyRegenerate:
+		return nil, false, nil, nil
+	case core.StrategyAppend:
+		if out, ok := appendBoth(base, target, draft); ok {
+			return out, true, nil, nil
+		}
+		return mergeText(base, target, draft)
+	case core.StrategyText, core.StrategyJSON, core.StrategyAST:
+		return mergeText(base, target, draft)
+	}
+	return nil, false, nil, fmt.Errorf("merge: unknown strategy %d", strategy)
+}
+
+// appendBoth is the append-only fast path: base must be empty or end in
+// '\n', and both sides must start with it.
+func appendBoth(base, target, draft []byte) ([]byte, bool) {
+	if len(base) > 0 && base[len(base)-1] != '\n' {
+		return nil, false
+	}
+	if !bytes.HasPrefix(target, base) || !bytes.HasPrefix(draft, base) {
+		return nil, false
+	}
+	x, y := target[len(base):], draft[len(base):]
+	out := make([]byte, 0, len(base)+len(x)+len(y)+1)
+	out = append(out, base...)
+	out = append(out, x...)
+	if len(x) > 0 && x[len(x)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	out = append(out, y...)
+	return out, true
+}
+
+func mergeText(base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
+	for _, s := range [][]byte{base, target, draft} {
+		if len(s) > MaxTextBytes || IsBinary(s) {
+			return nil, false, nil, nil
+		}
+	}
+	// ours = draft, theirs = target (HumLabels).
+	res, err := Merge3(base, draft, target)
+	if errors.Is(err, ErrTooLarge) {
+		return nil, false, nil, nil
+	}
+	if err != nil {
+		return nil, false, nil, err
+	}
+	if res.Clean {
+		return res.Merged, true, nil, nil
+	}
+	b, d, t := SplitLines(base), SplitLines(draft), SplitLines(target)
+	hunks := make([]core.Hunk, 0, len(res.Conflicts))
+	for _, c := range res.Conflicts {
+		h := core.Hunk{
+			BaseLines:   lineRange(c.Base),
+			TargetLines: lineRange(c.Theirs),
+			DraftLines:  lineRange(c.Ours),
+			Base:        string(bytes.Join(b[c.Base.Start:c.Base.End], nil)),
+			Target:      string(bytes.Join(t[c.Theirs.Start:c.Theirs.End], nil)),
+			Draft:       string(bytes.Join(d[c.Ours.Start:c.Ours.End], nil)),
+		}
+		if len(h.Base)+len(h.Target)+len(h.Draft) > HunkTextLimit {
+			h.Base, h.Target, h.Draft, h.Truncated = "", "", "", true
+		}
+		hunks = append(hunks, h)
+	}
+	return nil, false, hunks, nil
+}
+
+func lineRange(r Range) core.LineRange {
+	return core.LineRange{From: r.Start + 1, To: r.End}
+}
