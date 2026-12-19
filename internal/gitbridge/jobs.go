@@ -98,6 +98,28 @@ type JobStore interface {
 	FinishJob(ctx context.Context, id string, state JobState, result json.RawMessage, code apierr.Code, msg string, now time.Time) error
 }
 
+// IdemJobStore is a JobStore that can also store the reply to the request
+// that queues a job in the same transaction as the job's insert (D21), so a
+// crash between the two cannot leave a job whose Idempotency-Key a retry does
+// not find. The PG store implements it; MemJobStore does not need to, since
+// nothing in memory survives a crash.
+type IdemJobStore interface {
+	JobStore
+	// CreateJobIdem inserts j like CreateJob and, in the same transaction,
+	// stores idem.Encode(result, nil) in the placeholder row the HTTP layer
+	// reserved. A nil idem behaves like CreateJob.
+	CreateJobIdem(ctx context.Context, j Job, idem *core.Idempotency, result any) error
+}
+
+// IdemReply ties a job being queued to the request's idempotency
+// placeholder (D21). The zero value stores nothing.
+type IdemReply struct {
+	Idem *core.Idempotency
+	// Result turns the queued job into the value Idem.Encode renders (for
+	// internal/api an api.Job).
+	Result func(Job) any
+}
+
 // Jobs is what internal/api calls for POST /imports, POST /exports and the
 // GET endpoints.
 type Jobs interface {
@@ -142,7 +164,7 @@ func requireAdmin(c core.Caller) error {
 		Details: &core.PathForbiddenDetails{Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops}}
 }
 
-func (r *Runner) create(ctx context.Context, c core.Caller, kind JobKind, repo string, params any) (Job, error) {
+func (r *Runner) create(ctx context.Context, c core.Caller, kind JobKind, repo string, params any, rep IdemReply) (Job, error) {
 	if err := requireAdmin(c); err != nil {
 		return Job{}, err
 	}
@@ -156,7 +178,7 @@ func (r *Runner) create(ctx context.Context, c core.Caller, kind JobKind, repo s
 	now := r.now().UTC()
 	j := Job{ID: r.ids.New("j"), Kind: kind, Repo: repo, State: JobQueued, Params: raw,
 		CreatedBy: c.Principal, KeyID: c.KeyID, CreatedAt: now, UpdatedAt: now}
-	if err := r.store.CreateJob(ctx, j); err != nil {
+	if err := r.insert(ctx, j, rep); err != nil {
 		return Job{}, err
 	}
 	select {
@@ -166,8 +188,23 @@ func (r *Runner) create(ctx context.Context, c core.Caller, kind JobKind, repo s
 	return j, nil
 }
 
+// insert stores a new job, with the request's reply when the store can
+// keep both in one transaction.
+func (r *Runner) insert(ctx context.Context, j Job, rep IdemReply) error {
+	if is, ok := r.store.(IdemJobStore); ok && rep.Idem != nil && rep.Result != nil {
+		return is.CreateJobIdem(ctx, j, rep.Idem, rep.Result(j))
+	}
+	return r.store.CreateJob(ctx, j)
+}
+
 // StartImport validates and queues an import.
 func (r *Runner) StartImport(ctx context.Context, c core.Caller, repo string, p ImportParams) (Job, error) {
+	return r.StartImportIdem(ctx, c, repo, p, IdemReply{})
+}
+
+// StartImportIdem is StartImport that also stores the request's reply with
+// the job (see IdemJobStore).
+func (r *Runner) StartImportIdem(ctx context.Context, c core.Caller, repo string, p ImportParams, rep IdemReply) (Job, error) {
 	p.RemoteURL = NormalizeRemote(p.RemoteURL)
 	if err := ValidateRemote(p.RemoteURL, false); err != nil {
 		return Job{}, err
@@ -177,18 +214,24 @@ func (r *Runner) StartImport(ctx context.Context, c core.Caller, repo string, p 
 			return Job{}, err
 		}
 	}
-	return r.create(ctx, c, JobImport, repo, p)
+	return r.create(ctx, c, JobImport, repo, p, rep)
 }
 
 // StartExport validates and queues an export.
 func (r *Runner) StartExport(ctx context.Context, c core.Caller, repo string, p ExportParams) (Job, error) {
+	return r.StartExportIdem(ctx, c, repo, p, IdemReply{})
+}
+
+// StartExportIdem is StartExport that also stores the request's reply with
+// the job (see IdemJobStore).
+func (r *Runner) StartExportIdem(ctx context.Context, c core.Caller, repo string, p ExportParams, rep IdemReply) (Job, error) {
 	if p.Remote != "" {
 		p.Remote = NormalizeRemote(p.Remote)
 		if err := ValidateRemote(p.Remote, true); err != nil {
 			return Job{}, err
 		}
 	}
-	return r.create(ctx, c, JobExport, repo, p)
+	return r.create(ctx, c, JobExport, repo, p, rep)
 }
 
 // Job returns a job; admin only, like the endpoints.

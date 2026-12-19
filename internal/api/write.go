@@ -26,6 +26,11 @@ import (
 //     byte-for-byte what is sent now;
 //  5. a final outcome is recorded with Complete (a no-op when core already
 //     wrote it in its transaction); anything else releases the placeholder.
+//
+// Exception (D40): for a create whose reply carries a secret (op.secret),
+// Encode renders the reply without the secret, which is what core and
+// Complete store; only this response carries the secret. A replay of such a
+// stored 2xx reply answers 409 SECRET_NOT_REPLAYABLE with the created id.
 func (s *Server) serveWrite(rc *reqCtx, rt route) {
 	w, r := rc.w, rc.r
 	key := r.Header.Get("Idempotency-Key")
@@ -63,6 +68,11 @@ func (s *Server) serveWrite(rc *reqCtx, rt route) {
 		switch {
 		case !bytes.Equal(got.RequestSHA256, reqHash):
 			writeError(w, &core.Error{Code: apierr.IdemKeyReused, Message: "Idempotency-Key was already used with a different request"}, rc.ec)
+		case got.State == IdemDone && op.secret != nil && got.StatusCode >= 200 && got.StatusCode < 300:
+			// The stored reply has no secret (D40): say what was created
+			// instead of answering 201 without the secret.
+			w.Header().Set("Idempotent-Replayed", "true")
+			writeError(w, op.secret.replay(got.Response), rc.ec)
 		case got.State == IdemDone:
 			w.Header().Set("Idempotent-Replayed", "true")
 			writeJSONBytes(w, got.StatusCode, got.Response)
@@ -90,14 +100,29 @@ func (s *Server) serveWrite(rc *reqCtx, rt route) {
 	}()
 
 	encode := encoder(op, rc.ec)
-	res, callErr := op.run(ctx, &core.Idempotency{Key: key, ScopeHash: scope, Encode: encode})
+	store := storedEncoder(op, rc.ec)
+	res, callErr := op.run(ctx, &core.Idempotency{Key: key, ScopeHash: scope, Encode: store})
 	status, body, encErr := encode(res, callErr)
 	if encErr != nil {
 		callErr = &core.Error{Code: apierr.Internal, Message: "internal error", Cause: encErr}
 		status, body, _ = encodeError(callErr, rc.ec)
 	}
 	if finalOutcome(status, callErr) {
-		err = s.idem.Complete(bg, scope, lease, status, body)
+		sStatus, sBody := status, body
+		if op.secret != nil && encErr == nil {
+			sStatus, sBody, encErr = store(res, callErr)
+			if encErr != nil {
+				// Never fall back to storing the reply with the secret.
+				callErr = &core.Error{Code: apierr.Internal, Message: "internal error", Cause: encErr}
+				status, body, _ = encodeError(callErr, rc.ec)
+				sStatus, sBody = status, body
+			}
+		}
+		if finalOutcome(sStatus, callErr) {
+			err = s.idem.Complete(bg, scope, lease, sStatus, sBody)
+		} else {
+			err = s.idem.Release(bg, scope, lease)
+		}
 	} else {
 		err = s.idem.Release(bg, scope, lease)
 	}
@@ -115,8 +140,19 @@ func (s *Server) serveWrite(rc *reqCtx, rt route) {
 	writeJSONBytes(w, status, body)
 }
 
-// encoder returns the core.Idempotency.Encode function of a write: it renders
-// (result, err) exactly as the handler sends it.
+// storedEncoder returns the core.Idempotency.Encode function of a write: the
+// reply kept for replay. It is encoder's, except that a create with a secret
+// (op.secret, D40) leaves the secret out of a successful reply.
+func storedEncoder(op writeOp, ec errorContext) func(any, error) (int, []byte, error) {
+	if op.secret == nil {
+		return encoder(op, ec)
+	}
+	stored := op
+	stored.wire = op.secret.stored
+	return encoder(stored, ec)
+}
+
+// encoder renders (result, err) exactly as the handler sends it.
 func encoder(op writeOp, ec errorContext) func(any, error) (int, []byte, error) {
 	return func(result any, err error) (int, []byte, error) {
 		if err != nil {
