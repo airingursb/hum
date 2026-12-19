@@ -18,10 +18,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 // version is set at build time: -ldflags "-X main.version=v0.1.0".
@@ -39,6 +43,9 @@ func run(args []string, getenv func(string) string, stdout, stderr io.Writer) in
 	if cmd == "version" || cmd == "--version" {
 		fmt.Fprintln(stdout, "humd", version)
 		return 0
+	}
+	if cmd == "health" {
+		return health(args, getenv, stdout, stderr)
 	}
 	if cmd == "help" || cmd == "-h" || cmd == "--help" {
 		fmt.Fprint(stdout, usage)
@@ -86,6 +93,8 @@ const usage = `usage:
                                     create the first admin key (only when there is none) and print it once
   humd repo create <name> [--export-remote <remote>]
                                     create a repo with the admin key in HUM_KEY / HUM_KEY_FILE
+  humd health [<url>]               exit 0 when <url> (default: /readyz on HUM_LISTEN) answers 200;
+                                    for container health checks
   humd version
 
 configuration: environment variables HUM_PG_DSN, HUM_S3_* or HUM_FS_DIR,
@@ -124,4 +133,46 @@ func bootstrapFlags(args []string, stderr io.Writer) (principal, name, authorNam
 		return "", "", "", "", usageError{"--principal, --author-name and --author-email are required"}
 	}
 	return principal, name, authorName, authorEmail, nil
+}
+
+// health is the container health check: the runtime image has no curl. It
+// needs no configuration beyond HUM_LISTEN, so a half-configured server still
+// reports its own state.
+func health(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	target := ""
+	switch len(args) {
+	case 0:
+		listen := getenv("HUM_LISTEN")
+		if listen == "" {
+			listen = ":8080"
+		}
+		host, port, err := net.SplitHostPort(listen)
+		if err != nil {
+			fmt.Fprintf(stderr, "humd health: HUM_LISTEN %q: %v\n", listen, err)
+			return 2
+		}
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			host = "127.0.0.1"
+		}
+		target = "http://" + net.JoinHostPort(host, port) + "/readyz"
+	case 1:
+		target = args[0]
+	default:
+		fmt.Fprintln(stderr, "humd health: want at most one URL")
+		return 2
+	}
+	cl := &http.Client{Timeout: 5 * time.Second}
+	resp, err := cl.Get(target)
+	if err != nil {
+		fmt.Fprintf(stderr, "humd health: %v\n", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(stderr, "humd health: %s: %d %s\n", target, resp.StatusCode, strings.TrimSpace(string(body)))
+		return 1
+	}
+	fmt.Fprintln(stdout, "ok")
+	return 0
 }

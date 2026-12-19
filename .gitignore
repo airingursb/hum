@@ -2,3 +2,6 @@
 /bin/
 *.test
 .hum/local/
+
+# docker compose settings with real passwords
+deploy/.env
