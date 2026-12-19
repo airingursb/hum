@@ -27,6 +27,9 @@
 #   - HUM_BASE_COMMIT / --base-commit is set and HEAD is another commit
 #   - jq is installed, a draft is given, and the draft's base is not the
 #     version that hum resolve-git gives for HEAD (skip with --no-draft-check)
+# With that same check it also refuses (exit 2), before writing, changed
+# paths outside the draft's declared paths, and prints the
+# hum draft scope --add that would let them in.
 #   - there is no upstream and no base commit to check against
 # It also refuses (exit 2), before writing, symlinks, submodules, unmerged
 # paths and files over the 1 MiB hum write sends inline.
@@ -129,6 +132,7 @@ if [ -n "$(git ls-files -u)" ]; then
 	die 2 "the clone has unmerged paths; finish the git merge first"
 fi
 
+scope=()
 if [ "$dry_run" = 0 ] && [ "$draft_check" = 1 ] && [ -n "$draft" ]; then
 	if ! command -v jq >/dev/null 2>&1; then
 		printf '%s: jq not found; skipped comparing the draft base with hum resolve-git HEAD\n' "$prog" >&2
@@ -137,6 +141,9 @@ if [ "$dry_run" = 0 ] && [ "$draft_check" = 1 ] && [ -n "$draft" ]; then
 		dref=$(jq -r '.base.ref' <<<"$out")
 		dseq=$(jq -r '.base.seq' <<<"$out")
 		dstate=$(jq -r '.state' <<<"$out")
+		while IFS= read -r sp; do
+			[ -n "$sp" ] && scope+=("$sp")
+		done < <(jq -r '.paths[]?' <<<"$out")
 		case $dstate in open | conflicted) ;; *) die 4 "draft $draft is $dstate, not open" ;; esac
 		out=$("$hum" resolve-git "$repo" "$head") || {
 			printf '%s\n' "$out" >&2
@@ -189,6 +196,29 @@ while IFS= read -r -d '' p; do
 		deletes+=("$p")
 	fi
 done <"$tmp/all"
+
+# Every path must be inside the draft's declared paths, or hum refuses it
+# (OUT_OF_DRAFT_SCOPE) halfway through, after earlier files went in.
+in_scope() { # in_scope <hum path>
+	local sp
+	for sp in "${scope[@]}"; do
+		case $sp in
+		*/) case $1 in "$sp"*) return 0 ;; esac ;;
+		*) [ "$1" = "$sp" ] && return 0 ;;
+		esac
+	done
+	return 1
+}
+if [ "${#scope[@]}" -gt 0 ]; then
+	outside=()
+	for p in ${deletes[@]+"${deletes[@]}"} ${writes[@]+"${writes[@]}"}; do
+		in_scope "$prefix$p" || outside+=("$prefix$p")
+	done
+	if [ "${#outside[@]}" -gt 0 ]; then
+		dirs=$(printf '%s\n' "${outside[@]}" | sed 's|[^/]*$||' | LC_ALL=C sort -u | paste -sd, -)
+		die 2 "${#outside[@]} changed path(s) are outside draft $draft's paths (${scope[*]}), first ${outside[0]}; nothing written. Widen it: hum draft scope $draft --add $dirs"
+	fi
+fi
 
 total=$((${#deletes[@]} + ${#writes[@]}))
 if [ "$total" = 0 ]; then

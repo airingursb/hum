@@ -365,3 +365,28 @@ func TestWriteChangedStopsOnError(t *testing.T) {
 		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
 	}
 }
+
+func TestWriteChangedRefusesOutsideScope(t *testing.T) {
+	need(t, "jq")
+	f := newFixture(t)
+	id := f.humJSON("draft", "new", "test", "--paths", "/hum/dir/,/hum/mod.txt")["draft_id"].(string)
+	f.edit()
+	code, stdout, stderr := f.script([]string{"HUM_DRAFT=" + id})
+	if code != 2 || !strings.Contains(stderr, "outside draft "+id+"'s paths") ||
+		!strings.Contains(stderr, "hum draft scope "+id+" --add /hum/") || !strings.Contains(stderr, "nothing written") {
+		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+	if c := f.changes(); len(c) != 0 {
+		t.Errorf("refused run still wrote %v", c)
+	}
+
+	// Inside the scope (a directory prefix and an exact file): written.
+	f.git(f.clone, "reset", "-q", "--hard")
+	f.git(f.clone, "clean", "-qfd")
+	f.writeFile(filepath.Join(f.clone, "mod.txt"), "new\n", 0o644)
+	f.writeFile(filepath.Join(f.clone, "dir", "x.go"), "package dir // changed\n", 0o644)
+	code, stdout, stderr = f.script([]string{"HUM_DRAFT=" + id})
+	if code != 0 || !strings.Contains(stdout, "wrote 2 and removed 0") {
+		t.Fatalf("in scope: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	}
+}
