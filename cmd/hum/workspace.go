@@ -1,0 +1,631 @@
+package main
+
+// The workspace (design 10, 10.2, 10.3): a directory on this machine that
+// holds the files of one namespace prefix at one base version, with the
+// client's index in <dir>/.hum/local/. This file has the index, the lock,
+// the scan for local changes and the ignore rules; ws_cmds.go has the
+// commands.
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"golang.org/x/text/unicode/norm"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/client"
+)
+
+const (
+	// wsLocalDir is the per-machine state of a workspace (10.2). The
+	// server rejects .hum/local/ at any depth as a reserved path, so it is
+	// never uploaded and never collides with a versioned .hum/.
+	wsLocalDir = ".hum/local"
+	// wsStateName is the index. 10.2 names it state.db (SQLite); v0.1
+	// keeps it as one JSON file to stay on the standard library, under a
+	// name that does not pretend to be SQLite.
+	wsStateName = "state.json"
+	wsLockName  = "lock"
+	// wsConflictsDir keeps the other side of conflicts that cannot carry
+	// markers (binary files, 10.2).
+	wsConflictsDir = "conflicts"
+
+	wsStateVersion = 1
+
+	// draftDeleted in wsFile.Draft means this workspace deleted the path
+	// in its draft.
+	draftDeleted = "deleted"
+
+	conflictLocal  = "local"  // markers from a local three-way merge (hum sync)
+	conflictServer = "server" // the draft has an unresolved conflict here
+)
+
+// wsState is the workspace index (10.2), kept in .hum/local/state.json.
+type wsState struct {
+	Version int    `json:"version"`
+	Server  string `json:"server,omitempty"`
+	// Prefix is the namespace directory the workspace root holds, like
+	// "/hum/" or "/hum/internal/".
+	Prefix string `json:"prefix"`
+	// Line and BaseSeq are the base version, Line@BaseSeq.
+	Line    string `json:"line"`
+	BaseSeq int64  `json:"base_seq"`
+	// Draft is the draft this workspace writes into, "" for none yet.
+	Draft    string `json:"draft,omitempty"`
+	DraftRev int    `json:"draft_rev,omitempty"`
+	// DraftOpened: hum write opened Draft for this workspace, so it may
+	// add paths to the draft's scope as more files change.
+	DraftOpened bool `json:"draft_opened,omitempty"`
+	// IndexedAt is when the index was last saved (Unix ns): a file whose
+	// mtime is in the same second is hashed again (10.3, as git does).
+	IndexedAt int64 `json:"indexed_at"`
+	// Files maps the path relative to the root ("cmd/hum/main.go") to
+	// what the workspace knows about it.
+	Files map[string]*wsFile `json:"files"`
+}
+
+// wsFile is one path of the index.
+type wsFile struct {
+	// Blob and Mode are the path at the base version; Blob is "" when the
+	// path does not exist there (added by this workspace).
+	Blob string `json:"blob,omitempty"`
+	Mode string `json:"mode,omitempty"`
+	// Draft and DraftMode are what this workspace last wrote into its
+	// draft for the path (draftDeleted for a delete); "" when untouched.
+	Draft     string `json:"draft,omitempty"`
+	DraftMode string `json:"draft_mode,omitempty"`
+	// Seen is the file on disk the last time it was hashed, so an
+	// unchanged size and mtime skip the hash (10.3 step 2).
+	Seen *wsSeen `json:"seen,omitempty"`
+	// Conflict is conflictLocal or conflictServer while the file carries
+	// conflict markers or the draft has a conflict on it.
+	Conflict string `json:"conflict,omitempty"`
+	// Skipped says why the path is not on disk (a gitlink, a symlink
+	// pointing outside the workspace); such paths are never scanned.
+	Skipped string `json:"skipped,omitempty"`
+}
+
+type wsSeen struct {
+	Size  int64  `json:"size"`
+	MTime int64  `json:"mtime"`
+	Blob  string `json:"blob"`
+	Mode  string `json:"mode"`
+}
+
+// clean is the content the workspace counts as unchanged: what it wrote
+// into the draft, else the base. ok is false when the path is absent there.
+func (f *wsFile) clean() (blob, mode string, ok bool) {
+	switch f.Draft {
+	case "":
+		return f.Blob, f.Mode, f.Blob != ""
+	case draftDeleted:
+		return "", "", false
+	}
+	return f.Draft, f.DraftMode, true
+}
+
+// workspace is an open workspace: its root on disk and its index.
+type workspace struct {
+	root  string // absolute
+	st    *wsState
+	locks *wsLock
+}
+
+func (w *workspace) localDir() string { return filepath.Join(w.root, filepath.FromSlash(wsLocalDir)) }
+
+func (w *workspace) base() string { return fmt.Sprintf("%s@%d", w.st.Line, w.st.BaseSeq) }
+
+// abs is the namespace path of a path relative to the root.
+func (w *workspace) abs(rel string) string { return w.st.Prefix + rel }
+
+// rel is the root-relative path of a namespace path, ok false when it is
+// not under the prefix.
+func (w *workspace) rel(abs string) (string, bool) {
+	r, ok := strings.CutPrefix(abs, w.st.Prefix)
+	return r, ok && r != ""
+}
+
+func (w *workspace) diskPath(rel string) string {
+	return filepath.Join(w.root, filepath.FromSlash(rel))
+}
+
+// findWorkspace walks up from dir to the nearest directory holding
+// .hum/local/state.json. It returns nil, nil when there is none.
+func findWorkspace(dir string) (*workspace, error) {
+	d, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		p := filepath.Join(d, filepath.FromSlash(wsLocalDir), wsStateName)
+		if _, err := os.Stat(p); err == nil {
+			st, err := loadState(p)
+			if err != nil {
+				return nil, err
+			}
+			return &workspace{root: d, st: st}, nil
+		}
+		parent := filepath.Dir(d)
+		if parent == d {
+			return nil, nil
+		}
+		d = parent
+	}
+}
+
+func loadState(p string) (*wsState, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, localError(apierr.Internal, "read workspace index: "+err.Error())
+	}
+	var st wsState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, localError(apierr.Internal, "workspace index "+p+" is damaged: "+err.Error(),
+			"check out again into a new directory: hum checkout <prefix> --dir <new dir>")
+	}
+	if st.Version != wsStateVersion {
+		return nil, localError(apierr.Internal, fmt.Sprintf("workspace index version %d; this hum reads version %d", st.Version, wsStateVersion))
+	}
+	if st.Files == nil {
+		st.Files = map[string]*wsFile{}
+	}
+	return &st, nil
+}
+
+// save writes the index atomically (temp file and rename).
+func (w *workspace) save() error {
+	w.st.IndexedAt = time.Now().UnixNano()
+	b, err := json.MarshalIndent(w.st, "", " ")
+	if err != nil {
+		return err
+	}
+	dir := w.localDir()
+	tmp, err := os.CreateTemp(dir, "state-*.tmp")
+	if err != nil {
+		return localError(apierr.Internal, "write workspace index: "+err.Error())
+	}
+	_, werr := tmp.Write(append(b, '\n'))
+	cerr := tmp.Close()
+	if werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Rename(tmp.Name(), filepath.Join(dir, wsStateName))
+	}
+	if werr != nil {
+		_ = os.Remove(tmp.Name())
+		return localError(apierr.Internal, "write workspace index: "+werr.Error())
+	}
+	return nil
+}
+
+// lock takes .hum/local/lock so only one hum changes the workspace at a
+// time (10.2).
+func (w *workspace) lock() error {
+	l, err := acquireLock(filepath.Join(w.localDir(), wsLockName))
+	if err != nil {
+		return err
+	}
+	w.locks = l
+	return nil
+}
+
+func (w *workspace) unlock() {
+	if w.locks != nil {
+		w.locks.release()
+		w.locks = nil
+	}
+}
+
+// ---------- the scan (10.3) ----------
+
+// localFile is a path as found on disk.
+type localFile struct {
+	exists bool
+	blob   string
+	mode   string // file, exec or symlink
+	size   int64
+	mtime  int64
+}
+
+// scan looks at every indexed path and every file on disk that is not
+// ignored, and returns what it found per root-relative path. Indexed
+// paths come back even when missing (exists false). It refreshes each
+// indexed file's Seen; the caller saves the index if it wants to keep that.
+func (w *workspace) scan() (map[string]localFile, error) {
+	out := map[string]localFile{}
+	tracked := map[string]bool{} // directories that hold indexed paths
+	for rel, f := range w.st.Files {
+		if f.Skipped != "" {
+			continue
+		}
+		out[rel] = localFile{}
+		for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+			tracked[d] = true
+		}
+	}
+	racy := time.Unix(0, w.st.IndexedAt).Truncate(time.Second).UnixNano()
+	ig := newIgnorer()
+	err := filepath.WalkDir(w.root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == w.root {
+				return err
+			}
+			return nil // unreadable entries are left alone
+		}
+		rel, _ := filepath.Rel(w.root, p)
+		rel = norm.NFC.String(filepath.ToSlash(rel))
+		if d.IsDir() {
+			if rel == "." {
+				ig.load(w.root, "")
+				return nil
+			}
+			name := d.Name()
+			if name == ".git" || rel == wsLocalDir || strings.HasSuffix(rel, "/"+wsLocalDir) {
+				return filepath.SkipDir
+			}
+			if ig.ignored(rel, true) && !tracked[rel] {
+				return filepath.SkipDir
+			}
+			ig.load(p, rel)
+			return nil
+		}
+		f := w.st.Files[rel]
+		if f != nil && f.Skipped != "" {
+			return nil
+		}
+		if f == nil && ig.ignoredPath(rel) {
+			return nil
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return nil
+		}
+		lf := localFile{exists: true, size: info.Size(), mtime: info.ModTime().UnixNano()}
+		switch {
+		case info.Mode()&fs.ModeSymlink != 0:
+			lf.mode = "symlink"
+		case info.Mode().IsRegular():
+			lf.mode = "file"
+			if info.Mode()&0o111 != 0 {
+				lf.mode = "exec"
+			}
+		default:
+			return nil // sockets, devices: not content
+		}
+		if f != nil && f.Seen != nil && f.Seen.Size == lf.size && f.Seen.MTime == lf.mtime &&
+			f.Seen.Mode == lf.mode && lf.mtime < racy {
+			lf.blob = f.Seen.Blob
+		} else {
+			data, err := readLocal(p, lf.mode)
+			if err != nil {
+				return nil
+			}
+			lf.blob = client.BlobOf(data)
+			if f != nil {
+				f.Seen = &wsSeen{Size: lf.size, MTime: lf.mtime, Blob: lf.blob, Mode: lf.mode}
+			}
+		}
+		out[rel] = lf
+		return nil
+	})
+	if err != nil {
+		return nil, localError(apierr.Internal, "scan workspace: "+err.Error())
+	}
+	return out, nil
+}
+
+// readLocal reads a file's content; a symlink's content is its target.
+func readLocal(p, mode string) ([]byte, error) {
+	if mode == "symlink" {
+		t, err := os.Readlink(p)
+		return []byte(t), err
+	}
+	return os.ReadFile(p)
+}
+
+// wsChange is one difference between the disk and a reference (the base
+// or the clean side).
+type wsChange struct {
+	Rel    string `json:"-"`
+	Path   string `json:"path"`
+	Status string `json:"status"` // modified, added, deleted, mode
+	Mode   string `json:"mode,omitempty"`
+	// Written: the disk already matches what this workspace wrote into
+	// its draft (status only).
+	Written  bool   `json:"written,omitempty"`
+	Conflict string `json:"conflict,omitempty"`
+
+	local localFile
+}
+
+// changes compares the scan with the base (againstClean false) or with the
+// clean side, the draft content this workspace wrote (true). Sorted by path.
+func (w *workspace) changes(found map[string]localFile, againstClean bool) []wsChange {
+	var out []wsChange
+	for rel, lf := range found {
+		f := w.st.Files[rel]
+		var blob, mode string
+		var ok bool
+		if f != nil {
+			if againstClean {
+				blob, mode, ok = f.clean()
+			} else {
+				blob, mode, ok = f.Blob, f.Mode, f.Blob != ""
+			}
+		}
+		ch := wsChange{Rel: rel, Path: w.abs(rel), local: lf}
+		switch {
+		case !ok && !lf.exists:
+			continue
+		case !ok:
+			ch.Status, ch.Mode = "added", lf.mode
+		case !lf.exists:
+			ch.Status = "deleted"
+		case lf.blob != blob:
+			ch.Status = "modified"
+			if lf.mode != mode {
+				ch.Mode = lf.mode
+			}
+		case lf.mode != mode:
+			ch.Status, ch.Mode = "mode", lf.mode
+		default:
+			continue
+		}
+		if f != nil {
+			ch.Conflict = f.Conflict
+			if !againstClean && f.Draft != "" {
+				db, dm, dok := f.clean()
+				ch.Written = dok == lf.exists && (!dok || db == lf.blob && dm == lf.mode)
+			}
+		}
+		out = append(out, ch)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Rel < out[j].Rel })
+	return out
+}
+
+// hasMarkers reports whether data still holds a conflict marker line that
+// hum sync writes.
+func hasMarkers(data []byte) bool {
+	for _, m := range [][]byte{[]byte("<<<<<<< "), []byte(">>>>>>> ")} {
+		if bytes.HasPrefix(data, m) || bytes.Contains(data, append([]byte("\n"), m...)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------- placing files ----------
+
+// placeFile writes data at rel with mode, replacing what is there, and
+// returns what is now on disk. Symlinks whose target leaves the workspace
+// are not placed (10.4): skipped says why.
+func (w *workspace) placeFile(rel string, data []byte, mode string) (seen *wsSeen, skipped string, err error) {
+	p := w.diskPath(rel)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, "", err
+	}
+	switch mode {
+	case "gitlink":
+		return nil, "gitlink (submodule) entries are not checked out", nil
+	case "symlink":
+		target := string(data)
+		if !symlinkInside(rel, target) {
+			return nil, "symlink target " + target + " is outside the workspace", nil
+		}
+		_ = os.Remove(p)
+		if err := os.Symlink(target, p); err != nil {
+			return nil, "", err
+		}
+	default:
+		perm := os.FileMode(0o644)
+		if mode == "exec" {
+			perm = 0o755
+		}
+		tmp, err := os.CreateTemp(filepath.Dir(p), ".hum-*.tmp")
+		if err != nil {
+			return nil, "", err
+		}
+		_, werr := tmp.Write(data)
+		if werr == nil {
+			werr = tmp.Chmod(perm)
+		}
+		if cerr := tmp.Close(); werr == nil {
+			werr = cerr
+		}
+		if werr == nil {
+			// a symlink or a directory in the way goes first
+			if info, err := os.Lstat(p); err == nil && !info.Mode().IsRegular() {
+				_ = os.RemoveAll(p)
+			}
+			werr = os.Rename(tmp.Name(), p)
+		}
+		if werr != nil {
+			_ = os.Remove(tmp.Name())
+			return nil, "", werr
+		}
+	}
+	info, err := os.Lstat(p)
+	if err != nil {
+		return nil, "", err
+	}
+	lm := "file"
+	switch {
+	case info.Mode()&fs.ModeSymlink != 0:
+		lm = "symlink"
+	case info.Mode()&0o111 != 0:
+		lm = "exec"
+	}
+	return &wsSeen{Size: info.Size(), MTime: info.ModTime().UnixNano(), Blob: client.BlobOf(data), Mode: lm}, "", nil
+}
+
+// removeFile deletes rel and the directories it leaves empty.
+func (w *workspace) removeFile(rel string) error {
+	p := w.diskPath(rel)
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for d := filepath.Dir(p); d != w.root && strings.HasPrefix(d, w.root); d = filepath.Dir(d) {
+		if os.Remove(d) != nil {
+			break
+		}
+	}
+	return nil
+}
+
+// symlinkInside reports whether a link at rel pointing at target stays in
+// the workspace root.
+func symlinkInside(rel, target string) bool {
+	if target == "" || strings.HasPrefix(target, "/") || filepath.IsAbs(target) {
+		return false
+	}
+	j := path.Join(path.Dir(rel), filepath.ToSlash(target))
+	return j != ".." && !strings.HasPrefix(j, "../")
+}
+
+// ---------- ignore rules (10.3 step 1) ----------
+
+// ignorer holds .gitignore and .humignore rules, git style: a pattern in a
+// directory's file applies below that directory; the last matching rule
+// wins; "!" re-includes; a trailing "/" matches directories only; a "/"
+// at the start or in the middle anchors the pattern to its directory;
+// "**" matches any number of directories. Files in the index are never
+// ignored, as in git.
+type ignorer struct {
+	rules []ignoreRule
+}
+
+type ignoreRule struct {
+	dir      string // "" for the root, else "a/b"
+	pattern  string
+	negate   bool
+	dirOnly  bool
+	anchored bool
+}
+
+func newIgnorer() *ignorer { return &ignorer{} }
+
+// load reads the ignore files of directory p (root-relative rel).
+func (ig *ignorer) load(p, rel string) {
+	for _, name := range []string{".gitignore", ".humignore"} {
+		f, err := os.Open(filepath.Join(p, name))
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			if r, ok := parseIgnoreLine(rel, sc.Text()); ok {
+				ig.rules = append(ig.rules, r)
+			}
+		}
+		f.Close()
+	}
+}
+
+func parseIgnoreLine(dir, line string) (ignoreRule, bool) {
+	line = strings.TrimRight(line, "\r")
+	// trailing spaces are dropped unless escaped
+	for strings.HasSuffix(line, " ") && !strings.HasSuffix(line, "\\ ") {
+		line = line[:len(line)-1]
+	}
+	if line == "" || strings.HasPrefix(line, "#") {
+		return ignoreRule{}, false
+	}
+	r := ignoreRule{dir: dir}
+	if strings.HasPrefix(line, "!") {
+		r.negate, line = true, line[1:]
+	} else if strings.HasPrefix(line, "\\!") || strings.HasPrefix(line, "\\#") {
+		line = line[1:]
+	}
+	if strings.HasSuffix(line, "/") {
+		r.dirOnly, line = true, strings.TrimRight(line, "/")
+	}
+	if strings.Contains(line, "/") {
+		r.anchored = true
+		line = strings.TrimPrefix(line, "/")
+	}
+	if line == "" {
+		return ignoreRule{}, false
+	}
+	r.pattern = line
+	return r, true
+}
+
+// ignored reports whether rel (a file, or a directory when isDir) is
+// ignored by the rules loaded so far.
+func (ig *ignorer) ignored(rel string, isDir bool) bool {
+	out := false
+	for _, r := range ig.rules {
+		sub := rel
+		if r.dir != "" {
+			var ok bool
+			if sub, ok = strings.CutPrefix(rel, r.dir+"/"); !ok {
+				continue
+			}
+		}
+		if r.dirOnly && !isDir {
+			continue
+		}
+		var m bool
+		if r.anchored {
+			m = globMatch(strings.Split(r.pattern, "/"), strings.Split(sub, "/"))
+		} else {
+			m = globMatch([]string{r.pattern}, []string{path.Base(sub)})
+		}
+		if m {
+			out = !r.negate
+		}
+	}
+	return out
+}
+
+// ignoredPath reports whether the file rel or one of its directories is
+// ignored (a directory walked only because it holds indexed files).
+func (ig *ignorer) ignoredPath(rel string) bool {
+	if ig.ignored(rel, false) {
+		return true
+	}
+	for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+		if ig.ignored(d, true) {
+			return true
+		}
+	}
+	return false
+}
+
+// globMatch matches path segments against pattern segments; "**" stands
+// for zero or more segments, other segments follow path.Match.
+func globMatch(pat, segs []string) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			if len(pat) == 1 {
+				return true
+			}
+			for i := 0; i <= len(segs); i++ {
+				if globMatch(pat[1:], segs[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(segs) == 0 {
+			return false
+		}
+		if ok, err := path.Match(pat[0], segs[0]); err != nil || !ok {
+			return false
+		}
+		pat, segs = pat[1:], segs[1:]
+	}
+	return len(segs) == 0
+}

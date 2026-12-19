@@ -152,6 +152,12 @@ func (a *app) diff(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if len(pos) == 0 {
+		if *unified || *rev != 0 || *against != "" {
+			return usagef(cmd, "hum diff with no arguments lists the workspace's changes; --patch, --rev and --against need versions or a draft")
+		}
+		return a.wsStatus(ctx, cmd, g, "")
+	}
 	if len(pos) == 1 {
 		id := strings.TrimPrefix(pos[0], "draft/")
 		if !strings.HasPrefix(id, "d_") || strings.Contains(id, "@") {

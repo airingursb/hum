@@ -27,12 +27,12 @@
 | 读 | `hum log` | 一个路径的改动历史，跨过导入点接上旧历史线。被保留策略回收的版本默认并成一条，加 `--expand` 逐条列 | `hum log /hum/internal/merge/diff3.go --limit 20` | 有 |
 | 读 | `hum retention show` | 看一个路径配没配「只保留最近几版」、保留多少、最早还能读哪一版（第 6.13 节） | `hum retention show /kb/topics/x/state/owners.json` | 有 |
 | 读 | `hum show` | 看一个变更集：说明、来源、改了哪些文件 | `hum show main@1237 --patch` | 有 |
-| 读 | `hum diff` | 不带参数：工作区相对基线改了什么；带两个版本：服务端两个版本之间的差异；带草稿号：草稿的改动 | `hum diff`<br>`hum diff main@1230 main@1237 /hum/internal/`<br>`hum diff d_01JFR2` | 有 |
+| 读 | `hum diff` | 不带参数：工作区相对基线改了什么；带两个版本：服务端两个版本之间的差异；带草稿号：草稿的改动 | `hum diff`<br>`hum diff main@1230 main@1237 /hum/internal/`<br>`hum diff d_01JFR2` | 有（不带参数时只列文件，同 `hum status`；工作区的 `--patch` 后面） |
 | 读 | `hum refs` | 列出各条线和头版本、冻结没有 | `hum refs -H` | 有 |
 | 读 | `hum resolve-git` | 旧 git 提交号换成变更集 | `hum resolve-git hum 3f9a2c1` | 有 |
 | 读 | `hum blame` | 逐行来源 | `hum blame /hum/internal/merge/diff3.go` | 后面 |
-| 工作区 | `hum checkout` | 稀疏检出：只把这些目录的文件摆到本机。`--profile` 按 `.hum/workspace.yaml` 把依赖一起检出（10.6）；本机缓存里有的不下载 | `hum checkout /hum/ --dir ~/work/hum`<br>`hum checkout --profile api` | 有 |
-| 工作区 | `hum status` | 本机改了什么（和基线比）、当前草稿和修订号、有没有冲突 | `hum status` | 有 |
+| 工作区 | `hum checkout` | 稀疏检出：只把这些目录的文件摆到本机。`--profile` 按 `.hum/workspace.yaml` 把依赖一起检出（10.6）；本机缓存里有的不下载 | `hum checkout /hum/ --dir ~/work/hum`<br>`hum checkout --profile api` | 有（`--profile`、本机缓存、`--repair` 后面，见 10.2.1） |
+| 工作区 | `hum status` | 本机改了什么（和基线比）、当前草稿和修订号、有没有冲突 | `hum status` | 有（10.2.1） |
 | 工作区 | `hum sync` | 把草稿基线和工作区跟到最新：只下载变了的文件，本机改动保留，合不上的写冲突标记 | `hum sync`<br>`hum sync d_01JFR2 --to main@1240` | 有 |
 | 工作区 | `hum follow` | 跟随器：订阅合入事件，一直把一个本地目录更新到最新主线。给还要读本地文件的服务用，目录只读 | `hum follow /kb/ /srv/kb` | 后面 |
 | 草稿 | `hum draft new` | 开草稿，先声明路径范围；返回里带活跃改动提示。`--on` 叠在别的草稿上 | `hum draft new "diff3: keep trailing newline" --paths /hum/internal/merge/`<br>`hum draft new "api for B" --paths /hum/api/ --on d_01JFQ8` | 有（`--on` 周日） |
@@ -77,7 +77,7 @@
 
 `hum auth set` 只写配置文件（默认 `~/.hum/config.yaml`，`HUM_CONFIG` 可以改位置，权限 600），记 `server`、`key_file` 和 `output`，不读不存钥匙本身；`--key-file` 指向的文件必须已经存在，路径存成绝对路径。原文件里的其他行和注释保留。
 
-工作区（`hum checkout`、`hum status`、不带路径的 `hum write`）做出来以前，本机用 git 克隆（hum 导出的副本）改代码时，用 `scripts/hum-write-changed.sh` 代替不带路径的 `hum write`（#58 第一步）：按克隆相对 `HEAD` 的改动，改了、新加的（含未跟踪、按 `.gitignore`）逐个 `hum write <前缀><路径> --from <文件> --mode exec|file`，删了的 `hum rm`，改名拆成删旧 + 写新；前缀取 `--prefix` 或 `HUM_PREFIX`，草稿取 `--draft` 或 `HUM_DRAFT`，`--dry-run` 只打印命令。克隆的 `HEAD` 可能不是草稿开的那个版本时一个都不写、退出码 4：有上游没有的本地提交、和 `HUM_BASE_COMMIT` 不是同一个提交、装了 jq 时草稿的 `base` 和 `hum resolve-git` 给 `HEAD` 的版本不一致。草稿要用 `--base` 开在 `HEAD` 对应的版本上，默认的 `base_blob`（草稿视图里的内容）才是本机改之前的内容。
+工作区（`hum checkout`、`hum status`、不带路径的 `hum write`，10.2.1）做出来以前，以及现在还在用 git 克隆的地方，本机用 git 克隆（hum 导出的副本）改代码时，用 `scripts/hum-write-changed.sh` 代替不带路径的 `hum write`（#58 第一步）：按克隆相对 `HEAD` 的改动，改了、新加的（含未跟踪、按 `.gitignore`）逐个 `hum write <前缀><路径> --from <文件> --mode exec|file`，删了的 `hum rm`，改名拆成删旧 + 写新；前缀取 `--prefix` 或 `HUM_PREFIX`，草稿取 `--draft` 或 `HUM_DRAFT`，`--dry-run` 只打印命令。克隆的 `HEAD` 可能不是草稿开的那个版本时一个都不写、退出码 4：有上游没有的本地提交、和 `HUM_BASE_COMMIT` 不是同一个提交、装了 jq 时草稿的 `base` 和 `hum resolve-git` 给 `HEAD` 的版本不一致。草稿要用 `--base` 开在 `HEAD` 对应的版本上，默认的 `base_blob`（草稿视图里的内容）才是本机改之前的内容。
 
 命令故意控制在二十来个（加上子命令）。Lit 号称 65 条以上命令，它自己文档里都对不上数；hum 先把核心做扎实。
 
@@ -94,6 +94,16 @@
 | `.hum/merge.yaml`、`.hum/review.yaml`、`.hum/policy.yaml` | 按路径配的合并方式和保留策略、评审规则、权限规则（第六、七、十三、十四节） | 进，改它们要更高的权限（比如改保留策略那一段要 `admin`，见 9.4） |
 
 为什么本机状态放 `.hum/local/` 而不是另起一个目录：工作区根就是命名空间里某个目录，那个目录本来就可能有一份进版本库的 `.hum/`（放上面那几个配置文件）。把本机状态固定放进 `.hum/local/`，客户端永远不上传它，服务端也把任何路径里的 `.hum/local/` 当保留路径拒掉（400 `INVALID_PATH`，`reason: reserved`），两者就不会混。
+
+### 10.2.1 v0.1 的工作区（#58 第二步）
+
+v0.1 做到的样子，和上表、10.2、10.3 不一样的地方都写在这里：
+
+- **索引**是一个 JSON 文件 `.hum/local/state.json`，不是 SQLite 的 `state.db`：只用标准库，几百到几万个文件一次读写够快。内容：服务端地址、前缀、线和基线号、当前草稿号和修订号（以及这个草稿是不是本工作区自己开的）、上次写索引的时间、每个文件一项（基线上的哈希和权限位；本工作区写进草稿的哈希和权限位，删了记 `deleted`；上次算哈希时的大小、修改时间、哈希；冲突标记；没摆到本机的原因）。没有「检出了哪些前缀」（一个工作区就是一个前缀）、没有「上次拉事件的编号」。`.hum/local/lock` 用 `flock`（不支持的系统上用独占创建）。`.hum/local/conflicts/` 放二进制冲突里对面那份（`<路径>.target`）。`--repair` 还没有。
+- **`hum checkout <前缀> [--dir 目录] [--ref 版本]`**：目录必须不存在或是空的（不给 `--dir` 用前缀最后一段）。第一次 `GET /tree` 定下版本（`main@N`，草稿不能检出），之后逐个目录列到底、`files:batchGet` 每批最多 100 个读内容，超过 1 MB 的按 `download_url` 下载；每个文件都核对 sha256。`exec` 摆成可执行，软链只摆指向工作区里面的，外部子模块不摆（记下原因，以后也不扫）。中途失败时删掉自己建的目录。本机缓存（10.5）还没有，每次检出都从服务端读。
+- **扫描**照 10.3：跳过任何一层的 `.git/`、`.hum/local/`；进版本库的 `.hum/`（`merge.yaml` 这些）照常算文件。`.gitignore`、`.humignore` 支持常用写法（`!`、结尾 `/`、开头或中间的 `/` 锚定、`**`、`*?[]`），索引里有的文件永远不算忽略（和 git 一样）。不带路径的 `hum write` 会把没忽略的新文件都写进去（等于 `git add -A`），构建产物要写进忽略文件。
+- **`hum status`**（和不带参数的 `hum diff`）：每个改动的路径和种类（`modified`、`added`、`deleted`、`mode`），已经写进草稿的标 `written`，`unwritten` 是还没写进草稿的个数，`conflicts` 是还有冲突的路径；草稿取 `--draft`、`HUM_DRAFT`、索引，读得到时带上状态、修订号和基线。不连服务端也能看本机改动。
+- **还没做的**：不带路径的 `hum write`、工作区里的 `hum sync`、`hum resolve`、`hum submit`（下一个提交）、`--profile` 和 `.hum/workspace.yaml`（10.6）、本机内容缓存（10.5）、`hum checkout --repair`、工作区里 `hum diff --patch`、带相对路径的 `hum write <路径>`（D23，内容取工作区同名文件）和其它命令的相对路径、本地 git 外壳（10.7）。
 
 ## 10.3 怎么找出本机改了什么
 

@@ -26,6 +26,7 @@ Usage:
   hum show <line>@<seq> [--patch]              (hum show main@1237)
   hum diff <from> <to> <prefix> [--patch]
   hum diff <draft> [--rev N] [--against base|rN] [--patch]
+  hum diff                                     (in a workspace: like hum status)
   hum retention show <path> [--ref R]
   hum resolve-git [<repo>] <git sha> [--repo R]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
@@ -41,6 +42,8 @@ Usage:
   hum sync [<draft>] [--to main@N] [--rev N]   (no workspace: moves the draft's base)
   hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
   hum submit [<draft>] [--rev N]
+  hum checkout <prefix> [--dir <dir>] [--ref V] (files under prefix into a new workspace)
+  hum status                                   (also: hum diff with no arguments)
   hum auth set [--server URL] [--key-file FILE] [--output json|human]
   hum auth status                              (also: hum whoami)
   hum key create --paths <p>[,<p>...] [--ops read,write,...|--can-merge=false] [--ttl 12h]
@@ -90,6 +93,9 @@ type app struct {
 	// sleepFn and nowFn, if set, replace the clock for polling (tests).
 	sleepFn func(context.Context, time.Duration) error
 	nowFn   func() time.Time
+	// wd, if set, is the working directory a workspace is looked for
+	// from (tests); else os.Getwd.
+	wd string
 }
 
 func (a *app) now() time.Time {
@@ -194,6 +200,8 @@ var commands = map[string]command{
 	"repo create":    {"repo create", (*app).repoCreate},
 	"repo list":      {"repo list", (*app).repoList},
 	"retention show": {"retention show", (*app).retentionShow},
+	"checkout":       {"checkout", (*app).checkout},
+	"status":         {"status", (*app).status},
 	"resolve-git":    {"resolve-git", (*app).resolveGit},
 	"import-git":     {"import-git", (*app).importGit},
 	"export-git":     {"export-git", (*app).exportGit},

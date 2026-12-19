@@ -44,6 +44,9 @@ func (r result) errCode(t *testing.T) string {
 
 type env map[string]string
 
+// wdKey in an env is the working directory of the run, not a variable.
+const wdKey = "\x00wd"
+
 func run(t *testing.T, srv *clienttest.Server, e env, stdin string, args ...string) result {
 	t.Helper()
 	return runCtx(t, context.Background(), srv, e, stdin, args...)
@@ -59,7 +62,15 @@ func runCtx(t *testing.T, ctx context.Context, srv *clienttest.Server, e env, st
 		vars[k] = v
 	}
 	var stdout, stderr bytes.Buffer
+	// Commands look for a workspace from the working directory; tests
+	// start from an empty one (wdKey sets another), so a run inside a
+	// checked-out workspace does not change what they see.
+	wd := vars[wdKey]
+	if wd == "" {
+		wd = t.TempDir()
+	}
 	a := &app{
+		wd:    wd,
 		stdin: strings.NewReader(stdin), stdout: &stdout, stderr: &stderr,
 		getenv: func(k string) string { return vars[k] },
 		tune: func(c *client.Client) {
