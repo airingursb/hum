@@ -112,6 +112,7 @@ func runFlat(ctx context.Context, args []string, getenv func(string) string, std
 		rep.Checks = flatChecks(data)
 	}
 	rep.Data = data
+	rep.AllowSkip = o.allowSkip
 	rep.Finish()
 	if err := rep.Write(o.out); err != nil {
 		fmt.Fprintln(stderr, "genrepo flat: write report:", err)
@@ -345,7 +346,7 @@ func flatChecks(d *flatData) []Check {
 }
 
 func printFlat(w io.Writer, rep *Report, d *flatData) {
-	fmt.Fprintf(w, "# genrepo flat (acceptance row 19): %s\n\n", verdict(rep.Pass))
+	fmt.Fprintf(w, "# genrepo flat (acceptance row 19): %s\n\n", rep.headline())
 	fmt.Fprintf(w, "Server %s, directory `%s`, run %s, %s.\n\n", rep.Server, rep.Dir, rep.RunID,
 		rep.Finished.Sub(rep.Started).Round(time.Second))
 	if d != nil {

@@ -25,6 +25,7 @@ import (
 type commonOpts struct {
 	server, keyFile, repo, dir, out, pgDSN string
 	maxRetries                             int
+	allowSkip                              bool
 	httpTimeout                            time.Duration
 	seed                                   uint64
 }
@@ -36,6 +37,7 @@ func (o *commonOpts) register(fs *flag.FlagSet, dirDefault string) {
 	fs.StringVar(&o.dir, "dir", "", "directory under the repo to write into (default "+dirDefault+"-<run id>, fresh each run)")
 	fs.StringVar(&o.out, "out", "", "JSON report path (default <tmp>/genrepo-<run id>/<command>.json)")
 	fs.StringVar(&o.pgDSN, "pg-dsn", "", "optional PostgreSQL DSN of the same humd, for checks the HTTP API cannot do yet")
+	fs.BoolVar(&o.allowSkip, "allow-skip", false, "let the report pass with skipped checks (for quick runs; never for acceptance)")
 	fs.IntVar(&o.maxRetries, "max-retries", 8, "retries of one call on REF_MOVED, 5xx and network errors, always with the same idempotency key")
 	fs.DurationVar(&o.httpTimeout, "http-timeout", 2*time.Minute, "timeout of one HTTP request")
 	fs.Uint64Var(&o.seed, "seed", 0, "random seed for generated names and content (0 = random)")

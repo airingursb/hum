@@ -9,8 +9,9 @@
 // Every scale number is a flag; the defaults are small. The repo must exist
 // (humd repo create <name>) and the key must be an admin key.
 //
-// Exit status: 0 when every check that ran passed, 1 when a check failed or
-// none could run, 2 on bad usage or when the run could not start.
+// Exit status: 0 when every check passed, 1 when a check failed, was skipped
+// (unless --allow-skip) or none could run, 2 on bad usage or when the run
+// could not start.
 package main
 
 import (

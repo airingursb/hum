@@ -87,11 +87,15 @@ func TestAgainstRealHumd(t *testing.T) {
 		code, stdout, stderr := h.genrepo(ctx, "soak", "--duration", "1s", "--json-writers", "1", "--json-files", "1",
 			"--appenders", "0", "--doc-writers", "0", "--conflict-writers", "0", "--unchanged-writers", "0", "--out", out,
 			"--force-merge-yaml")
-		if code != 0 {
-			t.Fatalf("soak exit %d\n%s\n%s", code, stdout, stderr)
+		if code != 1 {
+			t.Fatalf("soak with skipped checks exit %d, want 1\n%s\n%s", code, stdout, stderr)
+		}
+		rep := readReport(t, out)
+		if rep.Pass || !strings.Contains(stdout, "20.a.server") {
+			t.Fatalf("skipped checks must fail the report and be named in the summary:\n%s", stdout)
 		}
 		got := map[string]string{}
-		for _, c := range readReport(t, out).Checks {
+		for _, c := range rep.Checks {
 			got[c.ID] = c.Status
 		}
 		// The HTTP API does not serve /audit:verify yet; if it starts to,

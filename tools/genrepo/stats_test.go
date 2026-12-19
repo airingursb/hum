@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"strings"
 	"testing"
 	"time"
 )
@@ -100,12 +101,23 @@ func TestFlatChecksThreshold(t *testing.T) {
 }
 
 func TestReportFinish(t *testing.T) {
-	r := &Report{Checks: []Check{{Status: Pass}, {Status: Skipped}}}
+	r := &Report{Checks: []Check{{Status: Pass}, {ID: "20.a.server", Status: Skipped}}}
+	r.Finish()
+	if r.Pass {
+		t.Fatal("pass + skipped must not pass without --allow-skip")
+	}
+	if len(r.Skipped) != 1 || r.Skipped[0] != "20.a.server" || !strings.Contains(r.headline(), "20.a.server") {
+		t.Fatalf("skipped %v, headline %q", r.Skipped, r.headline())
+	}
+	r = &Report{AllowSkip: true, Checks: []Check{{Status: Pass}, {ID: "20.a.server", Status: Skipped}}}
 	r.Finish()
 	if !r.Pass {
-		t.Fatal("pass + skipped should pass")
+		t.Fatal("pass + skipped should pass with --allow-skip")
 	}
-	r = &Report{Checks: []Check{{Status: Skipped}}}
+	if h := r.headline(); !strings.HasPrefix(h, "PASS with 1 skipped") || !strings.Contains(h, "20.a.server") {
+		t.Fatalf("headline %q", h)
+	}
+	r = &Report{AllowSkip: true, Checks: []Check{{Status: Skipped}}}
 	r.Finish()
 	if r.Pass {
 		t.Fatal("only skipped checks must not pass")

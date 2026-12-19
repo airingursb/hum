@@ -147,6 +147,7 @@ func runSoak(ctx context.Context, args []string, getenv func(string) string, std
 		rep.Notes = append(rep.Notes, "outcome log write failed: "+err.Error())
 	}
 	rep.Data = data
+	rep.AllowSkip = o.allowSkip
 	rep.Finish()
 	if err := rep.Write(o.out); err != nil {
 		fmt.Fprintln(stderr, "genrepo soak: write report:", err)
@@ -779,7 +780,7 @@ func (w *writerStat) mergedOrZero() int {
 }
 
 func printSoak(w io.Writer, rep *Report, d *soakData) {
-	fmt.Fprintf(w, "# genrepo soak (acceptance row 20): %s\n\n", verdict(rep.Pass))
+	fmt.Fprintf(w, "# genrepo soak (acceptance row 20): %s\n\n", rep.headline())
 	fmt.Fprintf(w, "Server %s, directory `%s`, run %s, %s in all.\n\n", rep.Server, rep.Dir, rep.RunID,
 		rep.Finished.Sub(rep.Started).Round(time.Second))
 	if d != nil {

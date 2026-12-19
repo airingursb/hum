@@ -12,8 +12,9 @@ import (
 )
 
 // Check statuses. SKIPPED means the check could not run (missing route, no
-// --pg-dsn, ...); it never counts as a pass or a failure, and the reason is
-// always reported.
+// --pg-dsn, a writer kind turned off, ...); the reason is always reported.
+// A skipped check fails the report unless --allow-skip is given, so a run
+// that left out part of an acceptance row never reads as that row passing.
 const (
 	Pass    = "PASS"
 	Fail    = "FAIL"
@@ -33,41 +34,63 @@ type Check struct {
 
 // Report is what both subcommands write to --out as JSON.
 type Report struct {
-	Tool       string         `json:"tool"`
-	Command    string         `json:"command"`
-	Row        int            `json:"acceptance_row"`
-	Server     string         `json:"server"`
-	Repo       string         `json:"repo"`
-	Dir        string         `json:"dir"`
-	RunID      string         `json:"run_id"`
-	Started    time.Time      `json:"started"`
-	Finished   time.Time      `json:"finished"`
-	Params     map[string]any `json:"params"`
-	Checks     []Check        `json:"checks"`
-	Pass       bool           `json:"pass"`
-	Data       any            `json:"data"`
-	Notes      []string       `json:"notes,omitempty"`
-	OutcomeLog string         `json:"outcome_log,omitempty"`
+	Tool     string         `json:"tool"`
+	Command  string         `json:"command"`
+	Row      int            `json:"acceptance_row"`
+	Server   string         `json:"server"`
+	Repo     string         `json:"repo"`
+	Dir      string         `json:"dir"`
+	RunID    string         `json:"run_id"`
+	Started  time.Time      `json:"started"`
+	Finished time.Time      `json:"finished"`
+	Params   map[string]any `json:"params"`
+	Checks   []Check        `json:"checks"`
+	Pass     bool           `json:"pass"`
+	// Skipped lists the ids of skipped checks; AllowSkip records whether
+	// --allow-skip let the report pass anyway.
+	Skipped    []string `json:"skipped"`
+	AllowSkip  bool     `json:"allow_skip"`
+	Data       any      `json:"data"`
+	Notes      []string `json:"notes,omitempty"`
+	OutcomeLog string   `json:"outcome_log,omitempty"`
 	// Out is where the report is written; not part of the JSON.
 	Out string `json:"-"`
 }
 
-// Finish sets Pass: true when no check failed and at least one ran.
+// Finish sets Pass: true when no check failed, at least one ran, and none
+// was skipped unless AllowSkip is set.
 func (r *Report) Finish() {
 	r.Finished = time.Now().UTC()
 	ran := 0
 	r.Pass = true
+	r.Skipped = []string{}
 	for _, c := range r.Checks {
 		switch c.Status {
 		case Fail:
 			r.Pass = false
 		case Pass:
 			ran++
+		case Skipped:
+			r.Skipped = append(r.Skipped, c.ID)
 		}
 	}
-	if ran == 0 {
+	if ran == 0 || (len(r.Skipped) > 0 && !r.AllowSkip) {
 		r.Pass = false
 	}
+}
+
+// headline is the verdict for the summary's first line, naming the skipped
+// checks so a partial run cannot be mistaken for a full one.
+func (r *Report) headline() string {
+	v := verdict(r.Pass)
+	if len(r.Skipped) == 0 {
+		return v
+	}
+	ids := strings.Join(r.Skipped, ", ")
+	if r.AllowSkip {
+		return fmt.Sprintf("%s with %d skipped (--allow-skip, not a full acceptance run): %s", v, len(r.Skipped), ids)
+	}
+	return fmt.Sprintf("%s, %d skipped: %s", v, len(r.Skipped), ids)
 }
 
 // Write stores the report as indented JSON at path, creating parent dirs.

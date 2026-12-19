@@ -121,7 +121,8 @@ go run ./tools/genrepo soak --repo demo --duration 30m --pg-dsn "$HUM_PG_DSN"
 
 - 两个命令都在屏幕上打一份 Markdown 小结，另把完整结果写成 JSON（`--out`，默认放临时目录）；`soak` 还把每次写入的结果逐行记进 `.outcomes.jsonl`。全部检查通过才退出 0。
 - `soak` 的写入方：高频改写配了「只保留最近几版」的小 JSON、往「只追加」文件末尾加行、偶尔整篇改文档、少量故意冲突、写回和当前内容一样的内容。个数和速率见 `genrepo soak -h`。它会改写仓里的 `.hum/merge.yaml`，所以要用专门测试的仓。
-- 有几项检查要用的接口还没做（`POST /audit:verify`、`GET /drafts?state=`、`GET /changesets/{seq}`）：先试接口，接口没有就用 `--pg-dsn` 直接查库（只读）；两样都没有的检查标成 SKIPPED 并写原因，不算通过。
+- 有几项检查要用的接口还没做（`POST /audit:verify`、`GET /drafts?state=`、`GET /changesets/{seq}`）：先试接口，接口没有就用 `--pg-dsn` 直接查库（只读）；两样都没有的检查标成 SKIPPED 并写原因。
+- 有一项 SKIPPED，整份报告就判 FAIL、退出 1，小结首行列出跳过了哪几项。自己试跑、只想看机制时加 `--allow-skip` 放行，首行会写明「不是完整验收」；验收不加这个开关。
 
 ## 参与开发
 
