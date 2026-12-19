@@ -1,10 +1,12 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -351,7 +353,11 @@ func TestSlowReceiverTimesOut(t *testing.T) {
 	t.Cleanup(func() { close(release) }) // runs first: unblock the handler
 	hookRow(m, "wh_1", slow.URL)
 	appendMerged(m, "/a")
-	d := newDispatcher(t, m, clk, func(c *Config) { c.Timeout = 50 * time.Millisecond })
+	var logs bytes.Buffer
+	d := newDispatcher(t, m, clk, func(c *Config) {
+		c.Timeout = 50 * time.Millisecond
+		c.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	})
 
 	start := time.Now()
 	if err := d.DeliverOnce(ctx); err != nil {
@@ -361,11 +367,15 @@ func TestSlowReceiverTimesOut(t *testing.T) {
 		t.Fatalf("DeliverOnce took %s; timeout not applied", el)
 	}
 	h, _ := m.Webhook("wh_1")
-	if h.State != HookRetrying || h.Cursor != 0 || h.Attempts != 1 || h.LastStatus != 0 || !strings.Contains(h.LastError, "timeout") {
+	if h.State != HookRetrying || h.Cursor != 0 || h.Attempts != 1 || h.LastStatus != 0 || h.LastError != "delivery failed" {
 		t.Fatalf("row = %+v", h)
 	}
 	if strings.Contains(h.LastError, slow.URL) {
 		t.Fatalf("last_error leaks the URL: %q", h.LastError)
+	}
+	// The timeout itself is only in the log.
+	if !strings.Contains(logs.String(), "webhook delivery timed out") {
+		t.Fatalf("log = %q", logs.String())
 	}
 }
 
