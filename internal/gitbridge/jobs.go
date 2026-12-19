@@ -1,0 +1,377 @@
+package gitbridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/core"
+)
+
+// JobKind mirrors bridge_jobs.kind.
+type JobKind int16
+
+const (
+	JobImport JobKind = 1
+	JobExport JobKind = 2
+)
+
+func (k JobKind) String() string {
+	if k == JobImport {
+		return "import"
+	}
+	return "export"
+}
+
+// JobState mirrors bridge_jobs.state.
+type JobState int16
+
+const (
+	JobQueued    JobState = 1
+	JobRunning   JobState = 2
+	JobSucceeded JobState = 3
+	JobFailed    JobState = 4
+)
+
+func (s JobState) String() string {
+	switch s {
+	case JobQueued:
+		return "queued"
+	case JobRunning:
+		return "running"
+	case JobSucceeded:
+		return "succeeded"
+	}
+	return "failed"
+}
+
+// Job is one bridge_jobs row. Params, Progress and Result are the jsonb
+// columns: ImportParams/ExportParams, ImportProgress/ExportProgress,
+// ImportResult/ExportResult.
+type Job struct {
+	ID         string
+	Kind       JobKind
+	Repo       string
+	State      JobState
+	Params     json.RawMessage
+	Progress   json.RawMessage
+	Result     json.RawMessage
+	ErrorCode  apierr.Code
+	Error      string
+	CreatedBy  string
+	KeyID      string
+	CreatedAt  time.Time
+	StartedAt  *time.Time
+	FinishedAt *time.Time
+	UpdatedAt  time.Time
+}
+
+// ImportParams is bridge_jobs.params of an import (StartImportRequest).
+type ImportParams struct {
+	RemoteURL string `json:"remote_url"`
+	Branch    string `json:"branch,omitempty"`
+}
+
+// ExportParams is bridge_jobs.params of an export (StartExportRequest).
+type ExportParams struct {
+	Push   bool   `json:"push"`
+	Remote string `json:"remote,omitempty"`
+}
+
+// JobStore persists jobs (bridge_jobs in PG; MemJobStore for tests and a
+// single process). Implementations must make ClaimJob safe across
+// instances: hand out at most one running job per repo, and give a running
+// job back only when its owner is gone (e.g. updated_at older than a lease),
+// so a restarted process resumes it.
+type JobStore interface {
+	CreateJob(ctx context.Context, j Job) error
+	// GetJob returns NOT_FOUND (*core.Error) for an unknown id.
+	GetJob(ctx context.Context, id string) (Job, error)
+	// ClaimJob moves the oldest runnable job to running and returns it;
+	// ok = false when there is none.
+	ClaimJob(ctx context.Context, now time.Time) (j Job, ok bool, err error)
+	UpdateProgress(ctx context.Context, id string, progress json.RawMessage, now time.Time) error
+	FinishJob(ctx context.Context, id string, state JobState, result json.RawMessage, code apierr.Code, msg string, now time.Time) error
+}
+
+// Jobs is what internal/api calls for POST /imports, POST /exports and the
+// GET endpoints.
+type Jobs interface {
+	StartImport(ctx context.Context, c core.Caller, repo string, p ImportParams) (Job, error)
+	StartExport(ctx context.Context, c core.Caller, repo string, p ExportParams) (Job, error)
+	Job(ctx context.Context, c core.Caller, id string) (Job, error)
+}
+
+// CallerFunc returns the Caller a job runs as (normally the key that created
+// it, re-authenticated so revoked keys stop their jobs).
+type CallerFunc func(ctx context.Context, j Job) (core.Caller, error)
+
+// Runner queues and runs bridge jobs.
+type Runner struct {
+	bridge *Bridge
+	store  JobStore
+	ids    core.IDs
+	caller CallerFunc
+	now    func() time.Time
+}
+
+var _ Jobs = (*Runner)(nil)
+
+// NewRunner returns a Runner. now may be nil (time.Now).
+func NewRunner(b *Bridge, store JobStore, ids core.IDs, caller CallerFunc, now func() time.Time) *Runner {
+	if now == nil {
+		now = time.Now
+	}
+	return &Runner{bridge: b, store: store, ids: ids, caller: caller, now: now}
+}
+
+func requireAdmin(c core.Caller) error {
+	for _, op := range c.Ops {
+		if op == core.OpAdmin {
+			return nil
+		}
+	}
+	return &core.Error{Code: apierr.OpForbidden, Message: "imports and exports need the admin op",
+		Details: &core.PathForbiddenDetails{Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops}}
+}
+
+func (r *Runner) create(ctx context.Context, c core.Caller, kind JobKind, repo string, params any) (Job, error) {
+	if err := requireAdmin(c); err != nil {
+		return Job{}, err
+	}
+	if _, err := findRepo(ctx, r.bridge.core, c, repo); err != nil {
+		return Job{}, err
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return Job{}, err
+	}
+	now := r.now().UTC()
+	j := Job{ID: r.ids.New("j"), Kind: kind, Repo: repo, State: JobQueued, Params: raw,
+		CreatedBy: c.Principal, KeyID: c.KeyID, CreatedAt: now, UpdatedAt: now}
+	if err := r.store.CreateJob(ctx, j); err != nil {
+		return Job{}, err
+	}
+	return j, nil
+}
+
+// StartImport validates and queues an import.
+func (r *Runner) StartImport(ctx context.Context, c core.Caller, repo string, p ImportParams) (Job, error) {
+	if err := ValidateRemote(p.RemoteURL, false); err != nil {
+		return Job{}, err
+	}
+	if p.Branch != "" {
+		if err := ValidateBranch(p.Branch); err != nil {
+			return Job{}, err
+		}
+	}
+	return r.create(ctx, c, JobImport, repo, p)
+}
+
+// StartExport validates and queues an export.
+func (r *Runner) StartExport(ctx context.Context, c core.Caller, repo string, p ExportParams) (Job, error) {
+	if p.Remote != "" {
+		if err := ValidateRemote(p.Remote, true); err != nil {
+			return Job{}, err
+		}
+	}
+	return r.create(ctx, c, JobExport, repo, p)
+}
+
+// Job returns a job; admin only, like the endpoints.
+func (r *Runner) Job(ctx context.Context, c core.Caller, id string) (Job, error) {
+	if err := requireAdmin(c); err != nil {
+		return Job{}, err
+	}
+	return r.store.GetJob(ctx, id)
+}
+
+// RunOnce claims and runs one job. ran = false when the queue is empty. The
+// job's own failure is recorded on the job, not returned.
+func (r *Runner) RunOnce(ctx context.Context) (ran bool, err error) {
+	j, ok, err := r.store.ClaimJob(ctx, r.now().UTC())
+	if err != nil || !ok {
+		return false, err
+	}
+	result, jerr := r.execute(ctx, j)
+	now := r.now().UTC()
+	if jerr != nil {
+		code, msg := jobError(jerr)
+		return true, r.store.FinishJob(ctx, j.ID, JobFailed, result, code, msg, now)
+	}
+	return true, r.store.FinishJob(ctx, j.ID, JobSucceeded, result, "", "", now)
+}
+
+// Run processes jobs until ctx is done, polling every interval when idle.
+func (r *Runner) Run(ctx context.Context, interval time.Duration) error {
+	for {
+		ran, err := r.RunOnce(ctx)
+		if err != nil && ctx.Err() == nil {
+			// Store trouble: back off and try again.
+			ran = false
+		}
+		if ran {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+func (r *Runner) execute(ctx context.Context, j Job) (json.RawMessage, error) {
+	c, err := r.caller(ctx, j)
+	if err != nil {
+		return nil, err
+	}
+	progress := func(v any) {
+		if raw, err := json.Marshal(v); err == nil {
+			_ = r.store.UpdateProgress(ctx, j.ID, raw, r.now().UTC())
+		}
+	}
+	switch j.Kind {
+	case JobImport:
+		var p ImportParams
+		if err := json.Unmarshal(j.Params, &p); err != nil {
+			return nil, err
+		}
+		req := ImportRequest{Repo: j.Repo, RemoteURL: p.RemoteURL, Branch: p.Branch,
+			Progress: func(ip ImportProgress) { progress(ip) }}
+		if len(j.Progress) > 0 {
+			// A restarted job resumes after the last imported commit (12.2).
+			var ip ImportProgress
+			if json.Unmarshal(j.Progress, &ip) == nil && ip.LastGitSHA != "" {
+				if id, err := ParseSHA(ip.LastGitSHA); err == nil {
+					req.Resume = &id
+				}
+			}
+		}
+		res, err := r.bridge.Import(ctx, c, req)
+		raw, _ := json.Marshal(res)
+		return raw, err
+	case JobExport:
+		var p ExportParams
+		if err := json.Unmarshal(j.Params, &p); err != nil {
+			return nil, err
+		}
+		res, err := r.bridge.Export(ctx, c, ExportRequest{Repo: j.Repo, Push: p.Push, Remote: p.Remote,
+			Progress: func(ep ExportProgress) { progress(ep) }})
+		raw, _ := json.Marshal(res)
+		return raw, err
+	}
+	return nil, errors.New("gitbridge: unknown job kind")
+}
+
+// jobError maps an error to bridge_jobs.error_code / error. Bridge-specific
+// failures have no code of their own yet and are INTERNAL with a message.
+func jobError(err error) (apierr.Code, string) {
+	var ce *core.Error
+	if errors.As(err, &ce) {
+		return ce.Code, ce.Message
+	}
+	return apierr.Internal, err.Error()
+}
+
+// MemJobStore is an in-memory JobStore for tests and single-process setups.
+type MemJobStore struct {
+	mu   sync.Mutex
+	jobs map[string]*Job
+}
+
+// NewMemJobStore returns an empty store.
+func NewMemJobStore() *MemJobStore { return &MemJobStore{jobs: map[string]*Job{}} }
+
+func (m *MemJobStore) CreateJob(_ context.Context, j Job) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.jobs[j.ID]; ok {
+		return &core.Error{Code: apierr.AlreadyExists, Message: "job exists"}
+	}
+	cp := j
+	m.jobs[j.ID] = &cp
+	return nil
+}
+
+func (m *MemJobStore) GetJob(_ context.Context, id string) (Job, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.jobs[id]
+	if !ok {
+		return Job{}, &core.Error{Code: apierr.NotFound, Message: "job not found"}
+	}
+	return *j, nil
+}
+
+func (m *MemJobStore) ClaimJob(_ context.Context, now time.Time) (Job, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	busy := map[string]bool{}
+	var queued []*Job
+	for _, j := range m.jobs {
+		switch j.State {
+		case JobRunning:
+			busy[j.Repo] = true
+		case JobQueued:
+			queued = append(queued, j)
+		}
+	}
+	sort.Slice(queued, func(a, b int) bool {
+		if !queued[a].CreatedAt.Equal(queued[b].CreatedAt) {
+			return queued[a].CreatedAt.Before(queued[b].CreatedAt)
+		}
+		return queued[a].ID < queued[b].ID
+	})
+	for _, j := range queued {
+		if busy[j.Repo] {
+			continue
+		}
+		j.State = JobRunning
+		t := now
+		j.StartedAt = &t
+		j.UpdatedAt = now
+		return *j, true, nil
+	}
+	return Job{}, false, nil
+}
+
+func (m *MemJobStore) UpdateProgress(_ context.Context, id string, progress json.RawMessage, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.jobs[id]
+	if !ok {
+		return &core.Error{Code: apierr.NotFound, Message: "job not found"}
+	}
+	j.Progress = append(json.RawMessage(nil), progress...)
+	j.UpdatedAt = now
+	return nil
+}
+
+func (m *MemJobStore) FinishJob(_ context.Context, id string, state JobState, result json.RawMessage, code apierr.Code, msg string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	j, ok := m.jobs[id]
+	if !ok {
+		return &core.Error{Code: apierr.NotFound, Message: "job not found"}
+	}
+	j.State, j.Result, j.ErrorCode, j.Error = state, result, code, msg
+	t := now
+	j.FinishedAt = &t
+	j.UpdatedAt = now
+	return nil
+}
+
+// Requeue puts a running job back in the queue, as a PG store would after
+// its owner's lease ran out (used in tests of resume).
+func (m *MemJobStore) Requeue(id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if j, ok := m.jobs[id]; ok && j.State == JobRunning {
+		j.State = JobQueued
+	}
+}
