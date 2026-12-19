@@ -304,7 +304,12 @@ type Changeset struct {
 	AutoMergedFiles int
 	FileCount       int
 	Files           []ChangesetFile // only paths the caller may read
-	CreatedAt       time.Time
+	// GitCommits are the git commits git_map ties to this changeset (import:
+	// the commit itself and side commits it merged; export: the commit
+	// generated for it), in no set order. Empty when there are none,
+	// including a changeset that export skipped (DECISIONS D31).
+	GitCommits []SHA1
+	CreatedAt  time.Time
 }
 
 type ChangesetFile struct {

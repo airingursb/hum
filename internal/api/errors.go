@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -31,6 +32,8 @@ type wireErrorEnvelope struct {
 type errorContext struct {
 	requestID string
 	draftID   string
+	// log receives 5xx responses (logServerError); nil logs nothing.
+	log *slog.Logger
 }
 
 // toCoreError turns any error into a *core.Error. Non-core errors become
@@ -384,12 +387,29 @@ func renderDetails(d any) any {
 	return struct{}{}
 }
 
-// writeError writes err as the 9.7 envelope.
+// logServerError logs a 5xx at error level with the request id and the
+// internal cause (core.Error.Cause), which is never sent to the client
+// (13.1), so the server log has something to go on.
+func logServerError(ec errorContext, status int, err error) {
+	if status < 500 || ec.log == nil || err == nil {
+		return
+	}
+	ce := toCoreError(err)
+	args := []any{"request_id", ec.requestID, "status", status, "code", string(ce.Code), "message", ce.Message}
+	if ce.Cause != nil {
+		args = append(args, "cause", ce.Cause.Error())
+	}
+	ec.log.Error("request failed", args...)
+}
+
+// writeError writes err as the 9.7 envelope; 5xx are logged.
 func writeError(w http.ResponseWriter, err error, ec errorContext) {
 	status, body, mErr := encodeError(err, ec)
 	if mErr != nil {
-		status, body, _ = encodeError(&core.Error{Code: apierr.Internal, Message: "internal error"}, ec)
+		err = &core.Error{Code: apierr.Internal, Message: "internal error", Cause: mErr}
+		status, body, _ = encodeError(err, ec)
 	}
+	logServerError(ec, status, err)
 	if ce := toCoreError(err); ce.Code == apierr.IdemInProgress || ce.Code == apierr.RateLimited || ce.Code == apierr.Unavailable {
 		if w.Header().Get("Retry-After") == "" {
 			w.Header().Set("Retry-After", "1")
@@ -399,6 +419,10 @@ func writeError(w http.ResponseWriter, err error, ec errorContext) {
 }
 
 func writeJSONBytes(w http.ResponseWriter, status int, body []byte) {
+	if status == http.StatusNoContent {
+		w.WriteHeader(status)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(body)

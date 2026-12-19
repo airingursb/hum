@@ -95,3 +95,24 @@ func countTables(t *testing.T, db *pgtest.DB) int {
 	}
 	return n
 }
+
+// TestOpenThenMigrate: Open must work on an empty schema so humd can migrate
+// on the same pool (#37 review); Ready is what checks the schema.
+func TestOpenThenMigrate(t *testing.T) {
+	ctx := context.Background()
+	empty := pgtest.NewEmpty(t)
+	pool, err := store.Open(ctx, store.DBConfig{DSN: empty.DSN, SearchPath: empty.Schema})
+	if err != nil {
+		t.Fatalf("Open on an empty schema: %v", err)
+	}
+	defer pool.Close()
+	if err := store.Ready(ctx, pool); err == nil {
+		t.Fatal("Ready before Migrate succeeded")
+	}
+	if _, err := store.Migrate(ctx, pool, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Ready(ctx, pool); err != nil {
+		t.Fatalf("Ready after Migrate: %v", err)
+	}
+}

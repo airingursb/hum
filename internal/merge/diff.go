@@ -82,22 +82,35 @@ type DiffHunk struct {
 // lines Myers gives up and Merge3 returns ErrTooLarge.
 const MaxEditDistance = 2000
 
+// MaxLines bounds the number of lines in any side of a line merge: splitting
+// costs one slice header (24 bytes) per line, so a side of MaxTextBytes made
+// only of '\n' would otherwise take about 200 MB per copy. Larger sides give
+// ErrTooLarge (a whole-file conflict).
+const MaxLines = 1 << 20
+
+// rawOp is one step of the forward edit script: an Equal run of n lines
+// starting at a in the old side and b in the new one, or a single Delete (of
+// line a) or Insert (of line b), for which n is 1.
 type rawOp struct {
 	op   Op
 	a, b int
+	n    int
 }
 
-// myersOps returns the single-line operations of line-diff3-v1 sections 2
-// and 3, in forward order, or ok=false when the edit distance exceeds
-// MaxEditDistance.
+// myersOps returns the operations of line-diff3-v1 sections 2 and 3, in
+// forward order, or ok=false when the edit distance exceeds MaxEditDistance.
+// Unchanged lines come as runs, so memory follows the edit distance, not the
+// file length.
 func myersOps(a, b [][]byte) (ops []rawOp, ok bool) {
 	n, m := len(a), len(b)
 	maxD := n + m
 	if maxD == 0 {
 		return nil, true
 	}
-	off := maxD + 1
-	v := make([]int, 2*maxD+3)
+	// k stays within [-d, d+1] and d never passes min(maxD, MaxEditDistance).
+	bound := min(maxD, MaxEditDistance)
+	off := bound + 1
+	v := make([]int, 2*bound+3)
 	v[off+1] = 0
 	// trace[d] holds V[-d..d] after round d.
 	var trace [][]int32
@@ -148,16 +161,16 @@ func myersOps(a, b [][]byte) (ops []rawOp, ok bool) {
 		}
 		prevX := get(d-1, prevK)
 		prevY := prevX - prevK
-		for x > prevX && y > prevY {
-			ops = append(ops, rawOp{OpEqual, x - 1, y - 1})
-			x--
-			y--
+		if run := min(x-prevX, y-prevY); run > 0 {
+			ops = append(ops, rawOp{OpEqual, x - run, y - run, run})
+			x -= run
+			y -= run
 		}
 		if d > 0 {
 			if x == prevX {
-				ops = append(ops, rawOp{OpInsert, 0, prevY})
+				ops = append(ops, rawOp{OpInsert, 0, prevY, 1})
 			} else {
-				ops = append(ops, rawOp{OpDelete, prevX, 0})
+				ops = append(ops, rawOp{OpDelete, prevX, 0, 1})
 			}
 		}
 		x, y = prevX, prevY
@@ -179,12 +192,13 @@ func Myers(a, b [][]byte) (edits []Edit, ok bool) {
 	}
 	for i := 0; i < len(ops); {
 		if ops[i].op == OpEqual {
-			start := ops[i]
-			j := i + 1
+			start, l := ops[i], 0
+			j := i
 			for j < len(ops) && ops[j].op == OpEqual {
+				l += ops[j].n
 				j++
 			}
-			edits = append(edits, Edit{Op: OpEqual, A: start.a, B: start.b, Len: j - i})
+			edits = append(edits, Edit{Op: OpEqual, A: start.a, B: start.b, Len: l})
 			i = j
 			continue
 		}

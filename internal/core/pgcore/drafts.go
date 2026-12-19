@@ -124,9 +124,6 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 	if err := denied(auth.CheckOp(scopeOf(c), auth.OpWrite)); err != nil {
 		return res, err
 	}
-	if req.StackedOn != "" {
-		return res, notImplemented("stacked drafts (OpenDraft with StackedOn)")
-	}
 	scope, err := normScope(req.Paths)
 	if err != nil {
 		return res, err
@@ -156,7 +153,41 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 			return err
 		}
 		base, from := head.HeadSeq, int16(core.BaseMainHead)
+		refID := mainRefID
+		var stackedOn *string
+		var stackedRev *int
 		switch {
+		case req.StackedOn != "":
+			// 7.6: the base is the draft below; Base is ignored.
+			p, err := s.loadDraft(ctx, tx, req.StackedOn, false)
+			if err != nil {
+				return err
+			}
+			if ok, err := s.canSeeDraft(ctx, tx, c, p); err != nil {
+				return err
+			} else if !ok {
+				return cerrf(apierr.NotFound, "draft %s not found", p.id)
+			}
+			if !live(p.state) {
+				return closedErr(p)
+			}
+			n, err := s.stackDepth(ctx, tx, p)
+			if err != nil {
+				return err
+			}
+			if n+1 > core.MaxStackDepth {
+				return cerrf(apierr.InvalidArgument, "draft %s already has %d layers; a stack holds at most %d", p.id, n, core.MaxStackDepth)
+			}
+			name, err := s.refName(ctx, tx, p.refID)
+			if err != nil {
+				return err
+			}
+			pv, err := s.draftView(ctx, tx, core.ResolvedVersion{Kind: core.VersionDraft, Ref: name, RefID: p.refID, Seq: p.baseSeq, DraftID: p.id, DraftRev: p.rev}, p, 0)
+			if err != nil {
+				return err
+			}
+			base, from, refID = pv.rv.Seq, p.baseFrom, pv.rv.RefID
+			stackedOn, stackedRev = &p.id, &p.rev
 		case req.Base == "" || req.Base == "main":
 		case strings.HasPrefix(req.Base, "main@"):
 			n, err := strconv.ParseInt(strings.TrimPrefix(req.Base, "main@"), 10, 64)
@@ -168,10 +199,10 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 			return cerrf(apierr.InvalidArgument, "base %q is not supported in v0.1 (use main or main@N)", req.Base)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO drafts (draft_id, ref_id, base_seq, base_from, rev, state, title, owner, key_id,
-		    agent_session, agent_runtime, agent_model, ticket, last_active_at, expires_at, created_at, updated_at)
-		  VALUES ($1, 1, $2, $3, 0, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $11, $11)`,
+		    agent_session, agent_runtime, agent_model, ticket, last_active_at, expires_at, created_at, updated_at, stacked_on, stacked_on_rev)
+		  VALUES ($1, $13, $2, $3, 0, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $11, $11, $14, $15)`,
 			id, base, from, nullStr(req.Title), c.Principal, c.KeyID, nullStr(c.AgentSession), nullStr(c.AgentRuntime),
-			nullStr(c.AgentModel), nullStr(ticket), now, now.Add(core.DraftTTL)); err != nil {
+			nullStr(c.AgentModel), nullStr(ticket), now, now.Add(core.DraftTTL), refID, stackedOn, stackedRev); err != nil {
 			return internal(err, "insert draft")
 		}
 		for _, p := range scope {
@@ -192,7 +223,7 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 		}
 		res.Active = active
 		if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftCreated, refID: mainRefID, draftID: id, paths: scope,
-			payload: map[string]any{"draft_id": id, "base_seq": base, "paths": nonNilStrings(scope), "active_changes": wActiveList(active)}}); err != nil {
+			payload: map[string]any{"draft_id": id, "base_seq": base, "stacked_on": stackedOn, "paths": nonNilStrings(scope), "active_changes": wActiveList(active)}}); err != nil {
 			return err
 		}
 		if err := saveIdem(ctx, tx, req.Idem, res, nil); err != nil {
@@ -200,6 +231,9 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 		}
 		a := auditFor(c, now, "draft.create", "draft/"+id, req.Idem)
 		a.Detail = map[string]any{"base_seq": base, "paths": nonNilStrings(scope)}
+		if stackedOn != nil {
+			a.Detail["stacked_on"] = *stackedOn
+		}
 		_, err = appendAudit(ctx, tx, a)
 		return err
 	})
@@ -345,6 +379,9 @@ func (s *Service) DraftDiff(ctx context.Context, c core.Caller, req core.DraftDi
 		if from, err = s.openView(ctx, s.pool, c, "draft/"+d.id+"@r"+strconv.Itoa(req.Against)); err != nil {
 			return res, err
 		}
+	} else if to.below != nil {
+		// a stacked draft's changes are against the draft below (7.6)
+		from = to.below
 	} else {
 		ref, err := s.refName(ctx, s.pool, d.refID)
 		if err != nil {
@@ -419,6 +456,11 @@ func writeConflicts(ctx context.Context, tx q, draftID string, rev int, against 
 	if _, err := tx.Exec(ctx, `DELETE FROM draft_conflicts WHERE draft_id = $1`, draftID); err != nil {
 		return internal(err, "clear conflicts")
 	}
+	return insertConflicts(ctx, tx, draftID, rev, against, cs, ids, targetModes, now)
+}
+
+// insertConflicts adds conflict rows; the paths must have none yet.
+func insertConflicts(ctx context.Context, tx q, draftID string, rev int, against string, cs []core.Conflict, ids map[string]int64, targetModes map[string]core.Mode, now time.Time) error {
 	for _, c := range cs {
 		cd := conflictDetail{Strategy: c.Strategy, Hunks: c.Hunks, TargetChanges: c.TargetChanges, OtherPath: c.OtherPath, Resolve: c.Resolve, TargetMode: targetModes[c.Path]}
 		b, _ := json.Marshal(cd)
@@ -528,6 +570,20 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 		return res, withDetails(cerr(apierr.HashMismatch, "uploaded content does not match its sha256 or size"),
 			&core.HashMismatchDetails{Declared: sum, Actual: actual, Size: int64(len(buf))})
 	}
+	// 9.2: the same content already verified in this draft's staging area
+	// (state 3) or already attached to a write (4) is not stored again; the
+	// existing upload answers, and the API says 200 instead of 201.
+	var prev string
+	var prevText bool
+	var prevState int16
+	err = s.pool.QueryRow(ctx, `SELECT upload_id, is_text, state FROM uploads WHERE draft_id = $1 AND sha256 = $2 AND state IN (3, 4)
+	  ORDER BY created_at DESC LIMIT 1`, d.id, sum[:]).Scan(&prev, &prevText, &prevState)
+	switch {
+	case err == nil:
+		return core.UploadResult{UploadID: prev, SHA256: sum, Size: size, IsText: prevText, State: prevState, AlreadyStaged: true}, nil
+	case !isNoRows(err):
+		return res, internal(err, "find staged upload")
+	}
 	id := s.ids.New("u")
 	key := stagingKey(d.id, id)
 	if s.objects == nil {
@@ -631,17 +687,29 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	}
 	// Content given inline is archived before the transaction too.
 	inline := map[int]core.Hash{}
+	var idx []int
+	var contents [][]byte
 	for i, ch := range req.Changes {
 		if ch.Content != nil && (ch.Op == core.OpAdd || ch.Op == core.OpModify) {
 			if int64(len(ch.Content)) > core.InlineContentLimit {
 				return res, cerrf(apierr.TooLarge, "inline content for %s is over 1 MB; upload it", paths[i])
 			}
-			h, _, err := s.putBlob(ctx, s.pool, ch.Content)
-			if err != nil {
-				return res, err
-			}
-			inline[i] = h
+			idx, contents = append(idx, i), append(contents, ch.Content)
 		}
+	}
+	if len(contents) > 0 {
+		hs, err := s.putBlobs(ctx, s.pool, contents)
+		if err != nil {
+			return res, err
+		}
+		for k, i := range idx {
+			inline[i] = hs[k]
+		}
+	}
+	// A stacked draft catches up with the draft below first (7.6 step 1).
+	fr, err := s.followIfStacked(ctx, c, req.DraftID)
+	if err != nil {
+		return res, err
 	}
 	now := s.now()
 	err = s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
@@ -679,7 +747,9 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		if err != nil {
 			return err
 		}
-		if req.ExpectedRev != d.rev {
+		// The follow this call just ran does not count against expected_rev;
+		// base_blob still guards every file.
+		if req.ExpectedRev != d.rev && !(fr.toRev != fr.fromRev && fr.toRev == d.rev && fr.fromRev == req.ExpectedRev) {
 			return withDetails(cerrf(apierr.RevMismatch, "draft %s is at rev %d, not %d", d.id, d.rev, req.ExpectedRev),
 				&core.RevMismatchDetails{DraftID: d.id, Expected: req.ExpectedRev, Current: d.rev})
 		}
@@ -797,7 +867,7 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		if err != nil {
 			return err
 		}
-		res = core.WriteChangesResult{DraftID: d.id, Rev: rev, State: state, Changed: changed, Active: active}
+		res = core.WriteChangesResult{DraftID: d.id, Rev: rev, State: state, Changed: changed, Active: active, AutoMerged: fr.auto}
 		if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftRevised, refID: d.refID, draftID: d.id, paths: paths,
 			payload: map[string]any{"draft_id": d.id, "rev": rev, "kind": wRevKind(core.RevChanges), "paths": paths}}); err != nil {
 			return err
@@ -1004,7 +1074,7 @@ func (s *Service) applyFiles(ctx context.Context, tx q, v *view, d draftRow, rev
 	for _, f := range pend {
 		ids = append(ids, entries[pathKey(f.path, false)].id)
 	}
-	line, err := lineStates(ctx, tx, d.refID, d.baseSeq, ids)
+	line, err := s.belowStates(ctx, tx, v, d, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -1012,7 +1082,7 @@ func (s *Service) applyFiles(ctx context.Context, tx q, v *view, d draftRow, rev
 	for _, f := range pend {
 		id := entries[pathKey(f.path, false)].id
 		base := line[id]
-		if o, ok := v.byPath[f.path]; ok {
+		if o, ok := v.own[f.path]; ok {
 			base = o.baseState()
 		}
 		if cr, ok := conflicted[f.path]; ok && f.resolve {
@@ -1224,6 +1294,9 @@ func (s *Service) setState(ctx context.Context, c core.Caller, draftID string, i
 			payload: draftStatePayload(d.id, d.state, to, 0, false)}); err != nil {
 			return err
 		}
+		if err := s.afterStateChange(ctx, tx, st, c, d, to, now); err != nil {
+			return err
+		}
 		nd, err := s.loadDraft(ctx, tx, d.id, false)
 		if err != nil {
 			return err
@@ -1275,6 +1348,20 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 		if err := rows.Err(); err != nil {
 			return internal(err, "expire drafts")
 		}
+		// Lock order (see followStack): every draft stacked on an expired one
+		// is locked here, before the first audit row takes audit_chain_head.
+		// A write or follow on a stacked draft holds its row and then waits
+		// for the chain head; taking the head first and the stacked rows
+		// later (in unstackChildren) deadlocked against it.
+		ids := make([]string, len(done))
+		for i, e := range done {
+			ids[i] = e.id
+		}
+		if len(ids) > 0 {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM drafts WHERE stacked_on = ANY($1) AND state IN (1, 4) ORDER BY draft_id FOR UPDATE`, ids); err != nil {
+				return internal(err, "lock stacked drafts")
+			}
+		}
 		for _, e := range done {
 			if err := s.emit(ctx, tx, st, systemCaller, now, outboxEvent{typ: core.EventDraftStateChanged, refID: e.refID, draftID: e.id,
 				payload: draftStatePayload(e.id, e.from, core.DraftExpired, 0, false)}); err != nil {
@@ -1282,6 +1369,15 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 			}
 			a := auditFor(systemCaller, now, "draft.expire", "draft/"+e.id, nil)
 			if _, err := appendAudit(ctx, tx, a); err != nil {
+				return err
+			}
+		}
+		for _, e := range done {
+			d, err := s.loadDraft(ctx, tx, e.id, false)
+			if err != nil {
+				return err
+			}
+			if err := s.unstackChildren(ctx, tx, st, systemCaller, d, now); err != nil {
 				return err
 			}
 		}

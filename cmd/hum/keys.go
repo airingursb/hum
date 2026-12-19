@@ -1,0 +1,271 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/client"
+)
+
+// key create: POST /keys. The secret is in the response only once: with
+// --out it goes to that file (mode 600, never overwritten) and stdout
+// carries "secret_file" instead.
+func (a *app) keyCreate(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	var paths, ops stringList
+	fs.Var(&paths, "paths", "paths the key may touch; files or prefixes ending with /, comma separated or repeated")
+	fs.Var(&ops, "ops", "operations: read, write, merge, admin, issue (comma separated)")
+	canMerge := fs.Bool("can-merge", true, "without --ops: false means --ops read,write (D6)")
+	ttl := fs.String("ttl", "", "lifetime, e.g. 12h, 30m or 7d; required for session keys")
+	kind := fs.String("kind", "", "person, service, session or build; default session with --session, else person")
+	name := fs.String("name", "", "label for the key")
+	principal := fs.String("principal", "", "user:<name> or app:<name>; default the caller's")
+	session := fs.String("session", "", "agent session the key is for (makes a session key)")
+	runtime := fs.String("runtime", "", "agent runtime recorded on the key")
+	model := fs.String("model", "", "agent model recorded on the key")
+	ticket := fs.String("ticket", "", "ticket recorded on the key")
+	authorName := fs.String("author-name", "", "git author name for exports")
+	authorEmail := fs.String("author-email", "", "git author email for exports")
+	out := fs.String("out", "", "write the secret to this new file (mode 600) instead of printing it")
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usagef(cmd, "hum key create takes flags only")
+	}
+	if len(paths) == 0 {
+		return usagef(cmd, "hum key create needs --paths")
+	}
+	for _, p := range paths {
+		if _, err := absPath(cmd, p); err != nil {
+			return err
+		}
+	}
+	mergeSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "can-merge" {
+			mergeSet = true
+		}
+	})
+	switch {
+	case len(ops) > 0 && mergeSet:
+		return usagef(cmd, "give --ops or --can-merge, not both")
+	case len(ops) == 0 && *canMerge:
+		ops = stringList{"read", "write", "merge"}
+	case len(ops) == 0:
+		ops = stringList{"read", "write"}
+	}
+	k := *kind
+	if k == "" {
+		k = "person"
+		if *session != "" {
+			k = "session"
+		}
+	}
+	var expiresIn int64
+	if *ttl != "" {
+		d, err := parseTTL(*ttl)
+		if err != nil {
+			return usagef(cmd, "--ttl: %v", err)
+		}
+		if d < time.Minute {
+			return usagef(cmd, "--ttl must be at least 1m")
+		}
+		expiresIn = int64(d / time.Second)
+	}
+	if k == "session" && (*session == "" || expiresIn == 0) {
+		return usagef(cmd, "a session key needs --session and --ttl")
+	}
+	if *out != "" {
+		if _, err := os.Lstat(*out); err == nil {
+			return usagef(cmd, "--out %s already exists; hum never overwrites a key file", *out)
+		}
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	req := client.IssueKeyRequest{Name: *name, Kind: k, Principal: *principal, AuthorName: *authorName,
+		AuthorEmail: *authorEmail, Paths: paths, Ops: ops, ExpiresIn: expiresIn, AgentSession: *session,
+		AgentRuntime: *runtime, AgentModel: *model, Ticket: *ticket}
+	issued, err := c.IssueKey(ctx, req, g.idemKey)
+	if err != nil {
+		return err
+	}
+
+	raw := issued.Raw
+	if *out != "" {
+		if err := writeSecret(*out, issued.Secret); err != nil {
+			return localError(apierr.Internal, fmt.Sprintf("key %s was issued but its secret could not be saved: %v",
+				issued.Key.KeyID, err), "hum key revoke "+issued.Key.KeyID, "hum key create ... --out <new file>")
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return localError(apierr.Internal, "cannot decode issued key: "+err.Error())
+		}
+		delete(m, "secret")
+		m["secret_file"], _ = json.Marshal(*out)
+		if raw, err = json.Marshal(m); err != nil {
+			return localError(apierr.Internal, err.Error())
+		}
+	}
+	if !g.human {
+		return a.emit(raw)
+	}
+	a.printKey(&issued.Key)
+	if *out != "" {
+		fmt.Fprintf(a.stdout, "secret:    written to %s\n", *out)
+	} else {
+		fmt.Fprintf(a.stdout, "secret:    %s\n(shown only this once)\n", issued.Secret)
+	}
+	return nil
+}
+
+// parseTTL reads a Go duration, or a whole number of days like 7d.
+func parseTTL(s string) (time.Duration, error) {
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		days, err := strconv.Atoi(n)
+		if err != nil || days <= 0 {
+			return 0, fmt.Errorf("bad duration %q", s)
+		}
+		return time.Duration(days) * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(s)
+}
+
+func writeSecret(path, secret string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(secret + "\n")
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+func (a *app) printKey(k *client.Key) {
+	name := ""
+	if k.Name != nil && *k.Name != "" {
+		name = "  " + *k.Name
+	}
+	fmt.Fprintf(a.stdout, "key:       %s (%s)%s\n", k.KeyID, k.Kind, name)
+	fmt.Fprintf(a.stdout, "principal: %s\n", k.Principal)
+	fmt.Fprintf(a.stdout, "ops:       %s\n", strings.Join(k.Ops, ","))
+	fmt.Fprintf(a.stdout, "paths:     %s\n", strings.Join(k.Paths, " "))
+	if k.AgentSession != nil {
+		fmt.Fprintf(a.stdout, "session:   %s\n", *k.AgentSession)
+	}
+	if k.ExpiresAt != nil {
+		fmt.Fprintf(a.stdout, "expires:   %s\n", *k.ExpiresAt)
+	}
+	if k.RevokedAt != nil {
+		fmt.Fprintf(a.stdout, "revoked:   %s\n", *k.RevokedAt)
+	}
+}
+
+// key list: GET /keys.
+func (a *app) keyList(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	principal := fs.String("principal", "", "only keys of this principal")
+	revoked := fs.Bool("include-revoked", false, "list revoked keys too")
+	limit := fs.Int("limit", 0, "keys per page (server default 100)")
+	cursor := fs.String("cursor", "", "cursor from next_cursor")
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usagef(cmd, "hum key list takes no arguments")
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	kl, err := c.ListKeys(ctx, client.ListKeysRequest{Principal: *principal, IncludeRevoked: *revoked,
+		Limit: *limit, Cursor: *cursor})
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(kl.Raw)
+	}
+	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "KEY\tKIND\tPRINCIPAL\tOPS\tPATHS\tEXPIRES\tREVOKED")
+	for _, k := range kl.Keys {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", k.KeyID, k.Kind, k.Principal, strings.Join(k.Ops, ","),
+			strings.Join(k.Paths, " "), deref(k.ExpiresAt), deref(k.RevokedAt))
+	}
+	_ = tw.Flush()
+	if kl.NextCursor != nil && *kl.NextCursor != "" {
+		fmt.Fprintf(a.stdout, "more: hum key list --cursor %s\n", *kl.NextCursor)
+	}
+	return nil
+}
+
+// key show: GET /keys/{id}; without an id, the calling key (GET /whoami).
+func (a *app) keyShow(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return usagef(cmd, "hum key show takes at most one key id")
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	var k *client.Key
+	if len(pos) == 0 {
+		k, err = c.Whoami(ctx)
+	} else {
+		k, err = c.GetKey(ctx, pos[0])
+	}
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(k.Raw)
+	}
+	a.printKey(k)
+	return nil
+}
+
+// key revoke: DELETE /keys/{id}, which revokes every key it issued too.
+func (a *app) keyRevoke(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	reason := fs.String("reason", "", "why, kept with the key")
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef(cmd, "hum key revoke takes one key id")
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	k, err := c.RevokeKey(ctx, pos[0], *reason, g.idemKey)
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(k.Raw)
+	}
+	fmt.Fprintf(a.stdout, "revoked %s and every key it issued\n", k.KeyID)
+	return nil
+}

@@ -274,6 +274,7 @@ type Key struct {
 	AgentSession *string  `json:"agent_session,omitempty"`
 	Ticket       *string  `json:"ticket,omitempty"`
 	ExpiresAt    *string  `json:"expires_at,omitempty"`
+	RevokedAt    *string  `json:"revoked_at,omitempty"`
 	CreatedAt    string   `json:"created_at"`
 
 	Raw json.RawMessage `json:"-"`

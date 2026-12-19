@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ var (
 	secretWriter   = "hum_" + strings.Repeat("C", 42) + "A"
 	secretExpired  = "hum_" + strings.Repeat("D", 42) + "A"
 	secretUnknown  = "hum_" + strings.Repeat("E", 42) + "A"
+	secretNoRead   = "hum_" + strings.Repeat("G", 42) + "A"
 )
 
 var t0 = time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
@@ -28,6 +30,8 @@ var callers = map[string]core.Caller{
 		Paths: []string{"/hum/docs/"}, Ops: []core.Op{core.OpRead}},
 	secretWriter: {KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B3E", Principal: "user:carol", Kind: core.KeySession,
 		Paths: []string{"/hum/"}, Ops: []core.Op{core.OpRead, core.OpWrite}},
+	secretNoRead: {KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0B4F", Principal: "app:issuer", Kind: core.KeyService,
+		Paths: []string{"/hum/"}, Ops: []core.Op{core.OpIssue}},
 }
 
 // fakeCore implements Core. Methods the tests do not set panic through the
@@ -37,6 +41,8 @@ type fakeCore struct {
 	core.Drafts
 	core.Merger
 	core.Keys
+	core.Repos
+	core.Audit
 
 	mu    sync.Mutex
 	calls map[string]int
@@ -47,6 +53,20 @@ type fakeCore struct {
 	merge        func(core.Caller, core.MergeRequest) (core.MergeResult, error)
 	readFiles    func(core.Caller, core.ReadFilesRequest) (core.ReadFilesResult, error)
 	getDraft     func(core.Caller, string) (core.Draft, error)
+	createRepo   func(core.Caller, core.CreateRepoRequest) (core.Repo, error)
+	listRepos    func(core.Caller) ([]core.Repo, error)
+	listDrafts   func(core.Caller, core.ListDraftsRequest) (core.DraftPage, error)
+	draftDiff    func(core.Caller, core.DraftDiffRequest) (core.DiffResult, error)
+	conflicts    func(core.Caller, string) (*core.ConflictDetails, error)
+	restore      func(core.Caller, string) (core.Draft, error)
+	setScope     func(core.Caller, core.ScopeRequest) (core.ScopeResult, error)
+	checkUploads func(core.Caller, string, []core.UploadProbe) ([]core.UploadProbeResult, error)
+	upload       func(core.Caller, string, core.Hash, int64, io.Reader) (core.UploadResult, error)
+	changeset    func(core.Caller, string, int64) (core.Changeset, error)
+	resolveGit   func(core.Caller, string, string) (core.GitResolution, error)
+	retention    func(core.Caller, string, string) (core.RetentionInfo, error)
+	listAudit    func(core.Caller, core.AuditQuery) (core.AuditPage, error)
+	verifyAudit  func(core.Caller, core.VerifyOptions) (core.VerifyReport, error)
 }
 
 func newFakeCore() *fakeCore {
@@ -168,4 +188,74 @@ func (f *fakeCore) RevokeKey(_ context.Context, c core.Caller, id, reason string
 func (f *fakeCore) ListKeys(_ context.Context, _ core.Caller, req core.ListKeysRequest) (core.KeyPage, error) {
 	f.record("ListKeys", nil)
 	return core.KeyPage{}, nil
+}
+
+func (f *fakeCore) CreateRepo(_ context.Context, c core.Caller, req core.CreateRepoRequest) (core.Repo, error) {
+	f.record("CreateRepo", req.Idem)
+	return f.createRepo(c, req)
+}
+
+func (f *fakeCore) ListRepos(_ context.Context, c core.Caller) ([]core.Repo, error) {
+	f.record("ListRepos", nil)
+	return f.listRepos(c)
+}
+
+func (f *fakeCore) ListDrafts(_ context.Context, c core.Caller, req core.ListDraftsRequest) (core.DraftPage, error) {
+	f.record("ListDrafts", nil)
+	return f.listDrafts(c, req)
+}
+
+func (f *fakeCore) DraftDiff(_ context.Context, c core.Caller, req core.DraftDiffRequest) (core.DiffResult, error) {
+	f.record("DraftDiff", nil)
+	return f.draftDiff(c, req)
+}
+
+func (f *fakeCore) Conflicts(_ context.Context, c core.Caller, id string) (*core.ConflictDetails, error) {
+	f.record("Conflicts", nil)
+	return f.conflicts(c, id)
+}
+
+func (f *fakeCore) Restore(_ context.Context, c core.Caller, id string, idem *core.Idempotency) (core.Draft, error) {
+	f.record("Restore", idem)
+	return f.restore(c, id)
+}
+
+func (f *fakeCore) SetScope(_ context.Context, c core.Caller, req core.ScopeRequest) (core.ScopeResult, error) {
+	f.record("SetScope", req.Idem)
+	return f.setScope(c, req)
+}
+
+func (f *fakeCore) CheckUploads(_ context.Context, c core.Caller, id string, probes []core.UploadProbe) ([]core.UploadProbeResult, error) {
+	f.record("CheckUploads", nil)
+	return f.checkUploads(c, id, probes)
+}
+
+func (f *fakeCore) Upload(_ context.Context, c core.Caller, id string, sha core.Hash, size int64, body io.Reader) (core.UploadResult, error) {
+	f.record("Upload", nil)
+	return f.upload(c, id, sha, size, body)
+}
+
+func (f *fakeCore) Changeset(_ context.Context, c core.Caller, ref string, seq int64) (core.Changeset, error) {
+	f.record("Changeset", nil)
+	return f.changeset(c, ref, seq)
+}
+
+func (f *fakeCore) ResolveGit(_ context.Context, c core.Caller, repo, git string) (core.GitResolution, error) {
+	f.record("ResolveGit", nil)
+	return f.resolveGit(c, repo, git)
+}
+
+func (f *fakeCore) Retention(_ context.Context, c core.Caller, path, version string) (core.RetentionInfo, error) {
+	f.record("Retention", nil)
+	return f.retention(c, path, version)
+}
+
+func (f *fakeCore) ListAudit(_ context.Context, c core.Caller, q core.AuditQuery) (core.AuditPage, error) {
+	f.record("ListAudit", nil)
+	return f.listAudit(c, q)
+}
+
+func (f *fakeCore) VerifyAudit(_ context.Context, c core.Caller, o core.VerifyOptions) (core.VerifyReport, error) {
+	f.record("VerifyAudit", nil)
+	return f.verifyAudit(c, o)
 }

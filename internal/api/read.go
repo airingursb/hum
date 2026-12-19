@@ -186,14 +186,10 @@ func (rc *reqCtx) diffVersions() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	switch q.Get("format") {
-	case "", "files":
-	case "unified":
-		// TODO(api): render unified diffs from the returned hashes (Reader.Diff
-		// says the API layer does this); needs a line diff. Not done yet.
-		return 0, nil, badArg("format=unified is not implemented yet; use format=files")
-	default:
-		return 0, nil, badArg("format must be files or unified")
+	// TODO(api): render unified diffs from the returned hashes (Reader.Diff
+	// says the API layer does this); needs a line diff. Not done yet.
+	if err := diffFormat(q); err != nil {
+		return 0, nil, err
 	}
 	res, err := rc.s.core.Diff(rc.r.Context(), rc.caller, core.DiffRequest{From: from, To: to, Prefix: prefix})
 	if err != nil {
