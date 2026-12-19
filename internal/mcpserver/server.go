@@ -76,10 +76,10 @@ type readIn struct {
 	Ref  string `json:"ref,omitempty" jsonschema:"branch, draft or version; default main"`
 }
 
-func (s *session) read(ctx context.Context, _ *mcp.CallToolRequest, in readIn) (*mcp.CallToolResult, File, error) {
+func (s *session) read(ctx context.Context, _ *mcp.CallToolRequest, in readIn) (*mcp.CallToolResult, any, error) {
 	f, err := s.backend.ReadFile(ctx, ReadRequest{Path: in.Path, Ref: in.Ref})
 	if err != nil {
-		return toolError(err), File{}, nil
+		return toolError(err), nil, nil
 	}
 	s.mu.Lock()
 	s.lastRead[f.Path] = f.Blob
@@ -93,12 +93,12 @@ type draftOpenIn struct {
 	Base  string   `json:"base,omitempty" jsonschema:"version to start from; default latest main"`
 }
 
-func (s *session) draftOpen(ctx context.Context, _ *mcp.CallToolRequest, in draftOpenIn) (*mcp.CallToolResult, Draft, error) {
+func (s *session) draftOpen(ctx context.Context, _ *mcp.CallToolRequest, in draftOpenIn) (*mcp.CallToolResult, any, error) {
 	d, err := s.backend.OpenDraft(ctx, OpenDraftRequest{
 		Title: in.Title, Paths: in.Paths, Base: in.Base, IdempotencyKey: s.idemKey(),
 	})
 	if err != nil {
-		return toolError(err), Draft{}, nil
+		return toolError(err), nil, nil
 	}
 	return nil, d, nil
 }
@@ -113,14 +113,14 @@ type writeIn struct {
 // maxWrite is the 1 MB cap from 9.9; bigger files go through the CLI.
 const maxWrite = 1 << 20
 
-func (s *session) write(ctx context.Context, _ *mcp.CallToolRequest, in writeIn) (*mcp.CallToolResult, WriteResult, error) {
+func (s *session) write(ctx context.Context, _ *mcp.CallToolRequest, in writeIn) (*mcp.CallToolResult, any, error) {
 	if len(in.Content) > maxWrite {
 		return toolError(&Error{
 			Code:    apierr.TooLarge,
 			Message: fmt.Sprintf("content is %d bytes, hum_write takes at most 1 MB", len(in.Content)),
 			Next:    []string{"hum write <path> --from <file>"},
 			Details: map[string]any{"path": in.Path, "size": len(in.Content)},
-		}), WriteResult{}, nil
+		}), nil, nil
 	}
 	base := in.BaseBlob
 	if base == "" {
@@ -132,7 +132,7 @@ func (s *session) write(ctx context.Context, _ *mcp.CallToolRequest, in writeIn)
 		Draft: in.Draft, Path: in.Path, Content: in.Content, BaseBlob: base, IdempotencyKey: s.idemKey(),
 	})
 	if err != nil {
-		return toolError(err), WriteResult{}, nil
+		return toolError(err), nil, nil
 	}
 	return nil, r, nil
 }
@@ -142,17 +142,19 @@ type submitIn struct {
 	Rev   int64  `json:"rev,omitempty" jsonschema:"draft revision you reviewed; default current"`
 }
 
-func (s *session) submit(ctx context.Context, _ *mcp.CallToolRequest, in submitIn) (*mcp.CallToolResult, SubmitResult, error) {
+func (s *session) submit(ctx context.Context, _ *mcp.CallToolRequest, in submitIn) (*mcp.CallToolResult, any, error) {
 	r, err := s.backend.Submit(ctx, SubmitRequest{Draft: in.Draft, Rev: in.Rev, IdempotencyKey: s.idemKey()})
 	if err != nil {
-		return toolError(err), SubmitResult{}, nil
+		return toolError(err), nil, nil
 	}
 	return nil, r, nil
 }
 
 // toolError turns a backend error into a tool result with IsError set, so the
 // agent sees the 9.7 object (and its "next" commands) instead of a protocol
-// error.
+// error. Handlers return it with a nil output: the SDK writes any non-nil
+// output into structuredContent, and a zero File next to the error would
+// read as an empty file to a client that prefers structuredContent.
 func toolError(err error) *mcp.CallToolResult {
 	var e *Error
 	if !errors.As(err, &e) {

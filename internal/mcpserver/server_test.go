@@ -229,3 +229,62 @@ func (r *recorder) WriteFile(ctx context.Context, req WriteRequest) (WriteResult
 	r.keys = append(r.keys, req.IdempotencyKey)
 	return r.Backend.WriteFile(ctx, req)
 }
+
+// failing is a Backend whose every call fails with NOT_FOUND.
+type failing struct{}
+
+var errGone = &Error{Code: "NOT_FOUND", Message: "gone", Next: []string{"hum ls /hum/"}, Details: map[string]any{}}
+
+func (failing) ReadFile(context.Context, ReadRequest) (File, error)        { return File{}, errGone }
+func (failing) OpenDraft(context.Context, OpenDraftRequest) (Draft, error) { return Draft{}, errGone }
+func (failing) WriteFile(context.Context, WriteRequest) (WriteResult, error) {
+	return WriteResult{}, errGone
+}
+func (failing) Submit(context.Context, SubmitRequest) (SubmitResult, error) {
+	return SubmitResult{}, errGone
+}
+
+// TestErrorsHaveNoStructuredOutput: a failed tool call carries the 9.7 object
+// in its text and no structuredContent, for every tool. Before, the SDK
+// wrote the zero output next to the error, so hum_read on a missing path
+// looked like an empty file to a client that prefers structuredContent.
+func TestErrorsHaveNoStructuredOutput(t *testing.T) {
+	args := map[string]map[string]any{
+		"hum_read":       {"path": "/hum/missing.md"},
+		"hum_draft_open": {"title": "t", "paths": []string{"/hum/"}},
+		"hum_write":      {"draft": "d1", "path": "/hum/a.md", "content": "x"},
+		"hum_submit":     {"draft": "d1"},
+	}
+	cs := connect(t, failing{})
+	tools, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range tools.Tools {
+		a, ok := args[tool.Name]
+		if !ok {
+			t.Errorf("%s: no failing call in this test; add one", tool.Name)
+			continue
+		}
+		res := callRaw(t, cs, tool.Name, a)
+		if !res.IsError {
+			t.Errorf("%s: IsError = false", tool.Name)
+		}
+		if res.StructuredContent != nil {
+			t.Errorf("%s: structuredContent = %v on an error, want none", tool.Name, res.StructuredContent)
+		}
+		var body struct {
+			Error Error `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(text(res)), &body); err != nil || body.Error.Code != "NOT_FOUND" {
+			t.Errorf("%s: text %q, want the NOT_FOUND error object", tool.Name, text(res))
+		}
+	}
+
+	// The 1 MB cap fails before the backend is called.
+	res := callRaw(t, connect(t, NewFake(nil)), "hum_write",
+		map[string]any{"draft": "d1", "path": "/hum/big", "content": strings.Repeat("x", maxWrite+1)})
+	if !res.IsError || res.StructuredContent != nil {
+		t.Errorf("over-cap write: IsError=%v structuredContent=%v", res.IsError, res.StructuredContent)
+	}
+}
