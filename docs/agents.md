@@ -63,6 +63,8 @@ scripts/hum-write-changed.sh --prefix /hum/ && hum submit
 
 草稿一定要开在克隆所在的那个版本上（`--base`），不要开在最新主线上。克隆只跟到最后一次导出，别直接往 GitHub 推。
 
+#93 合入以前，`hum write` 只能写 1 MB 以内的文件；更大的文件先别写进草稿，等 #93。
+
 ## 四、常见错误怎么处理
 
 | 错误码 | 什么意思 | 怎么办 |
@@ -81,4 +83,5 @@ scripts/hum-write-changed.sh --prefix /hum/ && hum submit
 
 - 不要把钥匙写进仓库、日志、提交说明或对话；钥匙文件只放本机，权限 600。
 - 不要用别人的钥匙，也不要给自己签超出本人范围的钥匙。
+- 不要不看就 `hum write`：不带路径时它会把所有没被忽略的新文件都写进草稿。先 `hum status` 看一眼，编译产物和 `node_modules`、`.env` 之类写进 `.gitignore` 或 `.humignore`。
 - 不要绕过 hum 直接往 GitHub 推：导出那边发现远端被人改过会停下，要人来处理（`docs/selfhost.md` 第 6 步）。
