@@ -73,6 +73,10 @@ type Service struct {
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
+
+	// policy caches the compiled policy keyed by policy_head.version
+	// (readpolicy.go, 13.3).
+	policy policyCache
 }
 
 var _ core.Service = (*Service)(nil)

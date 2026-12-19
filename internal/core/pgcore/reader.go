@@ -73,12 +73,32 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 	if d := auth.CheckPaths(scopeOf(c), auth.OpRead, paths...); d != nil {
 		return res, denied(d)
 	}
+	// Level and agent condition (D43): on a concealed level the path is
+	// answered exactly like a missing one and nothing about it is looked up;
+	// on another level the whole call fails.
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return res, err
+	}
+	hidden := make([]bool, len(paths))
+	var visible []string
+	for i, p := range paths {
+		d := ra.file(p)
+		switch {
+		case d.OK:
+			visible = append(visible, p)
+		case d.Conceal:
+			hidden[i] = true
+		default:
+			return res, ra.deny(p, d)
+		}
+	}
 	v, err := s.openView(ctx, s.pool, c, req.Version)
 	if err != nil {
 		return res, err
 	}
 	res.Version = v.rv
-	ids, err := s.pathIDsOf(ctx, s.pool, paths)
+	ids, err := s.pathIDsOf(ctx, s.pool, visible)
 	if err != nil {
 		return res, err
 	}
@@ -105,12 +125,13 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		fr := core.FileResult{Path: p}
 		id, ok := ids[p]
 		st := states[id]
-		if !ok || !st.exists {
+		if hidden[i] || !ok || !st.exists {
 			res.Files = append(res.Files, fr)
 			continue
 		}
 		m := metas[st.blob]
 		fr.Exists, fr.Blob, fr.Mode, fr.Size, fr.IsText = true, st.blob, st.mode, m.size, m.isText
+		fr.Level = ra.fileLevel(p)
 		if len(spec.Lines) == 0 && m.size > core.InlineContentLimit {
 			url, err := s.objects.SignGet(ctx, blobKey(st.blob, m.level, m.compression), core.DownloadURLLifetime)
 			if err != nil {
@@ -169,7 +190,7 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		if v.draft != nil {
 			exclude = v.draft.id
 		}
-		res.Active, err = s.ActiveChanges(ctx, c, paths, exclude)
+		res.Active, err = s.ActiveChanges(ctx, c, visible, exclude)
 		if err != nil {
 			return res, err
 		}
@@ -182,18 +203,6 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 type treeCursor struct {
 	V     string `json:"v"`
 	After string `json:"a"`
-}
-
-func dirVisible(c core.Caller, dir string) bool {
-	if auth.Covers(c.Paths, dir) {
-		return true
-	}
-	for _, p := range c.Paths {
-		if strings.HasPrefix(p, dir) {
-			return true
-		}
-	}
-	return false
 }
 
 func entryType(m core.Mode) core.EntryType {
@@ -225,8 +234,16 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 			return page, err
 		}
 	}
-	if !dirVisible(c, dir) {
-		return page, denied(auth.CheckPaths(scopeOf(c), auth.OpRead, dir))
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return page, err
+	}
+	// A directory on a concealed level the key may not read lists like one
+	// that does not exist: empty, no cursor (D43). Anything else it may not
+	// read is 403.
+	d := ra.dir(dir)
+	if !d.OK && !d.Conceal {
+		return page, ra.deny(dir, d)
 	}
 	version, after := req.Version, ""
 	if req.Page.Cursor != "" {
@@ -249,9 +266,13 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 		return page, err
 	}
 	page.Version, page.Path = v.rv, dir
+	if !d.OK {
+		page.Entries = []core.TreeEntry{}
+		return page, nil
+	}
 	limit := clampLimit(req.Page.Limit)
 	if v.overlay == nil && depth == 1 {
-		entries, more, err := s.pageLineDir(ctx, c, v, dir, after, limit)
+		entries, more, err := s.pageLineDir(ctx, ra, v, dir, after, limit)
 		if err != nil {
 			return page, err
 		}
@@ -265,7 +286,7 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 		}
 		return page, nil
 	}
-	entries, err := s.listDir(ctx, c, v, dir, depth)
+	entries, err := s.listDir(ctx, ra, v, dir, depth)
 	if err != nil {
 		return page, err
 	}
@@ -288,7 +309,7 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 
 // listDir returns the visible direct children of dir (and deeper levels up
 // to depth), sorted by name bytes.
-func (s *Service) listDir(ctx context.Context, c core.Caller, v *view, dir string, depth int) ([]core.TreeEntry, error) {
+func (s *Service) listDir(ctx context.Context, ra readAuth, v *view, dir string, depth int) ([]core.TreeEntry, error) {
 	type ent struct {
 		e    core.TreeEntry
 		path string
@@ -398,19 +419,15 @@ func (s *Service) listDir(ctx context.Context, c core.Caller, v *view, dir strin
 	}
 	out := make([]core.TreeEntry, 0, len(byName))
 	for _, e := range byName {
-		if e.e.Type == core.EntryDir {
-			if !dirVisible(c, e.path) {
-				continue
-			}
-			if depth > 1 {
-				kids, err := s.listDir(ctx, c, v, e.path, depth-1)
-				if err != nil {
-					return nil, err
-				}
-				e.e.Children = kids
-			}
-		} else if !auth.Covers(c.Paths, e.path) {
+		if !visibleEntry(ra, e.path, &e.e) {
 			continue
+		}
+		if e.e.Type == core.EntryDir && depth > 1 {
+			kids, err := s.listDir(ctx, ra, v, e.path, depth-1)
+			if err != nil {
+				return nil, err
+			}
+			e.e.Children = kids
 		}
 		out = append(out, e.e)
 	}
@@ -429,6 +446,13 @@ func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRe
 	}
 	if d := auth.CheckPaths(scopeOf(c), auth.OpRead, p); d != nil {
 		return page, denied(d)
+	}
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return page, err
+	}
+	if d := ra.file(p); !d.OK {
+		return page, ra.deny(p, d)
 	}
 	rv, _, err := s.resolve(ctx, s.pool, c, req.Version)
 	if err != nil {
@@ -508,14 +532,20 @@ func (s *Service) Changeset(ctx context.Context, c core.Caller, ref string, seq 
 		return core.Changeset{}, cerrf(apierr.NotFound, "changeset %s@%d not found", ref, seq)
 	}
 	cs := css[0]
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return core.Changeset{}, err
+	}
 	var files []core.ChangesetFile
 	for _, f := range cs.Files {
-		if auth.Covers(c.Paths, f.Path) {
+		if ra.file(f.Path).OK {
 			files = append(files, f)
 		}
 	}
 	if len(files) == 0 && cs.FileCount > 0 {
-		return core.Changeset{}, cerrf(apierr.NotFound, "changeset %s@%d not found", ref, seq)
+		// The version number is visible anyway (refs); say only that there
+		// was a change the caller cannot see (13.4, D43 Q5).
+		return core.Changeset{Hidden: true, Ref: cs.Ref, Seq: cs.Seq, CreatedAt: cs.CreatedAt}, nil
 	}
 	cs.Files = files
 	if cs.GitCommits, err = changesetGitCommits(ctx, s.pool, refID, seq); err != nil {
@@ -586,6 +616,10 @@ func (s *Service) Diff(ctx context.Context, c core.Caller, req core.DiffRequest)
 // diffViews compares two views on the same line: candidate paths are those
 // touched by changesets between the two seqs plus both drafts' overlays.
 func (s *Service) diffViews(ctx context.Context, c core.Caller, from, to *view, prefix string) ([]core.DiffEntry, error) {
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return nil, err
+	}
 	lo, hi := from.rv.Seq, to.rv.Seq
 	if lo > hi {
 		lo, hi = hi, lo
@@ -618,11 +652,16 @@ func (s *Service) diffViews(ctx context.Context, c core.Caller, from, to *view, 
 			}
 		}
 	}
-	var ids []int64
-	for p, id := range cand {
-		if auth.Covers(c.Paths, p) {
-			ids = append(ids, id)
+	// Paths the caller may not read (paths, level, agent condition) are
+	// left out without a trace (D43).
+	for p := range cand {
+		if !ra.file(p).OK {
+			delete(cand, p)
 		}
+	}
+	var ids []int64
+	for _, id := range cand {
+		ids = append(ids, id)
 	}
 	a, err := from.states(ctx, s.pool, ids)
 	if err != nil {
@@ -634,9 +673,6 @@ func (s *Service) diffViews(ctx context.Context, c core.Caller, from, to *view, 
 	}
 	out := []core.DiffEntry{}
 	for p, id := range cand {
-		if !auth.Covers(c.Paths, p) {
-			continue
-		}
 		x, y := a[id], b[id]
 		e := core.DiffEntry{Path: p, OldBlob: x.blobPtr(), NewBlob: y.blobPtr()}
 		if x.exists {
@@ -705,7 +741,14 @@ func (s *Service) ResolveGit(ctx context.Context, c core.Caller, repo string, gi
 	// The repo's prefix is the same on every row, so one visibility check
 	// covers both: a caller who cannot see the repo learns nothing, not even
 	// that a prefix is ambiguous.
-	if len(hits) == 0 || (!hasOp(c, core.OpAdmin) && !canSeePrefix(c, hits[0].prefix)) {
+	if len(hits) == 0 {
+		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
+	}
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return res, err
+	}
+	if !ra.repoVisible(hits[0].prefix) {
 		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
 	}
 	if len(hits) > 1 {
@@ -754,6 +797,10 @@ func (s *Service) activeChanges(ctx context.Context, tx q, c core.Caller, paths 
 			files = append(files, n)
 		}
 	}
+	ra, err := s.readAuthOn(ctx, tx, c)
+	if err != nil {
+		return nil, err
+	}
 	likes := make([]string, len(dirs))
 	for i, d := range dirs {
 		likes[i] = likePrefix(d)
@@ -774,14 +821,15 @@ func (s *Service) activeChanges(ctx context.Context, tx q, c core.Caller, paths 
 			if err := rows.Scan(&a.DraftID, &a.Title, &a.Owner, &a.AgentSession, &a.Ticket, &a.Rev, &state, &a.LastActiveAt, &a.Path, &a.Scope); err != nil {
 				return internal(err, "scan active change")
 			}
-			// Only drafts working inside what the caller can read (7.9): a
-			// changed file the key covers, or a declared scope that overlaps
-			// the key's paths. The requested path alone isn't enough: asking
-			// for "/" must not reveal scopes elsewhere.
-			if how == "modified" && !auth.Covers(c.Paths, a.Path) {
+			// Only drafts working inside what the caller can read (7.9, D43):
+			// a changed file the caller may read, or a declared scope it may
+			// read or list (paths, level and agent condition). The requested
+			// path alone isn't enough: asking for "/" must not reveal scopes
+			// elsewhere.
+			if how == "modified" && !ra.file(a.Path).OK {
 				continue
 			}
-			if how == "declared" && !auth.Covers(c.Paths, a.Scope) && !(strings.HasSuffix(a.Scope, "/") && dirVisible(c, a.Scope)) {
+			if how == "declared" && !ra.path(a.Scope).OK {
 				continue
 			}
 			k := a.DraftID + "\x00" + a.Path
@@ -834,7 +882,16 @@ func (s *Service) Retention(ctx context.Context, c core.Caller, path string, ver
 	if err != nil {
 		return info, err
 	}
+	// Anything the caller may not read is 404 here, on every level (#9,
+	// 13.11): paths, level and agent condition alike.
 	if auth.CheckPaths(scopeOf(c), auth.OpRead, p) != nil {
+		return info, cerrf(apierr.NotFound, "%s not found", p)
+	}
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return info, err
+	}
+	if !ra.file(p).OK {
 		return info, cerrf(apierr.NotFound, "%s not found", p)
 	}
 	rv, _, err := s.resolve(ctx, s.pool, c, version)

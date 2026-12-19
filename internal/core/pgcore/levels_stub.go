@@ -23,11 +23,6 @@ func (s *Service) LevelOf(context.Context, string) (core.Level, error) {
 // Levels: the built-in config until HUM_LEVELS_FILE is wired.
 func (s *Service) Levels() core.LevelConfig { return core.DefaultLevelConfig() }
 
-// Policy: an empty policy, everything at the default level.
-func (s *Service) Policy(context.Context) (core.PolicySnapshot, error) {
-	return defaultPolicy{}, nil
-}
-
 // ReclassifyStep: no job is created before policies compile.
 func (s *Service) ReclassifyStep(context.Context, time.Time, int) (bool, error) {
 	return true, nil
@@ -37,13 +32,3 @@ func (s *Service) ReclassifyStep(context.Context, time.Time, int) (bool, error) 
 func (s *Service) ListReclassify(context.Context, core.Caller, core.ListReclassifyRequest) (core.ReclassifyPage, error) {
 	return core.ReclassifyPage{}, cerr(apierr.Unavailable, "reclassify jobs are not implemented yet")
 }
-
-type defaultPolicy struct{}
-
-func (defaultPolicy) LevelOf(string) core.Level { return blobLevel }
-
-func (defaultPolicy) AgentRule(string) (core.AgentRead, map[string]string) {
-	return core.AgentAllow, nil
-}
-
-func (defaultPolicy) Version() int64 { return 0 }
