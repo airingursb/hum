@@ -1,6 +1,6 @@
-# tests/e2e：v0.1 验收清单第 1～17 条
+# tests/e2e：v0.1 验收清单第 1～17 条，v0.2 保密级别第 23～25 条
 
-设计稿 19.7 的第 1～17 条，一条一个 Go 测试（`TestRow01Deploy` … `TestRow17AuditTamper`），一条命令跑完，每条输出打勾、失败原因或跳过原因。每条用到的接口和表见 [docs/acceptance.md](../../docs/acceptance.md)。第 18 条（自举）靠人看；第 19、20 条（压测）另有命令（issue #32）。
+设计稿 19.7 的第 1～17 条，一条一个 Go 测试（`TestRow01Deploy` … `TestRow17AuditTamper`），一条命令跑完，每条输出打勾、失败原因或跳过原因。每条用到的接口和表见 [docs/acceptance.md](../../docs/acceptance.md)。第 18 条（自举）靠人看；第 19、20 条（压测）另有命令（issue #32）。第 21、22 条是 v0.2 保留策略回收（#165）。v0.2 加的第 23～25 条（保密级别，#118 第 7 节）见下面「v0.2 保密级别的三条」。
 
 ## 怎么跑
 
@@ -44,6 +44,16 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 `internal/testserver` 把现有的包按 humd 的样子接起来：`store.Open` + `store.Migrate`（新库）→ `store.FSStore`（临时目录，`/_objects/` 下发签名下载）→ `store.ULIDs` → `merge.Merger` → `events.Dispatcher`（核心层提交后叫醒它，`store.Listener` 听 `hum_events` 也叫醒它；推送前按订阅钥匙的路径过滤，`store.KeyAccess`）→ `store.EventsAPI`（`GET /events`、`/webhooks`）→ `gitbridge.Runner` 加 `store.JobStore`（`/imports`、`/exports`，任务存 `bridge_jobs`）→ `pgcore.Service` → `api.Server` 挂在 `httptest.Server` 上，第一把管理员钥匙用 `Bootstrap` 发。它不是 `cmd/humd`（issue #23）。三处只适合测试：webhook 签名密钥明文存（`store.PlainSecrets`，humd 用 `HUM_MASTER_KEY` 的密钥盒）；webhook 地址允许 http；每次一个新库，关的时候删掉。
 
 第 3、13 条的导入导出在服务端跑（`POST /imports`、`POST /exports`），源仓和导出用的裸仓都在本机临时目录，所以对着外部 humd 跑时，那个 humd 要能读写这台机器的这些目录。第 3、13、16 条没有对应的 `hum` 命令时会记一条 `note:`，直接调接口。
+
+## v0.2 保密级别的三条（第 23～25 条）
+
+#118 第 7 节的验收用例 ★1、★3、★4，在 `rows_levels_test.go`，对着进程内的服务端跑（对外部 humd 也能跑，只是少几项要查库的核对）。级别的名字和编号从 `GET /levels` 取（默认 1 internal、2 restricted 且隐藏），策略文件照 13.2 写 `/<仓>/.hum/policy.yaml` 的 `rules[].prefix`、`classification`，钥匙用 `POST /keys` 的 `max_level`；第一把 2 级的钥匙由管理员钥匙签（D43 的例外）。
+
+实现在 K-A #157、K-2 #158、K-3 #159、K-4 #160、补存作业 K-5（Airing）和 I-6（siyao）里，没合之前这三条记缺口（skip，`partial:`）。缺口只认三种明确没做的信号：`POST /keys` 回的钥匙没有 `max_level`（或 pgcore 的占位 400「max_level is not supported yet」）；`GET /files` 回的文件没有 `level`；`GET /admin/reclassifications` 是 404「no such endpoint」或 503 `UNAVAILABLE` 占位。前两个都有了（钥匙带回要的级别、受限目录下的文件读回受限级别）才算级别「生效」，跟级别有关的核对只在生效后跑，跑了就严格判；`level` 在但不是策略写的级别算失败（策略没在合入时编译）。和级别无关、任何级别都该成立的核对（D41）一直严格判。
+
+- **23（★1 受限查重）**：两把 `max_level=2` 的钥匙 A、B，路径各盖一个受限目录（不相交）。A 上传内容并合入；B 在自己的草稿里对同一哈希 `uploads:check` 要得到 `need: true`、直接 `new_blob` 要得到 422 `BLOB_MISSING`；B 再上传同样内容、写入、合入，三个响应和 B 传一份等长的全新内容比，状态码和字段（逐层的键和类型）一样，上传响应的 `size`、`is_text`、`state` 也一样。级别生效后，进程内再查库：这份内容在 `blobs` 里只有一行、在 2 级，对象存储里只有一个对象；对外部 humd 查不到库，这一项由 K-2 的核心测试覆盖。
+- **24（★3 读不到当不存在）**：路径盖住整个仓、`max_level=1` 的钥匙读受限目录下的文件：单读 404 `NOT_FOUND`，和读同目录下一个不存在的（同样长的）文件名，状态码、响应头（`Date`、`X-Request-Id` 除外）、响应体（`request_id` 和路径本身除外）逐字节一样，且不提级别；批量读两者都 `exists: false`、条目逐字节一样。注意：现在读不存在的文件单读回的是 200 `exists: false`，8.3 第 3 条要的是 404 且和不存在逐字节一样，所以这条按「两者都 404」判，K-3 要把两者统一。
+- **25（★4 内部调到受限）**：`notes/a.md` 在内部级别合两版，管理员钥匙（`max_level=2`）合入改了 `.hum/policy.yaml` 的草稿把 `notes/` 调到受限（同一份策略里先有一个受限的 `probe/`，用来判断级别是否生效）。生效后先用不带 `admin` 的钥匙合同样的改动，要 403 `OP_FORBIDDEN`、`need: admin`。管理员合入后立刻：`max_level=1` 的钥匙读老版本、第二版、最新版都 404；`max_level=2` 的钥匙读老版本成功，`GET /admin/reclassifications` 能看到这个前缀 1→2 的作业时记下它还没做完。然后把作业做完（进程内直接调 `ReclassifyStep`，`internal/testserver` 不跑后台循环；外部 humd 等它自己的循环，最多 90 秒），再核两把钥匙的读不变，进程内查库：这个前缀下所有历史 `path_versions` 的内容都有 2 级的 `blobs` 行。校验作业的 `level_coverage`（S-3）不在这棵树里，不跑，查库这一步是同一个条件。
 
 ## 注意
 
