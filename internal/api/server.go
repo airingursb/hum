@@ -62,8 +62,13 @@ type Config struct {
 	// tests). By default only https:// is accepted (15.x, openapi
 	// createWebhook). humd sets it from HUM_WEBHOOK_ALLOW_HTTP=true.
 	WebhookAllowHTTP bool
-	Now              func() time.Time
-	Rand             io.Reader
+	// RateLimit turns on per-key, per-session and per-person rate limits
+	// (9.8, issue #83). nil leaves them off: no RateLimit-* headers and no
+	// RATE_LIMITED from this layer. DefaultRateLimit has the initial
+	// values.
+	RateLimit *RateLimitConfig
+	Now       func() time.Time
+	Rand      io.Reader
 	// Logger receives every 5xx with its request_id and internal cause, and
 	// panics. nil means slog.Default().
 	Logger *slog.Logger
@@ -90,6 +95,8 @@ type Server struct {
 	webhooks Webhooks
 	jobs     Jobs
 	hookHTTP bool
+
+	limits *rateLimit // nil: rate limiting off
 }
 
 // New builds a Server. It panics when cfg.Idem is nil and cfg.MemoryIdem is
@@ -133,6 +140,7 @@ func New(cfg Config) *Server {
 	if s.version == "" {
 		s.version = "dev"
 	}
+	s.limits = newRateLimit(cfg.RateLimit, s.now, s.log)
 	s.handler = s.base(s.routes())
 	return s
 }
@@ -148,6 +156,11 @@ type route struct {
 	read   func(rc *reqCtx) (int, any, error)
 	write  func(rc *reqCtx) (writeOp, error) // needs Idempotency-Key
 	body   bool                              // read the request body (read-only POSTs); false leaves r.Body to the handler
+	// Rate limiting (ratelimit_http.go): free routes cost nothing; cost,
+	// when set, says what the request uses. Otherwise a read costs one
+	// read_files and a write one write.
+	free bool
+	cost func(rc *reqCtx) []cost
 }
 
 // writeOp is a parsed write: run calls core, wire maps its result to JSON.
@@ -201,7 +214,7 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/refs", ops: R, read: (*reqCtx).listRefs},
 		{method: "GET", path: "/tree", ops: R, read: (*reqCtx).listTree},
 		{method: "GET", path: "/files", ops: R, read: (*reqCtx).readFile},
-		{method: "POST", path: "/files:batchGet", ops: R, read: (*reqCtx).batchGetFiles, body: true},
+		{method: "POST", path: "/files:batchGet", ops: R, read: (*reqCtx).batchGetFiles, body: true, cost: costBatchGet},
 		{method: "GET", path: "/changesets/{seq}", ops: R, read: (*reqCtx).getChangeset},
 		{method: "GET", path: "/history", ops: R, read: (*reqCtx).fileHistory},
 		{method: "GET", path: "/resolve", ops: R, read: (*reqCtx).resolveGitCommit},
@@ -215,12 +228,12 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/drafts/{draft_id}/diff", ops: R, read: (*reqCtx).draftDiff},
 		{method: "GET", path: "/drafts/{draft_id}/conflicts", ops: R, read: (*reqCtx).draftConflicts},
 		{method: "POST", path: "/drafts/{draft_id}/uploads:check", ops: W, read: (*reqCtx).checkUploads, body: true},
-		{method: "PUT", path: "/drafts/{draft_id}/uploads/{sha256}", ops: W, read: (*reqCtx).uploadContent},
+		{method: "PUT", path: "/drafts/{draft_id}/uploads/{sha256}", ops: W, read: (*reqCtx).uploadContent, cost: costUpload},
 		{method: "POST", path: "/drafts/{draft_id}/changes", ops: W, write: (*reqCtx).writeChanges},
 		{method: "POST", path: "/drafts/{draft_id}/scope", ops: W, write: (*reqCtx).changeDraftScope},
 		{method: "POST", path: "/drafts/{draft_id}/rebase", ops: W, write: (*reqCtx).rebaseDraft},
 		{method: "POST", path: "/drafts/{draft_id}/resolve", ops: W, write: (*reqCtx).resolveConflicts},
-		{method: "POST", path: "/drafts/{draft_id}/merge", ops: M, write: (*reqCtx).mergeDraft},
+		{method: "POST", path: "/drafts/{draft_id}/merge", ops: M, write: (*reqCtx).mergeDraft, cost: costMerge},
 		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
 		{method: "POST", path: "/drafts/{draft_id}/restore", ops: W, write: (*reqCtx).restoreDraft},
 
@@ -240,7 +253,7 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/webhooks", ops: A, read: (*reqCtx).listWebhooks},
 		{method: "DELETE", path: "/webhooks/{hook_id}", ops: A, write: (*reqCtx).deleteWebhook},
 
-		{method: "GET", path: "/whoami", read: (*reqCtx).whoami},
+		{method: "GET", path: "/whoami", read: (*reqCtx).whoami, free: true},
 		{method: "POST", path: "/keys", ops: I, write: (*reqCtx).issueKey},
 		{method: "GET", path: "/keys", ops: I, read: (*reqCtx).listKeys},
 		{method: "GET", path: "/keys/{key_id}", read: (*reqCtx).getKey},
@@ -248,7 +261,9 @@ func (s *Server) table() []route {
 	}
 }
 
-// endpoint authenticates, checks x-hum-ops, then serves a read or a write.
+// endpoint authenticates, checks x-hum-ops, reads the body, applies rate
+// limits (before a write reserves its Idempotency-Key, so a limited write
+// can be sent again with the same key), then serves a read or a write.
 func (s *Server) endpoint(rt route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rc := &reqCtx{s: s, w: w, r: r, ec: errorContext{requestID: requestID(r.Context()), draftID: r.PathValue("draft_id"), log: s.log}}
@@ -269,6 +284,12 @@ func (s *Server) endpoint(rt route) http.Handler {
 				return
 			}
 			rc.body = b
+		}
+		if s.limits != nil {
+			if err := s.limits.admit(rc, rt.costs(rc)); err != nil {
+				writeError(w, err, rc.ec)
+				return
+			}
 		}
 		if rt.write != nil {
 			s.serveWrite(rc, rt)
