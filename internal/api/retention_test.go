@@ -408,6 +408,27 @@ func TestVersionPrunedNext(t *testing.T) {
 		t.Fatalf("draft write next: %v", n)
 	}
 
+	// A copy whose source is pruned from the draft's base view goes through
+	// the same route and gets the same next.
+	body = map[string]any{"expected_rev": 1, "changes": []map[string]any{{"path": "/kb/y.json", "op": "add",
+		"copy_from": map[string]any{"path": "/kb/x.json", "version": "main@1200"}}}}
+	e = h.do("POST", "/api/v1/drafts/"+draftID+"/changes", secretAdmin, "w2", body).errObj(t, 410, apierr.VersionPruned)
+	if n := nextOf(e); !reflect.DeepEqual(n, []string{"hum sync " + draftID}) {
+		t.Fatalf("copy source next: %v", n)
+	}
+
+	// Other routes under /drafts/{id} are not draft writes: a 410 from GET
+	// /drafts/{id}/diff keeps the read defaults, not "hum sync".
+	h.core.draftDiff = func(core.Caller, core.DraftDiffRequest) (core.DiffResult, error) {
+		return core.DiffResult{}, &core.Error{Code: apierr.VersionPruned, Message: "/kb/x.json at main@1200 was pruned",
+			Details: &core.VersionPrunedDetails{Path: "/kb/x.json", Version: "main@1200",
+				Pruned: core.PrunedRange{From: "main@1003", To: "main@1388", Changes: 214}, OldestKept: "main@1388"}}
+	}
+	e = h.do("GET", "/api/v1/drafts/"+draftID+"/diff", secretAdmin, "", nil).errObj(t, 410, apierr.VersionPruned)
+	if n := nextOf(e); !reflect.DeepEqual(n, []string{"hum cat /kb/x.json --ref main@1388", "hum log /kb/x.json"}) {
+		t.Fatalf("draft diff next: %v", n)
+	}
+
 	// next core sets itself wins over the defaults.
 	ce := toCoreError(&core.Error{Code: apierr.VersionPruned, Message: "x", Next: []string{"hum help"},
 		Details: &core.VersionPrunedDetails{Path: "/kb/x.json", Version: "draft/" + draftID}})

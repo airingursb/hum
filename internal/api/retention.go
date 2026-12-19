@@ -29,8 +29,12 @@ const MaxRetentionHoldReason = 500
 // R5; until then humd's core does not have the three methods, and embedding
 // the interface would stop cmd/humd from building. So the server takes it
 // from Core when Core has it, and otherwise answers the three routes 503
-// UNAVAILABLE (featureOff), like any feature it was built without. Once
-// pgcore implements core.RetentionAdmin, Core embeds it and this goes away.
+// UNAVAILABLE (featureOff), like any feature it was built without.
+//
+// TODO(R5): once R5 is merged and pgcore implements core.RetentionAdmin,
+// make api.Core embed core.RetentionAdmin and delete this function, the
+// Server.retention field (and its nil checks in the three handlers), and
+// TestRetentionAdminOff.
 func retentionAdminOf(c Core) core.RetentionAdmin {
 	ra, _ := c.(core.RetentionAdmin)
 	return ra

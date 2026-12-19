@@ -115,6 +115,10 @@ func (a *app) retentionRelease(ctx context.Context, cmd string, args []string) e
 	return nil
 }
 
+// maxHoldDays bounds an Nd span (100 years). The server caps a hold far
+// lower (HUM_RETENTION_MAX_HOLD); this only keeps days*24h from overflowing.
+const maxHoldDays = 36500
+
 // holdUntil turns --until into the RFC 3339 time the API takes: a time as
 // is (normalised to UTC), or a span from now such as 72h or 14d. A span is
 // resolved on every run, so retrying with the same --idempotency-key needs
@@ -127,7 +131,12 @@ func holdUntil(v string, now time.Time) (string, error) {
 	if n, ok := strings.CutSuffix(v, "d"); ok {
 		days, err := strconv.Atoi(n)
 		if err != nil {
-			return "", fmt.Errorf("want a time like 2027-01-02T00:00:00Z or a span like 72h or 14d, got %q", v)
+			return "", fmt.Errorf("want a whole number of days like 14d, got %q; for part of a day use hours like 36h, or give an RFC 3339 time like 2027-01-02T00:00:00Z", v)
+		}
+		// Bound days before multiplying so the Duration cannot overflow
+		// (it holds about 106751 days).
+		if days > maxHoldDays {
+			return "", fmt.Errorf("the span is at most %dd, got %q; give an RFC 3339 time like 2027-01-02T00:00:00Z instead", maxHoldDays, v)
 		}
 		d = time.Duration(days) * 24 * time.Hour
 	} else {

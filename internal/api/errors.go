@@ -32,6 +32,10 @@ type wireErrorEnvelope struct {
 type errorContext struct {
 	requestID string
 	draftID   string
+	// draftWrite marks POST /drafts/{draft_id}/changes, the one route whose
+	// VERSION_PRUNED answer is "hum sync <draft>" (versionPrunedNext). Other
+	// routes under /drafts/{draft_id} carry draftID but not this.
+	draftWrite bool
 	// log receives 5xx responses (logServerError); nil logs nothing.
 	log *slog.Logger
 }
@@ -153,12 +157,19 @@ func fillNext(defaults []string, ce *core.Error, ec errorContext) []string {
 	return out
 }
 
-// VERSION_PRUNED next commands outside a read on main (D42, docs/errors.md):
-// a draft write whose base view has the path pruned (POST
-// /drafts/{id}/changes) moves the draft's base; content of a closed draft's
-// revision has no pruned range and no oldest_kept to read instead, so it
-// points at the draft and the path's history. A read on main keeps the
-// defaults ("hum cat <path> --ref <oldest_kept>", "hum log <path>").
+// VERSION_PRUNED next commands outside a read on main (D42, docs/errors.md),
+// chosen by what the request was, not by whether the URL names a draft:
+//   - POST /drafts/{id}/changes (ec.draftWrite): the draft's base view has
+//     the path pruned, either a path the write touches or a copy source, so
+//     the way on is to move the draft's base with "hum sync <draft>". No
+//     other route under /drafts/{id} (diff, conflicts, scope, rebase,
+//     resolve, ...) gets this.
+//   - no oldest_kept and the version is a draft revision: content of a closed
+//     draft's revision, nothing kept to read instead, so point at the draft
+//     and the path's history.
+//   - no oldest_kept otherwise: only the path's history.
+//   - anything else (a read on main) keeps the defaults
+//     ("hum cat <path> --ref <oldest_kept>", "hum log <path>").
 var (
 	prunedDraftWriteNext = []string{"hum sync <draft>"}
 	prunedRevisionNext   = []string{"hum draft show <draft>", "hum log <path>"}
@@ -167,7 +178,7 @@ var (
 
 func versionPrunedNext(defaults []string, d *core.VersionPrunedDetails, ec errorContext) []string {
 	switch {
-	case ec.draftID != "":
+	case ec.draftWrite:
 		return prunedDraftWriteNext
 	case d.OldestKept == "" && draftOfVersion(d.Version) != "":
 		return prunedRevisionNext

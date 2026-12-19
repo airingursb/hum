@@ -233,3 +233,29 @@ func TestEventsRetentionPruned(t *testing.T) {
 		t.Fatalf("prefix filter: %s", r.stdout)
 	}
 }
+
+// An Nd span is bounded before days*24h can overflow, and a fractional day
+// says what to write instead.
+func TestHoldUntilDays(t *testing.T) {
+	now := time.Date(2026, 12, 19, 2, 30, 15, 0, time.UTC)
+	want := now.Add(36500 * 24 * time.Hour).Format(time.RFC3339)
+	if got, err := holdUntil("36500d", now); err != nil || got != want || !strings.HasPrefix(got, "2126-") {
+		t.Fatalf("36500d = %q %v, want %s", got, err, want)
+	}
+	// 106752d and more would overflow a Duration (wrapping to a past or
+	// wrong time) if multiplied unchecked.
+	for _, v := range []string{"36501d", "106752d", "9223372036854775807d"} {
+		_, err := holdUntil(v, now)
+		if err == nil || !strings.Contains(err.Error(), "at most 36500d") || !strings.Contains(err.Error(), "RFC 3339") {
+			t.Errorf("--until %s: %v", v, err)
+		}
+	}
+	// Not a whole number of days (99999999999999999999 does not fit an int):
+	// the message points at hours and at an RFC 3339 time.
+	for _, v := range []string{"1.5d", "99999999999999999999d", "d"} {
+		_, err := holdUntil(v, now)
+		if err == nil || !strings.Contains(err.Error(), "36h") || !strings.Contains(err.Error(), "RFC 3339") {
+			t.Errorf("--until %s: %v", v, err)
+		}
+	}
+}
