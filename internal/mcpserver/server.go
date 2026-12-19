@@ -20,7 +20,7 @@ const Version = "0.1.0-spike"
 // agent session, forgotten on restart.
 type session struct {
 	backend Backend
-	prefix  string // idempotency key prefix, the process id by default
+	prefix  string // idempotency key prefix: this process
 	calls   atomic.Int64
 
 	mu       sync.Mutex
@@ -29,14 +29,16 @@ type session struct {
 
 // Options tunes New. The zero value is fine.
 type Options struct {
-	// KeyPrefix replaces the process id in idempotency keys. Tests set it.
+	// KeyPrefix names this process in idempotency keys. The default is
+	// "mcp-<pid>-<ULID at start>": the ULID keeps a later process that
+	// gets the same pid from replaying this one's results. Tests set it.
 	KeyPrefix string
 }
 
 // New builds the MCP server with the spike's tools on top of b.
 func New(b Backend, opts *Options) *mcp.Server {
 	s := &session{backend: b, lastRead: map[string]string{}}
-	s.prefix = fmt.Sprintf("mcp-%d", os.Getpid())
+	s.prefix = fmt.Sprintf("mcp-%d-%s", os.Getpid(), newULID())
 	if opts != nil && opts.KeyPrefix != "" {
 		s.prefix = opts.KeyPrefix
 	}
@@ -61,8 +63,10 @@ func New(b Backend, opts *Options) *mcp.Server {
 	return srv
 }
 
-// idemKey is "<prefix>:<call number>" (10.9). The SDK hands a retried call to
-// us as a new call, so retries within one call are the backend client's job.
+// idemKey is "<process>:<call n>" (10.9), one per write tool call. Retries
+// of that call inside the backend reuse it; a call the agent sends again
+// reaches us as a new tools/call and gets a new key, so its protection is
+// expected_rev and base_blob (9.6 point 6).
 func (s *session) idemKey() string {
 	return fmt.Sprintf("%s:%d", s.prefix, s.calls.Add(1))
 }
@@ -72,10 +76,10 @@ type readIn struct {
 	Ref  string `json:"ref,omitempty" jsonschema:"branch, draft or version; default main"`
 }
 
-func (s *session) read(ctx context.Context, _ *mcp.CallToolRequest, in readIn) (*mcp.CallToolResult, File, error) {
+func (s *session) read(ctx context.Context, _ *mcp.CallToolRequest, in readIn) (*mcp.CallToolResult, any, error) {
 	f, err := s.backend.ReadFile(ctx, ReadRequest{Path: in.Path, Ref: in.Ref})
 	if err != nil {
-		return toolError(err), File{}, nil
+		return toolError(err), nil, nil
 	}
 	s.mu.Lock()
 	s.lastRead[f.Path] = f.Blob
@@ -89,12 +93,12 @@ type draftOpenIn struct {
 	Base  string   `json:"base,omitempty" jsonschema:"version to start from; default latest main"`
 }
 
-func (s *session) draftOpen(ctx context.Context, _ *mcp.CallToolRequest, in draftOpenIn) (*mcp.CallToolResult, Draft, error) {
+func (s *session) draftOpen(ctx context.Context, _ *mcp.CallToolRequest, in draftOpenIn) (*mcp.CallToolResult, any, error) {
 	d, err := s.backend.OpenDraft(ctx, OpenDraftRequest{
 		Title: in.Title, Paths: in.Paths, Base: in.Base, IdempotencyKey: s.idemKey(),
 	})
 	if err != nil {
-		return toolError(err), Draft{}, nil
+		return toolError(err), nil, nil
 	}
 	return nil, d, nil
 }
@@ -109,14 +113,14 @@ type writeIn struct {
 // maxWrite is the 1 MB cap from 9.9; bigger files go through the CLI.
 const maxWrite = 1 << 20
 
-func (s *session) write(ctx context.Context, _ *mcp.CallToolRequest, in writeIn) (*mcp.CallToolResult, WriteResult, error) {
+func (s *session) write(ctx context.Context, _ *mcp.CallToolRequest, in writeIn) (*mcp.CallToolResult, any, error) {
 	if len(in.Content) > maxWrite {
 		return toolError(&Error{
 			Code:    apierr.TooLarge,
 			Message: fmt.Sprintf("content is %d bytes, hum_write takes at most 1 MB", len(in.Content)),
 			Next:    []string{"hum write <path> --from <file>"},
 			Details: map[string]any{"path": in.Path, "size": len(in.Content)},
-		}), WriteResult{}, nil
+		}), nil, nil
 	}
 	base := in.BaseBlob
 	if base == "" {
@@ -128,7 +132,7 @@ func (s *session) write(ctx context.Context, _ *mcp.CallToolRequest, in writeIn)
 		Draft: in.Draft, Path: in.Path, Content: in.Content, BaseBlob: base, IdempotencyKey: s.idemKey(),
 	})
 	if err != nil {
-		return toolError(err), WriteResult{}, nil
+		return toolError(err), nil, nil
 	}
 	return nil, r, nil
 }
@@ -138,17 +142,19 @@ type submitIn struct {
 	Rev   int64  `json:"rev,omitempty" jsonschema:"draft revision you reviewed; default current"`
 }
 
-func (s *session) submit(ctx context.Context, _ *mcp.CallToolRequest, in submitIn) (*mcp.CallToolResult, SubmitResult, error) {
+func (s *session) submit(ctx context.Context, _ *mcp.CallToolRequest, in submitIn) (*mcp.CallToolResult, any, error) {
 	r, err := s.backend.Submit(ctx, SubmitRequest{Draft: in.Draft, Rev: in.Rev, IdempotencyKey: s.idemKey()})
 	if err != nil {
-		return toolError(err), SubmitResult{}, nil
+		return toolError(err), nil, nil
 	}
 	return nil, r, nil
 }
 
 // toolError turns a backend error into a tool result with IsError set, so the
 // agent sees the 9.7 object (and its "next" commands) instead of a protocol
-// error.
+// error. Handlers return it with a nil output: the SDK writes any non-nil
+// output into structuredContent, and a zero File next to the error would
+// read as an empty file to a client that prefers structuredContent.
 func toolError(err error) *mcp.CallToolResult {
 	var e *Error
 	if !errors.As(err, &e) {
