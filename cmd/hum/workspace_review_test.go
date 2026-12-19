@@ -2,7 +2,8 @@ package main
 
 // Workspace cases from the #86 review: unreadable paths are not deletes,
 // nothing is written through symlinked directories, files outside the
-// index are not overwritten by hum sync, and the index is read again under the lock.
+// index are not overwritten by hum sync, new files the server would refuse
+// are left out up front, and the index is read again under the lock.
 
 import (
 	"context"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -234,6 +236,51 @@ func TestWorkspaceSyncKeepsIgnoredFile(t *testing.T) {
 	st = run(t, srv, env{wdKey: dir}, "", "status").out(t)
 	if c := st["conflicts"].([]any); len(c) != 1 || c[0] != "/hum/build" {
 		t.Fatalf("conflicts after the move: %v", c)
+	}
+}
+
+// Pathless hum write leaves out new files the server would refuse and
+// says why, instead of failing a batch; status counts untracked files.
+func TestWorkspaceWriteLeavesOutBadNames(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "a\n"})
+	defer srv.Close()
+	dir := fakeWS(t, srv)
+	writeFileT(t, filepath.Join(dir, "ok.md"), "ok\n")
+	writeFileT(t, filepath.Join(dir, `back\slash.md`), "x\n")
+	writeFileT(t, filepath.Join(dir, "ctl\x01.md"), "x\n")
+	writeFileT(t, filepath.Join(dir, "A.md"), "case\n")
+	leftOut := 3
+	if runtime.GOOS != "darwin" {
+		writeFileT(t, filepath.Join(dir, "e\u0301.md"), "nfd\n") // NFD name
+		leftOut++
+	}
+	if err := os.WriteFile(filepath.Join(dir, "big.bin"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(dir, "big.bin"), maxUpload+1); err != nil { // sparse
+		t.Fatal(err)
+	}
+	st := run(t, srv, env{wdKey: dir}, "", "status").out(t)
+	if st["untracked"].(float64) != 2 { // ok.md and A.md
+		t.Fatalf("untracked = %v (%v)", st["untracked"], st["changes"])
+	}
+	if lo := st["left_out"].([]any); len(lo) != leftOut {
+		t.Fatalf("left_out = %v", lo)
+	}
+	r := run(t, srv, env{wdKey: dir}, "", "write", "-m", "new files")
+	if r.code != 0 {
+		t.Fatalf("write: %d %s", r.code, r.stdout)
+	}
+	ws := r.out(t)["workspace"].(map[string]any)
+	if w := ws["written"].([]any); len(w) != 1 || w[0] != "/hum/ok.md" {
+		t.Fatalf("written = %v", w)
+	}
+	if s := ws["skipped"].([]any); len(s) != leftOut+1 { // and A.md: case collision
+		t.Fatalf("skipped = %v", s)
+	}
+	// submit refuses while files are left out
+	if r := run(t, srv, env{wdKey: dir}, "", "submit"); r.code == 0 {
+		t.Fatalf("submit with files left out: %s", r.stdout)
 	}
 }
 

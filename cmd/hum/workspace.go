@@ -16,9 +16,12 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 
@@ -278,6 +281,13 @@ type scanProblem struct {
 	Error string `json:"error"`
 }
 
+// scanSkip is an untracked file the scan leaves out because the server
+// would refuse it (10.4) or it is too large to upload (v0.1).
+type scanSkip struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
 // scanResult is what scan found.
 type scanResult struct {
 	// found is every indexed path (exists false when deleted) and every
@@ -285,6 +295,7 @@ type scanResult struct {
 	// problems are not in it.
 	found    map[string]localFile
 	problems []scanProblem
+	skipped  []scanSkip
 }
 
 // mustBeReadable is the error write, sync, resolve and submit give when
@@ -304,6 +315,10 @@ func (sr *scanResult) mustBeReadable(cmd string) error {
 	e.Details, _ = json.Marshal(map[string]any{"unreadable": sr.problems})
 	return e
 }
+
+// maxUpload is the largest content one PUT upload takes in v0.1
+// (core.MaxUploadSize; no chunked upload yet).
+const maxUpload = 100 << 20
 
 // scan looks at every indexed path and every file on disk that is not
 // ignored. Indexed paths come back even when missing (exists false), but
@@ -330,8 +345,9 @@ func (w *workspace) scan() (*scanResult, error) {
 		if err != nil && p == w.root {
 			return err
 		}
-		rel, _ := filepath.Rel(w.root, p)
-		rel = norm.NFC.String(filepath.ToSlash(rel))
+		raw, _ := filepath.Rel(w.root, p)
+		raw = filepath.ToSlash(raw)
+		rel := norm.NFC.String(raw)
 		if err != nil {
 			// a directory that cannot be listed (EACCES, EMFILE): what is
 			// below it is unknown; indexed paths there are checked after
@@ -346,7 +362,7 @@ func (w *workspace) scan() (*scanResult, error) {
 				return nil
 			}
 			name := d.Name()
-			if name == ".git" || rel == wsLocalDir || strings.HasSuffix(rel, "/"+wsLocalDir) {
+			if strings.EqualFold(name, ".git") || rel == wsLocalDir || strings.HasSuffix(rel, "/"+wsLocalDir) {
 				return filepath.SkipDir
 			}
 			if ig.ignored(rel, true) && !tracked[rel] {
@@ -361,6 +377,12 @@ func (w *workspace) scan() (*scanResult, error) {
 		}
 		if f == nil && ig.ignoredPath(rel) {
 			return nil
+		}
+		if f == nil {
+			if why := localNameProblem(w.abs(raw), raw); why != "" {
+				sr.skipped = append(sr.skipped, scanSkip{Path: w.abs(rel), Reason: why})
+				return nil
+			}
 		}
 		info, err := os.Lstat(p)
 		if err != nil {
@@ -380,6 +402,11 @@ func (w *workspace) scan() (*scanResult, error) {
 			}
 		default:
 			return nil // sockets, devices: not content (an indexed one is checked after the walk)
+		}
+		if f == nil && lf.size > maxUpload {
+			sr.skipped = append(sr.skipped, scanSkip{Path: w.abs(rel),
+				Reason: fmt.Sprintf("%d bytes, over the 100 MB upload limit of v0.1; add it to .humignore", lf.size)})
+			return nil
 		}
 		if f != nil && f.Seen != nil && f.Seen.Size == lf.size && f.Seen.MTime == lf.mtime &&
 			f.Seen.Mode == lf.mode && lf.mtime < racy {
@@ -438,7 +465,41 @@ func (w *workspace) scan() (*scanResult, error) {
 		sr.problems = append(sr.problems, scanProblem{Path: w.abs(rel), Error: e})
 	}
 	sort.Slice(sr.problems, func(i, j int) bool { return sr.problems[i].Path < sr.problems[j].Path })
+	sort.Slice(sr.skipped, func(i, j int) bool { return sr.skipped[i].Path < sr.skipped[j].Path })
 	return sr, nil
+}
+
+// localNameProblem says why the server would refuse a new file's path
+// (10.4), "" when it would not. abs is the namespace path built from the
+// name as it is on disk, raw the root-relative name on disk.
+func localNameProblem(abs, raw string) string {
+	if !utf8.ValidString(raw) {
+		return "the name is not valid UTF-8; rename it"
+	}
+	if runtime.GOOS != "darwin" && runtime.GOOS != "ios" && !norm.NFC.IsNormalString(raw) {
+		// macOS finds the NFC name too; elsewhere the stored (NFC) path
+		// would not name this file
+		return "the name is not Unicode NFC; rename it"
+	}
+	if len(abs) > 4096 {
+		return "the path is longer than 4096 bytes"
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		switch {
+		case len(seg) > 255:
+			return "a name is longer than 255 bytes"
+		case strings.ContainsRune(seg, '\\'):
+			return `the name contains "\"; rename it`
+		case strings.EqualFold(seg, ".git"):
+			return ".git is reserved"
+		}
+		for _, r := range seg {
+			if unicode.IsControl(r) {
+				return "the name contains a control character; rename it"
+			}
+		}
+	}
+	return ""
 }
 
 // readLocal reads a file's content; a symlink's content is its target.

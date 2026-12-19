@@ -5,9 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/client"
@@ -70,9 +74,26 @@ func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace
 		return nil, err
 	}
 	res := &wsWriteResult{Written: []string{}, Skipped: []map[string]string{}}
+	// new files the server would refuse (10.4) or that are too large are
+	// left out up front, so one bad name does not fail a later batch
+	// after earlier batches landed
+	for _, s := range sr.skipped {
+		res.Skipped = append(res.Skipped, map[string]string{"path": s.Path, "reason": s.Reason})
+	}
+	collides := caseCollisions(sr.found)
 	var todo []wsChange
 	for _, ch := range w.changes(sr.found, true) {
 		f := w.st.Files[ch.Rel]
+		if ch.local.exists && ch.local.size > maxUpload {
+			res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
+				"reason": fmt.Sprintf("%d bytes, over the 100 MB upload limit of v0.1", ch.local.size)})
+			continue
+		}
+		if other := collides[ch.Rel]; other != "" && ch.Status == "added" {
+			res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
+				"reason": "differs only in case from " + w.abs(other) + " (CASE_COLLISION); rename one of them"})
+			continue
+		}
 		if f != nil && f.Conflict == conflictServer {
 			res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
 				"reason": "the draft has a conflict here; remove the markers, then hum resolve " + ch.Rel})
@@ -254,6 +275,33 @@ func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace
 	res.Rev = rev
 	return res, nil
 }
+
+// caseCollisions maps each path on disk whose name differs only in case
+// (Unicode case folding, 10.4) from another name in the same directory to
+// that other name.
+func caseCollisions(found map[string]localFile) map[string]string {
+	byFold := map[string][]string{}
+	for rel, lf := range found {
+		if !lf.exists {
+			continue
+		}
+		k := path.Dir(rel) + "/" + norm.NFC.String(foldCase.String(norm.NFC.String(path.Base(rel))))
+		byFold[k] = append(byFold[k], rel)
+	}
+	out := map[string]string{}
+	for _, rels := range byFold {
+		if len(rels) < 2 {
+			continue
+		}
+		sort.Strings(rels)
+		for i, rel := range rels {
+			out[rel] = rels[(i+1)%len(rels)]
+		}
+	}
+	return out
+}
+
+var foldCase = cases.Fold()
 
 // inDraftScope reports whether p is one of the draft's paths or under one
 // of its prefixes.

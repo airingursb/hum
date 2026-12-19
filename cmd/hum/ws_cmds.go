@@ -212,6 +212,12 @@ func (a *app) wsStatus(ctx context.Context, cmd string, g *globals, draftFlag st
 	}
 	chs := w.changes(sr.found, false)
 	unwritten := w.changes(sr.found, true)
+	untracked := 0 // new files not written yet: hum write sends them all
+	for _, ch := range chs {
+		if ch.Status == "added" && !ch.Written {
+			untracked++
+		}
+	}
 	var conflicts []string
 	for rel, f := range w.st.Files {
 		if f.Conflict != "" {
@@ -263,6 +269,12 @@ func (a *app) wsStatus(ctx context.Context, cmd string, g *globals, draftFlag st
 		if len(unwritten) > 0 {
 			fmt.Fprintf(a.stdout, "%d not written into a draft yet; next: hum write -m <message>\n", len(unwritten))
 		}
+		if untracked > 0 {
+			fmt.Fprintf(a.stdout, "%d of them new (untracked): hum write adds every new file that is not ignored; put what should not go into .humignore\n", untracked)
+		}
+		for _, s := range sr.skipped {
+			fmt.Fprintf(a.stdout, "left out %s: %s\n", s.Path, s.Reason)
+		}
 		for _, pr := range sr.problems {
 			fmt.Fprintf(a.stdout, "unreadable %s: %s\n", pr.Path, pr.Error)
 		}
@@ -283,9 +295,12 @@ func (a *app) wsStatus(ctx context.Context, cmd string, g *globals, draftFlag st
 	if sr.problems == nil {
 		sr.problems = []scanProblem{}
 	}
+	if sr.skipped == nil {
+		sr.skipped = []scanSkip{}
+	}
 	out := map[string]any{"root": w.root, "prefix": w.st.Prefix, "base": w.base(), "draft": di,
-		"changes": chs, "unwritten": len(unwritten), "conflicts": conflicts,
-		"unreadable": sr.problems, "sync_interrupted": w.st.Sync != nil}
+		"changes": chs, "unwritten": len(unwritten), "untracked": untracked, "conflicts": conflicts,
+		"left_out": sr.skipped, "unreadable": sr.problems, "sync_interrupted": w.st.Sync != nil}
 	return a.emitJSON(out)
 }
 
