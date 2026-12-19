@@ -15,12 +15,13 @@ import (
 // range without Config.AllowInternal.
 var errRefused = errors.New("refused by policy")
 
-// errConnect stands in for every other transport failure in last_error.
-// GET /webhooks shows last_error to the hook's owner, and dial errors such
-// as "connection refused" versus "no route to host" would tell them which
-// ports answer on a host they could not reach themselves; the full error
-// goes to the log only.
-var errConnect = errors.New("connection failed")
+// errDelivery stands in for every other transport failure in last_error:
+// a timeout, a refused or reset connection, an unreachable host, a TLS
+// failure. GET /webhooks shows last_error to the hook's owner, and telling
+// "timeout" from "connection refused" from "no route to host" would let them
+// probe which hosts and ports answer once Config.AllowInternal is on, or on
+// hosts they could not reach themselves; the full error goes to the log only.
+var errDelivery = errors.New("delivery failed")
 
 // Address ranges refused on top of the netip predicates (15.4). Each is
 // special-purpose and never a public webhook receiver.

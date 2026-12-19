@@ -240,13 +240,13 @@ func TestTransportErrorsAreGeneric(t *testing.T) {
 	}
 	closed := "http://" + l.Addr().String() + "/hook"
 	l.Close()
-	if h := policyHook(t, closed, nil); h.LastError != "connection failed" || h.LastStatus != 0 {
+	if h := policyHook(t, closed, nil); h.LastError != "delivery failed" || h.LastStatus != 0 {
 		t.Fatalf("closed port: row = %+v", h)
 	}
 
 	// A TLS server whose certificate the client does not trust.
 	srv, hits := countingServer(t, true)
-	if h := policyHook(t, srv.URL, nil); h.LastError != "connection failed" || hits.Load() != 0 {
+	if h := policyHook(t, srv.URL, nil); h.LastError != "delivery failed" || hits.Load() != 0 {
 		t.Fatalf("bad certificate: row = %+v, hits %d", h, hits.Load())
 	}
 }
