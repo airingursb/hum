@@ -193,9 +193,10 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		start = idx + 1
 	}
 
-	// Every name is checked before the first write (EnsureLegacyRef), so a
+	// Every name, and every pair of names core would take for one
+	// (CASE_COLLISION), is checked before the first write (EnsureLegacyRef), so a
 	// rejected source leaves nothing behind in core.
-	if err := names.commits(chain[start:]); err != nil {
+	if err := names.commits(prevTree, chain[start:]); err != nil {
 		return res, err
 	}
 
