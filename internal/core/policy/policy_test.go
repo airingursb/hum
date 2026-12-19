@@ -298,9 +298,9 @@ func TestCanRead(t *testing.T) {
 		{"policy file hidden from restricted key", person2, "/tn/.hum/merge.yaml", want{reason: core.DenyLevel, level: secret}},
 		{"policy file readable at top level", person3, "/tn/.hum/policy.yaml", want{ok: true, level: secret}},
 		{"directory path equal to rule prefix", person1, "/tn/meetings/", want{reason: core.DenyLevel, conceal: true, level: restricted}},
-		{"name without slash is not the directory", person1, "/tn/meetings", want{ok: true, level: internal}},
+		{"name without slash is judged as the directory too (B1)", person1, "/tn/meetings", want{reason: core.DenyLevel, conceal: true, level: restricted}},
 		{"case differs: other path", person1, "/tn/MEETINGS/a", want{ok: true, level: internal}},
-		{"dotdot never covered", person3, "/tn/docs/../meetings/a", want{reason: core.DenyPaths, level: internal}},
+		{"dotdot never covered, level fails closed", person3, "/tn/docs/../meetings/a", want{reason: core.DenyPaths, level: secret}},
 		{"single-file key", core.Caller{Kind: core.KeyPerson, Paths: []string{"/tn/meetings/a.md"}, MaxLevel: restricted},
 			"/tn/meetings/a.md", want{ok: true, level: restricted}},
 		{"zero-value key", core.Caller{}, "/pub/x", want{reason: core.DenyPaths, level: public}},
@@ -376,13 +376,11 @@ func TestCanReadDir(t *testing.T) {
 }
 
 // A level the config does not know is treated as concealed (fail closed).
+// Compile refuses such a config (TestCompileUnknownDefault), so the case
+// is reached through a foreign snapshot.
 func TestUnknownLevelConceals(t *testing.T) {
-	lc := core.LevelConfig{Levels: []core.LevelDef{{ID: 0}, {ID: 1}}, Default: 5}
-	s, err := Compile(lc, 1, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d := CanRead(person1, s, lc, "/tn/x")
+	lc := core.LevelConfig{Levels: []core.LevelDef{{ID: 0}, {ID: 1}}, Default: 1}
+	d := CanRead(person1, fakeSnap{level: 5, agent: core.AgentAllow}, lc, "/tn/x")
 	if d.OK || d.Reason != core.DenyLevel || !d.Conceal {
 		t.Errorf("CanRead = %+v", d)
 	}

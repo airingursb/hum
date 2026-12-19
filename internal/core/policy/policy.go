@@ -30,8 +30,11 @@ const (
 // node is the resolved state at one directory prefix: a rule prefix, or the
 // root of a repo that has a policy.
 type node struct {
-	level  core.Level        // effective level (inheritance already resolved)
-	agent  core.AgentRead    // effective agent condition
+	level core.Level // effective level (inheritance already resolved)
+	// agent is the effective agent condition, never 0: a rule's AgentRead
+	// 0 means "not given" and was replaced by its parent's condition in
+	// Compile. Only an explicit AgentAllow relaxes a parent's labels/deny.
+	agent  core.AgentRead
 	labels map[string]string // agent == core.AgentLabels; never modified after Compile
 }
 
@@ -45,6 +48,7 @@ type repoInfo struct {
 type snapshot struct {
 	version  int64
 	deflt    core.Level           // LevelConfig.Default
+	top      core.Level           // highest level in LevelConfig.Levels; for paths that are not canonical
 	nodes    map[string]*node     // key: absolute prefix ending in "/"
 	repos    map[string]*repoInfo // key: repo name
 	prefixes []string             // keys of nodes, sorted; for CanReadDir
@@ -61,7 +65,9 @@ var _ core.PolicySnapshot = (*snapshot)(nil)
 // *core.ConfigInvalidDetails (File = /<repo>/.hum/policy.yaml, Line = 1
 // since compiled rules carry no line, Field = "rules[i].<field>"):
 //
-//   - unknown_level: a level id not in lc.Levels;
+//   - unknown_level: a level id not in lc.Levels: a rule's level, a
+//     repo's classification, or lc.Default itself (then File is "" and
+//     Field "default", since it comes from the level config);
 //   - below_parent_level: a rule whose level is lower than the effective
 //     level of its parent directory (the nearest shorter rule with a level,
 //     else the repo default, else lc.Default);
@@ -70,17 +76,33 @@ var _ core.PolicySnapshot = (*snapshot)(nil)
 //     directory or not under /<repo>/, the same prefix twice, an unknown
 //     agent_read value, or two policies for one repo.
 //
-// AgentRead 0 in a rule means "not given": the rule inherits the agent
-// condition of its parent rule (allow at the repo root). Only an explicit
-// AgentAllow relaxes a parent's labels or deny.
+// AgentRead 0 in a rule means "not given" (0 = 未写，继承上级；只有显式
+// AgentAllow 才放宽): the rule inherits the agent condition of its parent
+// rule (allow at the repo root). Only an explicit AgentAllow relaxes a
+// parent's labels or deny. Whoever builds PolicyRule (the policy.yaml
+// parser, and reloading policy_rules, whose agent_read column defaults to
+// 1 = allow) must keep "not given" as 0, or a child silently opens its
+// parent's deny.
 func Compile(lc core.LevelConfig, version int64, ps []core.HumPolicy) (core.PolicySnapshot, error) {
 	known := make(map[core.Level]bool, len(lc.Levels))
+	top := lc.Default
 	for _, d := range lc.Levels {
 		known[d.ID] = true
+		if d.ID > top {
+			top = d.ID
+		}
+	}
+	if !known[lc.Default] {
+		return nil, &core.Error{
+			Code:    apierr.InvalidArgument,
+			Message: "level config: default level " + strconv.Itoa(int(lc.Default)) + " is not one of the levels",
+			Details: &core.ConfigInvalidDetails{Field: "default", Reason: "unknown_level"},
+		}
 	}
 	s := &snapshot{
 		version: version,
 		deflt:   lc.Default,
+		top:     top,
 		nodes:   map[string]*node{},
 		repos:   map[string]*repoInfo{},
 	}
@@ -137,6 +159,7 @@ func (s *snapshot) addRepo(p core.HumPolicy, known map[core.Level]bool) error {
 			}
 			info.note(*r.Level)
 		}
+		// AgentRead 0 = 未写，继承上级；只有显式 AgentAllow 才放宽.
 		switch r.AgentRead {
 		case 0, core.AgentAllow, core.AgentDeny:
 		case core.AgentLabels:
@@ -177,7 +200,7 @@ func (s *snapshot) addRepo(p core.HumPolicy, known map[core.Level]bool) error {
 			}
 			n.level = *r.Level
 		}
-		if r.AgentRead != 0 {
+		if r.AgentRead != 0 { // 0 = not given: keep the parent's condition
 			n.agent, n.labels = r.AgentRead, nil
 			if r.AgentRead == core.AgentLabels {
 				n.labels = cloneLabels(r.AgentLabels)
@@ -234,10 +257,49 @@ func (s *snapshot) lookup(path string) *node {
 	return nil
 }
 
+// exactDir returns the node whose prefix is exactly path+"/", or nil. It
+// does not allocate: it binary-searches the sorted prefixes, comparing
+// against path+"/" without building it.
+func (s *snapshot) exactDir(path string) *node {
+	i, found := slices.BinarySearchFunc(s.prefixes, path, cmpWithSlash)
+	if !found {
+		return nil
+	}
+	return s.nodes[s.prefixes[i]]
+}
+
+// cmpWithSlash compares p with path+"/" (strings.Compare order).
+func cmpWithSlash(p, path string) int {
+	n := min(len(p), len(path))
+	if c := strings.Compare(p[:n], path[:n]); c != 0 {
+		return c
+	}
+	switch {
+	case len(p) <= len(path):
+		return -1 // p is a prefix of path, so of path+"/"
+	case p[len(path)] < '/':
+		return -1
+	case p[len(path)] > '/':
+		return 1
+	case len(p) == len(path)+1:
+		return 0
+	default:
+		return 1
+	}
+}
+
 // LevelOf implements core.PolicySnapshot. Paths are compared as strings
 // (case-sensitive, like auth.Covers); a directory is asked about with its
-// trailing "/".
+// trailing "/". LevelOf answers for path exactly as given; the decisions in
+// this package also look at path+"/" for a name without trailing slash.
+//
+// A path that is not canonical (auth.Canonical: relative, ".", "..", "//",
+// backslash, not NFC) fails closed: its level is the highest level in the
+// config, since its string prefixes say nothing about where it points.
 func (s *snapshot) LevelOf(path string) core.Level {
+	if !auth.Canonical(path) {
+		return s.top
+	}
 	l := s.deflt
 	if n := s.lookup(path); n != nil {
 		l = n.level
@@ -269,8 +331,14 @@ func policyFileRepo(path string) (string, bool) {
 }
 
 // AgentRule implements core.PolicySnapshot. The returned map is shared by
-// the snapshot and must not be modified.
+// the snapshot and must not be modified. The result is never 0: a rule
+// without agent_read carries its parent's condition.
+//
+// A path that is not canonical (see LevelOf) fails closed with AgentDeny.
 func (s *snapshot) AgentRule(path string) (core.AgentRead, map[string]string) {
+	if !auth.Canonical(path) {
+		return core.AgentDeny, nil
+	}
 	if n := s.lookup(path); n != nil {
 		return n.agent, n.labels
 	}

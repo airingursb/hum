@@ -17,8 +17,17 @@ import (
 //     (deny fails; labels needs every required pair in c.Labels), else
 //     DenyAgent.
 //
+// A path without trailing "/" may name a file or a directory: "/r/secret"
+// is the directory /r/secret/ when the caller means the directory. So
+// steps 2 and 3 judge both path and path+"/": the level is the higher of
+// the two, and the agent condition must pass for both. A file such as
+// /r/secret.md, or a sibling /r/secretx, is unaffected, since only a rule
+// at exactly path+"/" can make the two differ. Step 1 stays on path.
+//
 // On a read, a DenyLevel or DenyAgent on a level with Conceal sets
-// Decision.Conceal; writes never conceal. PathLevel is always LevelOf(path).
+// Decision.Conceal; writes never conceal. PathLevel is that higher level
+// (LevelOf(path), or LevelOf(path+"/") when higher), and Conceal follows
+// it.
 // Ops are not checked here: OP_FORBIDDEN / MERGE_NOT_ALLOWED stay with
 // auth.CheckOp at the caller, as Decision has no reason for them. OpAdmin
 // does not bypass anything (D43 Q4).
@@ -87,6 +96,10 @@ func allow(d core.Decision) core.Decision {
 
 func decide(c core.Caller, snap core.PolicySnapshot, lc core.LevelConfig, path string, need core.Op) core.Decision {
 	l := snap.LevelOf(path)
+	dl, dAgent, dLabels, asDir := asDirectory(snap, path)
+	if asDir && dl > l {
+		l = dl
+	}
 	d := core.Decision{Need: need, PathLevel: l}
 	if !auth.Covers(c.Paths, path) {
 		d.Reason = core.DenyPaths
@@ -95,7 +108,8 @@ func decide(c core.Caller, snap core.PolicySnapshot, lc core.LevelConfig, path s
 	switch {
 	case l > c.MaxLevel:
 		d.Reason = core.DenyLevel
-	case c.Kind == core.KeySession && !agentPasses(snap, c.Labels, path):
+	case c.Kind == core.KeySession && (!agentPasses(snap, c.Labels, path) ||
+		asDir && !rulePasses(dAgent, dLabels, c.Labels)):
 		d.Reason = core.DenyAgent
 	default:
 		d.OK = true
@@ -105,8 +119,36 @@ func decide(c core.Caller, snap core.PolicySnapshot, lc core.LevelConfig, path s
 	return d
 }
 
+// asDirectory returns the level and agent condition of path read as a
+// directory (path+"/"). found is false when path already ends in "/" (or
+// is empty), or, for this package's snapshot, when no rule sits at exactly
+// path+"/" (then path+"/" resolves to the same node as path) or path is not
+// canonical (LevelOf and AgentRule of path already fail closed).
+func asDirectory(snap core.PolicySnapshot, path string) (l core.Level, agent core.AgentRead, labels map[string]string, found bool) {
+	if path == "" || strings.HasSuffix(path, "/") {
+		return 0, 0, nil, false
+	}
+	if s, ours := snap.(*snapshot); ours {
+		if !auth.Canonical(path) {
+			return 0, 0, nil, false
+		}
+		n := s.exactDir(path)
+		if n == nil {
+			return 0, 0, nil, false
+		}
+		return n.level, n.agent, n.labels, true
+	}
+	dir := path + "/"
+	agent, labels = snap.AgentRule(dir)
+	return snap.LevelOf(dir), agent, labels, true
+}
+
 func agentPasses(snap core.PolicySnapshot, have map[string]string, path string) bool {
 	rule, want := snap.AgentRule(path)
+	return rulePasses(rule, want, have)
+}
+
+func rulePasses(rule core.AgentRead, want, have map[string]string) bool {
 	switch rule {
 	case core.AgentAllow:
 		return true
