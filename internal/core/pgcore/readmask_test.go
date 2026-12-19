@@ -808,3 +808,48 @@ func TestResolveGitConcealedCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Hidden drafts are skipped while a page is filled: every page but the last
+// is full, the last is not empty, and the walk returns exactly the drafts
+// the caller may see (#159 review).
+func TestListDraftsPagingSkipsHidden(t *testing.T) {
+	f := newMaskFix(t)
+	want := []string{f.pubD}
+	for i := 0; i < 3; i++ {
+		f.open(f.admin, "secret", "/kb/secret/")
+		f.open(f.admin, "secret too", "/kb/secret/x/")
+		want = append(want, f.open(f.admin, "public", "/kb/pub/").Draft.ID)
+	}
+	f.open(f.admin, "secret last", "/kb/secret/") // the newest is hidden
+	slices.Reverse(want)                          // newest first
+	all, err := f.svc.ListDrafts(f.ctx, f.admin, core.ListDraftsRequest{Page: core.Page{Limit: 100}})
+	must(t, err)
+	var ids []string
+	for _, d := range all.Drafts {
+		ids = append(ids, d.ID)
+	}
+	if !slices.Equal(ids, want) || all.NextCursor != "" {
+		t.Fatalf("one page: %v (cursor %q), want %v", ids, all.NextCursor, want)
+	}
+	for _, limit := range []int{1, 2, 3, 4} {
+		var got []string
+		cursor := ""
+		for {
+			p, err := f.svc.ListDrafts(f.ctx, f.admin, core.ListDraftsRequest{Page: core.Page{Limit: limit, Cursor: cursor}})
+			must(t, err)
+			if len(p.Drafts) == 0 || (p.NextCursor != "" && len(p.Drafts) != limit) {
+				t.Fatalf("limit %d: page of %d with cursor %q", limit, len(p.Drafts), p.NextCursor)
+			}
+			for _, d := range p.Drafts {
+				got = append(got, d.ID)
+			}
+			if p.NextCursor == "" {
+				break
+			}
+			cursor = p.NextCursor
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("limit %d: %v, want %v", limit, got, want)
+		}
+	}
+}
