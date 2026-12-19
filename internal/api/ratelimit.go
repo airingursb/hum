@@ -126,7 +126,7 @@ func (r Rate) perSecond() float64 { return float64(r.Limit) / r.Window.Seconds()
 
 func (r Rate) limited() bool { return r.Limit > 0 && r.Window > 0 }
 
-// level returns b's tokens at t.
+// level returns b's tokens at t (no refill for t before b.at).
 func (b *bucket) level(t time.Time) float64 {
 	el := t.Sub(b.at).Seconds()
 	if el < 0 {
@@ -153,6 +153,7 @@ func (m *MemLimiter) Take(_ context.Context, charges []Charge) Decision {
 		b     *bucket
 		c     Charge
 		n     float64
+		at    time.Time
 		level float64
 	}
 	ps := make([]pending, 0, len(charges))
@@ -173,7 +174,14 @@ func (m *MemLimiter) Take(_ context.Context, charges []Charge) Decision {
 			// it drain a full bucket instead.
 			n = float64(c.Rate.Limit)
 		}
-		ps = append(ps, pending{b: b, c: c, n: n, level: b.level(now)})
+		// A clock that went backwards must not move b.at back too: the
+		// bucket would refill the same span twice once the clock is past
+		// b.at again. Read and store it at b.at until then.
+		at := now
+		if at.Before(b.at) {
+			at = b.at
+		}
+		ps = append(ps, pending{b: b, c: c, n: n, at: at, level: b.level(at)})
 	}
 	var denied *Decision
 	for _, p := range ps {
@@ -199,7 +207,7 @@ func (m *MemLimiter) Take(_ context.Context, charges []Charge) Decision {
 	share := math.Inf(1)
 	for _, p := range ps {
 		left := p.level - p.n
-		p.b.tokens, p.b.at = left, now
+		p.b.tokens, p.b.at = left, p.at
 		if s := left / float64(p.c.Rate.Limit); s < share {
 			share = s
 			d.Subject, d.Class, d.Limit, d.Window = p.c.Subject, p.c.Class, p.c.Rate.Limit, p.c.Rate.Window

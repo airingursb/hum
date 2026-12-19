@@ -98,3 +98,36 @@ func TestMemLimiterRetryAfterMax(t *testing.T) {
 		t.Fatalf("after RetryAfter = %+v", d)
 	}
 }
+
+// A clock that goes backwards neither refills a bucket nor makes the time
+// it went back count twice once it is past the bucket's last use again.
+func TestMemLimiterClockBackwards(t *testing.T) {
+	now := t0
+	m := NewMemLimiter(func() time.Time { return now })
+	ctx := context.Background()
+	s := Subject{SubjectSession, "user:x/s"}
+	r := Rate{Limit: 10, Window: 10 * time.Second} // 1 a second back
+	take := func(n int64) Decision {
+		return m.Take(ctx, []Charge{{Subject: s, Class: ClassWrite, Rate: r, N: n}})
+	}
+	if d := take(4); !d.Allowed || d.Remaining != 6 {
+		t.Fatalf("at t0 = %+v", d)
+	}
+	// Five seconds back: no refill, and spending there does not move the
+	// bucket's clock back.
+	now = t0.Add(-5 * time.Second)
+	if d := take(6); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("clock 5 s back = %+v", d)
+	}
+	if d := take(1); d.Allowed || d.RetryAfter != time.Second {
+		t.Fatalf("empty, clock 5 s back = %+v", d)
+	}
+	// One second after t0 one token is back, not six.
+	now = t0.Add(time.Second)
+	if d := take(1); !d.Allowed || d.Remaining != 0 {
+		t.Fatalf("1 s after t0 = %+v", d)
+	}
+	if d := take(1); d.Allowed {
+		t.Fatalf("second take 1 s after t0 = %+v", d)
+	}
+}
