@@ -187,7 +187,7 @@ type wsDraftInfo struct {
 // draft and its revision, and the conflicts (10.1).
 func (a *app) status(ctx context.Context, cmd string, args []string) error {
 	fs_, g := a.flags(cmd)
-	draftFlag := fs_.String("draft", "", "draft id (else HUM_DRAFT, else the workspace's)")
+	draftFlag := fs_.String("draft", "", "draft id (else the workspace's, else HUM_DRAFT)")
 	pos, err := parse(fs_, cmd, args)
 	if err != nil {
 		return err
@@ -281,14 +281,14 @@ func notInWorkspace(cmd string) error {
 		"hum checkout <prefix> --dir <dir>")
 }
 
-// wsDraftID picks the workspace's draft: --draft, else HUM_DRAFT, else
-// the one in the index.
+// wsDraftID picks the workspace's draft: --draft, else the one in the
+// index, else HUM_DRAFT (a draft opened for this workspace by hand).
 func (w *workspace) wsDraftID(a *app, flagVal string) string {
 	switch {
 	case flagVal != "":
 		return flagVal
-	case a.getenv("HUM_DRAFT") != "":
-		return a.getenv("HUM_DRAFT")
+	case w.st.Draft != "":
+		return w.st.Draft
 	}
-	return w.st.Draft
+	return a.getenv("HUM_DRAFT")
 }

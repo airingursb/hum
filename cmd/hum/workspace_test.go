@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -279,5 +280,46 @@ func TestWorkspaceErrors(t *testing.T) {
 	}
 	if r := run(t, srv, env{wdKey: dir}, "", "status"); len(r.out(t)["changes"].([]any)) != 0 {
 		t.Fatalf(".hum/local scanned: %s", r.stdout)
+	}
+}
+
+// A draft named on the command line, or by HUM_DRAFT, that is not the
+// workspace's keeps hum submit's plain behaviour even inside a workspace
+// (scripts run from a checked-out tree must not write the tree).
+func TestWorkspaceOtherDraftIsPlain(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/a.md": "a\n"})
+	defer srv.Close()
+	dir := fakeWS(t, srv)
+	if err := os.WriteFile(filepath.Join(dir, "a.md"), []byte("local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(srv.URL, clienttest.Key)
+	ctx := context.Background()
+	for _, how := range []string{"arg", "env"} {
+		p := "/hum/b-" + how + ".md"
+		d, err := c.OpenDraft(ctx, client.OpenDraftRequest{Title: "other", Paths: []string{p}}, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.WriteChanges(ctx, d.DraftID, client.ChangesRequest{Changes: []client.Change{
+			{Path: p, Op: "add", ContentB64: client.InlineContent([]byte("b\n"))}}}, ""); err != nil {
+			t.Fatal(err)
+		}
+		e, args := env{wdKey: dir}, []string{"submit"}
+		if how == "arg" {
+			args = append(args, d.DraftID)
+		} else {
+			e["HUM_DRAFT"] = d.DraftID
+		}
+		if r := run(t, srv, e, "", args...); r.code != 0 || r.out(t)["workspace"] != nil {
+			t.Fatalf("%s: submit = %d %s", how, r.code, r.stdout)
+		}
+	}
+	if got, _ := srv.MainFile("/hum/a.md"); got != "a\n" {
+		t.Fatalf("the workspace's edit reached main: %q", got)
+	}
+	w, err := findWorkspace(dir)
+	if err != nil || w.st.Draft != "" {
+		t.Fatalf("workspace draft = %q (%v)", w.st.Draft, err)
 	}
 }

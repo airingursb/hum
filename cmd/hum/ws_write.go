@@ -14,15 +14,21 @@ import (
 	"github.com/airingursb/hum/internal/merge"
 )
 
-// isWorkspaceDraft reports whether a command naming draft (as an argument
-// or --draft, or neither) is about the workspace's draft: no draft named,
-// or the one the workspace has, or the workspace has none yet.
+// isWorkspaceDraft reports whether hum sync or hum submit, run inside a
+// workspace, is about the workspace's draft. A draft named on the command
+// line counts only when it is the workspace's; with none named, HUM_DRAFT
+// must be unset or name the workspace's draft. Anything else keeps the
+// command's plain behaviour, so scripts that pass a draft are not turned
+// into workspace writes by the directory they run in.
 func (a *app) isWorkspaceDraft(w *workspace, pos []string, flagVal string) bool {
 	if len(pos) > 1 {
 		return false
 	}
-	id := firstOf(pos, flagVal)
-	return id == "" || w.st.Draft == "" || id == w.st.Draft
+	if id := firstOf(pos, flagVal); id != "" {
+		return w.st.Draft != "" && id == w.st.Draft
+	}
+	env := a.getenv("HUM_DRAFT")
+	return env == "" || env == w.st.Draft
 }
 
 func firstOf(pos []string, flagVal string) string {
@@ -265,6 +271,9 @@ func (a *app) writeAll(ctx context.Context, g *globals, draftFlag, msg string) e
 	}
 	if w == nil {
 		return usagef("write", "hum write takes one path, or none inside a workspace (hum checkout)")
+	}
+	if env := a.getenv("HUM_DRAFT"); draftFlag == "" && env != "" && w.st.Draft != "" && env != w.st.Draft {
+		return usagef("write", "HUM_DRAFT is %s but this workspace writes into %s; pass --draft %s to switch, or unset HUM_DRAFT", env, w.st.Draft, env)
 	}
 	c, err := a.client(g)
 	if err != nil {
