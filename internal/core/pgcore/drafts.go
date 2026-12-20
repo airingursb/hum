@@ -910,6 +910,9 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 					if err != nil {
 						return err
 					}
+					if err := s.copyLevel(c, snap, p, levels[i], *ch.CopyFrom); err != nil {
+						return err
+					}
 					h = src.blob
 					if ch.Mode == 0 {
 						mode = src.mode

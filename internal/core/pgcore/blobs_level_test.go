@@ -532,20 +532,21 @@ func TestReadUsesPathLevelCopy(t *testing.T) {
 
 // copy_from reuses the source's hash; the merge archives it at the level
 // of the destination path (4.2 step 4 of #130), so the destination does not
-// depend on the source level's copy (integration review of #158).
+// depend on the source level's copy (integration review of #158). The copy
+// goes up a level: a copy down is refused (K-1, TestCopyFromDownRefused).
 func TestCopyFromArchivesAtDestLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
 	a := e.topAgent()
-	x := "vault only\n"
-	e.commit(a, put("/kb/vault/a.md", x))
+	x := "docs only\n"
+	e.commit(a, put("/kb/docs/a.md", x))
 	d := e.open(a, "copy")
-	w := e.write(a, d.Draft.ID, 0, core.Change{Path: "/kb/docs/c.md", Op: core.OpAdd,
-		CopyFrom: &core.CopySource{Path: "/kb/vault/a.md", Version: "main"}})
+	w := e.write(a, d.Draft.ID, 0, core.Change{Path: "/kb/vault/c.md", Op: core.OpAdd,
+		CopyFrom: &core.CopySource{Path: "/kb/docs/a.md", Version: "main"}})
 	// the draft references the source's copy until it merges (4.3)
-	e.wantStored(h(x), x, 3)
-	if f := e.read(a, "draft/"+d.Draft.ID, "/kb/docs/c.md"); string(f.Content) != x {
+	e.wantStored(h(x), x, 1)
+	if f := e.read(a, "draft/"+d.Draft.ID, "/kb/vault/c.md"); string(f.Content) != x {
 		t.Fatalf("draft reads %q", f.Content)
 	}
 	_, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
@@ -555,34 +556,34 @@ func TestCopyFromArchivesAtDestLevel(t *testing.T) {
 		t.Fatalf("levels_used %v, want [1 3]", got)
 	}
 
-	// the level-3 copy goes away: the level-1 path still reads
+	// the level-1 copy goes away: the level-3 path still reads
 	e.obj.mu.Lock()
-	delete(e.obj.m, blobKey(h(x), 3, 0))
+	delete(e.obj.m, blobKey(h(x), 1, 0))
 	e.obj.mu.Unlock()
 	sum := h(x)
-	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1 AND level = 3`, sum[:])
+	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1 AND level = 1`, sum[:])
 	must(t, err)
-	if f := e.read(a, "main", "/kb/docs/c.md"); string(f.Content) != x {
-		t.Fatalf("level-1 path reads %q", f.Content)
+	if f := e.read(a, "main", "/kb/vault/c.md"); string(f.Content) != x {
+		t.Fatalf("level-3 path reads %q", f.Content)
 	}
 
 	// copy_from in resolve take=content is archived by the merge too
-	base, y := "base\n", "another vault note\n"
-	e.commit(a, put("/kb/docs/r.md", base), put("/kb/vault/y.md", y))
+	base, y := "base\n", "another docs note\n"
+	e.commit(a, put("/kb/vault/r.md", base), put("/kb/docs/y.md", y))
 	other, rd := e.open(a, "other"), e.open(a, "resolve")
-	wo := e.write(a, other.Draft.ID, 0, modify("/kb/docs/r.md", h(base), "theirs\n"))
+	wo := e.write(a, other.Draft.ID, 0, modify("/kb/vault/r.md", h(base), "theirs\n"))
 	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: other.Draft.ID, Rev: wo.Rev})
 	must(t, err)
-	w = e.write(a, rd.Draft.ID, 0, modify("/kb/docs/r.md", h(base), "mine\n"))
+	w = e.write(a, rd.Draft.ID, 0, modify("/kb/vault/r.md", h(base), "mine\n"))
 	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: rd.Draft.ID, Rev: w.Rev})
 	wantCode(t, err, apierr.MergeConflict)
 	cur, err := e.svc.GetDraft(e.ctx, a, rd.Draft.ID)
 	must(t, err)
 	r, err := e.svc.Resolve(e.ctx, a, core.ResolveRequest{DraftID: rd.Draft.ID, ExpectedRev: cur.Rev,
-		Resolutions: []core.Resolution{{Path: "/kb/docs/r.md", Take: core.TakeContent,
-			CopyFrom: &core.CopySource{Path: "/kb/vault/y.md", Version: "main"}}}})
+		Resolutions: []core.Resolution{{Path: "/kb/vault/r.md", Take: core.TakeContent,
+			CopyFrom: &core.CopySource{Path: "/kb/docs/y.md", Version: "main"}}}})
 	must(t, err)
-	e.wantStored(h(y), y, 3)
+	e.wantStored(h(y), y, 1)
 	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: rd.Draft.ID, Rev: r.Rev})
 	must(t, err)
 	e.wantStored(h(y), y, 1, 3)

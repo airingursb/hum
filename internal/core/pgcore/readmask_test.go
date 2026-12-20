@@ -695,14 +695,15 @@ func TestCopyFromByLevel(t *testing.T) {
 	d0 := f.open(m0, "copies")
 	_, err = copyTo(m0, d0.Draft.ID, 0, "/kb/pub/c.md", "/kb/int/b.md")
 	wantForbidden(t, err, "/kb/int/b.md", lv(1))
-	// allowed at the key's level
-	_, err = copyTo(f.m1, d1.Draft.ID, 0, "/kb/pub/c.md", "/kb/int/b.md")
+	// allowed at the key's level, into a path at the source's level (a copy
+	// down a level is refused, K-1: TestCopyFromDownRefused)
+	_, err = copyTo(f.m1, d1.Draft.ID, 0, "/kb/int/c.md", "/kb/int/b.md")
 	must(t, err)
-	if r := f.read(f.m1, "draft/"+d1.Draft.ID, "/kb/pub/c.md"); string(r.Content) != "b2\n" {
+	if r := f.read(f.m1, "draft/"+d1.Draft.ID, "/kb/int/c.md"); string(r.Content) != "b2\n" {
 		t.Fatalf("copied %q", r.Content)
 	}
 	d2 := f.open(f.m2, "copies")
-	if _, err := copyTo(f.m2, d2.Draft.ID, 0, "/kb/pub/c.md", "/kb/secret/s.md"); err != nil {
+	if _, err := copyTo(f.m2, d2.Draft.ID, 0, "/kb/secret/c.md", "/kb/secret/s.md"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -721,11 +722,11 @@ func TestCopyFromByLevel(t *testing.T) {
 			{Path: path, Take: core.TakeContent, CopyFrom: &core.CopySource{Path: src, Version: "main"}}}})
 		return err
 	}
-	id1, rev1 := conflicted(f.m1, "/kb/pub/a.md", "a\n")
-	wantNotFound(t, resolveCopy(f.m1, id1, rev1, "/kb/pub/a.md", "/kb/secret/s.md"))
+	id1, rev1 := conflicted(f.m1, "/kb/int/b.md", "b2\n")
+	wantNotFound(t, resolveCopy(f.m1, id1, rev1, "/kb/int/b.md", "/kb/secret/s.md"))
 	id0, rev0 := conflicted(m0, "/kb/README.md", "readme\n")
 	wantForbidden(t, resolveCopy(m0, id0, rev0, "/kb/README.md", "/kb/int/b.md"), "/kb/int/b.md", lv(1))
-	must(t, resolveCopy(f.m1, id1, rev1, "/kb/pub/a.md", "/kb/int/b.md"))
+	must(t, resolveCopy(f.m1, id1, rev1, "/kb/int/b.md", "/kb/pub/a.md"))
 }
 
 // A changeset that mixes readable and concealed files lists the readable

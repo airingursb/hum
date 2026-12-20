@@ -367,6 +367,10 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	if err := s.checkWrites(c, in.policy.after, paths...); err != nil {
 		return res, err
 	}
+	// copy_from may not have brought content down a level (checkHeld).
+	if err := s.checkHeld(ctx, c, in.policy, ov); err != nil {
+		return res, err
+	}
 	// The draft's content is archived at the level of its path now (4.2
 	// step 4 of #130): copy_from referenced the source's copy, and a level
 	// may have changed since the write. Outside the transaction, like
@@ -1284,6 +1288,9 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 				case r.CopyFrom != nil:
 					src, err := s.copySource(ctx, tx, c, *r.CopyFrom)
 					if err != nil {
+						return err
+					}
+					if err := s.copyLevel(c, snap, p, levels[i], *r.CopyFrom); err != nil {
 						return err
 					}
 					nw = src

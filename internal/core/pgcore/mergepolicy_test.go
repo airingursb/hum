@@ -456,3 +456,83 @@ func TestWritesCheckLevels(t *testing.T) {
 	_, err = p.svc.Merge(p.ctx, a1, core.MergeRequest{DraftID: dm.Draft.ID, Rev: wm.Rev})
 	wantNotFound(t, err)
 }
+
+// copy_from may not move content to a lower level (Airing, K-1): refused
+// in WriteChanges, in Resolve take=content, and at merge when the
+// destination's level dropped after the write. Same level and lower to
+// higher are allowed.
+func TestCopyFromDownRefused(t *testing.T) {
+	p := newPolicyEnv(t)
+	policy := func(low string) string {
+		return `rules:
+  - prefix: /kb/vault/
+    classification: vault
+  - prefix: /kb/secret/
+    classification: restricted
+  - prefix: /kb/low/
+    classification: ` + low + "\n"
+	}
+	_, err := p.mergePolicyFile(p.a3, policy("vault"))
+	must(t, err)
+	rw := []core.Op{core.OpRead, core.OpWrite, core.OpMerge}
+	a := p.leveled(3, core.IssueKeyRequest{Paths: []string{"/kb/"}, Ops: rw})
+	cp := func(dst, src string) core.Change {
+		return core.Change{Path: dst, Op: core.OpAdd, CopyFrom: &core.CopySource{Path: src, Version: "main"}}
+	}
+	try := func(id string, ch core.Change) (core.WriteChangesResult, error) {
+		return p.svc.WriteChanges(p.ctx, a, core.WriteChangesRequest{DraftID: id, Changes: []core.Change{ch}})
+	}
+	d := p.open(a, "copies")
+	_, err = try(d.Draft.ID, cp("/kb/docs/c.md", "/kb/vault/v.md"))
+	wantWriteForbidden(t, err, "/kb/docs/c.md", lv(3), lv(1))
+	_, err = try(d.Draft.ID, cp("/kb/docs/c.md", "/kb/secret/s.md"))
+	wantWriteForbidden(t, err, "/kb/docs/c.md", nil, nil) // restricted is concealed: no levels
+	_, err = try(d.Draft.ID, cp("/kb/secret/c.md", "/kb/vault/v.md"))
+	wantWriteForbidden(t, err, "/kb/secret/c.md", nil, nil)
+	// same level, and up
+	w, err := try(d.Draft.ID, cp("/kb/vault/c.md", "/kb/vault/v.md"))
+	must(t, err)
+	w, err = p.svc.WriteChanges(p.ctx, a, core.WriteChangesRequest{DraftID: d.Draft.ID, ExpectedRev: w.Rev,
+		Changes: []core.Change{cp("/kb/vault/d.md", "/kb/docs/a.md"), cp("/kb/secret/d.md", "/kb/docs/a.md")}})
+	must(t, err)
+	_, err = p.svc.Merge(p.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+	must(t, err)
+	p.wantStored(h("a\n"), "a\n", 1, 2, 3)
+
+	// resolve take=content with copy_from
+	base := "r\n"
+	p.commit(a, put("/kb/docs/r.md", base))
+	rd := p.open(a, "resolve")
+	wr := p.write(a, rd.Draft.ID, 0, modify("/kb/docs/r.md", h(base), "mine\n"))
+	p.commit(a, modify("/kb/docs/r.md", h(base), "theirs\n"))
+	_, err = p.svc.Merge(p.ctx, a, core.MergeRequest{DraftID: rd.Draft.ID, Rev: wr.Rev})
+	wantCode(t, err, apierr.MergeConflict)
+	g, err := p.svc.GetDraft(p.ctx, a, rd.Draft.ID)
+	must(t, err)
+	res := func(src string) (core.WriteChangesResult, error) {
+		return p.svc.Resolve(p.ctx, a, core.ResolveRequest{DraftID: rd.Draft.ID, ExpectedRev: g.Rev, Resolutions: []core.Resolution{
+			{Path: "/kb/docs/r.md", Take: core.TakeContent, CopyFrom: &core.CopySource{Path: src, Version: "main"}}}})
+	}
+	_, err = res("/kb/vault/v.md")
+	wantWriteForbidden(t, err, "/kb/docs/r.md", lv(3), lv(1))
+	_, err = res("/kb/docs/a.md")
+	must(t, err)
+
+	// merge-time re-check: copied at the same level, then /kb/low/ drops
+	// to 1 before the merge. w.md exists at level 3 only.
+	p.commit(a, put("/kb/vault/w.md", "w\n"))
+	p.wantStored(h("w\n"), "w\n", 3)
+	dl := p.open(a, "low")
+	wl := p.write(a, dl.Draft.ID, 0, cp("/kb/low/c.md", "/kb/vault/w.md"))
+	// a copy of content also held at a lower level moves nothing down: v.md
+	// was written at 1 before the policy
+	dv := p.open(a, "low too")
+	wv := p.write(a, dv.Draft.ID, 0, cp("/kb/low/v.md", "/kb/vault/v.md"))
+	_, err = p.mergePolicyFile(p.a3, policy("internal"))
+	must(t, err)
+	_, err = p.svc.Merge(p.ctx, a, core.MergeRequest{DraftID: dl.Draft.ID, Rev: wl.Rev})
+	wantWriteForbidden(t, err, "/kb/low/c.md", lv(3), lv(1))
+	p.wantStored(h("w\n"), "w\n", 3) // nothing archived at 1
+	_, err = p.svc.Merge(p.ctx, a, core.MergeRequest{DraftID: dv.Draft.ID, Rev: wv.Rev})
+	must(t, err)
+}
