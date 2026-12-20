@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/merge"
@@ -17,12 +18,20 @@ import (
 // UnifiedContext is the number of unchanged lines around each hunk.
 const UnifiedContext = 3
 
+// MaxUnifiedBytes bounds the unified text of one response. A 1 MB file
+// whose edit distance is over merge.MaxEditDistance renders as one replaced
+// hunk of about 2 MB, so without a bound a diff of many such files could
+// grow without limit. Entries past the bound keep Unified empty, as a file
+// over 1 MB does; files are taken in the order core returned them.
+const MaxUnifiedBytes = 8 << 20
+
 // unifiedReadBatch bounds how many files one ReadFiles call asks for.
 const unifiedReadBatch = MaxBatchGetFiles
 
 // addUnified fills a unified text diff into the entries whose sides are both
-// text and readable inline. Entries without one (binary, over
-// core.InlineContentLimit, pruned, mode-only) keep Unified empty.
+// text and readable inline. Entries without one (binary or not valid UTF-8,
+// over core.InlineContentLimit, pruned, mode-only, past MaxUnifiedBytes)
+// keep Unified empty.
 func addUnified(ctx context.Context, rd core.Reader, c core.Caller, d core.DiffResult) (map[string]string, error) {
 	from, to := versionPinned(d.From), versionPinned(d.To)
 	var oldPaths, newPaths []string
@@ -46,6 +55,7 @@ func addUnified(ctx context.Context, rd core.Reader, c core.Caller, d core.DiffR
 		return nil, err
 	}
 	out := map[string]string{}
+	total := 0
 	for _, e := range d.Entries {
 		if e.Pruned || !contentChanged(e) {
 			continue
@@ -66,9 +76,12 @@ func addUnified(ctx context.Context, rd core.Reader, c core.Caller, d core.DiffR
 			}
 			b, newName = s, "b"+e.Path
 		}
-		if u := unifiedDiff(oldName, newName, a, b); u != "" {
-			out[e.Path] = u
+		u := unifiedDiff(oldName, newName, a, b)
+		if u == "" || total+len(u) > MaxUnifiedBytes {
+			continue
 		}
+		total += len(u)
+		out[e.Path] = u
 	}
 	return out, nil
 }
@@ -81,7 +94,9 @@ func contentChanged(e core.DiffEntry) bool {
 }
 
 // readSide reads paths at version and keeps the text files that came back
-// inline.
+// inline. Text detection in core looks only at the start of a file, so a
+// file that is not valid UTF-8 is left out here: JSON would turn its bad
+// bytes into U+FFFD and the diff would show changes that aren't there.
 func readSide(ctx context.Context, rd core.Reader, c core.Caller, version string, paths []string) (map[string][]byte, error) {
 	out := map[string][]byte{}
 	for len(paths) > 0 {
@@ -96,7 +111,7 @@ func readSide(ctx context.Context, rd core.Reader, c core.Caller, version string
 			return nil, err
 		}
 		for _, f := range res.Files {
-			if !f.Exists || !f.IsText || f.Pruned != nil || f.DownloadURL != "" || int64(len(f.Content)) != f.Size {
+			if !f.Exists || !f.IsText || f.Pruned != nil || f.DownloadURL != "" || int64(len(f.Content)) != f.Size || !utf8.Valid(f.Content) {
 				continue
 			}
 			out[f.Path] = f.Content

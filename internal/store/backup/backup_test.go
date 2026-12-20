@@ -102,7 +102,7 @@ func (w *world) commit(c core.Caller, ch ...core.Change) int64 {
 
 func (w *world) blob(content string) *core.Hash {
 	w.t.Helper()
-	info, err := w.svc.PutBlob(w.ctx, int64(len(content)), strings.NewReader(content))
+	info, err := w.svc.PutBlob(w.ctx, 1, int64(len(content)), strings.NewReader(content))
 	w.must(err)
 	return &info.SHA256
 }
@@ -217,7 +217,7 @@ func buildHistory(t *testing.T, w *world) secrets {
 		_, err := w.svc.AppendImported(w.ctx, w.root, st)
 		w.must(err)
 	}
-	_, err = w.svc.SnapshotToMain(w.ctx, w.root, "docs", fakeSHA("c3"))
+	_, err = w.svc.SnapshotToMain(w.ctx, w.root, "docs", fakeSHA("c3"), core.ImportSource{})
 	w.must(err)
 
 	// an open draft with content, a conflicted draft, an abandoned draft
