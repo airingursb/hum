@@ -260,16 +260,16 @@ func TestStackLocksDraftBelow(t *testing.T) {
 func TestSnapshotToMainFinalSync(t *testing.T) {
 	e := newEnv(t)
 	e.importChain()
-	first, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	first, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
 	must(t, err)
-	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
 	must(t, err)
 	if again.Seq != first.Seq {
 		t.Fatalf("same head should return the same snapshot: %+v %+v", first, again)
 	}
 	_, err = e.svc.AppendImported(e.ctx, e.admin, e.imported("c4", []string{"c3"}, addFile("/kb/new.md", e.blob("new\n"), core.ModeFile)))
 	must(t, err)
-	second, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"))
+	second, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"), core.ImportSource{})
 	must(t, err)
 	if second.Seq != first.Seq+1 {
 		t.Fatalf("final sync snapshot %+v after %+v", second, first)
@@ -287,7 +287,7 @@ func TestSnapshotToMainFinalSync(t *testing.T) {
 	e.commit(a, put("/kb/hum.md", "written in hum\n"))
 	_, err = e.svc.AppendImported(e.ctx, e.admin, e.imported("c5", []string{"c4"}, addFile("/kb/late.md", e.blob("late\n"), core.ModeFile)))
 	must(t, err)
-	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c5"))
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c5"), core.ImportSource{})
 	wantCode(t, err, apierr.AlreadyExists)
 }
 
