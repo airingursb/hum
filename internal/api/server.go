@@ -14,6 +14,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -71,6 +73,11 @@ type Config struct {
 	// panics. Paths on concealed levels are written as hashes (logmask.go).
 	// nil means slog.Default().
 	Logger *slog.Logger
+	// LogMaskKey keys the hashes of concealed paths in the log
+	// (HMAC-SHA256, logmask.go MaskPath). humd should derive it from
+	// HUM_MASTER_KEY. Empty: a random key per process, so tokens are
+	// stable within the process only.
+	LogMaskKey []byte
 }
 
 // DefaultMaxBodyBytes allows a large write of inline content (each item is
@@ -89,9 +96,16 @@ type Server struct {
 	rand    io.Reader
 	log     *slog.Logger
 	handler http.Handler
-	// lastPolicy is the last policy read for masking a log line, used when
-	// the next read fails (logmask.go).
-	lastPolicy atomic.Pointer[core.PolicySnapshot]
+	// lastPolicy is the last policy read for masking a log line, reused for
+	// policyTTL and when the next read fails (logmask.go).
+	lastPolicy    atomic.Pointer[cachedPolicy]
+	policyTTL     time.Duration
+	policyTimeout time.Duration
+	// maskKey keys masked paths; maskKeyRandom says it was drawn by New
+	// (no Config.LogMaskKey), which is warned about once.
+	maskKey       []byte
+	maskKeyRandom bool
+	maskKeyWarn   sync.Once
 
 	events   Events
 	webhooks Webhooks
@@ -121,6 +135,13 @@ func New(cfg Config) *Server {
 		webhooks: cfg.Webhooks,
 		jobs:     cfg.Jobs,
 		hookHTTP: cfg.WebhookAllowHTTP,
+
+		policyTTL:     policyCacheTTL,
+		policyTimeout: policyLookupTimeout,
+		maskKey:       slices.Clone(cfg.LogMaskKey),
+	}
+	if len(s.maskKey) == 0 {
+		s.maskKey, s.maskKeyRandom = newLogMaskKey(), true
 	}
 	if s.now == nil {
 		s.now = time.Now

@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -19,23 +21,49 @@ import (
 //
 // humd's run log must not carry the name of a path whose level is concealed
 // (conceal: true in the level config): such a path is written as
-// "[<level name>:sha256:<first 16 hex of sha256(path)>]" instead, so the same
-// path gives the same token on every line and an operator who knows the path
-// can find it with "printf %s /repo/dir | sha256sum". Paths on other levels
-// are logged as they are. The audit log (13.6) keeps the original path; only
-// admins read it.
+// "[masked:<level name>:<first 16 hex of HMAC-SHA256(key, path)>]" instead,
+// so the same path gives the same token on every line of one key. Paths on
+// other levels are logged as they are. The audit log (13.6) keeps the
+// original path; only admins read it.
+//
+// Why HMAC and not a plain hash: design 13.4 only asks that the log carry a
+// hash ("只记哈希"). Concealed directory names are few and guessable (a team
+// name, a quarter, "hr/"), so a plain sha256 of them can be reversed by
+// hashing a dictionary of candidates. A keyed hash cannot be checked without
+// the key. This is stricter than 13.4 and waits for Airing's confirmation
+// (core / design owner).
+//
+// The key is Config.LogMaskKey. humd is meant to derive it from
+// HUM_MASTER_KEY like its other keys (cmd/humd/config.go subKey, e.g.
+// subKey(master, "log-mask")); that wiring is in cmd/humd and not done here.
+// Without a key, New draws a random one: tokens are stable within one process
+// and cannot be linked across restarts or instances (and cannot be looked up
+// afterwards). An operator who holds the key and wants to know whether a
+// token is a given path calls MaskPath(key, path); a small tool around it is
+// enough (no CLI command is added, cmd/hum is not this package's).
 //
 // What is masked: every log line of this package that can carry a path,
 // i.e. the 5xx line (message and internal cause), the panic line (URL path
-// and panic value) and the idempotency settle line. A path is recognised two
-// ways: every query value and every JSON string of the request body that
-// starts with "/" (so a name with spaces is masked whole, also in its
-// URL-escaped forms), and every "/"-led run of the text up to a space, quote
-// or bracket. Each candidate's level comes from the current policy
+// and panic value) and the idempotency settle line; MaskError does the same
+// for a caller outside a request. A path is recognised two ways:
+//
+//  1. every query value and every JSON string of the request body that
+//     starts with "/" is replaced whole, also in its URL-escaped forms, so a
+//     name with spaces or commas from the request is masked as one;
+//  2. every "/"-led run of the text (maskTokens). Relative paths (no leading
+//     "/") are not recognised: core and the API only use absolute paths.
+//
+// Each candidate's level comes from the current policy
 // (core.PolicySnapshot.LevelOf). When the policy cannot be read and no
 // earlier one was seen, every candidate is masked as level "unknown": a
 // failed policy read is exactly when 5xx are logged, and guessing open would
 // log the names the rule protects.
+//
+// Not covered: humd's background loops log core errors themselves, outside
+// this package (cmd/humd/serve.go: "background job stopped" in runServer's
+// goJob, "expire drafts failed" in expireLoop, "reclassify step failed" in
+// reclassifyLoop). Their "err" values should go through Server.MaskError;
+// that change belongs to cmd/humd (Airing).
 
 // policyReader is core.PolicyReader's Policy. The api Core interface does not
 // require it, so test fakes need not implement it; humd's core does.
@@ -43,11 +71,74 @@ type policyReader interface {
 	Policy(ctx context.Context) (core.PolicySnapshot, error)
 }
 
-// policyLookupTimeout bounds the policy read of one log line.
-const policyLookupTimeout = 2 * time.Second
+// policyLookupTimeout bounds the policy read of one log line. It is short:
+// the line is written on the way out of a failing request, often while PG is
+// the thing failing.
+const policyLookupTimeout = 200 * time.Millisecond
 
-// maskedPathLen is how many hex digits of the path's sha256 are logged.
+// policyCacheTTL: a policy read for masking within this long is reused
+// without reading again. A read that fails or times out falls back to the
+// last policy read, however old.
+const policyCacheTTL = time.Second
+
+// maskedPathLen is how many hex digits of the path's HMAC are logged.
 const maskedPathLen = 16
+
+// cachedPolicy is the last policy read for masking and when it was read.
+type cachedPolicy struct {
+	snap core.PolicySnapshot
+	at   time.Time
+}
+
+// MaskPath is the hex part of the log token of path under key: the first 16
+// hex digits of HMAC-SHA256(key, path), a directory taken without its
+// trailing slash. A log token "[masked:restricted:<hex>]" is path when
+// MaskPath(key, path) == <hex>, key being the Config.LogMaskKey the logging
+// humd ran with. It is exported for an operator's lookup tool; humd itself
+// does not call it from outside this package.
+func MaskPath(key []byte, path string) string {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(hashForm(path)))
+	return hex.EncodeToString(m.Sum(nil))[:maskedPathLen]
+}
+
+// maskedPath is the log token of a concealed path.
+func (s *Server) maskedPath(path, levelName string) string {
+	if s.maskKeyRandom {
+		s.maskKeyWarn.Do(func() {
+			s.log.Warn("log mask key not set: concealed paths in this log are keyed per process and cannot be looked up after a restart")
+		})
+	}
+	return "[masked:" + levelName + ":" + MaskPath(s.maskKey, path) + "]"
+}
+
+// newLogMaskKey is the per-process key used when Config.LogMaskKey is empty.
+func newLogMaskKey() []byte {
+	k := make([]byte, 32)
+	if _, err := rand.Read(k); err != nil {
+		panic("api.New: cannot draw a log mask key: " + err.Error())
+	}
+	return k
+}
+
+// hashForm is the form of a path that is hashed: a directory is hashed
+// without its trailing slash, so "/r/d" and "/r/d/" give the same token.
+func hashForm(p string) string {
+	if len(p) > 1 {
+		return strings.TrimSuffix(p, "/")
+	}
+	return p
+}
+
+// MaskError renders err for humd's log with concealed paths masked, like the
+// 5xx line of a request: for log lines written outside a request (humd's
+// background loops). nil gives "".
+func (s *Server) MaskError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return s.newLogMask(nil).masker()(err.Error())
+}
 
 // logMask masks the paths of one request in log text. A nil *logMask masks
 // nothing; copies of errorContext share one.
@@ -59,21 +150,6 @@ type logMask struct {
 
 // newLogMask returns the mask for request r (nil r: no request values).
 func (s *Server) newLogMask(r *http.Request) *logMask { return &logMask{s: s, r: r} }
-
-// maskedPath is the log token of a concealed path.
-func maskedPath(path, levelName string) string {
-	sum := sha256.Sum256([]byte(hashForm(path)))
-	return "[" + levelName + ":sha256:" + hex.EncodeToString(sum[:])[:maskedPathLen] + "]"
-}
-
-// hashForm is the form of a path that is hashed: a directory is hashed
-// without its trailing slash, so "/r/d" and "/r/d/" give the same token.
-func hashForm(p string) string {
-	if len(p) > 1 {
-		return strings.TrimSuffix(p, "/")
-	}
-	return p
-}
 
 // masker is the masking function of one log line: it reads the policy once
 // and returns a function that masks a text.
@@ -121,7 +197,7 @@ func (m *logMask) masker() func(string) string {
 		if !ok {
 			continue
 		}
-		tok := maskedPath(p, name)
+		tok := m.s.maskedPath(p, name)
 		for _, f := range []string{p, url.QueryEscape(p), url.PathEscape(p)} {
 			known = append(known, repl{f, tok})
 		}
@@ -135,30 +211,36 @@ func (m *logMask) masker() func(string) string {
 		for _, k := range known {
 			text = strings.ReplaceAll(text, k.from, k.to)
 		}
-		return maskTokens(text, levelName)
+		return maskTokens(text, levelName, m.s.maskedPath)
 	}
 }
 
-// policySnapshot reads the current policy for a log line, falling back to
-// the last one read. nil: none is available.
+// policySnapshot reads the current policy for a log line. A policy read
+// less than policyCacheTTL ago is used as is; otherwise it is read with
+// policyLookupTimeout, and a failed or timed-out read falls back to the last
+// one read. nil: none is available.
 func (s *Server) policySnapshot(r *http.Request) core.PolicySnapshot {
 	pr, ok := s.core.(policyReader)
 	if !ok {
 		return nil
 	}
+	last := s.lastPolicy.Load()
+	if last != nil && time.Since(last.at) < s.policyTTL {
+		return last.snap
+	}
 	ctx := context.Background()
 	if r != nil {
 		ctx = context.WithoutCancel(r.Context())
 	}
-	ctx, cancel := context.WithTimeout(ctx, policyLookupTimeout)
+	ctx, cancel := context.WithTimeout(ctx, s.policyTimeout)
 	defer cancel()
 	snap, err := pr.Policy(ctx)
 	if err == nil && snap != nil {
-		s.lastPolicy.Store(&snap)
+		s.lastPolicy.Store(&cachedPolicy{snap: snap, at: time.Now()})
 		return snap
 	}
-	if p := s.lastPolicy.Load(); p != nil {
-		return *p
+	if last != nil {
+		return last.snap
 	}
 	return nil
 }
@@ -218,8 +300,24 @@ func walkStrings(v any, f func(string)) {
 }
 
 // maskTokens replaces each "/"-led run of text that is a concealed path.
-// Trailing punctuation (".,:;!") is not part of the path.
-func maskTokens(text string, levelName func(string) (string, bool)) string {
+//
+// A run ends at a hard stop (isHardStop: quotes, a backslash as in a JSON
+// escape \", ";", brackets, a line break, and ": " as in Go's wrapped
+// errors), and at a space or comma that is followed by "/" (the next path
+// starts there). Inside the run, a space or comma is a soft stop: a path
+// name may contain one, but so may the prose after a path, so the run alone
+// does not say where the path ends.
+//
+// The policy decides: the word up to the first soft stop (tok), the whole
+// run, and every "/"-ended prefix of the run (a restricted directory whose
+// name has spaces or commas, matched as the policy's prefix rather than cut
+// at the first space) are looked up. When any is concealed, the whole run is
+// masked as one token: the name may go on past a space, so the run is
+// masked through to its end rather than risk logging the rest of the name
+// (fail closed; the prose after it on the same run is lost). Otherwise only
+// tok is passed through and the scan goes on after it. Trailing punctuation
+// (".,:;!") is not part of a path.
+func maskTokens(text string, levelName func(string) (string, bool), token func(path, level string) string) string {
 	var b strings.Builder
 	i := 0
 	for i < len(text) {
@@ -228,33 +326,83 @@ func maskTokens(text string, levelName func(string) (string, bool)) string {
 			break
 		}
 		start := i + j
-		end := start
-		for end < len(text) && !isTokenStop(text[end]) {
-			end++
+		runEnd := runEndAt(text, start)
+		run := trimPathEnd(text[start:runEnd])
+		tokEnd := start
+		for tokEnd < len(text) && tokEnd < runEnd && !isSoftStop(text[tokEnd]) {
+			tokEnd++
 		}
-		tok := text[start:end]
-		path := strings.TrimRight(tok, ".,:;!")
-		if path == "/" || path == "" {
-			b.WriteString(text[i:end])
-			i = end
+		tok := trimPathEnd(text[start:tokEnd])
+		if tok == "/" || tok == "" {
+			b.WriteString(text[i:tokEnd])
+			i = tokEnd
 			continue
 		}
 		b.WriteString(text[i:start])
-		if name, ok := levelName(path); ok {
-			b.WriteString(maskedPath(path, name))
-			b.WriteString(tok[len(path):])
-		} else {
-			b.WriteString(tok)
+		if name, ok := concealedRun(tok, run, levelName); ok {
+			b.WriteString(token(run, name))
+			i = start + len(run)
+			continue
 		}
-		i = end
+		b.WriteString(tok)
+		i = start + len(tok)
 	}
 	b.WriteString(text[i:])
 	return b.String()
 }
 
-func isTokenStop(c byte) bool {
+// concealedRun says whether tok, run or a "/"-ended prefix of run longer
+// than tok is concealed, and under which level name.
+func concealedRun(tok, run string, levelName func(string) (string, bool)) (string, bool) {
+	if name, ok := levelName(tok); ok {
+		return name, true
+	}
+	if run == tok {
+		return "", false
+	}
+	for k := len(tok); k < len(run); k++ {
+		if run[k] == '/' {
+			if name, ok := levelName(run[:k+1]); ok {
+				return name, true
+			}
+		}
+	}
+	return levelName(run)
+}
+
+// runEndAt is where the "/"-led run starting at start ends.
+func runEndAt(text string, start int) int {
+	end := start
+	for end < len(text) {
+		c := text[end]
+		if isHardStop(c) {
+			break
+		}
+		if end+1 < len(text) {
+			next := text[end+1]
+			// ": " ends a wrapped Go error's part; " /" and ",/" start
+			// the next path.
+			if c == ':' && next == ' ' {
+				break
+			}
+			if (c == ' ' || c == ',') && next == '/' {
+				break
+			}
+		}
+		end++
+	}
+	return end
+}
+
+// trimPathEnd drops trailing punctuation and spaces, which are not part of
+// a path.
+func trimPathEnd(s string) string { return strings.TrimRight(s, ".,:;! ") }
+
+func isSoftStop(c byte) bool { return c == ' ' || c == ',' }
+
+func isHardStop(c byte) bool {
 	switch c {
-	case ' ', '\t', '\n', '\r', '"', '\'', '`', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>', '=', '|', '&', '?', '#':
+	case '\t', '\n', '\r', '"', '\'', '`', '\\', ';', '(', ')', '[', ']', '{', '}', '<', '>', '=', '|', '&', '?', '#':
 		return true
 	}
 	return false

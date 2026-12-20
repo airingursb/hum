@@ -2,12 +2,16 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/url"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -61,12 +65,20 @@ func (p *policyCore) set(snap core.PolicySnapshot, err error) {
 // default level config), the rest of /hum/ is internal.
 var secretPolicy = prefixSnap{"/hum/secret/": 2}
 
+// testMaskKey is the LogMaskKey of newMaskedHarness.
+var testMaskKey = []byte("hum-test-log-mask-key-0123456789")
+
+// maskedPath is the token newMaskedHarness logs for a concealed path.
+func maskedPath(path, level string) string {
+	return "[masked:" + level + ":" + MaskPath(testMaskKey, path) + "]"
+}
+
 func newMaskedHarness(t *testing.T, snap core.PolicySnapshot, err error) (*harness, *policyCore, *syncBuf) {
 	h := newHarness(t)
 	pc := &policyCore{fakeCore: h.core, snap: snap, err: err}
 	buf := &syncBuf{}
 	log := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	h.srv = New(Config{Core: pc, Idem: h.idem, Version: "0.1.0-test", Now: h.srv.now, Logger: log})
+	h.srv = New(Config{Core: pc, Idem: h.idem, Version: "0.1.0-test", Now: h.srv.now, Logger: log, LogMaskKey: testMaskKey})
 	return h, pc, buf
 }
 
@@ -79,40 +91,114 @@ func assertNoSecret(t *testing.T, out string, names ...string) {
 	}
 }
 
-func TestMaskedPathToken(t *testing.T) {
-	a := maskedPath("/hum/secret/plan.md", "restricted")
-	if !strings.HasPrefix(a, "[restricted:sha256:") || len(a) != len("[restricted:sha256:]")+maskedPathLen {
-		t.Fatalf("token %q", a)
+func TestMaskPathIsKeyed(t *testing.T) {
+	a := MaskPath(testMaskKey, "/hum/secret/plan.md")
+	if len(a) != maskedPathLen || strings.Trim(a, "0123456789abcdef") != "" {
+		t.Fatalf("MaskPath = %q", a)
 	}
-	if a != maskedPath("/hum/secret/plan.md", "restricted") {
-		t.Fatal("token is not stable")
+	if a != MaskPath(testMaskKey, "/hum/secret/plan.md") {
+		t.Fatal("not stable")
 	}
-	if maskedPath("/hum/secret/", "restricted") != maskedPath("/hum/secret", "restricted") {
+	if MaskPath(testMaskKey, "/hum/secret/") != MaskPath(testMaskKey, "/hum/secret") {
 		t.Fatal("directory with and without slash differ")
 	}
-	if a == maskedPath("/hum/secret/plan2.md", "restricted") {
+	if a == MaskPath(testMaskKey, "/hum/secret/plan2.md") {
 		t.Fatal("different paths give one token")
+	}
+	if a == MaskPath([]byte("another key"), "/hum/secret/plan.md") {
+		t.Fatal("token does not depend on the key")
+	}
+	// Not the unkeyed hash a dictionary could be checked against.
+	sum := sha256.Sum256([]byte("/hum/secret/plan.md"))
+	if a == hex.EncodeToString(sum[:])[:maskedPathLen] {
+		t.Fatal("token is plain sha256")
+	}
+	if tok := maskedPath("/hum/secret/plan.md", "restricted"); !strings.HasPrefix(tok, "[masked:restricted:") || !strings.HasSuffix(tok, a+"]") {
+		t.Fatalf("token %q", tok)
+	}
+}
+
+// Without Config.LogMaskKey each Server draws its own key: stable within
+// the server, unrelated across servers (restarts), warned about once.
+func TestLogMaskRandomKey(t *testing.T) {
+	mk := func() (*Server, *syncBuf) {
+		buf := &syncBuf{}
+		h := newHarness(t)
+		pc := &policyCore{fakeCore: h.core, snap: secretPolicy}
+		return New(Config{Core: pc, MemoryIdem: true, Logger: slog.New(slog.NewTextHandler(buf, nil))}), buf
+	}
+	s1, buf := mk()
+	s2, _ := mk()
+	if !s1.maskKeyRandom || len(s1.maskKey) != 32 {
+		t.Fatalf("no random key: %d bytes, random=%v", len(s1.maskKey), s1.maskKeyRandom)
+	}
+	err := errors.New("read /hum/secret/plan.md")
+	a, b := s1.MaskError(err), s1.MaskError(err)
+	if a != b || strings.Contains(a, "/hum/secret") || !strings.HasPrefix(a, "read [masked:restricted:") {
+		t.Fatalf("same server: %q, %q", a, b)
+	}
+	if a == s2.MaskError(err) {
+		t.Fatal("two servers without a key give one token")
+	}
+	if a == "read "+maskedPath("/hum/secret/plan.md", "restricted") {
+		t.Fatal("random key is the test key")
+	}
+	if n := strings.Count(buf.String(), "log mask key not set"); n != 1 {
+		t.Fatalf("random key warned %d times:\n%s", n, buf.String())
+	}
+	// A configured key is used and not warned about.
+	h, _, mbuf := newMaskedHarness(t, secretPolicy, nil)
+	if got := h.srv.MaskError(err); h.srv.maskKeyRandom || got != "read "+maskedPath("/hum/secret/plan.md", "restricted") {
+		t.Fatalf("configured key not used: %q", got)
+	}
+	if strings.Contains(mbuf.String(), "log mask key not set") {
+		t.Fatal("configured key warned about")
 	}
 }
 
 func TestMaskTokens(t *testing.T) {
 	lv := func(p string) (string, bool) {
-		if strings.HasPrefix(p, "/hum/secret/") || p == "/hum/secret" {
+		switch {
+		case strings.HasPrefix(p, "/hum/secret/") || p == "/hum/secret":
+			return "restricted", true
+		case strings.HasPrefix(p, "/hum/q3 board, notes/") || p == "/hum/q3 board, notes":
 			return "restricted", true
 		}
 		return "", false
 	}
+	tok := func(p, l string) string { return "<" + l + ":" + p + ">" }
 	for _, c := range []struct{ in, want string }{
 		{"no paths here", "no paths here"},
 		{"read /hum/open/a.md failed", "read /hum/open/a.md failed"},
-		{"read /hum/secret/a.md: boom", "read " + maskedPath("/hum/secret/a.md", "restricted") + ": boom"},
-		{`key (path)=(/hum/secret/a.md) exists`, "key (path)=(" + maskedPath("/hum/secret/a.md", "restricted") + ") exists"},
-		{`"/hum/secret/a.md","/hum/open/b"`, `"` + maskedPath("/hum/secret/a.md", "restricted") + `","/hum/open/b"`},
-		{"dir /hum/secret.", "dir " + maskedPath("/hum/secret", "restricted") + "."},
+		{"read /hum/secret/a.md: boom", "read <restricted:/hum/secret/a.md>: boom"},
+		{`key (path)=(/hum/secret/a.md) exists`, "key (path)=(<restricted:/hum/secret/a.md>) exists"},
+		{`"/hum/secret/a.md","/hum/open/b"`, `"<restricted:/hum/secret/a.md>","/hum/open/b"`},
+		{"dir /hum/secret.", "dir <restricted:/hum/secret>."},
 		{"root / only", "root / only"},
+		// JSON inside a JSON string: the escaped quote ends the path and
+		// its backslash is not hashed with it.
+		{`detail "{\"path\":\"/hum/secret/a.md\",\"x\":1}"`, `detail "{\"path\":\"<restricted:/hum/secret/a.md>\",\"x\":1}"`},
+		{`[\"/hum/secret/q3 notes.md\",\"/hum/open/b c.md\"]`, `[\"<restricted:/hum/secret/q3 notes.md>\",\"/hum/open/b c.md\"]`},
+		// Commas: one path ends where the next starts.
+		{"lock /hum/secret/a.md,/hum/open/b.md", "lock <restricted:/hum/secret/a.md>,/hum/open/b.md"},
+		{"paths /hum/open/b.md, /hum/secret/a.md, done", "paths /hum/open/b.md, <restricted:/hum/secret/a.md, done>"},
+		{"lock /hum/secret/a,b.md: busy", "lock <restricted:/hum/secret/a,b.md>: busy"},
+		// Spaces: a name with a space in a concealed directory is masked
+		// whole, through to the end of the run (fail closed).
+		{"read /hum/secret/q3 plan.md: boom", "read <restricted:/hum/secret/q3 plan.md>: boom"},
+		{"object /hum/secret/a.md under /hum/open/x", "object <restricted:/hum/secret/a.md under> /hum/open/x"},
+		// A concealed directory whose own name has a space and a comma is
+		// found as the policy's prefix, not cut at the first space.
+		{"lock /hum/q3 board, notes/plan.md: busy", "lock <restricted:/hum/q3 board, notes/plan.md>: busy"},
+		{"dir /hum/q3 board, notes; retry", "dir <restricted:/hum/q3 board, notes>; retry"},
+		// Paths on open levels with spaces stay as they are.
+		{"read /hum/open/a b.md: boom", "read /hum/open/a b.md: boom"},
+		// Relative paths are not recognised (core logs absolute paths
+		// only); "/secret/a.md" is not under a concealed prefix.
+		{"read hum/secret/a.md", "read hum/secret/a.md"},
 	} {
-		if got := maskTokens(c.in, lv); got != c.want {
-			t.Errorf("maskTokens(%q) = %q, want %q", c.in, got, c.want)
+		if got := maskTokens(c.in, lv, tok); got != c.want {
+			t.Errorf("maskTokens(%q)\n got %q\nwant %q", c.in, got, c.want)
 		}
 	}
 }
@@ -130,7 +216,7 @@ func TestServerErrorLogMasksConcealedPaths(t *testing.T) {
 	out := buf.String()
 	assertNoSecret(t, out, "secret/plan", "/hum/secret", "plan.md")
 	if !strings.Contains(out, maskedPath("/hum/secret/plan.md", "restricted")) ||
-		!strings.Contains(out, maskedPath("/hum/secret", "restricted")) ||
+		!strings.Contains(out, maskedPath("/hum/secret missing", "restricted")) ||
 		!strings.Contains(out, "/hum/open/a.md") || !strings.Contains(out, "request_id=req-mask-1") {
 		t.Fatalf("log line not masked as expected:\n%s", out)
 	}
@@ -210,7 +296,8 @@ func TestLogMaskCoreWithoutPolicyReader(t *testing.T) {
 		return core.ReadFilesResult{}, &core.Error{Code: apierr.Internal, Message: "internal error", Cause: errors.New("read /hum/secret/b.md")}
 	}
 	h.do("GET", "/api/v1/files?path=/hum/secret/b.md", secretAdmin, "", nil).errObj(t, 500, apierr.Internal)
-	if out := buf.String(); strings.Contains(out, "/hum/secret") || !strings.Contains(out, maskedPath("/hum/secret/b.md", "unknown")) {
+	want := h.srv.maskedPath("/hum/secret/b.md", "unknown")
+	if out := buf.String(); strings.Contains(out, "/hum/secret") || !strings.Contains(out, want) {
 		t.Fatalf("core without Policy: %s", out)
 	}
 }
@@ -246,5 +333,93 @@ func TestLogMaskDoesNotChangeResponse(t *testing.T) {
 	e := h.do("GET", "/api/v1/files?path=/hum/secret/plan.md", secretAdmin, "", nil).errObj(t, 500, apierr.Internal)
 	if e["message"] != "cannot read /hum/secret/plan.md" {
 		t.Fatalf("response message changed: %v", e["message"])
+	}
+}
+
+// slowPolicyCore's Policy blocks until its context ends (a PG that hangs).
+type slowPolicyCore struct {
+	*policyCore
+	slow bool
+}
+
+func (p *slowPolicyCore) Policy(ctx context.Context) (core.PolicySnapshot, error) {
+	p.mu.Lock()
+	slow := p.slow
+	p.mu.Unlock()
+	if slow {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return p.policyCore.Policy(ctx)
+}
+
+func (p *slowPolicyCore) setSlow(v bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.slow = v
+}
+
+func (p *slowPolicyCore) readCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reads
+}
+
+// The policy read of a log line gives up after policyLookupTimeout (200ms)
+// and falls back to the last policy, or masks everything without one; a
+// policy read less than policyTTL ago is reused without reading.
+func TestLogMaskPolicyTimeoutAndCache(t *testing.T) {
+	h := newHarness(t)
+	pc := &slowPolicyCore{policyCore: &policyCore{fakeCore: h.core, snap: secretPolicy}, slow: true}
+	s := New(Config{Core: pc, MemoryIdem: true, LogMaskKey: testMaskKey, Logger: slog.New(slog.NewTextHandler(&syncBuf{}, nil))})
+	if policyLookupTimeout != 200*time.Millisecond || s.policyTimeout != policyLookupTimeout {
+		t.Fatalf("policy lookup timeout %v", s.policyTimeout)
+	}
+	err := errors.New("read /hum/open/a.md and /hum/secret/b.md")
+
+	// Hanging read, no cache: fail closed, within the timeout.
+	t0 := time.Now()
+	got := s.MaskError(err)
+	if d := time.Since(t0); d < policyLookupTimeout || d > 2*time.Second {
+		t.Fatalf("hanging policy read took %v", d)
+	}
+	if got != "read "+maskedPath("/hum/open/a.md and", "unknown")+" "+maskedPath("/hum/secret/b.md", "unknown") {
+		t.Fatalf("no policy: %q", got)
+	}
+
+	// A good read is cached and reused while fresh.
+	pc.setSlow(false)
+	want := "read /hum/open/a.md and " + maskedPath("/hum/secret/b.md", "restricted")
+	if got := s.MaskError(err); got != want {
+		t.Fatalf("with policy: %q", got)
+	}
+	reads := pc.readCount()
+	pc.setSlow(true)
+	t0 = time.Now()
+	if got := s.MaskError(err); got != want || time.Since(t0) > 100*time.Millisecond {
+		t.Fatalf("fresh cache not used: %q after %v", got, time.Since(t0))
+	}
+	if n := pc.readCount(); n != reads {
+		t.Fatalf("policy read again within the TTL: %d -> %d", reads, n)
+	}
+
+	// Stale cache and a hanging read: the cache is used after the timeout.
+	s.policyTTL = 0
+	if got := s.MaskError(err); got != want {
+		t.Fatalf("stale cache not used on timeout: %q", got)
+	}
+}
+
+// MaskError is the masker for lines outside a request (humd's loops).
+func TestMaskError(t *testing.T) {
+	h, _, _ := newMaskedHarness(t, secretPolicy, nil)
+	if h.srv.MaskError(nil) != "" {
+		t.Fatal("nil error")
+	}
+	err := fmt.Errorf("reclassify step: copy %q: %w", "/hum/secret/q3 plan.md", errors.New("pg: deadlock on /hum/open/a.md"))
+	got := h.srv.MaskError(err)
+	assertNoSecret(t, got, "/hum/secret", "q3", "plan.md")
+	if !strings.Contains(got, maskedPath("/hum/secret/q3 plan.md", "restricted")) || !strings.Contains(got, "/hum/open/a.md") {
+		t.Fatalf("MaskError = %q", got)
 	}
 }
