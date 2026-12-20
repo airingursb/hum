@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -171,5 +173,39 @@ func TestCheckDuration(t *testing.T) {
 	}
 	if c := checkDuration(4); c.Status != Skipped {
 		t.Fatalf("4s: %+v", c)
+	}
+	if c := checkDuration(soakAcceptance.Seconds() - 0.1); c.Status != Skipped {
+		t.Fatalf("just below 30m must not round up to a pass: %+v", c)
+	}
+}
+
+func TestSoakAcceptanceFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"short", []string{"--acceptance", "--duration", "30s"}, "--acceptance requires"},
+		{"just below minimum", []string{"--acceptance", "--duration", "29m59.999999999s"}, "--acceptance requires"},
+		{"allow skip", []string{"--acceptance", "--allow-skip"}, "--acceptance requires"},
+		// Missing --repo stops these valid flag combinations before any
+		// connection or files are created; acceptance must allow them.
+		{"minimum", []string{"--acceptance", "--duration", "30m"}, "--repo is required"},
+		{"longer", []string{"--acceptance", "--duration", "31m"}, "--repo is required"},
+		{"default", []string{"--acceptance"}, "--repo is required"},
+		{"quick run", []string{"--duration", "30s", "--allow-skip"}, "--repo is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := runSoak(context.Background(), tc.args, func(string) string { return "" }, &stdout, &stderr)
+			if code != 2 || !strings.Contains(stderr.String(), tc.want) {
+				t.Fatalf("exit %d, stderr %q; want exit 2 with %q", code, stderr.String(), tc.want)
+			}
+		})
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runSoak(context.Background(), []string{"-h"}, func(string) string { return "" }, &stdout, &stderr); code != 2 ||
+		!strings.Contains(stderr.String(), "-acceptance") || !strings.Contains(stderr.String(), "default 30m0s") {
+		t.Fatalf("help does not document acceptance and the default: exit %d, %s", code, &stderr)
 	}
 }

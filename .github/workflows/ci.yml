@@ -1,7 +1,10 @@
 name: ci
 
+# push runs only on main: PR branches already run through pull_request,
+# and running both billed every PR push twice.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -61,6 +64,11 @@ jobs:
 
       - name: go test
         run: go test ./...
+        env:
+          # A skipped acceptance row fails the run (tests/e2e); row 1 needs
+          # docker compose and is covered by compose-smoke.yml.
+          HUM_E2E_STRICT: "1"
+          HUM_E2E_ALLOW_SKIP: "1"
 
   openapi-changed:
     name: detect openapi change
