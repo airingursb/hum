@@ -102,7 +102,7 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	svc, err := pgcore.New(pgcore.Config{
 		Pool: pool, Objects: objects, IDs: ids,
 		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
-		Notifier: feat.notify,
+		Notifier: feat.notify, MergeMaxTextBytes: cfg.MergeMaxTextBytes,
 	})
 	if err != nil {
 		return err

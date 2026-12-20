@@ -58,6 +58,22 @@ type Config struct {
 	// Rand is the randomness source for key secrets and ids. nil means
 	// crypto/rand.
 	Rand io.Reader
+	// MergeMaxTextBytes is the largest file a three-way text merge reads
+	// (HUM_MERGE_MAX_TEXT_BYTES). When base, main or the draft is bigger,
+	// both sides having changed it is a conflict, as with strategy none.
+	// 0 means DefaultMergeMaxTextBytes.
+	MergeMaxTextBytes int64
+}
+
+// DefaultMergeMaxTextBytes is MergeMaxTextBytes when it is not set (#85).
+const DefaultMergeMaxTextBytes = 16 << 20
+
+// mergeMaxText is the size limit of a three-way text merge.
+func (s *Service) mergeMaxText() int64 {
+	if s.mergeMax > 0 {
+		return s.mergeMax
+	}
+	return DefaultMergeMaxTextBytes
 }
 
 // Service implements core.Service.
@@ -70,6 +86,8 @@ type Service struct {
 	notify  core.Notifier
 	clock   core.Clock
 	rand    io.Reader
+	// mergeMax is Config.MergeMaxTextBytes; read it with mergeMaxText.
+	mergeMax int64
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
@@ -83,14 +101,15 @@ func New(cfg Config) (*Service, error) {
 		return nil, errors.New("pgcore: Config.Pool is required")
 	}
 	s := &Service{
-		pool:    cfg.Pool,
-		objects: cfg.Objects,
-		ids:     cfg.IDs,
-		merger:  cfg.Merger,
-		parser:  cfg.ConfigParser,
-		notify:  cfg.Notifier,
-		clock:   cfg.Clock,
-		rand:    cfg.Rand,
+		pool:     cfg.Pool,
+		objects:  cfg.Objects,
+		ids:      cfg.IDs,
+		merger:   cfg.Merger,
+		parser:   cfg.ConfigParser,
+		notify:   cfg.Notifier,
+		clock:    cfg.Clock,
+		rand:     cfg.Rand,
+		mergeMax: cfg.MergeMaxTextBytes,
 	}
 	if s.rand == nil {
 		s.rand = rand.Reader

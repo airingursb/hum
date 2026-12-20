@@ -61,6 +61,12 @@ import (
 //	                     link-local and other internal addresses (15.4);
 //	                     default refused
 //
+// Merging:
+//
+//	HUM_MERGE_MAX_TEXT_BYTES the largest file a three-way text merge reads,
+//	                     default 16777216 (16 MiB); bigger files changed on
+//	                     both sides are a conflict, as with strategy none
+//
 // Other:
 //
 //	HUM_LOG_LEVEL        debug | info (default) | warn | error
@@ -81,6 +87,8 @@ type Config struct {
 
 	WebhookAllowHTTP     bool
 	WebhookAllowInternal bool
+
+	MergeMaxTextBytes int64 // 0 = pgcore.DefaultMergeMaxTextBytes
 
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
@@ -124,6 +132,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			bad("HUM_PG_MAX_CONNS", "must be a whole number >= 0")
 		}
 		c.PGMaxConns = int32(n)
+	}
+	if v := getenv("HUM_MERGE_MAX_TEXT_BYTES"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 1 {
+			bad("HUM_MERGE_MAX_TEXT_BYTES", "must be a whole number of bytes >= 1")
+		}
+		c.MergeMaxTextBytes = n
 	}
 	switch m := or(getenv("HUM_MIGRATE"), "auto"); m {
 	case "auto":
