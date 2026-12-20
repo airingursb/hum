@@ -58,6 +58,13 @@ func pathStrategy(repos []repoRow, rules map[int16][]core.MergeRule, p string) c
 	if r == nil {
 		return core.StrategyText
 	}
+	// .hum/policy.yaml is never auto-merged, whatever merge.yaml says: a
+	// merge compiles the policy tables from the draft's copy (preparePolicy),
+	// so what lands on main must be that copy. Both sides changed is a
+	// conflict the draft resolves; the merge then compiles the resolved text.
+	if p == r.prefix+core.HumPolicyFile {
+		return core.StrategyNone
+	}
 	return strategyFor(rules[r.id], strings.TrimPrefix(p, r.prefix))
 }
 
@@ -82,12 +89,6 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 		return d, nil
 	}
 	// content
-	sameContent := func(a, b fileState) bool {
-		if !a.exists || !b.exists {
-			return a.exists == b.exists
-		}
-		return a.blob == b.blob
-	}
 	var out fileState
 	switch {
 	case sameContent(base, cur):
@@ -183,6 +184,14 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 		d.kind = core.MergeAsIs
 	}
 	return d, nil
+}
+
+// sameContent compares two states by existence and content, not mode.
+func sameContent(a, b fileState) bool {
+	if !a.exists || !b.exists {
+		return a.exists == b.exists
+	}
+	return a.blob == b.blob
 }
 
 // targetChanges lists who changed path on the line in (after, upTo].
@@ -473,6 +482,10 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 		if len(cs) > 0 {
 			sort.Slice(cs, func(i, j int) bool { return cs[i].Path < cs[j].Path })
 			return res, s.recordMergeConflict(ctx, c, req, in, h, cs, targetModes)
+		}
+		// the policy file that lands is the one preparePolicy compiled
+		if err := in.policy.lands(in.repos, ds, attempt, h); err != nil {
+			return res, err
 		}
 		var out []decision
 		res.Dropped = []string{}

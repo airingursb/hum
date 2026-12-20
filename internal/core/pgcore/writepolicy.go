@@ -32,6 +32,11 @@ func (s *Service) writeDeny(c core.Caller, p string, d core.Decision) error {
 			msg = fmt.Sprintf("key %s cannot write %s: the path is at level %d, above the key's max_level %d", c.KeyID, p, d.PathLevel, c.MaxLevel)
 		}
 	case core.DenyAgent:
+		// On a concealed level the reason is not told either: the text
+		// would set an agent rule apart from other denials there.
+		if def, ok := s.levelDef(d.PathLevel); !ok || def.Conceal {
+			break
+		}
 		msg = fmt.Sprintf("key %s cannot write %s: the directory's agent_read condition does not admit this session key", c.KeyID, p)
 	}
 	return withDetails(cerr(apierr.PathForbidden, msg), det)
