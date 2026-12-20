@@ -45,7 +45,9 @@ hum 自带建表：部署的人给一个空的 PG 库（或库里一个空 schem
 | 接入和审计 | `outbox` | 待发事件，和业务写入在同一个事务里写 | 和写请求数同量级，投递完保留 30 天 | 建、用 |
 | 接入和审计 | `webhooks` | 推送地址，连同每个地址的投递进度 | 几十行 | 建、用（原来单列的 `webhook_deliveries` 并进这张表，见 D19） |
 | 规则 | `merge_rules` | 按路径的合并方式（三方合并 / 只追加 / 重新生成…），从 `.hum/merge.yaml` 编译来 | 几百行 | 建、用（三方合并和只追加） |
-| 规则 | `acl_rules` | 目录权限和保密级别，从 `.hum/policy.yaml` 编译来（第十三节） | 几百行 | 不建（v0.1 只看钥匙上的路径范围和操作，见 D25） |
+| 规则 | `acl_rules` | 按主体的目录权限（第十三节） | — | 不建（v0.1 只看钥匙上的路径范围和操作，见 D25；v0.2 也不做按主体的规则，见 D43） |
+| 保密级别（13.4，v0.2） | `policy_sets` + `policy_rules` + `policy_head` | 目录的保密级别和 agent 读的条件，从 `.hum/policy.yaml` 编译来；`policy_head` 是规则的版本号，每个请求查一次 | 几百行 | v0.2 建（0004） |
+| 保密级别（13.4，v0.2） | `levels_used`、`reclassify_jobs` | 写过的级别编号（启动时核对级别配置）；级别变更后的补存作业 | 几行到几千行 | v0.2 建（0004） |
 | 保留策略（6.13） | `retention_rule_sets` | 每次 `.hum/merge.yaml` 的 `retention:` 段被合入，记一行「从第几版起用这一套」；段删掉也记一行（规则数 0） | 几十到几百行 | 建、用（只编译，不回收） |
 | 保留策略（6.13） | `retention_rules` | 按路径的保留策略：保留最近几版、最近几天、导不导出到 git。旧的规则集不删，导出和回收要查「第 N 版时是哪套规则」 | 几百到几千行 | 建、用（导出时跳过这类路径） |
 | 保留策略（6.13） | `pruned_ranges` | 被回收的版本区间：某路径在 [from_seq, to_seq) 之间一直存在、有过几次改动、内容已回收 | 每个配了策略的路径一两行（相邻的区间会并成一行） | 建表，v0.1 一直是空的，回收作业 v0.2 做（见 D32） |
@@ -271,7 +273,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | sha256 | bytea | 非空 | 客户端声明的哈希 |
 | size | bigint | 非空 | 客户端声明的大小（算 git sha1 要先知道大小） |
 | state | smallint | 非空 | 1 接收中，2 已收齐待校验，3 已校验，4 已挂到路径，5 作废（哈希对不上、过期） |
-| staging_key | text | 非空 | 对象存储里的暂存位置 `staging/{draft_id}/{upload_id}` |
+| staging_key | text | 非空 | 对象存储里的暂存位置 `staging/l{level}/{draft_id}/{upload_id}`，级别取草稿声明范围里最高的一档（v0.2，13.4）；之前写的没有 `l{level}` 段 |
 | multipart_id | text | 可空 | 分块直传时 S3 的分块上传编号（以后做，给 100 MB 以上的上传用） |
 | git_sha1, is_text, compression, stored_size | — | 可空 | 校验时算出来，归档时抄进 blobs |
 | created_at, expires_at | timestamptz | 非空 | 没挂上路径的，过期后进回收（建议宽限 7 天；v0.1 不做暂存区回收） |
@@ -521,9 +523,19 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | allow_auto_merge | boolean | 非空，默认 true | false = 这里只要发生自动合并就退回评审（第十四节的需人审、高风险目录会把它设成 false）。v0.1 一直是 true |
 | source_seq | bigint | 非空 | 来自哪个版本的 merge.yaml |
 
-### acl_rules：目录权限和保密级别（第十三节）
+### policy_sets、policy_rules、policy_head：保密级别（第十三节，v0.2）
 
-字段：`rule_id, prefix, level, principal, perms, ai_read, deny, source_seq`，从每个仓的 `.hum/policy.yaml` 编译来，写法在 13.2。v0.1 不建这张表（D25），权限只看钥匙的 `paths` 和 `ops`。规则永远按**当前**版本的策略判，读历史版本也一样（8.3）。
+从每个仓的 `.hum/policy.yaml` 编译来，写法在 13.2，表在 `migrations/0004_levels.sql`。v0.1 不建（D25），权限只看钥匙的 `paths` 和 `ops`。v0.2 不做按主体的规则，所以不叫 `acl_rules`、没有主体和权限位两列（D43）。规则永远按**当前**版本的策略判，读历史版本也一样（8.3）。
+
+| 表 | 字段 | 说明 |
+|---|---|---|
+| policy_sets | 主键 `(repo_id, source_seq)`，`default_level`、`rule_count`、`file_sha256`、`created_at` | 每次合入改了编译结果就记一行；判定只用每个仓 `source_seq` 最大的那一行；旧的留着查审计、算哪些前缀变了级别 |
+| policy_rules | 主键 `(repo_id, source_seq, ord)`，`prefix`（绝对路径，以 `/` 结尾）、`level`（空 = 继承）、`agent_read`（0 继承上级，默认值；1 允许 2 要标签 3 不许）、`agent_labels` | 最长前缀匹配 |
+| policy_head | 单行，`version`、`updated_at` | 改了规则的合入在同一个事务里推进；每个请求比一次，不一样就重载（13.3） |
+| levels_used | 主键 `level`，`first_used` | 写进过 `blobs` 的级别编号；级别配置里缺了其中一个，humd 拒绝启动（另外几处启动时核对的级别列见 13.4） |
+| reclassify_jobs | 主键 `job_id`（`j_` + ULID），`prefix`、`from_level`、`to_level`、`source_seq`、`state`（1 待做 2 在做 3 做完 4 被取代 5 失败）、`phase`、`cursor_path`、`cursor_text`、`copied`、`skipped`、`last_error`、时间列 | 级别变更后把前缀下历史和草稿里的内容补存到新级别（13.4），断点续做。阶段 1（各条线的历史）按 `paths.path_id` 分批，`cursor_path` 记做到哪；阶段 2（草稿和上传）用 `upload_id`/`draft_id` 当游标，是文本，放不进 `cursor_path`，记在 `cursor_text`（K-5 用） |
+
+`access_keys.max_level`、`blobs.level` 在 0001 就有，v0.2 起才按它们判；`repos.export_max_level` 是 0004 加的。
 
 ### repos：仓
 
@@ -542,6 +554,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | legacy_ref_id | smallint | 可空 | 旧历史在哪条旧历史线（refs.ref_id，名字是 `legacy/<仓名>`） |
 | cutover_seq | bigint | 可空 | 在 main 的哪个版本切成 hum 为源头（导入快照那个变更集，kind 3） |
 | last_exported_seq, last_exported_sha | bigint, bytea | 可空 | 导出到哪了；上一个导出的 git 提交号是下一次导出的父提交 |
+| export_max_level | smallint | 可空 | 导出到 git 时允许的最高保密级别，仓里有路径高于它就拒绝导出；空 = 部署默认（0004，D43） |
 | created_at | timestamptz | 非空 |  |
 
 `remote_url`、`default_branch`、`export_rule_version` 三列是迁移文件比早一版的 6.9 多出的。
@@ -1230,7 +1243,7 @@ humd 里的后台循环，拿租约 `retention-prune`（6.8 的 `leases`），�
 
 每个事务的第一条语句续租并核对：`UPDATE leases SET until = 当前时间 + 租约时长, version = version + 1 WHERE name = 'retention-prune' AND holder = 本实例`，改到的不是 1 行就回滚、这一轮结束。作业里和当前时间比较的地方都用作业传进来的时间，不用数据库的 `now()`。一步一步：
 
-1. **排队**。待处理队列 `retention_queue`（每个路径一行，带到期时间 `due_at`）记下「这个路径什么时候要再看一次」。两路往里排：① 增量：从 `retention_progress.last_seq` 往后读 `changeset_files`，改过、而且当时匹配某条保留策略的路径排进去，马上到期；② 规则集变了：把仓里匹配新规则集的文件路径分批全部排进去（一次最多 `RetentionSweepPaths` 个，游标记在 `retention_progress`），这样规则收紧后不再被写的路径也会被处理。全扫游标的比较和排序都用 `COLLATE "C"`（按字节序），或者改用 `path_id` 当游标：库的默认排序规则下排序和比较可能对不上，会漏路径或重复扫（#132，D42）。处理完一个路径后（第 3 步），因最短保留期或 `keep_days` 留下的版本，按其中最早到期的时间重新排队；因受保护版本留下的，一天后再看；都不是就删掉队列行。所以只配了 `keep_versions` 的路径、写了几版就不再写，旧版本也会到期回收。不再每天全扫。
+1. **排队**。待处理队列 `retention_queue`（每个路径一行，带到期时间 `due_at`）记下「这个路径什么时候要再看一次」。两路往里排：① 增量：从 `retention_progress.last_seq` 往后读 `changeset_files`，改过、而且当时匹配某条保留策略的路径排进去，马上到期；② 规则集变了：把仓里匹配新规则集的文件路径分批全部排进去（一次最多 `RetentionSweepPaths` 个，游标记在 `retention_progress`），这样规则收紧后不再被写的路径也会被处理。全扫游标是 `path_id`（`retention_progress.sweep_after_id`），按主键顺序扫：全扫只要求每个路径覆盖一次；用路径文本时，排序规则不同会漏路径或重复扫，`COLLATE "C"` 又用不上索引（D42）。处理完一个路径后（第 3 步），因最短保留期或 `keep_days` 留下的版本，按其中最早到期的时间重新排队；因受保护版本留下的，一天后再看；都不是就删掉队列行。所以只配了 `keep_versions` 的路径、写了几版就不再写，旧版本也会到期回收。不再每天全扫。
 2. **按路径定「留哪些」**。保留几版、几天，用主线头那一套规则；资格（下面倒数第二条）按每一版当时的规则集判。一个路径匹配几条规则时取 `Ord` 最小的那条（也就是文件里最靠上的那条）；结尾的 `**` 匹配一段或多段，不匹配零段。回收作业、`GET /retention`、git 导出（12.11）都用 `merge.RetentionMatcher` 判，三处对同一个路径判出同一条规则（#131，D42）。**主线头的规则集里这个路径已经没有规则了（规则删了或改窄了），整个路径都不回收**，删掉它的队列行。否则读这个路径在主线上的全部区间行。下面任一条满足就留：
    - 最新的那一行（不管还有没有效）；
    - 最近 `keep_versions` 行；
@@ -1248,7 +1261,11 @@ humd 里的后台循环，拿租约 `retention-prune`（6.8 的 `leases`），�
 
 几点说明：
 
-- 中途挂了没关系：每批是一个事务。删对象在事务里、拿着 `blobs` 的行锁做：核完引用到删之间没有空档。写入方要复用一份 `reclaim_after` 或 `reclaimed_at` 不为空的内容时，按哈希顺序加行锁、重新写对象、清空这两列，不直接复用（否则会指向已删的对象）。删完了但事务没提交，下一轮再核、再删一次（删不存在的对象没事）。
+- 中途挂了没关系：每批是一个事务。删对象在事务里、拿着 `blobs` 的行锁做：核完引用到删之间没有空档。删完了但事务没提交，下一轮再核、再删一次（删不存在的对象没事）。
+- 写入方复用已有内容（按内容去重命中 `blobs` 里已有的一行）分两种情况（D42 Q11）：
+  - **已打标记**（`reclaim_after` 或 `reclaimed_at` 不为空）：按哈希顺序加 `blobs` 行锁，在锁下重新写对象、清空这两列，不直接复用（否则会指向已删或马上要删的对象）。第 4 步取行用 `FOR UPDATE SKIP LOCKED`，和写入方拿的是同一把行锁，两边互斥。`copy_from` 复制的内容已打标记时也走这条路径（#162 评审）。
+  - **未打标记**（`reclaim_after` 为空）：不加锁。前提是写入事务在宽限期内提交：第 4 步只取 `reclaim_after <= 当前时间` 的行，而 `reclaim_after` 至少比打标记的时间晚一个宽限期，所以写入方读到「未打标记」之后，这一行最早也要过一个宽限期才会被取到；那时写入事务已经提交，核引用时能看到它写下的 `draft_files` 等引用，不删。宽限期默认 7 天，远大于任何写入事务的时长。
+  - 回收作业和写入方的事务都显式用 READ COMMITTED：第 4 步拿到行锁后核引用的语句，看得到在它之前提交的写入。
 - 为什么区间行马上删、内容等宽限期：区间行删了，读的人马上拿到明确的 410；内容晚几天删，给「刚好在路上」的读请求和缓存留余地，也给误配规则时留一个抢救窗口。
 - **规则配错了怎么恢复**：合入错规则后最短保留期（24 小时）内，再合一次改回来就行。已经开始回收、还在宽限期内：先 `POST /admin/retention:hold`（`hum retention hold`）暂停这个仓，返回时这个仓没有在途批次、之后不再删任何对象；改回规则；按部署手册（#134，`deploy/retention.md`）用 SQL 从 `changeset_files` 重建区间行、删掉对应的 `pruned_ranges`、清掉 `reclaim_after`；再 `release`。宽限期过了，还能在对象存储旧版本的保留期内取回对象（第十六节）。两者都过了就回不来，只剩变更记录和哈希。恢复接口（`POST /admin/retention:restore`）放到 v0.3。
 - **对象存储开了版本保留时**（16.3）：删对象只加删除标记，旧版本还占空间。要给旧版本对象配生命周期规则（建议保留 30 天后清除），回收才真正省空间。怎么配见部署手册（#134，`deploy/retention.md`）。

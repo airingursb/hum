@@ -360,21 +360,52 @@
 - **Q6 规则配错后的恢复**：v0.2 只做暂停接口、宽限期和运维 SQL 手册；恢复接口 `POST /admin/retention:restore` 放到 v0.3。
 - **Q7 回退窗口存在哪**：`repos.retention_hold_until`、`retention_hold_reason`，和管理员手动暂停共用。管理接口 `GET /admin/retention`、`POST /admin/retention:hold`、`POST /admin/retention:release`，权限照 `POST /exports`、`POST /imports`：钥匙要带 admin（否则 403 `OP_FORBIDDEN`），钥匙的 paths 要盖住整个仓前缀 `/<仓>/`（否则 403 `PATH_FORBIDDEN`）。hold 的 `until` 必须晚于现在，否则 400 `INVALID_ARGUMENT`；hold、release 的 `x-hum-errors` 按现有写接口带上 `TOO_LARGE`、`UNAVAILABLE`（siyao），`GET /admin/retention` 照 `GET /exports/{id}` 带 `UNAVAILABLE`。
   - hold 的副作用：只要有一个仓在暂停，整个部署都不删对象（Q15，状态里 `reclaim_held` 为真），不只是这个仓。停删只推迟删除，不丢数据；没有仓在暂停后照常删。
-  - 待 Airing 确认：hold 是否要求钥匙覆盖 `/`。当前写法是覆盖该仓前缀即可（停删只推迟删除、不丢数据）。
+  - hold 只要求钥匙覆盖该仓前缀（Airing 在 #135 确认）。`until` 最多比现在晚 `HUM_RETENTION_MAX_HOLD`（部署配置，默认 30 天），超过回 400 `INVALID_ARGUMENT`：一把只管一个仓的 admin 钥匙不能把整个部署的删除无限期停下。
 - **Q8 旧历史线 `legacy/*`**：不回收。
 - **Q9 草稿的哪些基线受保护**：开着的草稿当前的 `base_seq`，叠草稿沿链取到底；历史修订的基线不算。
 - **Q10 默认开不开**：默认关，部署配置 `HUM_RETENTION=on` 才跑；不加「马上跑一轮」的接口。`GET /admin/retention` 的结果带 `enabled`（作业开没开）和 `reclaim_held`（因为某个仓在暂停，删内容整步跳过）（siyao）。
   - 结果里队列、`last_seq`、`pruned_ranges`、`pruned_changes` 是这个仓的；`reclaim_pending`、`reclaim_pending_bytes`、`reclaimed` 是**所有仓合计**，每个仓查到的都一样。原因：`blobs` 不记仓，`pruned_ranges` 没有内容哈希列，同一份内容还可能被几个仓共用，按仓分不出来（和 Q15 整步跳过是同一个原因）。
-- **Q11 删对象在事务里还是事务外**：在事务里，拿着 `blobs` 行锁删。写入方复用 `reclaim_after` 或 `reclaimed_at` 不为空的内容时，按哈希顺序加行锁、重新写对象、清空这两列。
+- **Q11 删对象在事务里还是事务外**：在事务里，拿着 `blobs` 行锁删。写入方复用已有内容分两种情况（#162 审查）：
+  - 复用已打标记的行（`reclaim_after` 或 `reclaimed_at` 不为空）：按哈希顺序加 `blobs` 行锁，在锁下重新写对象、清空这两列。回收作业取行用 `FOR UPDATE SKIP LOCKED`，两边拿同一把行锁，互斥。`copy_from` 复制的内容在 `blobs` 里已打标记时，也走这条加锁的路径，不直接复用（#162 评审）。
+  - 复用未打标记的行（`reclaim_after` 为空）：不加锁。前提是写入事务在宽限期内提交。回收作业只处理 `reclaim_after <= 当前时间` 的行，`reclaim_after` 至少比打标记的时间晚一个宽限期；写入方读到「未打标记」之后，这一行最早也要过一个宽限期才会被回收作业取到，那时写入事务已经提交，回收作业核引用时能看到它写下的引用，不删。宽限期默认 7 天，远大于任何写入事务的时长。
+  - 回收作业和写入方的事务都显式用 READ COMMITTED：回收作业拿到行锁后核引用的语句，看得到在它之前提交的写入。
 - **Q12 `retention.pruned` 带不带路径**：带。`data` 是 `{repo, rule_set_seq, path_count, version_count, bytes, from_seq, to_seq, files, files_truncated}`：数量字段不叫 `paths`（别的事件里 `paths` 都是路径数组）；路径清单照 `changeset.merged` 叫 `files`，最多 200 个，`files_truncated` 必填；版本范围用整数 `from_seq`、`to_seq`。按钥匙过滤（D38）时只删 `files` 里看不到的路径，数量和范围是整批的（siyao）。
 - **Q13 `oldest_kept` 的意思**：这个路径在主线区间表里最早那一行的版本，和 `GET /retention`、8.6 的例子一致（siyao）。
 - **Q14 对象存储旧版本**：部署文档要求给旧版本对象配生命周期规则，建议保留 30 天后清除，怎么配见部署手册（#134，`deploy/retention.md`，还没合）。
 - **Q15 有仓暂停时删内容**：v0.2 整步跳过；prune 照常。
 - **规则匹配**（#131）：一个路径匹配多条规则时取 `Ord` 最小的那条；结尾的 `**` 匹配一段或多段，不匹配零段（`docs/**` 不匹配名叫 `docs` 的文件）。回收作业、`GET /retention`、git 导出统一用 `merge.RetentionMatcher`，三处对同一个路径判出同一条规则。
-- **全扫游标**（#132）：规则集变化后的全扫按路径分批，游标记在 `retention_progress`。游标比较和排序都用 `COLLATE "C"`（按字节序），或者改用 `path_id` 当游标；不能用库的默认排序规则，否则排序和比较不一致时会漏路径或重复扫。
+- **全扫游标**（#132）：规则集变化后的全扫按路径分批，游标记在 `retention_progress.sweep_after_id`，存 `path_id`，按主键顺序扫。全扫只要求每个路径覆盖一次，顺序没有语义；按路径文本排序时，库的默认排序规则下排序和比较可能对不上，会漏路径或重复扫，`COLLATE "C"` 又用不上索引（#144 审查），所以用 `path_id`。游标之后插入、`path_id` 更小的路径由增量那一路覆盖。
 - **审计和事件**：`PruneBatch` 删了区间行（`Rows > 0`）才写一条 `retention.prune` 操作记录和一条 `retention.pruned` 事件；一行没删的批次两样都不写。作业没有钥匙，这两条的操作人都写系统身份 `principal=app:humd`（合 `Principal` 的格式 `app:<名字>`），事件 `actor` 的其它字段为空。
 - Go 接口：占位的 `core.RetentionAdmin` 改名 `core.RetentionJobs`（`EnqueueRetention`、`PruneBatch`、`ReclaimBlobs`、`RetentionRepos`，都带 `RetentionRun{Holder, Now, LeaseTTL}`），只有 humd 调；另加 `core.RetentionAdmin`（`RetentionStatus`、`HoldRetention`、`ReleaseRetention`）给接入层。作业里和当前时间比较的 SQL 都用 `RetentionRun.Now`。每个作业事务开头续租并核对 `retention-prune` 租约，核不上回 `core.ErrRetentionLeaseLost`。`ErrRetentionLeaseLost` 是普通的哨兵错误，不是 `*core.Error`，只在 humd 的循环里用 `errors.Is` 判，不会传到 API。
 - **为什么两个接口都不嵌进 `core.Service`**（和 #119 提案 3a 不同，3a 是嵌进去）：`core.Service` 是 pgcore 对外的整体接口，`var _ core.Service = (*Service)(nil)` 要求 pgcore 全部实现；接入层的 `api.Core`、git 桥都从它取一部分用。`RetentionJobs` 没有 `Caller`、不判权限、每个事务要续租，只该 humd 的后台循环调，放进 `core.Service` 就成了拿到服务的谁都能调的入口，所以 humd 用 pgcore 的具体类型调它。`RetentionAdmin` 只有接入层用；嵌进 `core.Service` 的话，这份只有接口的 contract 一合，pgcore 就编不过（实现在后面几步才写），所以也不嵌。`api.Core` 加嵌 `core.RetentionAdmin` 放在 R7，和三个管理接口的处理函数、pgcore 的实现一起到位。
 - 接入层要跟着改（R7）：`internal/api` 的事件类型白名单和 `cmd/hum` 加 `retention.pruned`，否则 `types=` 过滤和 webhook 订阅回 400；`VersionPrunedDetails` 的 `pruned`、`oldest_kept` 为空时不输出；`api.Core` 加嵌 `core.RetentionAdmin`。
 - **合入顺序**：R7（`VersionPrunedDetails` 为空的字段不输出）要在任何会对草稿场景回 410 的 pgcore 代码之前合入，或者和它在同一个版本里合入。否则草稿场景的 410 会带出空的 `pruned`、`oldest_kept`，不合 openapi。
 - 新初值见 D26 表。
+
+### D43. 目录保密级别：v0.2 的做法（#130，Airing 定，接入层几条 siyao 定）
+
+- 背景：第 13.2～13.5 节写了级别、策略文件和遮蔽，第 20 节 v0.2 要做。#130 的提案列了 13 个待定问题，Airing 同意全部推荐；siyao 补了接入层几条（下面标「siyao」的），和提案原文不一样的地方以这里为准。
+- **决定：**
+  - **级别**：档数、名字、每档是否隐藏（`conceal`）、归档是否固定耗时（`constant_time_archive`）、存储位置放部署配置 `HUM_LEVELS_FILE`；不给就是默认三档 0 public / 1 internal / 2 restricted，路径和新钥匙默认 1，只有 2 隐藏（第 23 节第 12 题选 B）。接口里级别一律是整数；响应里不带 `*_name`，客户端查 `GET /levels`（siyao）。
+  - **Q1 不做按主体的规则**：v0.2 不做 13.2 的 `read:`/`write:` 主体列表和 `group:`。「明确给了谁」= 签发方给钥匙 `max_level` 加上路径范围。表叫 `policy_rules`，不叫 `acl_rules`；以后要主体再加表。
+  - **Q2 子目录不能比上级低**，解析报 `INVALID_ARGUMENT`（`ConfigInvalidDetails`，`reason: below_parent_level`）。`.hum/policy.yaml`、`.hum/merge.yaml` 本身的级别 = 文件里出现的最高级别，读不到最高级别的人看不到这两个文件。
+  - **规则没写 `agent_read` 就继承上级**：取前缀更短、写了 `agent_read` 的那条，都没写就是允许。表里 `policy_rules.agent_read` 存 0 表示继承（`core.AgentInherit`，列默认值 0），不能存成 1（允许）：否则从表重载规则时，只写了级别的子目录会把上级的 `deny` 放开。
+  - **Q3 子钥匙的 `labels`**（siyao）：不写照旧继承父钥匙的，写 `{}` 表示不带；写了就必须是父钥匙 labels 的子集（键值都一样），带 `admin` 的可以任意给；否则 403 `OP_FORBIDDEN`、`need: admin`。检查放 `internal/auth` 的 `CheckNarrower`。
+  - **Q4 `admin` 不越过级别**：`admin` 管操作，不管内容级别。现有「`admin` 直接放行」「钥匙盖住 `/` 直接放行」的地方都要先看级别。
+  - **Q5 一个文件都看不到的变更集**回 200 占位（siyao）：openapi 里是单独的 `HiddenChangeset`（`hidden: true`、`ref`、`seq`、`created_at`），和 `Changeset` 用 `oneOf`，不放宽 `Changeset` 的必填字段。`HistoryEntry` 不加 `hidden`：历史本来就是按能读的路径查的。
+  - **Q6 写入不隐藏**：往隐藏级别写、钥匙不够，回 403 `PATH_FORBIDDEN`，details 不带级别。
+  - **Q7**：`constant_time_archive` 的级别归档时已有同样内容也照样拷一次，新旧内容耗时一致（13.5 第 5 条）。隐藏级别的大文件照样签 5 分钟的下载地址；v0.2 不做经 humd 转发的下载。
+  - **Q8 不加错误码**（siyao 定细节）：`PathForbiddenDetails` 的 `need` 仍是 `Op`（read/write/issue），级别另放 `need_level`、`path_level`（整数），只在不隐藏的级别上填；隐藏级别读不到回 404，不带 details。
+  - **判定顺序**（siyao 改了提案 4.4 第 4 步）：钥匙路径范围盖不住，一律 403 `PATH_FORBIDDEN`，不论级别，免得只管 `/kb/docs/` 的钥匙拿 404/403 的差别猜出 `/kb/` 下受限目录的名字；盖住了但级别或 agent 条件不过：隐藏级别当作不存在（单读 404、批量 `exists: false`、列目录不出现），其余 403 `PATH_FORBIDDEN`；只有级别检查不过才带 `need_level`、`path_level`，agent 条件不过不带（级别够，带了也不说明该改什么）。
+  - **Q9** 级别上调后低级别里的旧副本 v0.2 不删，归 v0.3 的垃圾回收，按（sha256, level）核引用。上调后一段时间里低级别的桶还留着受限内容的副本（只有服务端读得到），运维要知道。
+  - **Q10 导出**：每个仓一个 `repos.export_max_level`（0004 加列），仓里有路径高于它就拒绝导出（403 `PATH_FORBIDDEN`）。不做「导出时跳过受限路径」，那样提交号会随当前级别变（12.4）。设置入口：`POST /repos` 加可选字段 `export_max_level`，以及 `humd repo create --export-max-level`（siyao 做）。
+  - **Q11 规则刷新**：每个请求查一次 `policy_head.version`（可以并进 `Authenticate` 那条查询，一次往返），和内存里的不一样就重载；`policy.changed` 事件只用来提前加载。合入在预检时记下 `policy_head.version`，事务里发现变了就回 409 `REF_MOVED`，客户端用同一个幂等键重试。
+  - **Q12 判定函数**放新包 `internal/core/policy`（`Compile`、`CanRead`、`CanReadDir`、`CanWrite`），pgcore、`internal/store` 的事件过滤、校验作业都 import 它；`internal/auth` 继续不依赖 `internal/core`。类型和接口在 `internal/core/policy.go`。
+  - **Q13 已有钥匙**：迁移不改数据，已有钥匙（包括管理员的）`max_level` 都是 1。为了已有部署能签出第一把 2 级的钥匙（siyao）：带 `admin` 的钥匙可以签高于自己级别的钥匙，上限是配置里最高的一档，记审计；`admin` 钥匙自己仍按自己的 `max_level` 读。不带 `admin` 的，`max_level` 高于自己回 403 `PATH_FORBIDDEN`（`need: issue`、`need_level`）。
+  - **管理接口**统一 `/admin/` 前缀（siyao）：补存作业的进度是 `GET /admin/reclassifications`，分页用 `cursor`/`limit`/`next_cursor`（9.8）。
+  - **事件**：加 `policy.changed`、`reclassify.done` 两个类型，和别的事件一样按订阅钥匙**现在**能读的路径过滤（D38）。`internal/api/events.go` 的 `eventTypes` 和 `cmd/hum/events.go` 也要加，否则 `types=` 过滤和推送订阅会回 400（siyao 在 I-6 做）。
+  - **启动检查**：humd 启动时核对级别配置，库里用到的级别编号有一个不在配置里就拒绝启动：`levels_used`、`access_keys.max_level`、当前生效的策略（每个仓 `source_seq` 最大那一组的 `policy_rules.level`、`policy_sets.default_level`）、`repos.export_max_level`。只查前两处的话，删掉一档后判定和导出会碰到不认识的编号（13.4）。
+  - **限流**：#92 已经按字节计上传（`upload_bytes`），不用改；#108 以后重传变多（D41），按次数计会误伤，所以要一直按字节。
+- 对象 key：`blobs/l{level}/…` 不变；暂存区改成 `staging/l{level}/{draft_id}/{upload_id}`，级别取草稿声明范围里最高的一档（没声明范围或范围里有隐藏级别就取最高档）。由 `internal/store` 按前缀路由到各级别的桶或目录。
+- 编号：D41 在 #108 的分支上还没进 `main`，D42 是回收作业（#129），这条从 D43 编。
+- 影响：0004 迁移、openapi、`docs/errors.md`、`internal/core` 的类型和接口在 #130 C-0 里一起改；pgcore 的实现（K-0～K-5）、接入层（I-6、I-7）、存储（S-1～S-5）各自开 issue。设计稿 6.1、6.5、6.8、7.3、8.1、8.3、9.2、9.3、9.7、9.8、13.2、13.3、13.4、13.5、15.2、22 节随这一条改了。

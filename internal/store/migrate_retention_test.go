@@ -98,12 +98,9 @@ func TestMigrate0003UpDownUp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	v, err := store.Migrate(ctx, db.Pool, nil)
-	if err != nil {
+	// Stop at 3: 0004 changes column comments this test compares.
+	if err := store.MigrateUpTo(ctx, db.Pool, 3); err != nil {
 		t.Fatal(err)
-	}
-	if v != 3 {
-		t.Fatalf("version after up = %d, want 3", v)
 	}
 	up := schemaShape(t, db)
 	for _, want := range []string{
@@ -170,8 +167,8 @@ func TestMigrate0003UpDownUp(t *testing.T) {
 		t.Fatalf("progress row after down: last_seq=%d, %v", lastSeq, err)
 	}
 
-	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 3 {
-		t.Fatalf("up again = %d, %v", v, err)
+	if err := store.MigrateUpTo(ctx, db.Pool, 3); err != nil {
+		t.Fatalf("up again: %v", err)
 	}
 	sameShape(t, "after up again", up, schemaShape(t, db))
 	// The cursor column is back, NULL for the surviving row, and writable.
