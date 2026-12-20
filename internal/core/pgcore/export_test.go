@@ -33,7 +33,7 @@ func (e *env) exportState(repo string) (seq int64, sha *core.SHA1, version *int1
 func TestRecordExport(t *testing.T) {
 	e := newEnv(t)
 	e.importChain()
-	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
 	must(t, err)
 	e.repo("ops")
 	a := e.agent("/kb/", "/ops/")
