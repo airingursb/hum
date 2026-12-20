@@ -1,65 +1,65 @@
 # AGENTS.md
 
-给在这个仓里干活的 agent（Claude Code、Codex 等）和人看的规矩。`CLAUDE.md` 是指向本文件的软链，只改这一份。
+Rules for agents (Claude Code, Codex, etc.) and people working in this repo. `CLAUDE.md` is a symlink to this file; edit only this one.
 
-## hum 是什么
+## What hum is
 
-给 agent 用的版本化文件库，代码和文档都能放：内容只在服务端放一份，人和很多 agent 同时往里写，每次改动都有版本。服务端 `humd`，命令行 `hum`，Go 写。目录结构和怎么跑见 [README.md](./README.md)。
+A versioned file store for agents, for both code and docs: content is stored once on the server, people and many agents write to it at the same time, and every change is versioned. Server `humd`, CLI `hum`, written in Go. See [README.md](./README.md) for the layout and how to run it.
 
-## 动手前先读
+## Read before you start
 
-1. [README.md](./README.md)：目录结构、怎么构建。
-2. [docs/design/](./docs/design/)：设计稿，改到哪一块就先读哪一节。
-3. [docs/DECISIONS.md](./docs/DECISIONS.md)：已定和待定的取舍。和设计稿冲突时以已定的 DECISIONS 为准。
+1. [README.md](./README.md): layout, how to build.
+2. [docs/design/](./docs/design/): the design doc; read the section for whatever part you are changing.
+3. [docs/DECISIONS.md](./docs/DECISIONS.md): decided and open trade-offs. When it conflicts with the design doc, the decided DECISIONS entries win.
 
-## 改动规矩
+## Change rules
 
-- **接口先改定义**：改接口先改 `api/openapi.yaml`，再改代码。
-- **表结构只加新迁移**：`migrations/` 里已经合进 main 的文件不改，改表就新建下一个编号的文件，Up 和 Down 都要写。
-- **错误码三处一致**：`internal/apierr/codes.go`、`api/openapi.yaml` 的 `ErrorCode`、`docs/errors.md`，加一个码三处都要加。
-- **改了设计就改文档**：行为和设计稿不一样了，同一个提交里改 `docs/design/` 对应那一节，或在 `docs/DECISIONS.md` 加一条。
-- **提交前跑**：
+- **Change the API definition first**: to change the API, change `api/openapi.yaml` first, then the code.
+- **Schema changes only add new migrations**: do not edit files in `migrations/` that are already merged into main. To change tables, add a file with the next number, with both Up and Down.
+- **Error codes agree in three places**: `internal/apierr/codes.go`, `ErrorCode` in `api/openapi.yaml`, and `docs/errors.md`. A new code goes in all three.
+- **Change the design, change the docs**: if behavior no longer matches the design doc, update the matching section of `docs/design/` in the same commit, or add an entry to `docs/DECISIONS.md`.
+- **Run before committing**:
   ```sh
-  gofmt -l .          # 没有输出才对
+  gofmt -l .          # should print nothing
   go vet ./...
   go build ./...
   go test ./...
   ```
-  改了 `api/openapi.yaml` 再跑 `npx @redocly/cli lint api/openapi.yaml`。
+  If you changed `api/openapi.yaml`, also run `npx @redocly/cli lint api/openapi.yaml`.
 
-## 提交信息：Conventional Commits
+## Commit messages: Conventional Commits
 
-格式：
+Format:
 
 ```
-<类型>(<范围>): <一句话说做了什么>
+<type>(<scope>): <one line saying what was done>
 
-<正文：为什么这么改，可选>
+<body: why the change was made, optional>
 
-<脚注：关联、不兼容说明、Co-Authored-By，可选>
+<footer: references, breaking change notes, Co-Authored-By, optional>
 ```
 
-- **类型**只用这几个：
+- **Types**: use only these:
 
-  | 类型 | 用在 |
+  | Type | Use for |
   |---|---|
-  | `feat` | 新功能 |
-  | `fix` | 修 bug |
-  | `docs` | 只改文档 |
-  | `refactor` | 不改行为的重构 |
-  | `test` | 只加、改测试 |
-  | `perf` | 性能 |
-  | `build` | 构建、依赖、`go.mod` |
-  | `ci` | CI 配置 |
-  | `chore` | 其它杂事 |
+  | `feat` | New feature |
+  | `fix` | Bug fix |
+  | `docs` | Docs only |
+  | `refactor` | Refactoring with no behavior change |
+  | `test` | Adding or changing tests only |
+  | `perf` | Performance |
+  | `build` | Build, dependencies, `go.mod` |
+  | `ci` | CI config |
+  | `chore` | Other chores |
 
-- **范围**写改的是哪块，取目录名：`api`、`core`、`merge`、`store`、`gitbridge`、`audit`、`events`、`auth`、`cli`、`humd`、`migrations`、`deploy`、`design`。跨好几块就不写范围。
-- **标题**用英文，小写开头，祈使句（`add`，不是 `added`），不加句号，不超过 72 个字符。
-- **一个提交只做一件事**。改了接口又顺手修了个无关的 bug，就拆成两个提交。
-- **不兼容的改动**在类型后加 `!`，并在脚注写 `BREAKING CHANGE: <改了什么、怎么迁>`。
-- agent 写的提交在最后加 `Co-Authored-By:` 一行，写清是哪个模型。
+- **Scope** says which part changed, using the directory name: `api`, `core`, `merge`, `store`, `gitbridge`, `audit`, `events`, `auth`, `cli`, `humd`, `migrations`, `deploy`, `design`. If the change spans several parts, omit the scope.
+- **Subject** in English, lowercase first letter, imperative mood (`add`, not `added`), no trailing period, at most 72 characters.
+- **One commit does one thing**. If you changed an API and also fixed an unrelated bug on the side, split it into two commits.
+- **Breaking changes** add `!` after the type and a footer `BREAKING CHANGE: <what changed, how to migrate>`.
+- Commits written by an agent end with a `Co-Authored-By:` line naming the model.
 
-例子：
+Examples:
 
 ```
 feat(core): reject merges whose base is older than the retention window
@@ -71,70 +71,70 @@ feat(api)!: rename BASE_TOO_OLD to BASE_EXPIRED
 BREAKING CHANGE: clients matching on BASE_TOO_OLD must switch to BASE_EXPIRED.
 ```
 
-## 用 issue 分工
+## Splitting work with issues
 
-这个仓由几个人各自带着 agent 同时写，最容易出的事是两边做了同一件事、或改了同一个目录。下面几条就是防这个的。
+Several people, each with their own agents, write this repo at the same time. The most likely accident is two sides doing the same thing, or changing the same directory. The rules below prevent that.
 
-### 一件事一张 issue
+### One issue per task
 
-- 每件要做的事先有一张 issue，写清做什么、对应设计稿哪一节、怎么算做完。改错字、格式这类几分钟的小事可以不开。
-- issue 用标签分归属，和设计稿 19.3 的目录归属一致：
+- Every task starts with an issue that says what to do, which design section it maps to, and what counts as done. Small things that take minutes, like typos and formatting, can skip this.
+- Issues use labels for ownership, matching the directory ownership in design 19.3:
 
-  | 标签 | 归谁 | 目录 |
+  | Label | Owner | Directories |
   |---|---|---|
-  | `core` | 服务端核心 | `cmd/humd/`、`internal/core/`、`internal/merge/` |
-  | `access` | 接入层和客户端 | `cmd/hum/`、`internal/api/`、`internal/auth/`、`internal/events/`、`internal/client/`、`internal/mcpserver/` |
-  | `storage` | git 桥、存储、部署、测试 | `internal/store/`、`internal/gitbridge/`、`internal/audit/`、`migrations/`、`deploy/`、`tests/e2e/`、`testdata/`、`tools/` |
-  | `contract` | 三人一起 | `api/openapi.yaml`、`migrations/0001_init.sql`、`internal/core/*.go` 的接口、`docs/errors.md`、本文件 |
+  | `core` | Server core | `cmd/humd/`, `internal/core/`, `internal/merge/` |
+  | `access` | Access layer and client | `cmd/hum/`, `internal/api/`, `internal/auth/`, `internal/events/`, `internal/client/`, `internal/mcpserver/` |
+  | `storage` | git bridge, storage, deployment, testing | `internal/store/`, `internal/gitbridge/`, `internal/audit/`, `migrations/`, `deploy/`, `tests/e2e/`, `testdata/`, `tools/` |
+  | `contract` | All three together | `api/openapi.yaml`, `migrations/0001_init.sql`, the interfaces in `internal/core/*.go`, `docs/errors.md`, this file |
 
-- 一个版本的 issue 都挂在同名里程碑下（比如 `v0.1`）。大的 issue 拆成子 issue，挂在父 issue 下面。
+- All issues for a version hang under a milestone of the same name (e.g. `v0.1`). Large issues split into sub-issues under the parent issue.
 
-### 动手前先查三处
+### Check three places before you start
 
-人和 agent 都一样，开工前跑一遍：
+Same for people and agents; run this before starting:
 
 ```sh
-gh issue view <号>                  # 有没有人认领（assignee）、评论里有没有人说在做
-gh pr list --state open             # 有没有 PR 在做同一块，包括草稿 PR
-git fetch && git branch -r          # 有没有分支在做同一块（分支名里带 issue 号）
+gh issue view <number>              # is anyone assigned, does any comment say someone is on it
+gh pr list --state open             # is any PR working on the same part, including draft PRs
+git fetch && git branch -r          # is any branch working on the same part (branch names include the issue number)
 ```
 
-三处都没人在做，才认领。**发现已经有人做了一部分，停下来在 issue 里说，不要另写一份。** agent 遇到这种情况要停下来告诉人，不自己决定重写、合并还是丢掉别人的代码。
+Claim it only if nobody is working on it in any of the three places. **If you find someone has already done part of it, stop and say so in the issue; do not write another version.** In that situation an agent must stop and tell a person, and must not decide on its own to rewrite, merge or discard someone else's code.
 
-### 认领和放手
+### Claiming and letting go
 
-- 认领：把自己设成 assignee（`gh issue edit <号> --add-assignee @me`），并在 issue 里留一句「我开始做，分支 `<分支名>`」。
-- 开工后尽早推分支、开草稿 PR（`gh pr create --draft`），正文写 `Closes #<号>`。别人看 PR 列表就知道谁在做什么、做到哪了。
-- 做到一半不做了：在 issue 里说清做到哪、分支留不留，再取消 assignee。
-- 一个人同时认领的 issue 别太多，手上做着的就一两张，其余留给别人挑。
+- Claim: set yourself as assignee (`gh issue edit <number> --add-assignee @me`), and leave a note in the issue: "Starting on this, branch `<branch name>`".
+- Once started, push the branch and open a draft PR early (`gh pr create --draft`), with `Closes #<number>` in the body. Others can see from the PR list who is doing what and how far along it is.
+- If you stop halfway: say in the issue how far you got and whether the branch stays, then remove yourself as assignee.
+- Do not claim too many issues at once: keep one or two in progress and leave the rest for others.
 
-### 别人归属的活
+### Work owned by others
 
-- 不替别人做已经认领的 issue。想帮忙先在那张 issue 里问，对方同意了再动手。
-- 还没人认领、但标签归别人的 issue：先在 issue 里说一声，等对方回复。周末时间紧的话，对方 2 小时没回复可以先做，并在 issue 里写明。
-- 为了联调需要别人那块的临时实现（比如假服务端、桩代码），放在自己的目录或测试文件里，不往对方目录里写正式实现。
-- 做着做着发现要改别人的目录：在对应 issue 里 @ 对方，说要改什么、为什么，对方同意了再改，或请对方改。
+- Do not do an issue someone else has claimed. If you want to help, ask in that issue first and start only after they agree.
+- Unclaimed issues labeled for someone else: say so in the issue first and wait for their reply. When weekend time is tight, if they have not replied in 2 hours you may start, and say so in the issue.
+- Temporary stand-ins for someone else's part needed for integration (e.g. a fake server, stub code) go in your own directory or test files; do not write real implementations in their directory.
+- If you find you need to change someone else's directory: @ them in the relevant issue, say what you want to change and why, and change it only after they agree, or ask them to change it.
 
-### 改共享约定
+### Changing the shared contract
 
-`contract` 那几个文件（接口定义、建表、核心接口、错误码、本文件）三个人都在用：
+The `contract` files (API definition, schema, core interfaces, error codes, this file) are used by all three people:
 
-- 单独一个 PR，不和功能代码混在一起，打 `contract` 标签。
-- 另外两个人都点了同意（approve）才能合。
-- 先合进 `main`，各自的分支再 rebase 上来用，不要在功能分支里顺手改约定。
+- A separate PR, not mixed with feature code, with the `contract` label.
+- It can merge only after both other people approve.
+- Merge into `main` first, then rebase your branches onto it. Do not change the contract on the side in a feature branch.
 
-## 分支和合入
+## Branches and merging
 
-- **`main` 只经 PR 合入**，不直接推，不 force push。合入前 CI 要绿，至少有一个别人点了同意（改共享约定要另外两人都同意）。
-- **分支名** `<人>/<issue 号>-<做什么>`，比如 `airing/12-merge-config`、`siyao/20-api-idem`。一张 issue 一个分支、一个 PR；一个 PR 只关它自己那张 issue。
-- **从最新的 `main` 拉分支**。要叠在别人还没合的 PR 上，就把 PR 的目标分支设成那个分支，并在正文写明「叠在 #<号> 上」；那个 PR 合进 `main` 后，改回目标 `main`。
-- **合入方式用 Squash and merge**：一个 PR 在 `main` 上变成一个提交，提交标题就是 PR 标题，所以 PR 标题也按 Conventional Commits 写，末尾带 `(#<PR 号>)`。
-- **自己的分支**可以 rebase、`git push --force-with-lease`；**别人的分支不推**，有意见在 PR 里评论，或者自己另开分支。
-- **合完就删分支**。草稿 PR 放了几天没动的，在 PR 里问一句还要不要。
-- **联调分支**（比如 `<人>/integration`）只用来把几个没合的 PR 拼在一起试，不往里加新代码，也不合进 `main`。
+- **`main` only takes changes through PRs**: no direct pushes, no force pushes. Before merging, CI must be green and at least one other person must approve (contract changes need both other people).
+- **Branch names** are `<person>/<issue number>-<what>`, e.g. `airing/12-merge-config`, `siyao/20-api-idem`. One branch and one PR per issue; a PR closes only its own issue.
+- **Branch from the latest `main`**. To stack on someone else's unmerged PR, set your PR's target branch to that branch and say "stacked on #<number>" in the body; once that PR merges into `main`, change the target back to `main`.
+- **Merge with Squash and merge**: a PR becomes one commit on `main`, and the commit subject is the PR title. So PR titles also follow Conventional Commits, ending with `(#<PR number>)`.
+- **Your own branches** can be rebased and `git push --force-with-lease`d; **do not push to other people's branches**. Comment on the PR if you disagree, or open your own branch.
+- **Delete branches once merged**. For draft PRs untouched for several days, ask in the PR whether they are still wanted.
+- **Integration branches** (e.g. `<person>/integration`) are only for combining several unmerged PRs to try them together. Do not add new code to them, and do not merge them into `main`.
 
-## 绝对不放进仓的东西
+## Never put in the repo
 
-- 密钥、令牌、钥匙、`.env`。
-- 任何公司或雇主的内部数据：内部系统名、内部域名、统计数字、同事名字、内部文档原文。造数脚本只放通用的生成逻辑，规模参数从命令行传。
-- 从别的项目抄来的代码。可以借鉴别人的思路，不复制代码；照着用到的第三方测试数据要保留它的许可声明（比如 `testdata/golden/` 用的 Apache-2.0 用例）。
+- Secrets, tokens, keys, `.env`.
+- Any company's or employer's internal data: internal system names, internal domains, statistics, coworkers' names, original text of internal documents. Data generator scripts contain only generic generation logic, with scale parameters passed on the command line.
+- Code copied from other projects. You may borrow ideas, but do not copy code. Third-party test data used as-is must keep its license notice (e.g. the Apache-2.0 cases in `testdata/golden/`).
