@@ -326,6 +326,9 @@ func (s *Service) resolve(ctx context.Context, tx q, c core.Caller, spec string)
 			found = append(found, [2]int64{int64(r), seq})
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return rv, nil, internal(err, "resolve git sha")
+		}
 		if len(found) == 0 {
 			return rv, nil, cerrf(apierr.NotFound, "git commit %s is not known", prefix)
 		}
