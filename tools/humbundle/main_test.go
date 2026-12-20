@@ -157,7 +157,7 @@ func TestRunBundlesRepo(t *testing.T) {
 		t.Fatal(err)
 	}
 	big := bytes.Repeat([]byte("0123456789abcdef"), (core.InlineContentLimit/16)+1)
-	bigInfo, err := svc.PutBlob(ctx, int64(len(big)), bytes.NewReader(big))
+	bigInfo, err := svc.PutBlob(ctx, 1, int64(len(big)), bytes.NewReader(big))
 	if err != nil {
 		t.Fatal(err)
 	}

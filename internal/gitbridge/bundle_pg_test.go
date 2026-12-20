@@ -36,6 +36,7 @@ type bundleEnv struct {
 	admin   core.Caller
 	objects *store.FSStore
 	bridge  *gb.Bridge
+	db      *pgtest.DB
 }
 
 func newBundleEnv(t *testing.T) *bundleEnv {
@@ -62,7 +63,7 @@ func newBundleEnv(t *testing.T) *bundleEnv {
 		t.Fatal(err)
 	}
 	b := gb.New(svc, gb.Config{WorkDir: t.TempDir(), Committer: gb.Identity{Name: "hum", Email: "hum@noreply.example.com"}})
-	return &bundleEnv{svc: svc, admin: admin, objects: objects, bridge: b}
+	return &bundleEnv{svc: svc, admin: admin, objects: objects, bridge: b, db: db}
 }
 
 // git runs git in dir with a fixed, host-independent environment.
@@ -441,12 +442,25 @@ func TestBundleRemoteWithoutHistory(t *testing.T) {
 	if _, err := e.bridge.Import(ctx, e.admin, gb.ImportRequest{Repo: name, RemoteURL: src.dir}); err != nil {
 		t.Fatalf("import: %v", err)
 	}
+	// Import records where it came from (repos.remote_url, 12.4), and Bundle
+	// falls back to that remote when none is given.
+	res, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Key: "backup/recorded.bundle"})
+	if err != nil {
+		t.Fatalf("bundle from the recorded import remote: %v", err)
+	}
+	if res.Remote == "" || res.SourceHead == "" {
+		t.Fatalf("bundle %+v, want the recorded remote and the imported head", res)
+	}
+	// A repo imported before the remote was recorded has none to fall back to.
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE repos SET remote_url = NULL, export_remote = NULL WHERE name = $1`, name); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name}); err == nil {
 		t.Fatal("bundle of an imported repo with no remote succeeded")
 	}
 	empty := filepath.Join(t.TempDir(), "empty.git")
 	bgit(t, filepath.Dir(empty), "", "init", "-q", "--bare", empty)
-	_, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Remote: empty, Key: "backup/x.bundle"})
+	_, err = e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Remote: empty, Key: "backup/x.bundle"})
 	if err == nil || !strings.Contains(err.Error(), "imported head") {
 		t.Fatalf("bundle from a remote without the history: %v", err)
 	}

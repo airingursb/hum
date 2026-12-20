@@ -61,8 +61,11 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 | `webhooks` | 订阅和投递游标；`secret_enc` 是用 `HUM_MASTER_KEY` 加密的签名密钥密文，原样导出（见下面「恢复到新机器」） |
 | `merge_rules`、`retention_rule_sets`、`retention_rules` | 由 `.hum/merge.yaml` 编译来的规则；能从内容重算但要读对象存储、跑解析器，量小，直接导 |
 | `git_map`、`git_commits` | git 提交到变更集的映射、导入提交的原始元数据（12.2，要永久保留，按 sha 重建旧提交）；`git_map` 的导出行会补旧 seq，没有单调列，所以整表 |
-| `pruned_ranges`、`retention_progress` | 保留策略回收过的范围（重算区间表后要据此删掉已回收的区间）和进度 |
+| `pruned_ranges`、`retention_progress`、`retention_queue` | 保留策略回收过的范围（重算区间表后要据此删掉已回收的区间）、进度和待处理队列（0003）；队列和进度在同一个快照里，不导队列的话备份时已排队、还没到期的路径恢复后就没人再回收了 |
 | `bridge_jobs` | 导入/导出作业的状态和进度 |
+| `policy_sets`、`policy_rules`、`policy_head` | 由 `.hum/policy.yaml` 编译来的保密级别规则和它们的版本号（0004）；`policy_head` 和规则在同一个快照里，恢复后各实例按它重载规则 |
+| `levels_used` | 写过的级别编号（0004）；humd 启动时拿它核对级别配置 |
+| `reclassify_jobs` | 级别变更后的补存作业和游标（0004）；不导的话恢复后补存不会接着做，老版本一直停在旧级别 |
 
 **不导**的：
 
@@ -88,7 +91,7 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 
 ## 恢复做了什么
 
-在一个事务里：核 schema 版本、核目标库是空的（只允许 0001 的三行种子：main、根目录、空审计链头，会被换掉）→ 按依赖顺序导入（整表的取链上最后一次，增量的取链上每一次）→ 重算并核对变更集链和操作记录链 → `Rebuild` → 把 `paths`、`outbox` 的 identity 序列推到已有最大值之后 → 提交。出错整体回滚。
+在一个事务里：核 schema 版本、核目标库是空的（只允许迁移的种子行：0001 的 main、根目录、空审计链头，0004 的 `policy_head`（`version = 0`），会被换掉）→ 按依赖顺序导入（整表的取链上最后一次，增量的取链上每一次）→ 核 `policy_head` 恰好一行 → 重算并核对变更集链和操作记录链 → `Rebuild` → 把 `paths`、`outbox` 的 identity 序列推到已有最大值之后 → 提交。出错整体回滚。
 
 ## 恢复到新机器
 
@@ -103,3 +106,4 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 - 重算在内存里放 `paths` 全表、`blobs` 的大小和每条线的活区间，千万级路径要几 GB 内存。
 - 并发导出的锁在数据库上：两个指向**不同库**却写**同一前缀**的导出不会互斥，仍会互相覆盖 `index.json`；一个前缀只给一个库用。
 - 冷备 git bundle（16.3 表里第四行）和每月演练里「和 bundle 头比树哈希」不在这里做。
+- 逻辑导出里有 `paths`、`changesets.message`、`audit_log`、`policy_rules.prefix`，会写出受限目录的名字和说明。备份前缀要按部署里最高的一档保护（单独的桶或单独的加密密钥，13.4）。内容本身不在导出里，不用按级别分。
