@@ -216,7 +216,7 @@ type PruneReport struct {
 // ReclaimReport says what one ReclaimBlobs call did.
 type ReclaimReport struct {
 	Deleted     int   // objects deleted, reclaimed_at set
-	Kept        int   // still referenced; reclaim_after cleared
+	Kept        int   // still referenced at its level, or the last copy another level needs; reclaim_after cleared
 	Bytes       int64 // size of the deleted objects
 	Failed      int   // object delete failed; the row is left for the next round
 	SkippedHeld bool  // some repo is on hold; the whole step was skipped
@@ -227,8 +227,10 @@ type ReclaimReport struct {
 // retention status|hold|release`). Every method requires op admin
 // (OP_FORBIDDEN otherwise) and key paths covering the whole repo root
 // /<repo>/ (PATH_FORBIDDEN otherwise), as POST /exports and POST /imports
-// do; an unknown repo is NOT_FOUND. Times are compared with the service
-// clock.
+// do; an unknown repo is NOT_FOUND. The scope is checked before the repo is
+// looked up, so a key that does not cover /<repo>/ gets the same
+// PATH_FORBIDDEN whether or not the repo exists. Times are compared with
+// the service clock.
 type RetentionAdmin interface {
 	// RetentionStatus reports the prune job's progress for one repo.
 	RetentionStatus(ctx context.Context, c Caller, repo string) (RetentionStatus, error)

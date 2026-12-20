@@ -54,6 +54,7 @@ type soakOpts struct {
 	replaySample                  int
 	logPath                       string
 	forceMergeYAML                bool
+	acceptance                    bool
 }
 
 func runSoak(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
@@ -62,6 +63,7 @@ func runSoak(ctx context.Context, args []string, getenv func(string) string, std
 	fs.SetOutput(stderr)
 	o.register(fs, "soak")
 	fs.DurationVar(&o.duration, "duration", soakAcceptance, "how long the writers run; row 20 needs 30m, shorter runs skip 20.duration")
+	fs.BoolVar(&o.acceptance, "acceptance", false, "require at least 30m of writes and disallow --allow-skip for row 20 acceptance")
 	fs.IntVar(&o.jsonWriters, "json-writers", 4, "writers rewriting small JSON files (path with a retention rule)")
 	fs.IntVar(&o.jsonFiles, "json-files", 40, "small JSON files, split among the JSON writers")
 	fs.Float64Var(&o.jsonRate, "json-rate", 5, "writes per second per JSON writer (0 = as fast as possible)")
@@ -83,6 +85,10 @@ func runSoak(ctx context.Context, args []string, getenv func(string) string, std
 	fs.StringVar(&o.logPath, "log", "", "JSONL outcome log (default next to --out)")
 	fs.BoolVar(&o.forceMergeYAML, "force-merge-yaml", false, "replace a .hum/merge.yaml that genrepo did not write")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if o.acceptance && (o.duration < soakAcceptance || o.allowSkip) {
+		fmt.Fprintln(stderr, "genrepo soak: --acceptance requires --duration >= 30m and no --allow-skip")
 		return 2
 	}
 	if o.duration <= 0 || o.jsonWriters < 0 || o.appenders < 0 || o.docWriters < 0 || o.conflictWriters < 0 ||
@@ -124,7 +130,7 @@ func runSoak(ctx context.Context, args []string, getenv func(string) string, std
 		Tool: "genrepo", Command: "soak", Row: 20, Server: k.server, Repo: o.repo, Dir: k.abs(o.dir) + "/",
 		RunID: runID, Started: time.Now().UTC(), Out: o.out, OutcomeLog: o.logPath,
 		Params: map[string]any{
-			"duration": o.duration.String(), "json_writers": o.jsonWriters, "json_files": o.jsonFiles,
+			"duration": o.duration.String(), "acceptance": o.acceptance, "json_writers": o.jsonWriters, "json_files": o.jsonFiles,
 			"json_rate": o.jsonRate, "keep_versions": o.keepVersions, "appenders": o.appenders,
 			"append_files": o.appendFiles, "append_rate": o.appendRate, "append_max_bytes": o.appendMaxBytes,
 			"doc_writers": o.docWriters, "doc_files": o.docFiles, "doc_lines": o.docLine, "doc_rate": o.docRate,

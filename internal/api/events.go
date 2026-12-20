@@ -116,7 +116,8 @@ func featureOff(name string) error {
 
 // eventTypes are the EventType values of api/openapi.yaml.
 var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConflict, core.EventDraftCreated,
-	core.EventDraftRevised, core.EventDraftStateChanged, core.EventRetentionPruned}
+	core.EventDraftRevised, core.EventDraftStateChanged, core.EventRetentionPruned,
+	core.EventPolicyChanged, core.EventReclassifyDone}
 
 func parseEventTypes(field string, in []string) ([]core.EventType, error) {
 	out := make([]core.EventType, 0, len(in))
