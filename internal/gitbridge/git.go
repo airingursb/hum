@@ -188,6 +188,15 @@ func ValidateRemote(remote string, allowSSH bool) error {
 		if u.User != nil {
 			return bad("must not carry credentials; configure them on the server")
 		}
+		// A query or fragment often carries a token, and the address ends up
+		// in import logs, errors and repos.remote_url (issue #120). The
+		// message never repeats the address. ContainsAny also catches a bare
+		// trailing "#", which url.Parse leaves no trace of.
+		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" ||
+			strings.ContainsAny(remote, "?#") {
+			return &core.Error{Code: apierr.InvalidArgument,
+				Message: "remote URL must not have a query string or fragment"}
+		}
 	case "ssh":
 		if !allowSSH {
 			return bad("must be an https URL or a server path")
