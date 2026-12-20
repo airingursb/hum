@@ -3,6 +3,8 @@ package pgcore
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"sort"
 	"strconv"
@@ -30,39 +32,110 @@ type decision struct {
 	conflict *core.Conflict
 }
 
+// ruleRow is one merge_rules row: the compiled rule plus what its options
+// column says that core.MergeRule has no field for.
+type ruleRow struct {
+	core.MergeRule
+	arrayKeys map[string]string // json: array field -> key field (options.array_keys)
+}
+
 // rulesFor returns the compiled merge rules of every repo (merge_rules).
-func (s *Service) rulesFor(ctx context.Context, tx q) (map[int16][]core.MergeRule, error) {
-	rows, err := tx.Query(ctx, `SELECT repo_id, pattern, strategy, allow_auto_merge FROM merge_rules ORDER BY repo_id, ord`)
+func (s *Service) rulesFor(ctx context.Context, tx q) (map[int16][]ruleRow, error) {
+	rows, err := tx.Query(ctx, `SELECT repo_id, pattern, strategy, allow_auto_merge, options FROM merge_rules ORDER BY repo_id, ord`)
 	if err != nil {
 		return nil, internal(err, "read merge rules")
 	}
 	defer rows.Close()
-	out := map[int16][]core.MergeRule{}
+	out := map[int16][]ruleRow{}
 	for rows.Next() {
 		var id, st int16
-		var r core.MergeRule
-		if err := rows.Scan(&id, &r.Pattern, &st, &r.AllowAutoMerge); err != nil {
+		var r ruleRow
+		var opts []byte
+		if err := rows.Scan(&id, &r.Pattern, &st, &r.AllowAutoMerge, &opts); err != nil {
 			return nil, internal(err, "scan merge rule")
 		}
 		r.Strategy = core.Strategy(st)
+		if len(opts) > 0 {
+			var o struct {
+				ArrayKeys map[string]string `json:"array_keys"`
+			}
+			if err := json.Unmarshal(opts, &o); err != nil {
+				return nil, internal(err, "decode merge rule options")
+			}
+			r.arrayKeys = o.ArrayKeys
+		}
 		out[id] = append(out[id], r)
 	}
 	return out, internal(rows.Err(), "read merge rules")
 }
 
-func pathStrategy(repos []repoRow, rules map[int16][]core.MergeRule, p string) core.Strategy {
+// pathRule is what the three-way step needs to know about the rule that
+// governs one path.
+type pathRule struct {
+	strategy  core.Strategy
+	arrayKeys map[string]string
+}
+
+// ruleOf returns the first matching rule of p's repo; unmatched paths use
+// text (binary content conflicts inside the merger, 7.5).
+func ruleOf(repos []repoRow, rules map[int16][]ruleRow, p string) pathRule {
 	r := repoOf(repos, p)
 	if r == nil {
-		return core.StrategyText
+		return pathRule{strategy: core.StrategyText}
 	}
-	return strategyFor(rules[r.id], strings.TrimPrefix(p, r.prefix))
+	rel := strings.TrimPrefix(p, r.prefix)
+	for _, x := range rules[r.id] {
+		if globMatch(x.Pattern, rel) {
+			return pathRule{strategy: x.Strategy, arrayKeys: x.arrayKeys}
+		}
+	}
+	return pathRule{strategy: core.StrategyText}
+}
+
+func pathStrategy(repos []repoRow, rules map[int16][]ruleRow, p string) core.Strategy {
+	return ruleOf(repos, rules, p).strategy
+}
+
+// keyedMerger is the optional form of core.FileMerger that takes the json
+// array keys of the rule (internal/merge.Merger implements it). The map keeps
+// this package free of internal/merge; core.FileMerger is left as it is.
+type keyedMerger interface {
+	Merge3ArrayKeys(strategy core.Strategy, arrayKeys map[string]string, base, target, draft []byte) (merged []byte, ok bool, hunks []core.Hunk, err error)
+}
+
+// optionsParser is the optional form of core.HumConfigParser that also
+// returns each compiled rule's merge_rules.options (JSON, nil for none),
+// index-aligned with HumConfig.MergeRules (internal/merge.ConfigParser
+// implements it).
+type optionsParser interface {
+	OptionsJSON(repo string, data []byte) ([][]byte, error)
+}
+
+// parseConfig parses a .hum/merge.yaml and, when the parser can, the options
+// of its rules.
+func (s *Service) parseConfig(prefix string, b []byte) (*core.HumConfig, [][]byte, error) {
+	cfg, err := s.parser.Parse(prefix, b)
+	if err != nil {
+		return nil, nil, err
+	}
+	var opts [][]byte
+	if op, ok := s.parser.(optionsParser); ok {
+		if opts, err = op.OptionsJSON(prefix, b); err != nil {
+			return nil, nil, err
+		}
+		if len(opts) != len(cfg.MergeRules) {
+			return nil, nil, internal(fmt.Errorf("parser gave %d rule options for %d rules", len(opts), len(cfg.MergeRules)), "parse "+prefix+core.HumConfigFile)
+		}
+	}
+	return &cfg, opts, nil
 }
 
 func allTakes() []core.Take { return []core.Take{core.TakeDraft, core.TakeTarget, core.TakeContent} }
 
 // decide runs the three-way step for one path. Merged content is archived
 // (outside any transaction; content addressed).
-func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision) (decision, error) {
+func (s *Service) decide(ctx context.Context, rule pathRule, d decision) (decision, error) {
+	strategy := rule.strategy
 	d.strategy = strategy
 	base, cur, mine := d.base, d.cur, d.mine
 	if mine.same(cur) {
@@ -99,10 +172,10 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 		return conflict(core.ConflictModifyDelete, nil, []core.Take{core.TakeDraft, core.TakeTarget})
 	default:
 		switch strategy {
-		case core.StrategyText, core.StrategyAppend:
+		case core.StrategyText, core.StrategyAppend, core.StrategyJSON:
 		case core.StrategyRegenerate:
 			return conflict(core.ConflictRegenerate, nil, allTakes())
-		default: // none, and the reserved json / ast strategies
+		default: // none, and the reserved ast strategy
 			return conflict(core.ConflictBothModified, nil, allTakes())
 		}
 		bb, bm, err := s.contentOf(ctx, s.pool, base.blob)
@@ -123,7 +196,14 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 		if s.merger == nil {
 			return d, notImplemented("three-way merge (no FileMerger configured)")
 		}
-		merged, ok, hunks, err := s.merger.Merge3(strategy, bb, cb, mb)
+		var merged []byte
+		var ok bool
+		var hunks []core.Hunk
+		if km, isKeyed := s.merger.(keyedMerger); isKeyed {
+			merged, ok, hunks, err = km.Merge3ArrayKeys(strategy, rule.arrayKeys, bb, cb, mb)
+		} else {
+			merged, ok, hunks, err = s.merger.Merge3(strategy, bb, cb, mb)
+		}
 		if err != nil {
 			return d, internal(err, "merge "+d.path)
 		}
@@ -140,7 +220,7 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 			return d, err
 		}
 		out = fileState{exists: true, blob: h}
-		d.kind = core.MergeDiff3
+		d.kind = core.MergeDiff3 // json too: there is no merge kind of its own for it
 		if strategy == core.StrategyAppend && bytes.HasPrefix(merged, bb) {
 			d.kind = core.MergeAppend
 		}
@@ -266,8 +346,9 @@ type mergeInput struct {
 	overlay  []overlayRow
 	entries  map[string]pathEntry
 	repos    []repoRow
-	rules    map[int16][]core.MergeRule
+	rules    map[int16][]ruleRow
 	configs  map[int16]*core.HumConfig // repos whose .hum/merge.yaml the draft changes (nil = deleted)
+	options  map[int16][][]byte        // merge_rules.options of configs[repo].MergeRules, index-aligned; nil when the parser gives none
 	message  string
 	frozenOK bool
 }
@@ -399,7 +480,7 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 				if !slices.Contains(redo, o.pathID) {
 					continue
 				}
-				x, err := s.decide(ctx, pathStrategy(in.repos, in.rules, o.path),
+				x, err := s.decide(ctx, ruleOf(in.repos, in.rules, o.path),
 					decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: cur[o.pathID], mine: o.state()})
 				if err != nil {
 					return res, err
@@ -492,6 +573,7 @@ func touchedSince(ctx context.Context, tx q, ids []int64, after, upTo int64) ([]
 // applies D30: a changed retention: section needs admin.
 func (s *Service) prepareConfigs(ctx context.Context, c core.Caller, in *mergeInput, h int64) error {
 	in.configs = map[int16]*core.HumConfig{}
+	in.options = map[int16][][]byte{}
 	for _, o := range in.overlay {
 		r := repoOf(in.repos, o.path)
 		if r == nil || o.path != r.prefix+core.HumConfigFile {
@@ -503,11 +585,9 @@ func (s *Service) prepareConfigs(ctx context.Context, c core.Caller, in *mergeIn
 			if err != nil {
 				return err
 			}
-			parsed, err := s.parser.Parse(r.prefix, b)
-			if err != nil {
+			if cfg, in.options[r.id], err = s.parseConfig(r.prefix, b); err != nil {
 				return err
 			}
-			cfg = &parsed
 		}
 		in.configs[r.id] = cfg
 		cur, err := s.ruleSetAt(ctx, s.pool, *r, h)
@@ -860,8 +940,13 @@ func (s *Service) recompileConfigs(ctx context.Context, tx q, in mergeInput, seq
 		var ret []core.RetentionRule
 		if cfg != nil {
 			for i, r := range cfg.MergeRules {
-				if _, err := tx.Exec(ctx, `INSERT INTO merge_rules (repo_id, ord, pattern, strategy, allow_auto_merge, source_seq) VALUES ($1, $2, $3, $4, $5, $6)`,
-					repoID, i+1, r.Pattern, int16(r.Strategy), r.AllowAutoMerge, seq); err != nil {
+				var opts *string
+				if o := in.options[repoID]; i < len(o) && o[i] != nil {
+					v := string(o[i])
+					opts = &v
+				}
+				if _, err := tx.Exec(ctx, `INSERT INTO merge_rules (repo_id, ord, pattern, strategy, allow_auto_merge, source_seq, options) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+					repoID, i+1, r.Pattern, int16(r.Strategy), r.AllowAutoMerge, seq, opts); err != nil {
 					return internal(err, "write merge rule")
 				}
 			}
@@ -983,7 +1068,7 @@ func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequ
 	}
 	var ds []decision
 	for _, o := range ov {
-		x, err := s.decide(ctx, pathStrategy(repos, rules, o.path), decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: cur[o.pathID], mine: o.state()})
+		x, err := s.decide(ctx, ruleOf(repos, rules, o.path), decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: cur[o.pathID], mine: o.state()})
 		if err != nil {
 			return res, err
 		}

@@ -277,14 +277,3 @@ func (RetentionMatcher) Match(set core.RetentionRuleSet, rel string) *core.Reten
 	}
 	return nil
 }
-
-// strategyFor returns the first matching merge rule's strategy; unmatched
-// paths use text (binary content conflicts inside the merger, 7.5).
-func strategyFor(rules []core.MergeRule, rel string) core.Strategy {
-	for _, r := range rules {
-		if globMatch(r.Pattern, rel) {
-			return r.Strategy
-		}
-	}
-	return core.StrategyText
-}

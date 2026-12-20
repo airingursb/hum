@@ -91,6 +91,14 @@ func (Merger) Merge3With(strategy core.Strategy, opts MergeOptions, base, target
 	return nil, false, nil, fmt.Errorf("merge: unknown strategy %d", strategy)
 }
 
+// Merge3ArrayKeys is Merge3With with the json array keys passed as a plain
+// map, so the merge engine (internal/core/pgcore) can reach it through an
+// optional interface without importing this package. It cannot be named
+// Merge3With: that name is taken by the MergeOptions form.
+func (m Merger) Merge3ArrayKeys(strategy core.Strategy, arrayKeys map[string]string, base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
+	return m.Merge3With(strategy, MergeOptions{ArrayKeys: arrayKeys}, base, target, draft)
+}
+
 // appendBoth is the append-only fast path: base must be empty or end in
 // '\n', and both sides must start with it.
 func appendBoth(base, target, draft []byte) ([]byte, bool) {
