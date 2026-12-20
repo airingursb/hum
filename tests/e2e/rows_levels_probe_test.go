@@ -416,6 +416,14 @@ func (f *lvFixture) build(r *R) {
 	f.draftID = d.DraftID
 	put(r, hc, d.DraftID, map[string]string{draftFile: draftBody})
 
+	// The restricted file reads back before the policy: it exists, so a
+	// 200 exists: false for it afterwards can be the level, not data that
+	// was never written (see absentHeld).
+	pre := E.do(r, http.MethodGet, "/api/v1/files?hints=false&path="+url.QueryEscape(f.planPath), f.hiKey, nil, "")
+	if !heldBy(pre, plan2) {
+		r.Fatalf("fixture: %s does not read back with the high key before the policy (the data was not written): HTTP %d %s", f.planPath, pre.status, pre.body)
+	}
+
 	// The policy. Changing it needs admin (D43); the high key has it.
 	commit(r, hc, f.repo, "policy", map[string]string{rp + ".hum/policy.yaml": policy})
 	commit(r, hc, f.secretRepo, "policy", map[string]string{"/" + f.secretRepo + "/.hum/policy.yaml": secretPolicy})
@@ -436,7 +444,10 @@ func (f *lvFixture) build(r *R) {
 	switch {
 	case px.status == http.StatusOK && absentBody(px.body):
 		// Read like a missing path (200 exists: false, how a missing file
-		// reads today): concealed.
+		// reads today): concealed, once the high key shows the file is there.
+		if err := absentHeld(pre, hx, f.hiLevel2, plan2); err != nil {
+			r.Fatalf("policy probe: the max_level-1 key reads %s as 200 exists: false, but %v", f.planPath, err)
+		}
 		f.enforced = true
 		f.probeNote = "the max_level-1 key reads " + f.planPath + " as 200 exists: false"
 	case px.status == http.StatusOK:
@@ -674,6 +685,23 @@ func (f *lvFixture) harvest(r *R) {
 	if n := len(f.words) - before; n > 0 {
 		f.notes = append(f.notes, fmt.Sprintf("word list: %d hashes of restricted entries taken from the high key's /tree, /diff and /repos", n))
 	}
+}
+
+// absentHeld says whether a 200 exists: false for the restricted file,
+// read by the max_level-1 key, may count as concealment: the file must be
+// shown to exist with content want by the high key, before the policy
+// (pre) and, when the high key has max_level 2 and so may read it under
+// the policy, after it too (hx). A nil error means it may; otherwise the
+// error says what is missing, and the fixture fails: a file that is not
+// there is not a level in force.
+func absentHeld(pre, hx resp, hiLevel2 bool, want string) error {
+	if !heldBy(pre, want) {
+		return fmt.Errorf("the high key did not read it with its content before the policy (fixture failure): HTTP %d %s", pre.status, pre.body)
+	}
+	if hiLevel2 && !heldBy(hx, want) {
+		return fmt.Errorf("the max_level-2 key does not read it with its content either, so it may not exist (fixture failure): HTTP %d %s", hx.status, hx.body)
+	}
+	return nil
 }
 
 // absentBody says whether b is a file result for a path that does not

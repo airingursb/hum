@@ -101,9 +101,39 @@ type lvLive struct {
 	paths    bool // a path under a restricted prefix reads back with that level
 	enforced bool // a key below restricted got 404/403 for a restricted file
 	internal int  // the default level: a key without max_level reads up to it
+	// held lists the restricted files the row confirmed exist (confirm):
+	// only for them may 200 exists: false be a level turning the read down.
+	held map[string]bool
 }
 
-func newLive(lc lvConf) lvLive { return lvLive{keys: true, paths: true, internal: lc.internal} }
+func newLive(lc lvConf) lvLive {
+	return lvLive{keys: true, paths: true, internal: lc.internal, held: map[string]bool{}}
+}
+
+// confirm reads path with key before the policy that restricts it is
+// merged and wants the content want. It is how a row knows the restricted
+// file exists: a later 200 exists: false for it can then be a level that
+// conceals it, and not data that was never written. A file the row cannot
+// read back is a fixture failure, not a gap. The row must not delete path
+// afterwards.
+func (l *lvLive) confirm(r *R, key, path, want string) {
+	r.Helper()
+	x := readFileAt(r, key, path, "")
+	if !heldBy(x, want) {
+		r.Fatalf("fixture: %s does not read back as %q before the policy restricts it (the data was not written): HTTP %d %s", path, want, x.status, x.body)
+	}
+	l.held[path] = true
+}
+
+// heldBy says whether x is a read that shows the file exists with content
+// want.
+func heldBy(x resp, want string) bool {
+	if x.status != http.StatusOK {
+		return false
+	}
+	c, ok := contentOf(x.body)
+	return ok && c == want
+}
 
 func (l lvLive) on() bool { return l.enforced || l.wire() }
 
@@ -113,34 +143,53 @@ func (l lvLive) wire() bool { return l.keys && l.paths }
 // probeConceal judges a read of the restricted file path, with content
 // want, by a key whose max_level is below restricted: 404 NOT_FOUND or 403
 // PATH_FORBIDDEN means levels are enforced (whether 403 is acceptable is
-// for the strict checks to say); 200 with the content means they are not.
+// for the strict checks to say), and so does 200 exists: false once the
+// row confirmed the file exists (lv.confirm); 200 with the content means
+// they are not. Anything else is a failure.
 func probeConceal(r *R, lv *lvLive, x resp, path, want string) {
 	r.Helper()
-	switch {
-	case levelDenied(x):
+	enforced, err := concealVerdict(x, lv.held[path], want)
+	if err != nil {
+		r.Fatalf("level probe: %s: %v", path, err)
+	}
+	if enforced {
 		lv.enforced = true
 		r.Logf("level probe: the low key gets HTTP %d %s for restricted %s: levels enforced", x.status, x.errCode(), path)
-	case x.status == http.StatusOK:
-		if c, ok := contentOf(x.body); !ok || c != want {
-			r.Fatalf("level probe: the low key reads restricted %s as 200 without its content: %s", path, x.body)
-		}
-		r.Logf("level probe: the low key reads restricted %s (200): concealment not enforced", path)
-	default:
-		r.Fatalf("level probe: the low key reads restricted %s: HTTP %d %s", path, x.status, x.body)
+		return
 	}
+	r.Logf("level probe: the low key reads restricted %s (200): concealment not enforced", path)
+}
+
+// concealVerdict is probeConceal's judgement of x: whether it shows levels
+// enforced, or an error for a reply that is neither that nor the content.
+// held says a higher key confirmed the file exists with content want.
+func concealVerdict(x resp, held bool, want string) (bool, error) {
+	switch {
+	case levelDenied(x, held):
+		return true, nil
+	case x.status == http.StatusOK && absentBody(x.body):
+		return false, fmt.Errorf("the low key reads the restricted file as 200 exists: false, but no higher key confirmed it exists with the expected content: a missing file is not concealment (fixture failure): %s", x.body)
+	case x.status == http.StatusOK:
+		if !heldBy(x, want) {
+			return false, fmt.Errorf("the low key reads the restricted file as 200 without its content: %s", x.body)
+		}
+		return false, nil
+	}
+	return false, fmt.Errorf("the low key reads the restricted file: HTTP %d %s", x.status, x.body)
 }
 
 // levelDenied says whether x is how a read of a path above the key's
 // max_level is turned down: 404 NOT_FOUND or 200 exists: false (the level
 // is concealed and the file reads like a missing one; which of the two is
 // K-3's to settle, see row 24) or 403 PATH_FORBIDDEN (it is not concealed).
-// Callers only ask it about a restricted file that exists, so the 404 or
-// exists: false is not a missing path; any other 404 or 403 (a missing
-// route, OP_FORBIDDEN, ...) is not a level signal.
-func levelDenied(x resp) bool {
+// 200 exists: false is also how a file that was never written reads, so it
+// counts only when held: a key that may read the file confirmed it exists
+// (lv.confirm). Any other 404 or 403 (a missing route, OP_FORBIDDEN, ...) is
+// not a level signal.
+func levelDenied(x resp, held bool) bool {
 	switch x.status {
 	case http.StatusOK:
-		return absentBody(x.body)
+		return held && absentBody(x.body)
 	case http.StatusNotFound:
 		return x.errCode() == string(apierr.NotFound)
 	case http.StatusForbidden:
@@ -171,7 +220,7 @@ const gapHighKey = "a key that asked for the restricted max_level has none on th
 func readHigh(r *R, lv *lvLive, key, path, ref string, level int, want string) bool {
 	r.Helper()
 	x := readFileAt(r, key, path, ref)
-	if !lv.keys && level > lv.internal && levelDenied(x) {
+	if !lv.keys && level > lv.internal && levelDenied(x, lv.held[path]) {
 		lv.enforced = true
 		if !containsStr(r.gaps, gapHighKey) {
 			r.gap("%s", gapHighKey)
@@ -257,7 +306,7 @@ func issueLevelKey(r *R, lv *lvLive, name string, paths, ops []string, level int
 func checkPathLevel(r *R, lv *lvLive, key, path string, want int) {
 	r.Helper()
 	x := readFileAt(r, key, path, "")
-	if !lv.keys && want > lv.internal && levelDenied(x) {
+	if !lv.keys && want > lv.internal && levelDenied(x, lv.held[path]) {
 		lv.enforced = true
 		if !containsStr(r.gaps, gapHighKey) {
 			r.gap("%s", gapHighKey)
@@ -274,7 +323,7 @@ func checkPathLevel(r *R, lv *lvLive, key, path string, want int) {
 	}
 	decode(r, x.body, &f)
 	if !f.Exists {
-		r.Fatalf("read %s: exists false, but it was just merged: %s", path, x.body)
+		r.Fatalf("read %s: exists false, but it was just merged (and no earlier read confirmed it exists, so this is not taken as a level): %s", path, x.body)
 	}
 	switch {
 	case f.Level == nil:
@@ -679,10 +728,15 @@ func TestRow24RestrictedLooksAbsent(t *testing.T) {
 	secret := "/" + repo + "/secret/"
 	have, none := secret+"aa.md", secret+"zz.md"
 	admin2 := issueLevelKey(r, &lv, "lv-admin-"+repo, []string{"/"}, []string{"read", "write", "merge", "admin", "issue"}, lc.restricted)
+	// The data first, confirmed by reading it back, then the policy: the
+	// restricted file exists, so exists: false for it later is a level.
+	commit(r, E.client(admin2), repo, "data", map[string]string{
+		have:                    "restricted content\n",
+		"/" + repo + "/open.md": "internal content\n",
+	})
+	lv.confirm(r, admin2, have, "restricted content\n")
 	commit(r, E.client(admin2), repo, "restricted dir", map[string]string{
 		"/" + repo + "/.hum/policy.yaml": policyYAML(lc.restrictedName, secret),
-		have:                             "restricted content\n",
-		"/" + repo + "/open.md":          "internal content\n",
 	})
 	checkPathLevel(r, &lv, admin2, have, lc.restricted)
 	low := issueLevelKey(r, &lv, "lv-low-"+repo, []string{"/" + repo + "/"}, []string{"read"}, lc.internal)
@@ -767,12 +821,16 @@ func TestRow25Reclassify(t *testing.T) {
 	policyPath := "/" + repo + "/.hum/policy.yaml"
 	admin2 := issueLevelKey(r, &lv, "lv-admin-"+repo, []string{"/"}, []string{"read", "write", "merge", "admin", "issue"}, lc.restricted)
 	ac := E.client(admin2)
+	// The data first, confirmed by reading it back, then the policy: the
+	// files exist, so exists: false for them later is a level.
 	s1 := commit(r, ac, repo, "notes v1", map[string]string{
-		policyPath:          policyYAML(lc.restrictedName, probe),
 		probe + "p.md":      "probe\n",
 		file:                "notes v1\n",
 		notes + "other.txt": "other v1\n",
 	})
+	lv.confirm(r, admin2, probe+"p.md", "probe\n")
+	lv.confirm(r, admin2, file, "notes v1\n")
+	commit(r, ac, repo, "restrict probe", map[string]string{policyPath: policyYAML(lc.restrictedName, probe)})
 	s2 := commit(r, ac, repo, "notes v2", map[string]string{file: "notes v2\n"})
 	checkPathLevel(r, &lv, admin2, probe+"p.md", lc.restricted)
 	checkPathLevel(r, &lv, admin2, file, lc.internal)
