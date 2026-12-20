@@ -442,12 +442,18 @@ func TestBundleRemoteWithoutHistory(t *testing.T) {
 	if _, err := e.bridge.Import(ctx, e.admin, gb.ImportRequest{Repo: name, RemoteURL: src.dir}); err != nil {
 		t.Fatalf("import: %v", err)
 	}
-	if _, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1)}); err == nil {
-		t.Fatal("bundle of an imported repo with no remote succeeded")
+	// Import records the remote it read (repos.remote_url, #121), so a
+	// bundle without Remote falls back to it and finds the history.
+	res, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1), Key: "backup/bundles/l1/edge/ok.bundle"})
+	if err != nil {
+		t.Fatalf("bundle from the recorded import remote: %v", err)
+	}
+	if want := gb.NormalizeRemote(src.dir); res.Remote != want {
+		t.Fatalf("bundle remote %q, want the recorded import remote %q", res.Remote, want)
 	}
 	empty := filepath.Join(t.TempDir(), "empty.git")
 	bgit(t, filepath.Dir(empty), "", "init", "-q", "--bare", empty)
-	_, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1), Remote: empty, Key: "backup/bundles/l1/edge/x.bundle"})
+	_, err = e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1), Remote: empty, Key: "backup/bundles/l1/edge/x.bundle"})
 	if err == nil || !strings.Contains(err.Error(), "imported head") {
 		t.Fatalf("bundle from a remote without the history: %v", err)
 	}
