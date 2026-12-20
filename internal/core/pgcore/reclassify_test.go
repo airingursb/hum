@@ -1,0 +1,468 @@
+package pgcore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/core"
+)
+
+// The reclassify job (#118 4.7, K-5). Levels are levelTestConfig: 0 public,
+// 1 internal, 2 restricted (concealed, constant-time), 3 vault.
+
+const vaultAt3 = "rules:\n  - prefix: /kb/vault/\n    classification: vault\n"
+
+// jobState is one reclassify_jobs row as the job leaves it.
+type jobState struct {
+	id              string
+	state           core.ReclassifyState
+	phase           int16
+	cursorPath      int64
+	cursorText      *string
+	copied, skipped int64
+	lastError       *string
+	finished        bool
+}
+
+func (p *policyEnv) job(prefix string) jobState {
+	p.t.Helper()
+	var j jobState
+	var st int16
+	var fin *time.Time
+	must(p.t, p.pool.QueryRow(p.ctx, `SELECT job_id, state, phase, cursor_path, cursor_text, copied, skipped, last_error, finished_at
+	  FROM reclassify_jobs WHERE prefix = $1 ORDER BY created_at DESC, job_id DESC LIMIT 1`, prefix).
+		Scan(&j.id, &st, &j.phase, &j.cursorPath, &j.cursorText, &j.copied, &j.skipped, &j.lastError, &fin))
+	j.state, j.finished = core.ReclassifyState(st), fin != nil
+	return j
+}
+
+// step runs one ReclassifyStep.
+func (p *policyEnv) step(budget int) (bool, error) {
+	return p.svc.ReclassifyStep(p.ctx, time.Now(), budget)
+}
+
+// runJobs steps until no job is left and returns the number of steps.
+func (p *policyEnv) runJobs(budget int) int {
+	p.t.Helper()
+	for i := 1; i < 1000; i++ {
+		done, err := p.step(budget)
+		must(p.t, err)
+		if done {
+			return i
+		}
+	}
+	p.t.Fatal("reclassify jobs never finished")
+	return 0
+}
+
+// stepUntil steps until cond holds for the job on prefix.
+func (p *policyEnv) stepUntil(prefix string, budget int, cond func(jobState) bool) {
+	p.t.Helper()
+	for range 1000 {
+		if cond(p.job(prefix)) {
+			return
+		}
+		done, err := p.step(budget)
+		must(p.t, err)
+		if done {
+			p.t.Fatalf("jobs done before the condition on %s held: %+v", prefix, p.job(prefix))
+		}
+	}
+	p.t.Fatal("condition never held")
+}
+
+func (p *policyEnv) counting() *countingStore {
+	st := &countingStore{memStore: p.obj, writes: map[string]int{}}
+	p.svc.objects = st
+	return st
+}
+
+func (p *policyEnv) blobRows() int {
+	p.t.Helper()
+	var n int
+	must(p.t, p.pool.QueryRow(p.ctx, `SELECT count(*) FROM blobs`).Scan(&n))
+	return n
+}
+
+// hashArg is a hash as a query argument.
+func hashArg(s string) []byte {
+	sum := h(s)
+	return sum[:]
+}
+
+// History on every line is copied to the level of each path under the
+// current policy; reclaimed and purged content is skipped; a sub-prefix
+// that kept its own level gets nothing at the parent job's level; the job
+// ends with its event and audit row; and running it again copies nothing.
+func TestReclassifyHistory(t *testing.T) {
+	p := newPolicyEnv(t)
+	a := p.a3
+	p.commit(a, modify("/kb/vault/v.md", h("v\n"), "v2\n"), put("/kb/vault/inner/i.md", "i\n"),
+		put("/kb/vault/r.md", "r\n"), put("/kb/vault/p.md", "p\n"))
+	p.commit(a, modify("/kb/vault/r.md", h("r\n"), "r2\n"), modify("/kb/vault/p.md", h("p\n"), "p2\n"))
+	_, err := p.pool.Exec(p.ctx, `UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1`, hashArg("r\n"))
+	must(t, err)
+	_, err = p.pool.Exec(p.ctx, `UPDATE blobs SET purged_at = now() WHERE sha256 = $1`, hashArg("p\n"))
+	must(t, err)
+
+	// an imported legacy line holds another version of v.md
+	_, _, err = p.svc.putBlob(p.ctx, p.pool, []byte("legacy\n"), 1)
+	must(t, err)
+	_, err = p.pool.Exec(p.ctx, `INSERT INTO refs (ref_id, name, kind, head_seq, head_hash) VALUES (7, 'legacy/kb', 3, 1, decode(repeat('00', 32), 'hex'))`)
+	must(t, err)
+	_, err = p.pool.Exec(p.ctx, `INSERT INTO path_versions (ref_id, path_id, from_seq, to_seq, parent_id, name_fold, blob, mode, size)
+	  SELECT 7, path_id, 1, NULL, parent_id, name_fold, $1, mode, 7 FROM path_versions WHERE ref_id = 1 AND path_id =
+	    (SELECT path_id FROM paths WHERE path = '/kb/vault/v.md' AND NOT is_dir) ORDER BY from_seq LIMIT 1`, hashArg("legacy\n"))
+	must(t, err)
+
+	// inner/ goes to 3 first and keeps it; then vault/ goes to 2 below it
+	_, err = p.mergePolicyFile(a, "rules:\n  - prefix: /kb/vault/inner/\n    classification: vault\n")
+	must(t, err)
+	p.runJobs(0)
+	p.wantStored(h("i\n"), "i\n", 1, 3)
+	st := p.counting()
+	m, err := p.mergePolicyFile(a, `rules:
+  - prefix: /kb/vault/
+    classification: restricted
+  - prefix: /kb/vault/inner/
+    classification: vault
+`)
+	must(t, err)
+	if j := p.jobs(); len(j) != 3 || j[2] != (jobRow{"/kb/vault/", 1, 2, m.Seq, core.ReclassifyPending}) {
+		t.Fatalf("jobs %+v", j)
+	}
+	p.runJobs(0)
+
+	for _, c := range []string{"v\n", "v2\n", "legacy\n", "r2\n", "p2\n"} {
+		p.wantStored(h(c), c, 1, 2)
+		if n := st.written(blobKey(h(c), 2, 0)); n != 1 {
+			t.Fatalf("%q copied to level 2 %d times", c, n)
+		}
+	}
+	p.wantStored(h("i\n"), "i\n", 1, 3) // its path is at 3, not the job's 2
+	if got := p.blobLevels(h("r\n")); !slices.Equal(got, []core.Level{1}) {
+		t.Fatalf("reclaimed content stored at %v", got)
+	}
+	if got := p.blobLevels(h("p\n")); !slices.Equal(got, []core.Level{1}) {
+		t.Fatalf("purged content stored at %v", got)
+	}
+	// phase 1: v, v2, legacy, r2, p2 copied; i (at 3), r, p skipped.
+	// phase 2, the merged drafts under vault/: v, v2, i, r, r2, p, p2 all
+	// skipped (already there, or nothing left to copy).
+	j := p.job("/kb/vault/")
+	if j.state != core.ReclassifyDone || !j.finished || j.copied != 5 || j.skipped != 10 || j.lastError != nil {
+		t.Fatalf("vault job %+v", j)
+	}
+
+	// reclassify.done, filtered by the prefix; the audit row
+	var payload []byte
+	var paths []string
+	var refID *int16
+	must(t, p.pool.QueryRow(p.ctx, `SELECT payload, paths, ref_id FROM outbox WHERE type = 'reclassify.done' AND payload->>'job_id' = $1`, j.id).
+		Scan(&payload, &paths, &refID))
+	var ev map[string]any
+	must(t, json.Unmarshal(payload, &ev))
+	if len(ev) != 3 || ev["job_id"] != j.id || ev["prefix"] != "/kb/vault/" || ev["to"] != float64(2) ||
+		!slices.Equal(paths, []string{"/kb/vault/"}) || refID != nil {
+		t.Fatalf("reclassify.done %s paths %v", payload, paths)
+	}
+	var detail, principal string
+	must(t, p.pool.QueryRow(p.ctx, `SELECT detail::text, principal FROM audit_log WHERE action = 'reclassify.done' AND target = '/kb/vault/'`).
+		Scan(&detail, &principal))
+	var ad map[string]any
+	must(t, json.Unmarshal([]byte(detail), &ad))
+	if principal != "app:humd" || ad["job_id"] != j.id || ad["copied"] != float64(5) || ad["skipped"] != float64(10) ||
+		ad["from"] != float64(1) || ad["to"] != float64(2) || ad["source_seq"] != float64(m.Seq) {
+		t.Fatalf("audit %s by %s", detail, principal)
+	}
+	if rep, err := p.svc.VerifyAudit(p.ctx, p.admin, core.VerifyOptions{AuditOnly: true}); err != nil || !rep.OK {
+		t.Fatalf("audit chain: %+v %v", rep, err)
+	}
+
+	// the lease is given back once no job is left
+	var leases int
+	must(t, p.pool.QueryRow(p.ctx, `SELECT count(*) FROM leases WHERE name = 'reclassify'`).Scan(&leases))
+	if leases != 0 {
+		t.Fatal("reclassify lease kept with no job left")
+	}
+
+	// a rerun from the start copies nothing and adds no row
+	rows := p.blobRows()
+	_, err = p.pool.Exec(p.ctx, `UPDATE reclassify_jobs SET state = 1, phase = 1, cursor_path = 0, cursor_text = NULL,
+	  copied = 0, skipped = 0, finished_at = NULL WHERE job_id = $1`, j.id)
+	must(t, err)
+	p.runJobs(0)
+	if r := p.job("/kb/vault/"); r.state != core.ReclassifyDone || r.copied != 0 || r.skipped != 15 {
+		t.Fatalf("rerun %+v", r)
+	}
+	if p.blobRows() != rows {
+		t.Fatal("rerun added blobs rows")
+	}
+	for _, c := range []string{"v\n", "v2\n", "legacy\n", "r2\n", "p2\n"} {
+		if n := st.written(blobKey(h(c), 2, 0)); n != 1 {
+			t.Fatalf("rerun copied %q again (%d)", c, n)
+		}
+	}
+}
+
+// copyFailStore fails every Copy while fail is set.
+type copyFailStore struct {
+	core.ObjectStore
+	fail atomic.Bool
+}
+
+func (s *copyFailStore) Copy(ctx context.Context, src, dst string) error {
+	if s.fail.Load() {
+		return errors.New("injected copy failure")
+	}
+	return s.ObjectStore.Copy(ctx, src, dst)
+}
+
+// A small budget splits the job into batches; a failed batch leaves the
+// cursor, records last_error and is redone by the next step without
+// copying anything twice.
+func TestReclassifyBatchesAndResume(t *testing.T) {
+	p := newPolicyEnv(t)
+	p.commit(p.a3, put("/kb/vault/b1.md", "b1\n"), put("/kb/vault/b2.md", "b2\n"), put("/kb/vault/b3.md", "b3\n"),
+		put("/kb/vault/b4.md", "b4\n"))
+	_, err := p.mergePolicyFile(p.a3, vaultAt3)
+	must(t, err)
+	st := p.counting()
+	fs := &copyFailStore{ObjectStore: st}
+	p.svc.objects = fs
+
+	p.stepUntil("/kb/vault/", 1, func(j jobState) bool { return j.copied == 2 })
+	before := p.job("/kb/vault/")
+	if before.state != core.ReclassifyRunning || before.phase != 1 || before.cursorPath == 0 {
+		t.Fatalf("after two batches %+v", before)
+	}
+	fs.fail.Store(true)
+	for range 2 {
+		if _, err := p.step(1); err == nil || !strings.Contains(err.Error(), "copy failed") {
+			t.Fatalf("step with failing storage: %v", err)
+		}
+	}
+	j := p.job("/kb/vault/")
+	if j.cursorPath != before.cursorPath || j.copied != 2 || j.lastError == nil || !strings.Contains(*j.lastError, "copy failed") ||
+		j.state != core.ReclassifyRunning {
+		t.Fatalf("after failures %+v", j)
+	}
+	fs.fail.Store(false)
+	steps := p.runJobs(1)
+	j = p.job("/kb/vault/")
+	// phase 1: v, b1..b4 copied one path a batch; phase 2: the two drafts
+	// that wrote them, everything already there
+	if j.state != core.ReclassifyDone || j.copied != 5 || j.skipped != 5 || j.lastError != nil {
+		t.Fatalf("done %+v", j)
+	}
+	if steps < 6 {
+		t.Fatalf("%d steps; budget 1 should take a batch per path", steps)
+	}
+	for _, c := range []string{"v\n", "b1\n", "b2\n", "b3\n", "b4\n"} {
+		p.wantStored(h(c), c, 1, 3)
+		if n := st.written(blobKey(h(c), 3, 0)); n != 1 {
+			t.Fatalf("%q copied %d times", c, n)
+		}
+	}
+}
+
+// A job superseded by a newer job on the same prefix stops where it is,
+// also when that happens in the middle of a batch.
+func TestReclassifySuperseded(t *testing.T) {
+	p := newPolicyEnv(t)
+	p.commit(p.a3, put("/kb/vault/b1.md", "b1\n"), put("/kb/vault/b2.md", "b2\n"))
+	_, err := p.mergePolicyFile(p.a3, vaultAt3)
+	must(t, err)
+	p.stepUntil("/kb/vault/", 1, func(j jobState) bool { return j.copied == 1 })
+	old := p.job("/kb/vault/")
+	_, err = p.mergePolicyFile(p.a3, "rules:\n  - prefix: /kb/vault/\n    classification: restricted\n")
+	must(t, err)
+	p.runJobs(0)
+	var st int16
+	var cursor, copied int64
+	must(t, p.pool.QueryRow(p.ctx, `SELECT state, cursor_path, copied FROM reclassify_jobs WHERE job_id = $1`, old.id).Scan(&st, &cursor, &copied))
+	if core.ReclassifyState(st) != core.ReclassifySuperseded || cursor != old.cursorPath || copied != 1 {
+		t.Fatalf("superseded job moved: state %d cursor %d copied %d", st, cursor, copied)
+	}
+	if j := p.job("/kb/vault/"); j.state != core.ReclassifyDone || j.id == old.id {
+		t.Fatalf("new job %+v", j)
+	}
+	for _, c := range []string{"v\n", "b1\n", "b2\n"} {
+		if !slices.Contains(p.blobLevels(h(c)), 2) {
+			t.Fatalf("%q not at 2: %v", c, p.blobLevels(h(c)))
+		}
+	}
+
+	// superseded between its copy and its transaction: nothing registered
+	_, err = p.mergePolicyFile(p.a3, vaultAt3)
+	must(t, err)
+	p.stepUntil("/kb/.hum/", 0, func(j jobState) bool { return j.state == core.ReclassifyDone })
+	j := p.job("/kb/vault/")
+	if j.state != core.ReclassifyPending {
+		t.Fatalf("vault job started early: %+v", j)
+	}
+	p.svc.afterReclassifyCopy = func() {
+		_, err := p.pool.Exec(p.ctx, `UPDATE reclassify_jobs SET state = 4, finished_at = now() WHERE job_id = $1`, j.id)
+		must(t, err)
+	}
+	done, err := p.step(0)
+	p.svc.afterReclassifyCopy = nil
+	if err != nil || done {
+		t.Fatalf("superseded batch: done %v err %v", done, err)
+	}
+	if got := p.job("/kb/vault/"); got.state != core.ReclassifySuperseded || got.copied != 0 || got.cursorPath != 0 {
+		t.Fatalf("superseded mid-batch %+v", got)
+	}
+	// v.md went to 3 in the first job; b1 and b2 were copied by the
+	// superseded batch but not registered
+	for _, c := range []string{"b1\n", "b2\n"} {
+		if slices.Contains(p.blobLevels(h(c)), 3) {
+			t.Fatalf("%q registered at 3 by a superseded batch", c)
+		}
+	}
+	if done, err := p.step(0); err != nil || !done {
+		t.Fatalf("no job should be left: done %v err %v", done, err)
+	}
+}
+
+// Only the holder of the reclassify lease works: a lease held by another
+// instance means no work; an expired one is taken over; a lease lost in
+// the middle of a batch rolls the batch back.
+func TestReclassifyLease(t *testing.T) {
+	p := newPolicyEnv(t)
+	_, err := p.mergePolicyFile(p.a3, vaultAt3)
+	must(t, err)
+	now := time.Now().UTC()
+	_, err = p.pool.Exec(p.ctx, `INSERT INTO leases (name, holder, until) VALUES ('reclassify', 'other', $1)`, now.Add(time.Hour))
+	must(t, err)
+	done, err := p.step(0)
+	if err != nil || !done {
+		t.Fatalf("step under another holder's lease: done %v err %v", done, err)
+	}
+	if j := p.job("/kb/vault/"); j.state != core.ReclassifyPending || j.copied != 0 {
+		t.Fatalf("job moved under another holder's lease: %+v", j)
+	}
+	if got := p.blobLevels(h("v\n")); !slices.Equal(got, []core.Level{1}) {
+		t.Fatalf("content copied under another holder's lease: %v", got)
+	}
+
+	// expired: taken over
+	_, err = p.pool.Exec(p.ctx, `UPDATE leases SET until = $1 WHERE name = 'reclassify'`, now.Add(-time.Second))
+	must(t, err)
+	p.stepUntil("/kb/.hum/", 0, func(j jobState) bool { return j.state == core.ReclassifyDone })
+	var holder string
+	must(t, p.pool.QueryRow(p.ctx, `SELECT holder FROM leases WHERE name = 'reclassify'`).Scan(&holder))
+	if holder == "other" || holder != p.svc.holder {
+		t.Fatalf("lease holder %q", holder)
+	}
+
+	// lost between the copy and the transaction
+	var once atomic.Bool
+	p.svc.afterReclassifyCopy = func() {
+		if once.CompareAndSwap(false, true) {
+			_, err := p.pool.Exec(p.ctx, `UPDATE leases SET holder = 'other', until = $1 WHERE name = 'reclassify'`, now.Add(time.Hour))
+			must(t, err)
+		}
+	}
+	done, err = p.step(0)
+	p.svc.afterReclassifyCopy = nil
+	if err != nil || !done {
+		t.Fatalf("step that lost the lease: done %v err %v", done, err)
+	}
+	if j := p.job("/kb/vault/"); j.copied != 0 || j.cursorPath != 0 {
+		t.Fatalf("batch committed without the lease: %+v", j)
+	}
+	if got := p.blobLevels(h("v\n")); !slices.Equal(got, []core.Level{1}) {
+		t.Fatalf("rows registered without the lease: %v", got)
+	}
+	_, err = p.pool.Exec(p.ctx, `UPDATE leases SET until = $1 WHERE name = 'reclassify'`, now.Add(-time.Second))
+	must(t, err)
+	p.runJobs(0)
+	p.wantStored(h("v\n"), "v\n", 1, 3)
+}
+
+// Phase 2: draft content (files, revisions, conflicts) is copied to the
+// new level, so the merge-time check of K-1 that refused content held only
+// at a higher level passes once the job ran; unattached uploads stay where
+// they were staged.
+func TestReclassifyDraftsLetMergePass(t *testing.T) {
+	p := newPolicyEnv(t)
+	_, err := p.mergePolicyFile(p.a3, vaultAt3)
+	must(t, err)
+	p.runJobs(0)
+	a := p.leveled(3, core.IssueKeyRequest{Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge}})
+
+	// a draft writes new content at 3
+	d := p.open(a, "new file")
+	w := p.write(a, d.Draft.ID, 0, put("/kb/vault/x.md", "x\n"))
+	p.wantStored(h("x\n"), "x\n", 3)
+	// a draft in conflict on v.md
+	dc := p.open(a, "conflict")
+	wc := p.write(a, dc.Draft.ID, 0, modify("/kb/vault/v.md", h("v\n"), "mine\n"))
+	p.commit(a, modify("/kb/vault/v.md", h("v\n"), "theirs\n"))
+	_, err = p.svc.Merge(p.ctx, a, core.MergeRequest{DraftID: dc.Draft.ID, Rev: wc.Rev})
+	wantCode(t, err, apierr.MergeConflict)
+	// an upload not attached yet, staged under l3
+	du := p.open(a, "upload", "/kb/vault/")
+	up, err := p.svc.Upload(p.ctx, a, du.Draft.ID, h("u\n"), 2, strings.NewReader("u\n"))
+	must(t, err)
+	staged := p.stagingKeyOf(up.UploadID)
+
+	// vault back to internal
+	_, err = p.mergePolicyFile(p.a3, "rules:\n  - prefix: /kb/vault/\n    classification: internal\n")
+	must(t, err)
+	_, err = p.svc.Merge(p.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+	wantWriteForbidden(t, err, "/kb/vault/x.md", lv(3), lv(1))
+
+	p.runJobs(0)
+	if j := p.job("/kb/vault/"); j.state != core.ReclassifyDone || j.copied == 0 {
+		t.Fatalf("job %+v", j)
+	}
+	p.wantStored(h("x\n"), "x\n", 1, 3)
+	for _, c := range []string{"mine\n", "theirs\n"} {
+		p.wantStored(h(c), c, 1, 3)
+	}
+	if got := p.blobLevels(h("u\n")); len(got) != 0 || p.stagingKeyOf(up.UploadID) != staged || p.obj.m[staged] == nil {
+		t.Fatalf("upload touched: rows %v, key %s", got, p.stagingKeyOf(up.UploadID))
+	}
+
+	// the merge K-1 refused passes now, and the content reads at level 1
+	_, err = p.svc.Merge(p.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+	must(t, err)
+	r1 := p.leveled(1, core.IssueKeyRequest{Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead}})
+	if f := p.read(r1, "main", "/kb/vault/x.md"); string(f.Content) != "x\n" {
+		t.Fatalf("read at 1: %q", f.Content)
+	}
+}
+
+// A job whose batch read targets under a policy that changed before its
+// transaction redoes the batch under the new one.
+func TestReclassifyPolicyMovedMidBatch(t *testing.T) {
+	p := newPolicyEnv(t)
+	_, err := p.mergePolicyFile(p.a3, vaultAt3)
+	must(t, err)
+	p.stepUntil("/kb/.hum/", 0, func(j jobState) bool { return j.state == core.ReclassifyDone })
+	var once atomic.Bool
+	p.svc.afterReclassifyCopy = func() {
+		if once.CompareAndSwap(false, true) {
+			p.bumpPolicy(p.policyHead() + 1000)
+		}
+	}
+	done, err := p.step(0)
+	p.svc.afterReclassifyCopy = nil
+	if err != nil || done {
+		t.Fatalf("stale batch: done %v err %v", done, err)
+	}
+	if j := p.job("/kb/vault/"); j.copied != 0 || j.cursorPath != 0 || j.lastError != nil {
+		t.Fatalf("stale batch committed: %+v", j)
+	}
+	p.runJobs(0)
+	p.wantStored(h("v\n"), "v\n", 1, 3)
+}

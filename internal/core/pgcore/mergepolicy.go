@@ -30,7 +30,7 @@ import (
 // so the precheck runs again on the new policy. A merge that changes a
 // policy writes policy_sets / policy_rules at its seq (what readpolicy.go
 // loads), one reclassify_jobs row per prefix whose level changed, moves
-// policy_head to its seq, and emits policy.changed. Running the jobs is K-5.
+// policy_head to its seq, and emits policy.changed. reclassify.go runs the jobs.
 
 // mergePolicy is the policy part of one merge.
 type mergePolicy struct {
