@@ -9,8 +9,10 @@ package e2e
 // restricted name, content, content hash and description goes into a word
 // list. Low keys then walk the read endpoints (/tree at several depths and
 // pages, /history, /changesets/{seq}, /diff, /active-changes, /drafts,
-// /repos, /resolve, /retention, /events) and receive webhook deliveries;
-// every response body and its headers are scanned for the words.
+// /repos, /resolve, /retention, /events, the read hints of #118 4.5:
+// /files with hints=true, files:batchGet and the active_changes of POST
+// /drafts) and receive webhook deliveries; every response body and its
+// headers are scanned for the words.
 //
 // Rows:
 //
@@ -21,17 +23,22 @@ package e2e
 //	29: session keys against agent_read: deny and agent_read: labels.
 //
 // Rows 28 and 29 need the level work (#130 K-0..K-5, I-6), not merged when
-// these rows were written. Whether the policy is in force is decided by one
-// probe: the max_level-1 key reads a restricted file. 404 or 403 = in force;
-// 200 with the content = not in force, and then what the scans find is
-// reported as a gap naming the PRs it waits for. Once the policy is in force
+// these rows were written. The policy is in force on either of two signals
+// (as rows 24 and 25 judge it): behaviour, the max_level-1 key reads a
+// restricted file and gets 404, 403 or 200 exists: false; or the wire, the
+// high key came back with max_level 2 and GET /files reports the file at
+// level 2. In force by the wire while the max_level-1 key reads the content
+// fails rows 28 and 29 at once. Neither signal = not in force, and then what
+// the scans find is reported as a gap naming the PRs it waits for
+// (HUM_E2E_LEVELS=required turns those gaps into failures). Once in force
 // a word in any low-key response is a failure, whatever endpoint or PR it
 // belongs to: a leak is never a gap. Gaps are only taken from explicit
 // signals: a missing route, 503 UNAVAILABLE, a field the server refuses with
 // "max_level is not supported yet" or drops (max_level), or the policy probe
 // above. Any other 5xx, a network error, or a response that is not 200, 403
-// or 404 is never read as "no word found": the strict rows (27, and 28 once
-// the policy is in force) fail on a 5xx, and every such status is reported.
+// or 404 (201 for POST /drafts) is never read as "no word found": the
+// strict rows (27, and 28 once the policy is in force) fail on a 5xx, and
+// every such status is reported.
 //
 // The fixture's keys and its open draft are revoked and abandoned when the
 // whole package ends (atSuiteEnd), not when the row that built them ends:
@@ -94,9 +101,11 @@ type lvFixture struct {
 	whPathKey string // paths /<repo>/pub/, read admin: webhook of row 27
 
 	// policy probe
-	enforced    bool
+	enforced    bool // behaviour: the max_level-1 key is turned down on a restricted file
+	wire        bool // wire: the high key has max_level 2 and reads the file at level 2
 	probeStatus int
 	probeNote   string // how the probe answered, for messages
+	probeLeak   string // in force by the wire, yet the max_level-1 key read the content
 	concealBad  string // in force but 403 instead of 404 on a concealed level
 
 	// webhooks: delivered bodies per owner key; "" reason = not available
@@ -111,6 +120,10 @@ type lvFixture struct {
 	keyMu  sync.Mutex
 	keyIDs []string
 }
+
+// inForce says the policy is in force by either signal (enforced || wire),
+// as rows 24 and 25 do with lvLive.on.
+func (f *lvFixture) inForce() bool { return f.enforced || f.wire }
 
 // addKey records a key id for cleanup; empty and repeated ids are skipped.
 func (f *lvFixture) addKey(id string) {
@@ -156,6 +169,12 @@ func levelsFixture(r *R, needsPolicy bool) *lvFixture {
 		if b != r {
 			r.Fatalf("shared setup failed in row %d: %s", b.n, b.reason)
 		}
+	}
+	if lvFx.probeLeak != "" {
+		if needsPolicy {
+			r.Fatalf("%s", lvFx.probeLeak)
+		}
+		r.note("level work: %s", lvFx.probeLeak)
 	}
 	for _, g := range lvFx.gaps {
 		if needsPolicy {
@@ -401,16 +420,40 @@ func (f *lvFixture) build(r *R) {
 	commit(r, hc, f.repo, "policy", map[string]string{rp + ".hum/policy.yaml": policy})
 	commit(r, hc, f.secretRepo, "policy", map[string]string{"/" + f.secretRepo + "/.hum/policy.yaml": secretPolicy})
 
-	// Is it in force? The max_level-1 key reads a restricted file.
+	// Is it in force? Two signals, either one is enough (like lvLive in
+	// rows_levels_test.go): behaviour, the max_level-1 key reads a
+	// restricted file and is turned down; and the wire, the high key came
+	// back with max_level 2 and reads the file back at level 2.
 	px := E.do(r, http.MethodGet, "/api/v1/files?hints=false&path="+url.QueryEscape(f.planPath), f.lvlKey, nil, "")
+	hx := E.do(r, http.MethodGet, "/api/v1/files?hints=false&path="+url.QueryEscape(f.planPath), f.hiKey, nil, "")
+	var lvRes struct {
+		Level *int `json:"level"`
+	}
+	_ = json.Unmarshal(hx.body, &lvRes)
+	f.wire = f.hiLevel2 && hx.status == http.StatusOK && lvRes.Level != nil && *lvRes.Level == 2
+	wireNote := "the high key has max_level 2 and GET /files reports " + f.planPath + " at level 2"
 	f.probeStatus = px.status
 	switch {
+	case px.status == http.StatusOK && absentBody(px.body):
+		// Read like a missing path (200 exists: false, how a missing file
+		// reads today): concealed.
+		f.enforced = true
+		f.probeNote = "the max_level-1 key reads " + f.planPath + " as 200 exists: false"
 	case px.status == http.StatusOK:
 		c, ok := contentOfBody(px.body)
 		if !ok || c != plan2 {
 			r.Fatalf("policy probe: GET /files %s with the max_level-1 key: 200 but not the content: %s", f.planPath, px.body)
 		}
-		f.probeNote = "the max_level-1 key reads " + f.planPath + " (200, content) after .hum/policy.yaml marks it restricted"
+		read := "the max_level-1 key reads " + f.planPath + " (200, content) after .hum/policy.yaml marks it restricted"
+		if f.wire {
+			// In force by the wire, yet the low key reads the content: a
+			// leak, never a gap. Rows 28 and 29 fail on it (levelsFixture);
+			// row 27 does not depend on levels and goes on.
+			f.probeNote = wireNote
+			f.probeLeak = "policy in force (" + wireNote + "), yet " + read
+			break
+		}
+		f.probeNote = read
 		f.gaps = append(f.gaps, "policy not in force: "+f.probeNote+"; waits for .hum/policy.yaml parse and compile (K-A #157, K-1/K-0 Airing) and read masking (K-3 #159)")
 	case px.status == http.StatusNotFound && px.errCode() == string(apierr.NotFound):
 		f.enforced = true
@@ -427,18 +470,16 @@ func (f *lvFixture) build(r *R) {
 			r.Fatalf("policy probe answer carries restricted words %v: %s", leaks, px.body)
 		}
 	}
-	hx := E.do(r, http.MethodGet, "/api/v1/files?hints=false&path="+url.QueryEscape(f.planPath), f.hiKey, nil, "")
-	var lvRes struct {
-		Level *int `json:"level"`
-	}
-	_ = json.Unmarshal(hx.body, &lvRes)
 	switch {
 	case f.enforced && f.hiLevel2 && hx.status != http.StatusOK:
 		r.Fatalf("policy in force (%s) but the max_level-2 key cannot read it: HTTP %d %s", f.probeNote, hx.status, hx.body)
 	case hx.status == http.StatusOK && lvRes.Level == nil:
 		f.notes = append(f.notes, "GET /files sends no level field (I-6 siyao)")
-	case hx.status == http.StatusOK && *lvRes.Level != 2 && f.enforced:
+	case hx.status == http.StatusOK && *lvRes.Level != 2 && f.inForce():
 		r.Fatalf("GET /files %s reports level %d while the policy is in force, want 2", f.planPath, *lvRes.Level)
+	}
+	if f.wire && f.enforced {
+		f.probeNote += "; " + wireNote
 	}
 
 	// Hashes of restricted entries that only the server knows (blob, tree
@@ -635,6 +676,15 @@ func (f *lvFixture) harvest(r *R) {
 	}
 }
 
+// absentBody says whether b is a file result for a path that does not
+// exist (exists: false), how GET /files answers a missing path today.
+func absentBody(b []byte) bool {
+	var fr struct {
+		Exists *bool `json:"exists"`
+	}
+	return json.Unmarshal(b, &fr) == nil && fr.Exists != nil && !*fr.Exists
+}
+
 func contentOfBody(b []byte) (string, bool) {
 	var fr struct {
 		Content *string `json:"content"`
@@ -700,6 +750,16 @@ func (s *scanner) get(path string, exempt ...string) resp {
 	return x
 }
 
+// post probes one POST the same way; idemKey is the Idempotency-Key ("" for
+// none).
+func (s *scanner) post(path string, body any, idemKey string, exempt ...string) resp {
+	s.r.Helper()
+	x := E.do(s.r, http.MethodPost, path, s.key, body, idemKey)
+	s.results = append(s.results, scanResult{what: "POST " + path, status: x.status, missing: x.routeMissing(),
+		leaks: s.f.leaks(x.body, x.hdr, exempt)})
+	return x
+}
+
 func (s *scanner) body(what string, b []byte) {
 	s.results = append(s.results, scanResult{what: what, status: 200, leaks: s.f.leaks(b, nil, nil)})
 }
@@ -714,7 +774,7 @@ func (s *scanner) odd() (serverErr, other []string) {
 			other = append(other, fmt.Sprintf("%s: route not served", x.what))
 		case x.status >= 500:
 			serverErr = append(serverErr, fmt.Sprintf("%s: HTTP %d", x.what, x.status))
-		case x.status == http.StatusOK || x.status == http.StatusForbidden || x.status == http.StatusNotFound:
+		case x.status == http.StatusOK || x.status == http.StatusCreated || x.status == http.StatusForbidden || x.status == http.StatusNotFound:
 		default:
 			other = append(other, fmt.Sprintf("%s: HTTP %d", x.what, x.status))
 		}
@@ -855,6 +915,33 @@ func (s *scanner) walk() {
 		s.get("/api/v1/files?hints=false&path="+q(p), ex...)
 		s.get("/api/v1/history?path="+q(p), ex...)
 		s.get("/api/v1/retention?path="+q(p), ex...)
+		// Read hints (#118 4.5): the open restricted draft overlaps p, so
+		// its path, title and owner must not come back as active_changes.
+		s.get("/api/v1/files?hints=true&path="+q(p), ex...)
+	}
+	for _, p := range []string{f.pubPath, rp + ".hum/policy.yaml"} {
+		s.get("/api/v1/files?hints=true&path=" + q(p))
+	}
+	planEx := []string{"vault-" + f.sens, "plan-" + f.sens}
+	s.post("/api/v1/files:batchGet", map[string]any{"hints": true,
+		"files": []map[string]any{{"path": f.pubPath}, {"path": f.planPath}}}, "", planEx...)
+	// POST /drafts answers the active_changes of the paths declared (#118
+	// 4.5): a draft on the whole repo overlaps the restricted draft (a draft
+	// on / is 400 INVALID_PATH, outside any repo). Every draft this opens is
+	// abandoned at once.
+	for _, paths := range [][]string{{rp}, {rp + "pub/"}} {
+		x := s.post("/api/v1/drafts", map[string]any{"title": "probe hints", "paths": paths}, idem("lvprobe-draft"))
+		if x.status != http.StatusCreated && x.status != http.StatusOK {
+			continue
+		}
+		var d struct {
+			DraftID string `json:"draft_id"`
+		}
+		decode(s.r, x.body, &d)
+		ax := E.do(s.r, http.MethodPost, "/api/v1/drafts/"+d.DraftID+"/abandon", s.key, map[string]any{"reason": "e2e probe"}, idem("lvprobe-abandon"))
+		if ax.status != http.StatusOK {
+			s.r.Fatalf("abandon the probe draft %s: HTTP %d %s", d.DraftID, ax.status, ax.body)
+		}
 	}
 }
 
@@ -871,10 +958,14 @@ func (s *scanner) leaked() []string {
 
 // endpoint is the endpoint a probe belongs to, for the summaries.
 func (s *scanner) endpoint(what string) string {
-	if !strings.HasPrefix(what, "GET ") {
+	method, rest, ok := strings.Cut(what, " /api/v1")
+	if !ok || (method != "GET" && method != "POST") {
 		return "webhook"
 	}
-	w := strings.TrimPrefix(what, "GET /api/v1")
+	w := rest
+	if method == "POST" {
+		return "POST " + w
+	}
 	if i := strings.IndexAny(w, "?"); i >= 0 {
 		w = w[:i]
 	}
@@ -979,13 +1070,13 @@ func TestRow28ProbeLowLevelKey(t *testing.T) {
 			s.body(fmt.Sprintf("webhook delivery %d to the max_level-1 admin key on /", i+1), b)
 		}
 	}
-	s.checkStatuses(f.enforced)
+	s.checkStatuses(f.inForce())
 	l := s.leaked()
 	switch {
-	case f.enforced && len(l) > 0:
+	case f.inForce() && len(l) > 0:
 		r.Fatalf("policy in force (%s), yet the max_level-1 key sees restricted words in %d of %d responses: %s",
 			f.probeNote, len(l), len(s.results), strings.Join(l, " | "))
-	case f.enforced:
+	case f.inForce():
 		r.ok("policy in force (%s); %d responses (%s) to the max_level-1 key carry none of %d restricted words (%s)", f.probeNote, len(s.results), s.statuses(), len(f.words), s.endpoints(false))
 		s.hiddenChangesets()
 	case len(l) > 0:
@@ -1085,15 +1176,15 @@ func TestRow29ProbeSessionAgentRules(t *testing.T) {
 
 	switch {
 	case len(bad) > 0:
-		r.Fatalf("agent refusals answered the wrong way (policy in force: %v, %s): %s", f.enforced, f.probeNote, strings.Join(bad, " | "))
-	case !f.enforced && len(allowed) > 0:
+		r.Fatalf("agent refusals answered the wrong way (policy in force: %v, %s): %s", f.inForce(), f.probeNote, strings.Join(bad, " | "))
+	case !f.inForce() && len(allowed) > 0:
 		r.gap("policy not in force (%s): agent_read is not applied, %d of 6 refusals do not happen (K-A #157, K-0/K-3 #159 Airing); first: %s",
 			f.probeNote, len(allowed), allowed[0])
 	case len(allowed) > 0:
 		r.Fatalf("policy in force (%s), but: %s", f.probeNote, strings.Join(allowed, " | "))
 	default:
 		r.ok("agent_read: deny refuses reads (403, no need_level) and writes of session keys; agent_read: labels refuses a session key missing region")
-		if !f.enforced {
+		if !f.inForce() {
 			r.note("the agent refusals hold although the level probe says the policy is not in force")
 		}
 	}

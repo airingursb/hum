@@ -29,7 +29,7 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 | `HUM_TEST_PG_DSN` | 在这个 PG 上建一个新库 `hum_e2e_<随机>`，进程内起 humd（`internal/testserver`），跑完删库 |
 | 都没设 | `run.sh` 用 `scripts/dev-pg.sh` 起临时 PG：端口 `HUM_DEV_PG_PORT`（默认 55441），目录 `HUM_DEV_PG_DIR`（默认 `/tmp/hum-e2e-pg`），跑完停掉；设 `HUM_E2E_KEEP_PG=1` 不停 |
 
-其它变量：`HUM_BIN` 用现成的 `hum` 二进制（默认现编 `./cmd/hum`）；`HUM_E2E_IMPORT_REPO` 给第 3 条换一个本地 git 仓当导入源（要完整历史，比如 hum 自己的克隆；默认在临时目录造一个小仓）；`HUM_E2E_IMPORT_BRANCH` 指定第 3 条导入源的哪个分支（不设就导源仓的默认分支；源仓 HEAD 是游离的，比如 CI 里的检出，没有默认分支，要设这个）；`HUM_E2E_SERVER_LOG=1` 把进程内服务端的日志打到 stderr；`HUM_E2E_REPORT` 是结果表写到哪个文件（`run.sh` 自己设）。
+其它变量：`HUM_BIN` 用现成的 `hum` 二进制（默认现编 `./cmd/hum`）；`HUM_E2E_IMPORT_REPO` 给第 3 条换一个本地 git 仓当导入源（要完整历史，比如 hum 自己的克隆；默认在临时目录造一个小仓）；`HUM_E2E_IMPORT_BRANCH` 指定第 3 条导入源的哪个分支（不设就导源仓的默认分支；源仓 HEAD 是游离的，比如 CI 里的检出，没有默认分支，要设这个）；`HUM_E2E_SERVER_LOG=1` 把进程内服务端的日志打到 stderr；`HUM_E2E_LEVELS=required` 是保密级别的严格模式（见下面「严格模式」）；`HUM_E2E_REPORT` 是结果表写到哪个文件（`run.sh` 自己设）。
 
 直接 `go test ./tests/e2e/` 也行：不设上面任何一个变量，所有条都跳过，不连库、不编 `hum`。
 
@@ -52,7 +52,7 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 实现在 K-A #157、K-2 #158、K-3 #159、K-4 #160、补存作业 K-5（Airing）和 I-6（siyao）里，没合之前这三条记缺口（skip，`partial:`）。缺口只认三种明确没做的信号：`POST /keys` 回的钥匙没有 `max_level`（或 pgcore 的占位 400「max_level is not supported yet」）；`GET /files` 回的文件没有 `level`；`GET /admin/reclassifications` 是 404「no such endpoint」或 503 `UNAVAILABLE` 占位。前两个都有了（钥匙带回要的级别、受限目录下的文件读回受限级别）才算级别「生效」，跟级别有关的核对只在生效后跑，跑了就严格判；`level` 在但不是策略写的级别算失败（策略没在合入时编译）。和级别无关、任何级别都该成立的核对（D41）一直严格判。
 
 - **23（★1 受限查重）**：两把 `max_level=2` 的钥匙 A、B，路径各盖一个受限目录（不相交）。A 上传内容并合入；B 在自己的草稿里对同一哈希 `uploads:check` 要得到 `need: true`、直接 `new_blob` 要得到 422 `BLOB_MISSING`；B 再上传同样内容、写入、合入，三个响应和 B 传一份等长的全新内容比，状态码和字段（逐层的键和类型）一样，上传响应的 `size`、`is_text`、`state` 也一样。级别生效后，进程内再查库：这份内容在 `blobs` 里只有一行、在 2 级，对象存储里只有一个对象；对外部 humd 查不到库，这一项由 K-2 的核心测试覆盖。
-- **24（★3 读不到当不存在）**：路径盖住整个仓、`max_level=1` 的钥匙读受限目录下的文件：单读 404 `NOT_FOUND`，和读同目录下一个不存在的（同样长的）文件名，状态码、响应头（`Date`、`X-Request-Id` 除外）、响应体（`request_id` 和路径本身除外）逐字节一样，且不提级别；批量读两者都 `exists: false`、条目逐字节一样。注意：现在读不存在的文件单读回的是 200 `exists: false`，8.3 第 3 条要的是 404 且和不存在逐字节一样，所以这条按「两者都 404」判，K-3 要把两者统一。
+- **24（★3 读不到当不存在）**：路径盖住整个仓、`max_level=1` 的钥匙读受限目录下的文件，和读同目录下一个不存在的（同样长的）文件名，状态码、响应头（`Date`、`X-Request-Id` 除外）、响应体（`request_id` 和路径本身除外）逐字节一样，回 404 时不提级别；批量读两者都 `exists: false`、条目逐字节一样。**待 K-3 定**：现在读不存在的文件单读回的是 200 `exists: false`，8.3 第 3 条写的是 404。这条不替 K-3 选，按现状比：不存在的路径回 404 `NOT_FOUND` 或 200 `exists: false` 都接受（回的是后者时记一条 `note:`），受限文件要和它逐字节一样；别的回法是 ✗。K-3 定了以后把这里收紧成定下的那一种。判「级别生效」的探测也把 200 `exists: false` 算成藏住了。
 - **25（★4 内部调到受限）**：`notes/a.md` 在内部级别合两版，管理员钥匙（`max_level=2`）合入改了 `.hum/policy.yaml` 的草稿把 `notes/` 调到受限（同一份策略里先有一个受限的 `probe/`，用来判断级别是否生效）。生效后先用不带 `admin` 的钥匙合同样的改动，要 403 `OP_FORBIDDEN`、`need: admin`。管理员合入后立刻：`max_level=1` 的钥匙读老版本、第二版、最新版都 404；`max_level=2` 的钥匙读老版本成功，`GET /admin/reclassifications` 能看到这个前缀 1→2 的作业时记下它还没做完。然后把作业做完（进程内直接调 `ReclassifyStep`，`internal/testserver` 不跑后台循环；外部 humd 等它自己的循环，最多 90 秒），再核两把钥匙的读不变，进程内查库：这个前缀下所有历史 `path_versions` 的内容都有 2 级的 `blobs` 行。校验作业的 `level_coverage`（S-3）不在这棵树里，不跑，查库这一步是同一个条件。
 ## v0.2 级别遮蔽探测（第 27～29 条）
 
@@ -70,7 +70,17 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 | 28 | `TestRow28ProbeLowLevelKey` | 路径盖住、`max_level` 1 的钥匙，同样一组接口 |
 | 29 | `TestRow29ProbeSessionAgentRules` | 会话钥匙：`agent_read: deny` 读写都拒；`agent_read: labels` 少一个键就拒；人的钥匙不受影响 |
 
-第 28、29 条要级别实现（#130 的 K-A #157、K-2 #158、K-3 #159、K-4 #160，接入层 I-6）。策略是否生效看一次探测：`max_level` 1 的钥匙读受限文件，404/403 算生效，200 读到内容算没生效。没生效时扫出的敏感词记成缺口（skip `partial:`，写明等哪张 PR）；生效以后任何接口出现敏感词都是 ✗，泄漏不算缺口。缺口只认明确的信号：路由不存在、503 `UNAVAILABLE`、`max_level` 被以 `max_level is not supported yet` 拒绝或被丢、上面那次探测；`max_level` 的其它 400（比如超过最高档）是 ✗。第 29 条只有「200 读到 / 写入合入成功」这种明确没拦的才在策略没生效时记缺口；5xx、429、网络错误直接 ✗，其它拒法不对的（错的状态码、带 `need_level`）不管策略生没生效都是 ✗。
+第 27、28 条除了上面这些读接口，还查 #118 4.5 列为要藏的读提示：`hints=true` 读受限文件和公开文件时回的 `active_changes`、`POST /files:batchGet`（`hints: true`）回的 `active_changes`，以及这把钥匙自己 `POST /drafts`（声明整个仓、声明 `pub/`）回的 `active_changes`；开出来的草稿当场放弃。
+
+第 28、29 条要级别实现（#130 的 K-A #157、K-2 #158、K-3 #159、K-4 #160，接入层 I-6）。策略是否生效和第 24、25 条一样看两种信号，任一个成立就算生效：行为上，`max_level` 1 的钥匙读受限文件回 404/403 或 200 `exists: false`；线上字段上，高级别钥匙回来带 `max_level: 2`、它 `GET /files` 读这个文件报 `level == 2`。线上字段说生效、`max_level` 1 的钥匙却读到内容，第 28、29 条直接 ✗（第 27 条和级别无关，只记 `note:`）。两种信号都没有才算没生效，这时扫出的敏感词记成缺口（skip `partial:`，写明等哪张 PR）；生效以后任何接口出现敏感词都是 ✗，泄漏不算缺口。缺口只认明确的信号：路由不存在、503 `UNAVAILABLE`、`max_level` 被以 `max_level is not supported yet` 拒绝或被丢、上面那次探测；`max_level` 的其它 400（比如超过最高档）是 ✗。第 29 条只有「200 读到 / 写入合入成功」这种明确没拦的才在策略没生效时记缺口；5xx、429、网络错误直接 ✗，其它拒法不对的（错的状态码、带 `need_level`）不管策略生没生效都是 ✗。
+
+### 严格模式：`HUM_E2E_LEVELS=required`
+
+默认情况下第 23～29 条遇到级别实现没做完的信号记缺口（skip `partial:`）。设 `HUM_E2E_LEVELS=required` 后，这几条凡是记了缺口的一律 ✗，失败原因列出全部缺口和已经核过的内容；第 1～22 条不受影响。I-6 合入、级别整套做完以后在 CI 里打开它，防止哪一块退回去以后只剩一条 skip 没人看。只认 `required` 这一个值，设成别的（比如 `require`、`1`）第 23～29 条直接 ✗，免得拼错了悄悄没开。
+
+```sh
+HUM_E2E_LEVELS=required tests/e2e/run.sh -run 'Row2[3-9]'
+```
 
 ## 注意
 

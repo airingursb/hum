@@ -227,10 +227,42 @@ func (r *R) note(format string, args ...any) {
 	r.Logf("note: %s", s)
 }
 
+// levelsRequired says whether r is one of the level rows (23-29) and
+// HUM_E2E_LEVELS=required is set: the level work (K-A..K-5, I-6) is merged,
+// so whatever those rows still record as a gap is a failure. Any other
+// non-empty value fails the row, so a typo does not quietly keep the gaps.
+func levelsRequired(r *R) bool {
+	r.Helper()
+	if r.n < 23 || r.n > 29 {
+		return false
+	}
+	on, err := levelsMode(os.Getenv("HUM_E2E_LEVELS"))
+	if err != nil {
+		r.Fatalf("%v", err)
+	}
+	return on
+}
+
+// levelsMode parses HUM_E2E_LEVELS: "" is off, "required" is on, anything
+// else is an error.
+func levelsMode(v string) (bool, error) {
+	switch v {
+	case "":
+		return false, nil
+	case "required":
+		return true, nil
+	}
+	return false, fmt.Errorf("HUM_E2E_LEVELS=%q: the only value is \"required\"", v)
+}
+
 // finish ends a row that got to the end: pass, or a partial skip when a
 // piece is missing.
 func (r *R) finish() {
 	r.Helper()
+	if len(r.gaps) > 0 && levelsRequired(r) {
+		r.Fatalf("HUM_E2E_LEVELS=required, so a gap of the level rows (23-29) fails: %s; verified: %s",
+			strings.Join(r.gaps, "; "), strings.Join(r.verified, "; "))
+	}
 	if len(r.gaps) > 0 {
 		r.Skipf("partial: %s; missing: %s", strings.Join(r.verified, "; "), strings.Join(r.gaps, "; "))
 	}
