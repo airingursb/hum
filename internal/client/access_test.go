@@ -27,8 +27,9 @@ func TestTree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	internal := clienttest.LevelInternal
 	if tr.Path != "/hum/" || tr.Ref != "main" || tr.Seq != srv.Seq() || tr.NextCursor != nil || len(tr.Entries) != 2 ||
-		!reflect.DeepEqual(tr.Entries[0], client.TreeEntry{Name: "a.md", Type: "file", Mode: "file", Blob: clienttest.Blob("a"), Size: 1}) ||
+		!reflect.DeepEqual(tr.Entries[0], client.TreeEntry{Name: "a.md", Type: "file", Mode: "file", Blob: clienttest.Blob("a"), Size: 1, Level: &internal}) ||
 		tr.Entries[1].Name != "docs" || tr.Entries[1].Type != "dir" {
 		t.Fatalf("tree: %+v", tr)
 	}

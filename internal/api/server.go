@@ -31,6 +31,9 @@ type Core interface {
 	core.Audit
 	// Levels is core.PolicyReader's level config (GET /levels).
 	Levels() core.LevelConfig
+	// ListReclassify is core.Reclassifier's job list (GET
+	// /admin/reclassifications).
+	ListReclassify(ctx context.Context, c core.Caller, req core.ListReclassifyRequest) (core.ReclassifyPage, error)
 }
 
 // Config wires a Server.
