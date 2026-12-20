@@ -48,6 +48,7 @@ var (
 // draftRow is the drafts columns the read and write paths need.
 type draftRow struct {
 	id           string
+	kind         core.DraftKind // drafts.kind
 	refID        int16
 	baseSeq      int64
 	baseFrom     int16
@@ -73,7 +74,7 @@ type draftRow struct {
 	conflictsCnt int
 }
 
-const draftColumns = `d.draft_id, d.ref_id, d.base_seq, d.base_from, d.stacked_on, d.stacked_on_rev, d.rev, d.state,
+const draftColumns = `d.draft_id, d.kind, d.ref_id, d.base_seq, d.base_from, d.stacked_on, d.stacked_on_rev, d.rev, d.state,
 	d.title, d.owner, d.key_id, d.agent_session, d.agent_runtime, d.agent_model, d.ticket, d.last_active_at,
 	d.expires_at, d.merged_seq, d.merged_unchanged, d.closed_at, d.created_at, d.updated_at,
 	COALESCE((SELECT array_agg(prefix ORDER BY prefix) FROM draft_scopes s WHERE s.draft_id = d.draft_id), '{}'),
@@ -86,7 +87,7 @@ func scanDraft(row scanner) (draftRow, error) {
 	var state int16
 	var merged *int64
 	var cnt int64
-	err := row.Scan(&d.id, &d.refID, &d.baseSeq, &d.baseFrom, &stacked, &stackedRev, &d.rev, &state,
+	err := row.Scan(&d.id, &d.kind, &d.refID, &d.baseSeq, &d.baseFrom, &stacked, &stackedRev, &d.rev, &state,
 		&title, &d.owner, &d.keyID, &session, &runtime, &model, &ticket, &d.lastActive,
 		&d.expiresAt, &merged, &d.unchanged, &d.closedAt, &d.createdAt, &d.updatedAt, &d.scope, &cnt)
 	if err != nil {

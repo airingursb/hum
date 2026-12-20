@@ -65,7 +65,7 @@ func (s *Service) toDraft(ctx context.Context, tx q, d draftRow, withFiles bool)
 	if err != nil {
 		return core.Draft{}, err
 	}
-	out := core.Draft{ID: d.id, Ref: ref, State: d.state, Rev: d.rev, BaseSeq: d.baseSeq, BaseFrom: core.BaseFrom(d.baseFrom),
+	out := core.Draft{ID: d.id, Kind: d.kind, Ref: ref, State: d.state, Rev: d.rev, BaseSeq: d.baseSeq, BaseFrom: core.BaseFrom(d.baseFrom),
 		StackedOn: d.stackedOn, StackedOnRev: d.stackedRev, Title: d.title, Ticket: d.ticket, Owner: d.owner,
 		By:    core.Provenance{Author: d.owner, KeyID: d.keyID, AgentSession: d.session, AgentRuntime: d.runtime, AgentModel: d.model, Ticket: d.ticket},
 		Paths: d.scope, Conflicts: d.conflictsCnt, MergedSeq: d.mergedSeq, MergedUnchanged: d.unchanged,
@@ -294,6 +294,16 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 	limit := clampLimit(req.Page.Limit)
 	args := []any{owner, states, limit + 1}
 	sql := `SELECT ` + draftColumns + ` FROM drafts d WHERE d.owner = $1 AND d.state = ANY($2)`
+	// D45: without a kind, merged or abandoned temporary drafts of POST
+	// /commit stay out of the list; a kind lists only that kind.
+	switch req.Kind {
+	case 0:
+		sql += ` AND NOT (d.kind = 2 AND d.state IN (5, 6))`
+	case core.DraftNormal, core.DraftCommit:
+		sql += fmt.Sprintf(` AND d.kind = %d`, req.Kind)
+	default:
+		return page, cerrf(apierr.InvalidArgument, "unknown draft kind %d", req.Kind)
+	}
 	if req.Prefix != "" {
 		args = append(args, likePrefix(req.Prefix))
 		sql += ` AND (EXISTS (SELECT 1 FROM draft_scopes s WHERE s.draft_id = d.draft_id AND s.prefix LIKE $4)

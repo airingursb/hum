@@ -582,9 +582,9 @@ agent 超时重试很常见：多 agent 写的仓里，常能看到说明一字�
 
 ## 7.8 后台程序直接提交
 
-> v0.1 不做这个接口（往主线写只有"开草稿 → 交改动 → 合入"这一条路）；`drafts.kind = 2`（临时草稿）先在表里留着。下面是以后的设计。
+> v0.2 做（#84，D45）。v0.1 往主线写只有"开草稿 → 交改动 → 合入"这一条路，`drafts.kind = 2`（临时草稿）先在表里留着。
 
-后台程序（比如一个知识库仓里定时建档、登记、回写结果的程序）不想管草稿，用 `POST /commit` 一次请求完成：服务端建一个临时草稿（`kind = 2`）、交改动、按规则判、马上合入。
+后台程序（比如一个知识库仓里定时建档、登记、回写结果的程序）不想管草稿，用 `POST /commit` 一次请求完成：服务端建一个临时草稿（`kind = 2`）、交改动、按规则判、马上合入，一个幂等键管三步。
 
 ```
 POST /commit
@@ -594,16 +594,21 @@ Idempotency-Key: kb-indexer:wq_88213
   "base": "main@1030",              // the version the caller read; default = head
   "message": "kb: register design doc for HUM-12",
   "ticket": "HUM-12",
-  "on_behalf_of": "user:alice",     // only if the key has act_for (reserved op)
   "on_conflict": "keep_draft",      // "keep_draft" (default) | "abandon"
   "changes": [ { "path": "/kb/topics/foo/owners.json", "op": "modify",
                  "base_blob": "sha256:...", "content_b64": "..." } ]
 }
 ```
 
-- 前提：钥匙对这些路径有 `write` 和 `merge`；评审规则允许这个主体免评审（第十四节）。
-- `base` 是调用方读文件时的版本：临时草稿以它为基线，之后主线上别人改过同一个文件，合入时照常三方合并，而不是直接报基线对不上。
-- 合不上：默认保留这个临时草稿（进"有冲突"，14 天过期），返回草稿号和结构化冲突，调用方可以接着同步、解决；`on_conflict: "abandon"` 就直接放弃。
+- 前提：钥匙对这些路径有 `write` 和 `merge`。不加新的 op：能走这条的钥匙本来就能三步走完，没多给权力。v0.5 有评审规则（第十四节）以后，还要规则允许这个主体免评审，否则回 `REVIEW_REQUIRED`、草稿留在"评审中"。
+- `changes` 和 `POST /drafts/{id}/changes` 的一样（同样最多 1000 条），只有一处不同：临时草稿在这次请求之前不存在、没有上传，按 D41 `new_blob` 一律回 422 `BLOB_MISSING`。内容只能内联（单个文件解码后 ≤ 1 MB，整个请求在服务端上限内）或 `copy_from`，大文件走三步（开草稿、上传、合入）。草稿的范围自动取 `changes` 里的路径，标题是 `message`。
+- `base` 是调用方读文件时的版本：`base_blob` 对着它核，对不上回 409 `BASE_MISMATCH`，临时草稿放弃。之后主线上别人改过同一个文件，合入时照常三方合并（7.4），不是直接报基线对不上。
+- 合入成功：200，返回合入的结果加 `draft_id`。内容和主线一样时照 7.14 回 `unchanged: true`、`seq` 是当前头，不出变更集。
+- 合不上：409 `MERGE_CONFLICT`，details 照 9.4，另带 `draft_state`。默认（`keep_draft`）临时草稿进"有冲突"、14 天过期，调用方或人可以接着 `hum conflicts`、`hum resolve`、`hum submit`；`on_conflict: "abandon"` 就放弃，`draft_state` 是 `abandoned`。
+- 崩溃和重试：三步各自一个事务，和现有代码一样。临时草稿的 `commit_scope` 记下这次请求的幂等记录（`scope_hash`），`kind = 2` 里唯一；重试时先按它找回上次的临时草稿，已经写过就跳过写入，直接合入。所以进程在写完、合入之前退出，同一个键重发，最后也只有一个临时草稿，主线只 +1。
+- 列表：`GET /drafts` 不带 `kind` 时，临时草稿只在没合入、没放弃时出现（留下来的冲突草稿照常列，后台程序一天几百次成功的写入不进"已合入"列表）；`kind=commit` 只列临时草稿，`kind=draft` 只列普通草稿。`GET /drafts/{id}` 带 `kind`。
+- 事件：成功只发 `changeset.merged`（带 `draft_id`）；内容没变、放弃发 `draft.state_changed`；留下冲突发 `draft.conflict`。不发 `draft.created`、`draft.revised`，免得刷屏。操作记录一条 `commit`。
+- 设计稿原来的 `on_behalf_of` 要预留的 `act_for` 权限，v0.2 不收（带了回 400 `INVALID_ARGUMENT`），做 `act_for` 时再加。
 - 和已有写入队列的对应：很多团队的后台程序原来就有一个写入队列，每一行是"整份文件 + 读的时候的基线提交 + 写入号"，对上来就是 `changes` + `base` + `Idempotency-Key`。
 - 后台程序写的数据建议分三类（建议，待接入方确认，见第 15.11 节和 docs/DECISIONS.md 的 D34）：沉淀和流水（每轮的讨论摘要、时间线、会议纪要）留在 hum、完整保留历史，走这条、配"只追加"；别处有原件的副本（外部文档的快照、从别的系统同步来的字段、由配置生成的文件）和登记记录进接入方自己的数据库，其中必须以文件给 agent 读的副本走这条、配"只保留最近 1 版"（6.13）。
 - 后台程序反复写同样内容时，按 7.14 不产生新版本，调用方拿到 `unchanged: true` 就知道这次不用往下游通知。

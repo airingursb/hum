@@ -30,6 +30,7 @@ type Service interface {
 	Reader
 	Drafts
 	Merger
+	Committer
 	Keys
 	Repos
 	Audit

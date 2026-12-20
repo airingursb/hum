@@ -416,3 +416,15 @@
 - 对象 key：`blobs/l{level}/…` 不变；暂存区改成 `staging/l{level}/{draft_id}/{upload_id}`，级别取草稿声明范围里最高的一档（没声明范围或范围里有隐藏级别就取最高档）。由 `internal/store` 按前缀路由到各级别的桶或目录。
 - 编号：D41 在 #108 的分支上还没进 `main`，D42 是回收作业（#129），这条从 D43 编。
 - 影响：0004 迁移、openapi、`docs/errors.md`、`internal/core` 的类型和接口在 #130 C-0 里一起改；pgcore 的实现（K-0～K-5）、接入层（I-6、I-7）、存储（S-1～S-5）各自开 issue。设计稿 6.1、6.5、6.8、7.3、8.1、8.3、9.2、9.3、9.7、9.8、13.2、13.3、13.4、13.5、15.2、22 节随这一条改了。
+
+### D45. 后台程序直接提交 `POST /commit`（v0.2，#84，Airing 定，第 4 条 sosonawang 提）
+
+- 背景：设计稿 7.8 和第 20 节 v0.2 要做。siyao 在 #84 写了方案，列了 4 条要点头的；siyao 休假后 Airing 接过来自己做。
+- **决定：**
+  - **崩溃安全用 `commit_scope`**：`drafts` 加 `commit_scope bytea`（= 幂等记录的 `scope_hash`），`UNIQUE (commit_scope) WHERE kind = 2`，只有 `kind = 2` 能填。三步（建临时草稿、写入、合入）各自一个事务，和现有代码最接近；重试按它找回上次的临时草稿。不选"三步放进合入那一个事务"：合入第 2 步的建路径在事务外、第 10 步要重试比较并交换，改动大。
+  - **放行规则**：v0.2 只看钥匙有没有 `write` 和 `merge`，不加新的 op（比如 `commit`）。v0.5 有 `review.yaml` 以后再接评审规则，不允许免评审时回 `REVIEW_REQUIRED`。
+  - **临时草稿不发 `draft.created`、`draft.revised`**；`GET /drafts` 不带 `kind` 时，已合入、已放弃的临时草稿不列，没终结的（比如留下来的冲突草稿）照常列；加 `kind` 参数（`draft`、`commit`）只列一种。草稿多一个 `kind` 字段。
+  - **只收内联内容和 `copy_from`**（sosonawang 提，对上 D41）：临时草稿没有上传，`new_blob` 一律 422 `BLOB_MISSING`；不为 `/commit` 开"可以引用已归档哈希"的例外，那样会重新打开 D41 堵住的哈希探测。大文件走三步。
+  - **不加错误码**；`ConflictDetails` 加可选的 `draft_state`，只有 `/commit` 填。`on_behalf_of` v0.2 不收。
+- 迁移编号 0006：0005 是绿线（#201，D44）。goose 按编号顺序执行、不接受后补的小编号，所以 0005 要先合；万一 0006 先合，两张对调编号。
+- 影响：openapi（`POST /commit`、`CommitRequest`、`CommitResponse`、`DraftKind`、`Draft.kind`、`ConflictDetails.draft_state`、`GET /drafts?kind=`）、迁移 0006、`core.Committer` 在契约 PR 里一起改，路由先回 503；pgcore 实现和接入层（路由、`Client.Commit`、`hum commit`）随后。设计稿 6.6、7.8、9.2 随这一条改了。

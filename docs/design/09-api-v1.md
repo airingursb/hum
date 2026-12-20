@@ -56,7 +56,7 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 草稿 | `POST /drafts/{id}/children` | 开子草稿：子草稿合入时合进父草稿，不进主线 | write | 后面 |
 | 草稿 | `POST /drafts/{id}/fold` | 把子草稿收回父草稿 | write | 后面 |
 | 草稿 | `POST /drafts/{id}/attestations` | 挂验证证据：跑了什么检查、在哪个基线上、结果和链接，绑在（草稿、修订、基线版本）上 | attest（CI 的服务钥匙） | 后面 |
-| 直接写 | `POST /commit` | 后台程序一次请求完成写入：建临时草稿 → 写入 → 按规则自动放行 → 合入 | write + merge，且规则允许免评审 | 后面 |
+| 直接写 | `POST /commit` | 后台程序一次请求完成写入：建临时草稿 → 写入 → 按规则自动放行 → 合入（只收内联内容和 `copy_from`，D45） | write + merge；v0.5 起还要规则允许免评审 | v0.2 |
 | 直接写 | `POST /revert` | 给指定变更集生成回滚草稿 | write | 后面 |
 | 评审 | `POST /drafts/{id}/approvals` | 批准或要求修改，绑定修订号和当时那些文件的内容哈希 | review | 后面 |
 | 评审 | `GET /drafts/{id}/review-status` | 还差谁批、哪些文件规则自动放行、缺哪些验证证据 | read | 后面 |

@@ -150,6 +150,7 @@ type OpenDraftResult struct {
 
 type Draft struct {
 	ID           string
+	Kind         DraftKind // 0 is read as DraftNormal
 	Ref          string
 	State        DraftState
 	Rev          int
@@ -190,7 +191,11 @@ type ListDraftsRequest struct {
 	Owner  string       // principal; "" = caller's own drafts
 	States []DraftState // empty = non-terminal states
 	Prefix string
-	Page   Page
+	// Kind 0 lists normal drafts and the temporary drafts of POST /commit
+	// that are neither merged nor abandoned; DraftNormal or DraftCommit
+	// lists only that kind, in every state asked for (D45).
+	Kind DraftKind
+	Page Page
 }
 
 type DraftPage struct {
