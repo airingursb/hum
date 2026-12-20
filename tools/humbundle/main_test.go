@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -157,17 +158,18 @@ func TestRunBundlesRepo(t *testing.T) {
 		t.Fatal(err)
 	}
 	big := bytes.Repeat([]byte("0123456789abcdef"), (core.InlineContentLimit/16)+1)
-	bigInfo, err := svc.PutBlob(ctx, int64(len(big)), bytes.NewReader(big))
-	if err != nil {
-		t.Fatal(err)
-	}
+	bigSum := core.Hash(sha256.Sum256(big))
 	d, err := svc.OpenDraft(ctx, admin, core.OpenDraftRequest{Title: "feat: add files", Paths: []string{"/cli/"}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	// new_blob names content uploaded to this draft (design 7.3, D41).
+	if _, err := svc.Upload(ctx, admin, d.Draft.ID, bigSum, int64(len(big)), bytes.NewReader(big)); err != nil {
+		t.Fatal(err)
+	}
 	w, err := svc.WriteChanges(ctx, admin, core.WriteChangesRequest{DraftID: d.Draft.ID, Changes: []core.Change{
 		{Path: "/cli/a.txt", Op: core.OpAdd, Content: []byte("a\n")},
-		{Path: "/cli/big.bin", Op: core.OpAdd, NewBlob: &bigInfo.SHA256},
+		{Path: "/cli/big.bin", Op: core.OpAdd, NewBlob: &bigSum},
 	}})
 	if err != nil {
 		t.Fatal(err)
