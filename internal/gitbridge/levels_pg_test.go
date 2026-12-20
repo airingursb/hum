@@ -27,11 +27,22 @@ type levelCore struct {
 	levels map[string]core.Level
 }
 
+// LevelOf is the longest matching prefix, else 1. /<repo>/.hum/policy.yaml
+// is raised to the highest level of the repo's prefixes, as
+// core.PolicySnapshot does (D43 Q2), so the bridge's caller check sees the
+// repo's levels.
 func (c levelCore) LevelOf(_ context.Context, path string) (core.Level, error) {
 	best, lv := -1, core.Level(1)
 	for p, l := range c.levels {
 		if strings.HasPrefix(path, p) && len(p) > best {
 			best, lv = len(p), l
+		}
+	}
+	if rest, ok := strings.CutSuffix(path, "/"+core.HumPolicyFile); ok && strings.Count(rest, "/") == 1 {
+		for p, l := range c.levels {
+			if strings.HasPrefix(p, rest+"/") && l > lv {
+				lv = l
+			}
 		}
 	}
 	return lv, nil
@@ -106,6 +117,13 @@ func TestImportStoresBlobsAtPathLevelPG(t *testing.T) {
 
 	cc := levelCore{Service: svc, levels: map[string]core.Level{"/app/secret/": 2}}
 	b := gitbridge.New(cc, gitbridge.Config{WorkDir: t.TempDir(), Committer: gitbridge.Identity{Name: "hum", Email: "hum@noreply.example.com"}})
+	// The bridge refuses a caller below the repo's highest level (2 here);
+	// the bootstrap key is at the default 1.
+	if _, err := b.Import(ctx, admin, gitbridge.ImportRequest{Repo: "app", RemoteURL: src}); err == nil ||
+		!strings.Contains(err.Error(), "caller max_level 1 is below 2") {
+		t.Fatalf("import by a level 1 key: %v", err)
+	}
+	admin.MaxLevel = 2
 	res, err := b.Import(ctx, admin, gitbridge.ImportRequest{Repo: "app", RemoteURL: src})
 	if err != nil {
 		t.Fatal(err)

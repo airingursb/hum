@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -75,9 +74,11 @@ type exportRun struct {
 	push    bool
 	objDir  string // objects dir of the local bare repo when pushing
 	commits int
+	// limit is the highest level this export may write (exportLimit).
+	limit core.Level
 	// paths are the absolute paths this export writes or may write (the
-	// tree at its start, files its changesets add or change), kept while
-	// export_max_level is set so they are checked again before every push.
+	// tree at its start, files its changesets add or change), kept so they
+	// are checked again before every push.
 	paths map[string]bool
 	// levels caches LevelOf of paths under policy version levelsAt; it is
 	// dropped when the policy version changes (countOver).
@@ -97,6 +98,9 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 	if b.cfg.Committer.Name == "" || b.cfg.Committer.Email == "" {
 		return res, errors.New("gitbridge: Config.Committer is required for export")
 	}
+	if err := refuseSession(c); err != nil {
+		return res, err
+	}
 	repo, err := findRepo(ctx, b.core, c, req.Repo)
 	if err != nil {
 		return res, err
@@ -113,7 +117,7 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 	if branch == "" {
 		branch = "main"
 	}
-	run := &exportRun{b: b, ctx: ctx, c: c, repo: repo, prefix: repo.Prefix, push: req.Push}
+	run := &exportRun{b: b, ctx: ctx, c: c, repo: repo, prefix: repo.Prefix, push: req.Push, limit: exportLimit(b.core, repo)}
 	startSeq, startSHA := lastSeq, lastSHA
 
 	var g *gitRunner
@@ -332,28 +336,24 @@ func (b *Bridge) Export(ctx context.Context, c core.Caller, req ExportRequest) (
 // the level they had when committed. Restricted paths are not skipped: that
 // would make commit ids depend on the current policy (12.4). Files a
 // retention rule keeps out of the export are checked too, which can only
-// refuse more. nil export_max_level means no limit. The error counts the
-// paths and never names them, so it does not leak restricted path names.
+// refuse more. A nil export_max_level is the deployment default level, not
+// no limit (exportLimit). The error counts the paths and never names them,
+// so it does not leak restricted path names.
 //
 // It returns the seq of the last changeset it checked. The export goes no
 // further, so a changeset merged after the check is left to the next export
-// instead of being exported unchecked. With no limit it returns
-// math.MaxInt64.
+// instead of being exported unchecked.
 //
 // The tree at from, and every tree the export builds, is read through
 // core.Reader as the caller (core.Bridge has no listing that skips read
 // authorization), and reads hide paths above the caller's max_level (K-3).
 // A hidden file would be neither checked nor written: the export would pass
-// and its commit ids would depend on the caller's level (D43 Q10). So first,
-// with or without export_max_level, checkCaller refuses a caller below the
-// highest level the repo's policy uses.
+// and its commit ids would depend on the caller's level (D43 Q10). So first
+// checkCallerLevel refuses a caller below the highest level the repo's
+// policy uses.
 func (r *exportRun) checkLevels(model *Tree, from int64, rules core.RetentionRuleSet) (int64, error) {
 	if err := r.checkCaller(); err != nil {
 		return 0, err
-	}
-	limit := r.repo.ExportMaxLevel
-	if limit == nil {
-		return math.MaxInt64, nil
 	}
 	ctx, cc := r.ctx, r.b.core
 	r.paths = map[string]bool{}
@@ -393,7 +393,7 @@ func (r *exportRun) checkLevels(model *Tree, from int64, rules core.RetentionRul
 	}
 	if over > 0 {
 		return 0, &core.Error{Code: apierr.PathForbidden,
-			Message: fmt.Sprintf("export refused: %d path(s) in repo %s are above its export_max_level %d", over, r.repo.Name, *limit)}
+			Message: fmt.Sprintf("export refused: %d path(s) in repo %s are above its %s", over, r.repo.Name, r.limitText())}
 	}
 	return head, nil
 }
@@ -411,34 +411,33 @@ func (r *exportRun) written(cs core.Changeset) []string {
 	return out
 }
 
-// checkCaller refuses the export when the caller's max_level is below the
-// highest level the repo's policy uses: its classification and the level of
-// every rule, or the deployment default level when the repo has no policy.
-// Only paths under a prefix above the caller are hidden from its reads, and
-// no path of the repo is above that level, so a caller at it sees the whole
-// repo. A caller below the highest level of the level config is fine as
-// long as this repo uses no such level (the default deployment: levels
-// 0/1/2, keys at 1, no policy).
-//
-// That level is LevelOf of /<repo>/.hum/policy.yaml: core.PolicySnapshot
-// defines it as the highest level the repo's current policy file names, and
-// never below what the rules give (D43 Q2). core.Bridge has no listing of a
-// repo's rules, so this is the one question that answers it. The error
-// names only levels and the repo, never a path.
-func (r *exportRun) checkCaller() error {
-	need, err := r.b.core.LevelOf(r.ctx, "/"+r.repo.Name+"/"+core.HumPolicyFile)
-	if err != nil {
-		return err
+// exportLimit is the highest level an export of repo may write: its
+// export_max_level, or the deployment default level (LevelConfig.Default)
+// when that is NULL. NULL is not "no limit": the API, core.CreateRepoRequest,
+// migration 0004 and design 06 all define it as the deployment default.
+func exportLimit(cc Core, repo core.Repo) core.Level {
+	if repo.ExportMaxLevel != nil {
+		return *repo.ExportMaxLevel
 	}
-	if r.c.MaxLevel < need {
-		return &core.Error{Code: apierr.PathForbidden,
-			Message: fmt.Sprintf("export refused: caller max_level %d is below %d, the highest level the policy of repo %s uses; "+
-				"the export reads the repo as the caller and must see every file", r.c.MaxLevel, need, r.repo.Name)}
-	}
-	return nil
+	return cc.Levels().Default
 }
 
-// countOver counts the paths above export_max_level under the policy now.
+// limitText names the limit in refusals: "export_max_level 1", or, when the
+// repo leaves it NULL, "export level limit 1 (the deployment default, as
+// export_max_level is not set)".
+func (r *exportRun) limitText() string {
+	if r.repo.ExportMaxLevel != nil {
+		return fmt.Sprintf("export_max_level %d", r.limit)
+	}
+	return fmt.Sprintf("export level limit %d (the deployment default, as export_max_level is not set)", r.limit)
+}
+
+// checkCaller is checkCallerLevel for this export.
+func (r *exportRun) checkCaller() error {
+	return checkCallerLevel(r.ctx, r.b.core, r.c, r.repo, "export")
+}
+
+// countOver counts the paths above the export limit under the policy now.
 // Levels are cached under the policy version core.PolicyReader reports and
 // asked from LevelOf again only once that version changes, so the check
 // before every push does not call LevelOf for every path of the export each
@@ -463,7 +462,7 @@ func (r *exportRun) countOver(paths map[string]bool) (int, error) {
 			}
 			r.levels[p] = l
 		}
-		if l > *r.repo.ExportMaxLevel {
+		if l > r.limit {
 			over++
 		}
 	}
@@ -473,14 +472,11 @@ func (r *exportRun) countOver(paths map[string]bool) (int, error) {
 // checkChangeset checks the paths cs writes again under the policy now,
 // before apply builds its commit, so a level raised after checkLevels stops
 // the export before anything holding the path is pushed. checkCaller runs
-// here too, with or without export_max_level: a rule above the caller added
-// during the export hides files from the reads that build this commit.
+// here too: a rule above the caller added during the export hides files
+// from the reads that build this commit.
 func (r *exportRun) checkChangeset(cs core.Changeset) error {
 	if err := r.checkCaller(); err != nil {
 		return err
-	}
-	if r.repo.ExportMaxLevel == nil {
-		return nil
 	}
 	ps := map[string]bool{}
 	for _, p := range r.written(cs) {
@@ -493,7 +489,7 @@ func (r *exportRun) checkChangeset(cs core.Changeset) error {
 	}
 	if over > 0 {
 		return &core.Error{Code: apierr.PathForbidden,
-			Message: fmt.Sprintf("export stopped at main@%d: %d path(s) in repo %s are above its export_max_level %d", cs.Seq, over, r.repo.Name, *r.repo.ExportMaxLevel)}
+			Message: fmt.Sprintf("export stopped at main@%d: %d path(s) in repo %s are above its %s", cs.Seq, over, r.repo.Name, r.limitText())}
 	}
 	return nil
 }
@@ -504,14 +500,11 @@ func (r *exportRun) checkChangeset(cs core.Changeset) error {
 // Levels come from the cache of countOver while the policy version stays the
 // same. A level raised after this check and before the push itself is not
 // seen by the batch being pushed; that small window stays (12.4 step 2).
-// checkCaller runs again too, with or without export_max_level, so a rule
-// added above the caller during the export stops it as well.
+// checkCaller runs again too, so a rule added above the caller during the
+// export stops it as well.
 func (r *exportRun) recheckLevels() error {
 	if err := r.checkCaller(); err != nil {
 		return err
-	}
-	if r.repo.ExportMaxLevel == nil {
-		return nil
 	}
 	over, err := r.countOver(r.paths)
 	if err != nil {
@@ -519,7 +512,7 @@ func (r *exportRun) recheckLevels() error {
 	}
 	if over > 0 {
 		return &core.Error{Code: apierr.PathForbidden,
-			Message: fmt.Sprintf("export stopped: %d path(s) in repo %s are above its export_max_level %d", over, r.repo.Name, *r.repo.ExportMaxLevel)}
+			Message: fmt.Sprintf("export stopped: %d path(s) in repo %s are above its %s", over, r.repo.Name, r.limitText())}
 	}
 	return nil
 }

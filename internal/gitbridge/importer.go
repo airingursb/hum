@@ -94,7 +94,9 @@ func unixTime(sec int64) time.Time { return time.Unix(sec, 0).UTC() }
 // verifies every tree, then writes the import snapshot on main (12.2).
 // A history whose new commits (side commits included) add, change or delete
 // .hum/policy.yaml, or whose head has it, is refused with INVALID_ARGUMENT
-// before anything is written (scanPolicy).
+// before anything is written (scanPolicy). A session key, or a caller whose
+// max_level is below the highest level the repo's policy uses, is refused
+// before anything is fetched (refuseSession, checkCallerLevel).
 func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (ImportResult, error) {
 	var res ImportResult
 	req.RemoteURL = NormalizeRemote(req.RemoteURL)
@@ -106,6 +108,9 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 			return res, err
 		}
 	}
+	if err := refuseSession(c); err != nil {
+		return res, err
+	}
 	repo, err := findRepo(ctx, b.core, c, req.Repo)
 	if err != nil {
 		return res, err
@@ -113,6 +118,12 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 	// Checked again here, not only when the job was queued: the job runs as
 	// its key re-authenticated, whose paths may have changed since.
 	if err := requireRepoScope(c, repo); err != nil {
+		return res, err
+	}
+	// The import verifies every tree it writes by reading it back as the
+	// caller; a caller below the repo's levels would store content it then
+	// cannot see. Refused here, before anything is fetched or written.
+	if err := checkCallerLevel(ctx, b.core, c, repo, "import"); err != nil {
 		return res, err
 	}
 	work, err := os.MkdirTemp(b.cfg.WorkDir, "hum-import-")

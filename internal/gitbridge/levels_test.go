@@ -54,7 +54,7 @@ func TestImportStoresContentAtPathLevel(t *testing.T) {
 	fc.levels["/hum/secret/"] = 2
 	fc.levels["/hum/pub/"] = 0
 	b := newBridge(t, fc)
-	res, err := b.Import(context.Background(), admin, ImportRequest{Repo: "hum", RemoteURL: r.dir})
+	res, err := b.Import(context.Background(), levelAdmin, ImportRequest{Repo: "hum", RemoteURL: r.dir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,15 +140,19 @@ func TestExportWithinExportMaxLevel(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		max  *core.Level
+		def  core.Level // LevelConfig.Default
 	}{
-		{"at the limit", lvl(2)},
-		{"no limit", nil}, // NULL export_max_level: not limited (0004)
+		{"at the limit", lvl(2), 1},
+		// NULL export_max_level is the deployment default level (0004,
+		// openapi Repo, design 06), here 2.
+		{"null, default at the level", nil, 2},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fc := newFakeCore()
 			seedHistory(fc)
 			fc.repos["kb"].ExportMaxLevel = c.max
 			fc.levels["/kb/docs/"] = 2
+			fc.levelConfig = &core.LevelConfig{Levels: core.DefaultLevelConfig().Levels, Default: c.def, KeyDefault: 1}
 			remote := bareRemote(t)
 			b := newBridge(t, fc)
 			res, err := b.Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
@@ -159,6 +163,48 @@ func TestExportWithinExportMaxLevel(t *testing.T) {
 				t.Fatalf("result %+v", res)
 			}
 		})
+	}
+}
+
+// A NULL export_max_level is the deployment default level, not "no limit"
+// (#172 review): with the default deployment (default level 1), a level 2
+// prefix and a caller at 2, the level 2 content is not pushed.
+func TestExportNullMaxLevelIsDeploymentDefault(t *testing.T) {
+	needGit(t)
+	fc := newFakeCore()
+	fc.hideAbove = true
+	seedHistory(fc)
+	fc.repos["kb"].ExportMaxLevel = nil
+	fc.levels["/kb/docs/"] = 2 // docs/a.md, then docs/a.md/inner.md
+	remote := bareRemote(t)
+	b := newBridge(t, fc)
+	res, err := b.Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
+	requireExportRefused(t, err, 2, "docs", "a.md", "inner")
+	var ce *core.Error
+	if errors.As(err, &ce) && !strings.Contains(ce.Message, "export level limit 1 (the deployment default") {
+		t.Fatalf("message %q does not name the default limit", ce.Message)
+	}
+	if res.Pushed || res.CommitsWritten != 0 || len(fc.records) != 0 {
+		t.Fatalf("refused export still wrote: %+v, %d records", res, len(fc.records))
+	}
+	if refs := gitIn(t, remote, nil, "", "for-each-ref"); refs != "" {
+		t.Fatalf("remote got refs: %s", refs)
+	}
+
+	// A level raised during the export is judged against the default too:
+	// the checks before each commit and push use the same limit.
+	fc = newFakeCore()
+	seedHistory(fc)
+	remote = bareRemote(t)
+	b = newBridge(t, fc)
+	afterLevelCheck(t, func() { setLevel(fc, "/kb/link", 2) })
+	res, err = b.Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
+	requireExportRefused(t, err, 1, "link")
+	if res.Pushed || len(fc.records) != 0 {
+		t.Fatalf("stopped export still wrote: %+v, %d records", res, len(fc.records))
+	}
+	if refs := gitIn(t, remote, nil, "", "for-each-ref"); refs != "" {
+		t.Fatalf("remote got refs: %s", refs)
 	}
 }
 
@@ -174,9 +220,9 @@ func TestExportMaxLevelChecksWhatIsWritten(t *testing.T) {
 	_, err := b.Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb"})
 	requireExportRefused(t, err, 1, "README")
 
-	fc.repos["kb"].ExportMaxLevel = nil
+	fc.repos["kb"].ExportMaxLevel = lvl(2)
 	if res, err := b.Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb"}); err != nil || res.CommitsWritten != 3 {
-		t.Fatalf("unlimited export %+v %v", res, err)
+		t.Fatalf("export at limit 2 %+v %v", res, err)
 	}
 	fc.repos["kb"].ExportMaxLevel = lvl(1)
 	fc.commitMain("more docs", ada(), t0.Add(10*time.Minute), map[string]*string{"/kb/bin/more": ptr("more\n")})
@@ -376,18 +422,28 @@ func TestExportCallerLevelAgainstRepoPolicy(t *testing.T) {
 	requireExportRefused(t, err, 2, "docs", "a.md", "inner")
 	requireNothingWritten(t, fc, res, remote)
 
-	// Caller at 2, a level 2 prefix with no file under it, export_max_level
-	// 1: nothing is above the limit, exported. The level config has a level
-	// 3 the repo does not use; the caller need not reach it.
+	// Caller at 2, a level 2 rule with no file under its prefix,
+	// export_max_level 1. The rule lives in the repo's .hum/policy.yaml,
+	// whose level is the highest level the policy names (D43 Q2), here 2:
+	// that file is above the limit, so the export is refused even though no
+	// file under the rule's prefix exists (12.4).
 	fc = levelFake(lvl(1), map[string]core.Level{"/kb/secret/": 2})
 	fc.levelConfig = &core.LevelConfig{
 		Levels:  []core.LevelDef{{ID: 0, Name: "public"}, {ID: 1, Name: "internal"}, {ID: 2, Name: "restricted"}, {ID: 3, Name: "secret"}},
 		Default: 1, KeyDefault: 1,
 	}
+	fc.commitMain("policy", ada(), t0.Add(9*time.Minute), map[string]*string{"/kb/" + core.HumPolicyFile: ptr("rules: [{prefix: secret/, level: 2}]\n")})
 	remote = bareRemote(t)
 	b := newBridge(t, fc)
 	res, err = b.Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
-	if err != nil || res.CommitsWritten != 3 || !res.Pushed {
+	requireExportRefused(t, err, 1, "secret", "policy")
+	requireNothingWritten(t, fc, res, remote)
+
+	// With export_max_level 2 it is exported. The level config has a level
+	// 3 the repo does not use; the caller need not reach it.
+	fc.repos["kb"].ExportMaxLevel = lvl(2)
+	res, err = b.Export(context.Background(), levelAdmin, ExportRequest{Repo: "kb", Push: true, Remote: remote})
+	if err != nil || res.CommitsWritten != 4 || !res.Pushed {
 		t.Fatalf("caller at 2 within the limit: %+v %v", res, err)
 	}
 	// The same repo with a caller at 1 is refused: a file under
@@ -497,7 +553,7 @@ func TestImportLevelErrorHidesPath(t *testing.T) {
 	fc.levels["/hum/secret/"] = 2
 	fc.unstorable = map[core.Level]bool{2: true}
 	b := newBridge(t, fc)
-	_, err := b.Import(context.Background(), admin, ImportRequest{Repo: "hum", RemoteURL: r.dir})
+	_, err := b.Import(context.Background(), levelAdmin, ImportRequest{Repo: "hum", RemoteURL: r.dir})
 	if err == nil {
 		t.Fatal("import with an unstorable level succeeded")
 	}
@@ -513,5 +569,136 @@ func TestImportLevelErrorHidesPath(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), id) {
 		t.Fatalf("error %q does not name commit %s", err, id)
+	}
+}
+
+// requireImportWroteNothing: no blob, no legacy line, no changeset, no
+// git_map row, no cutover.
+func requireImportWroteNothing(t *testing.T, fc *fakeCore, repo string, res ImportResult) {
+	t.Helper()
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	if res.CommitsImported != 0 || fc.appendCalls != 0 || len(fc.blobs) != 0 || len(fc.blobLevels) != 0 ||
+		fc.lines["legacy/"+repo] != nil || len(fc.gitmap) != 0 || fc.repos[repo].CutoverSeq != 0 {
+		t.Fatalf("refused import still wrote: %+v, %d appends, %d blobs, legacy %v, %d git_map rows",
+			res, fc.appendCalls, len(fc.blobs), fc.lines["legacy/"+repo] != nil, len(fc.gitmap))
+	}
+}
+
+// An import stores every file at its path's level and then verifies each
+// tree by reading it back as the caller, and reads hide paths above the
+// caller's max_level (K-3, hideAbove here). A caller at 1 importing into a
+// repo with a level 2 prefix would store level 2 content it cannot read and
+// then fail with a misleading tree mismatch (#172 review). Like the export,
+// the import needs the caller at the highest level the repo's policy uses,
+// and is refused before anything is fetched or written.
+func TestImportCallerLevelAgainstRepoPolicy(t *testing.T) {
+	src := newTestRepo(t)
+	src.write("README.md", "readme\n")
+	src.write("secret/key.txt", "top secret\n")
+	src.commit("init")
+	levelFake := func(policy map[string]core.Level) *fakeCore {
+		fc := newFakeCore()
+		fc.hideAbove = true
+		fc.addRepo("kb")
+		for p, l := range policy {
+			fc.levels[p] = l
+		}
+		return fc
+	}
+
+	// A level 2 prefix in the repo, caller at 1: refused, nothing written.
+	fc := levelFake(map[string]core.Level{"/kb/secret/": 2})
+	res, err := newBridge(t, fc).Import(context.Background(), admin, ImportRequest{Repo: "kb", RemoteURL: src.dir})
+	requireCallerRefused(t, err, 1, 2, "secret", "key.txt")
+	if !strings.Contains(err.Error(), "import refused: ") {
+		t.Fatalf("error %q does not say the import was refused", err)
+	}
+	if code, _ := jobError(err); code != apierr.PathForbidden {
+		t.Fatalf("job error code %s", code)
+	}
+	requireImportWroteNothing(t, fc, "kb", res)
+
+	// The same repo with a caller at 2: imported, trees verified.
+	fc = levelFake(map[string]core.Level{"/kb/secret/": 2})
+	res, err = newBridge(t, fc).Import(context.Background(), levelAdmin, ImportRequest{Repo: "kb", RemoteURL: src.dir})
+	if err != nil || res.CommitsImported != 1 || res.TreeMismatches != 0 {
+		t.Fatalf("caller at 2: %+v %v", res, err)
+	}
+	if got := levelsOf(fc, "top secret\n"); !sameLevels(got, 2) {
+		t.Fatalf("restricted content stored at %v", got)
+	}
+
+	// Another repo's level 2 prefix does not count: a caller at 1 imports a
+	// repo with no policy (the default deployment).
+	fc = levelFake(map[string]core.Level{"/other/secret/": 2})
+	res, err = newBridge(t, fc).Import(context.Background(), admin, ImportRequest{Repo: "kb", RemoteURL: src.dir})
+	if err != nil || res.CommitsImported != 1 || res.TreeMismatches != 0 {
+		t.Fatalf("no policy, caller at 1: %+v %v", res, err)
+	}
+}
+
+// Session keys are refused imports and exports, queued or run directly: a
+// session key's reads also hide files by the agent condition of a rule
+// (13.3), which the bridge cannot check, so the export would leave them out
+// and the import would report a tree mismatch (#172 review).
+func TestBridgeRefusesSessionKeys(t *testing.T) {
+	needGit(t)
+	src := newTestRepo(t)
+	src.write("README.md", "readme\n")
+	src.commit("init")
+	session := levelAdmin
+	session.KeyID = "k_session"
+	session.Kind = core.KeySession
+	session.ActorKind = core.ActorAgent
+	session.AgentSession = "s_1"
+	wantOpForbidden := func(what string, err error) {
+		t.Helper()
+		var ce *core.Error
+		if !errors.As(err, &ce) || ce.Code != apierr.OpForbidden || !strings.Contains(ce.Message, "session keys") {
+			t.Fatalf("%s: error %v, want OP_FORBIDDEN for session keys", what, err)
+		}
+	}
+
+	fc := newFakeCore()
+	seedHistory(fc)
+	fc.addRepo("hum")
+	store := NewMemJobStore()
+	r := newRunner(t, fc, store)
+	ctx := context.Background()
+	_, err := r.StartExport(ctx, session, "kb", ExportParams{})
+	wantOpForbidden("StartExport", err)
+	_, err = r.StartImport(ctx, session, "hum", ImportParams{RemoteURL: src.dir})
+	wantOpForbidden("StartImport", err)
+	if len(store.jobs) != 0 {
+		t.Fatalf("queued %d jobs", len(store.jobs))
+	}
+
+	remote := bareRemote(t)
+	res, err := r.bridge.Export(ctx, session, ExportRequest{Repo: "kb", Push: true, Remote: remote})
+	wantOpForbidden("Bridge.Export", err)
+	if res.Pushed || res.CommitsWritten != 0 || len(fc.records) != 0 {
+		t.Fatalf("refused export still wrote: %+v, %d records", res, len(fc.records))
+	}
+	if refs := gitIn(t, remote, nil, "", "for-each-ref"); refs != "" {
+		t.Fatalf("remote got refs: %s", refs)
+	}
+	blobs := len(fc.blobs)
+	ires, err := r.bridge.Import(ctx, session, ImportRequest{Repo: "hum", RemoteURL: src.dir})
+	wantOpForbidden("Bridge.Import", err)
+	if ires.CommitsImported != 0 || fc.appendCalls != 0 || len(fc.blobs) != blobs || fc.lines["legacy/hum"] != nil {
+		t.Fatalf("refused import still wrote: %+v, %d appends", ires, fc.appendCalls)
+	}
+
+	// The same key as a person key goes through.
+	person := session
+	person.Kind = core.KeyPerson
+	person.ActorKind = core.ActorHuman
+	person.AgentSession = ""
+	if res, err := r.bridge.Export(ctx, person, ExportRequest{Repo: "kb", Push: true, Remote: remote}); err != nil || !res.Pushed {
+		t.Fatalf("person export %+v %v", res, err)
+	}
+	if res, err := r.bridge.Import(ctx, person, ImportRequest{Repo: "hum", RemoteURL: src.dir}); err != nil || res.CommitsImported != 1 {
+		t.Fatalf("person import %+v %v", res, err)
 	}
 }
