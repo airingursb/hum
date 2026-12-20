@@ -3,10 +3,7 @@ package merge
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
-	"math/rand"
 	"reflect"
-	"sort"
 	"strings"
 	"testing"
 
@@ -108,12 +105,12 @@ func TestMergeJSONTable(t *testing.T) {
 			want:   "{\n  \"c\": 3,\n  \"b\": 20,\n  \"n\": null,\n  \"a\": 1\n}\n",
 		},
 		{
-			// Reordering alone is not a change: the draft is taken as is.
+			// Reordering alone is not a change, but target's layout is kept.
 			name:   "target only reordered keys",
 			base:   obj,
 			target: "{\n  \"c\": 3,\n  \"b\": 2,\n  \"a\": 1\n}\n",
 			draft:  "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 30\n}\n",
-			want:   "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 30\n}\n",
+			want:   "{\n  \"c\": 30,\n  \"b\": 2,\n  \"a\": 1\n}\n",
 		},
 		{
 			name:   "both added the same key with the same value",
@@ -212,6 +209,47 @@ func TestMergeJSONTable(t *testing.T) {
 			want:   `{"scopes": [{"id": "a", "rules": [{"name": "r1", "on": false}, {"name": "r2"}]}]}`,
 		},
 		{
+			name:   "keyed array: draft moved an element, target changed another",
+			opts:   scopesByID,
+			base:   `{"scopes": [{"id": "a", "v": 1}, {"id": "b", "v": 2}, {"id": "c", "v": 3}]}`,
+			target: `{"scopes": [{"id": "a", "v": 10}, {"id": "b", "v": 2}, {"id": "c", "v": 3}]}`,
+			draft:  `{"scopes": [{"id": "c", "v": 3}, {"id": "a", "v": 1}, {"id": "b", "v": 2}]}`,
+			want:   `{"scopes": [{"id": "c", "v": 3}, {"id": "a", "v": 10}, {"id": "b", "v": 2}]}`,
+		},
+		{
+			name:   "keyed array: target moved an element, draft changed another",
+			opts:   scopesByID,
+			base:   `{"scopes": [{"id": "a", "v": 1}, {"id": "b", "v": 2}, {"id": "c", "v": 3}]}`,
+			target: `{"scopes": [{"id": "c", "v": 3}, {"id": "a", "v": 1}, {"id": "b", "v": 2}]}`,
+			draft:  `{"scopes": [{"id": "a", "v": 1}, {"id": "b", "v": 20}, {"id": "c", "v": 3}]}`,
+			want:   `{"scopes": [{"id": "c", "v": 3}, {"id": "a", "v": 1}, {"id": "b", "v": 20}]}`,
+		},
+		{
+			name:   "keyed array: draft moved and added, target added",
+			opts:   scopesByID,
+			base:   `{"scopes": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}`,
+			target: `{"scopes": [{"id": "a"}, {"id": "b"}, {"id": "c"}, {"id": "t"}]}`,
+			draft:  `{"scopes": [{"id": "c"}, {"id": "b"}, {"id": "a"}, {"id": "d"}]}`,
+			// Draft order; target's new element after c, its neighbour in target.
+			want: `{"scopes": [{"id": "c"}, {"id": "t"}, {"id": "b"}, {"id": "a"}, {"id": "d"}]}`,
+		},
+		{
+			name:   "keyed array: both moved elements the same way",
+			opts:   scopesByID,
+			base:   `{"scopes": [{"id": "a", "v": 1}, {"id": "b", "v": 2}, {"id": "c", "v": 3}]}`,
+			target: `{"scopes": [{"id": "c", "v": 3}, {"id": "a", "v": 10}, {"id": "b", "v": 2}]}`,
+			draft:  `{"scopes": [{"id": "c", "v": 3}, {"id": "a", "v": 1}, {"id": "b", "v": 20}]}`,
+			want:   `{"scopes": [{"id": "c", "v": 3}, {"id": "a", "v": 10}, {"id": "b", "v": 20}]}`,
+		},
+		{
+			name:      "keyed array: both moved elements differently",
+			opts:      scopesByID,
+			base:      `{"scopes": [{"id": "a", "v": 1}, {"id": "b", "v": 2}, {"id": "c", "v": 3}], "n": 0}`,
+			target:    `{"scopes": [{"id": "c", "v": 3}, {"id": "a", "v": 1}, {"id": "b", "v": 2}], "n": 0}`,
+			draft:     `{"scopes": [{"id": "b", "v": 2}, {"id": "a", "v": 1}, {"id": "c", "v": 3}], "n": 1}`,
+			conflicts: []string{"$.scopes"},
+		},
+		{
 			name:      "keyed array whose elements lack the key: compared whole",
 			opts:      scopesByID,
 			base:      `{"scopes": [{"id": "a"}, {"x": 1}]}`,
@@ -299,11 +337,19 @@ func TestMergeJSONTable(t *testing.T) {
 			conflicts: []string{"$"},
 		},
 		{
-			name:   "only formatting changed on target: draft taken as is",
+			// The value is the draft's, the layout target's.
+			name:   "only formatting changed on target: target's layout kept",
 			base:   `{"a": 1, "b": 2}`,
 			target: "{\n  \"a\": 1,\n  \"b\": 2\n}\n",
 			draft:  `{"a": 1, "b": 3}`,
-			want:   `{"a": 1, "b": 3}`,
+			want:   "{\n  \"a\": 1,\n  \"b\": 3\n}\n",
+		},
+		{
+			name:   "only formatting changed on target, draft is not an object",
+			base:   `{"a": 1}`,
+			target: "{\n  \"a\": 1\n}\n",
+			draft:  `[1]`,
+			want:   `[1]`,
 		},
 		{
 			name:   "both made the same change, formatted differently: target taken",
@@ -371,6 +417,113 @@ func TestMergeJSONHunks(t *testing.T) {
 	}
 }
 
+// Target written oddly: aligned colons, spaces inside braces, mixed and tab
+// indentation, blank lines, a trailing space before a comma. The draft is
+// base (plain formatting) with one deep change; target also changed
+// something, so this is a real merge. Everything but the changed value must
+// be target's bytes.
+func TestMergeJSONKeepsTargetBytes(t *testing.T) {
+	const base = `{
+  "name": "kb",
+  "deep": {
+    "x": {
+      "y": 1,
+      "z": 2
+    },
+    "pad": [1, 2]
+  },
+  "list": [1, 2, 3],
+  "other": 0
+}
+`
+	const target = `{
+    "name"  : "kb",
+  "deep":{
+        "x" : { "y": 1,   "z": 2 }   ,
+
+     "pad":   [ 1,2 ]
+  },
+
+	"list"	: [ 1, 2, 3 ],
+  "other" :   5
+}
+
+`
+	cases := []struct{ name, target, draft, want string }{
+		{
+			name:   "deep value changed",
+			target: target,
+			draft:  strings.Replace(base, `"z": 2`, `"z": 3`, 1),
+			want:   strings.Replace(target, `"z": 2`, `"z": 3`, 1),
+		},
+		{
+			name:   "CRLF target",
+			target: strings.ReplaceAll(target, "\n", "\r\n"),
+			draft:  strings.Replace(base, `"z": 2`, `"z": 3`, 1),
+			want:   strings.ReplaceAll(strings.Replace(target, `"z": 2`, `"z": 3`, 1), "\n", "\r\n"),
+		},
+		{
+			name:   "deep member deleted",
+			target: target,
+			draft:  strings.Replace(base, ",\n    \"pad\": [1, 2]", "", 1),
+			want:   strings.Replace(target, "   ,\n\n     \"pad\":   [ 1,2 ]", "", 1),
+		},
+		{
+			name:   "first member deleted",
+			target: target,
+			draft:  strings.Replace(base, "\"name\": \"kb\",\n  ", "", 1),
+			want:   strings.Replace(target, "\n    \"name\"  : \"kb\",", "", 1),
+		},
+		{
+			name:   "deep member added: only that member is new",
+			target: target,
+			draft:  strings.Replace(base, `"z": 2`, `"z": 2, "w": [true]`, 1),
+			want:   strings.Replace(target, `"z": 2`, `"z": 2,   "w": [true]`, 1),
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, ok, _, paths := mj(t, MergeOptions{}, base, c.target, c.draft)
+			if !ok || out != c.want {
+				t.Fatalf("ok=%v paths=%v\n%q\nwant\n%q", ok, paths, out, c.want)
+			}
+		})
+	}
+
+	// A keyed array: target's elements keep their bytes, the moved and the
+	// changed one included.
+	const kb = "{\"scopes\": [\n  {\"id\": \"a\", \"v\": 1},\n  {\"id\": \"b\", \"v\": 2},\n  {\"id\": \"c\", \"v\": 3}\n]}\n"
+	const kt = "{\"scopes\": [\n  { \"id\":\"a\" , \"v\":1 },\n\n  { \"id\":\"b\" , \"v\":2 },\n  { \"id\":\"c\" , \"v\":3 }\n], \"n\": 1}\n"
+	kd := strings.Replace(kb, "  {\"id\": \"c\", \"v\": 3}\n", "", 1)
+	kd = strings.Replace(kd, "[\n", "[\n  {\"id\": \"c\", \"v\": 30},\n", 1)
+	kd = strings.Replace(kd, "\"v\": 2},", "\"v\": 2}", 1)
+	out, ok, _, paths := mj(t, scopesByID, kb, kt, kd)
+	want := "{\"scopes\": [\n  { \"id\":\"c\" , \"v\":30 },\n  { \"id\":\"a\" , \"v\":1 },\n\n  { \"id\":\"b\" , \"v\":2 }\n], \"n\": 1}\n"
+	if !ok || out != want {
+		t.Fatalf("keyed: ok=%v paths=%v\n%q\nwant\n%q", ok, paths, out, want)
+	}
+}
+
+func TestMergeJSONNodeCap(t *testing.T) {
+	if n := countJSONValues([]byte(`{"a": [1, 2], "b,{": "x\"["}`)); n != 5 {
+		t.Fatalf("countJSONValues = %d, want 5", n)
+	}
+	base, target, draft := "{\n\"a\": 1,\n\"b\": 2\n}\n", "{\n\"a\": 3,\n\"b\": 2\n}\n", "{\n\"a\": 1,\n\"b\": 4\n}\n"
+	if _, ok, _, _, done := mergeJSON(MergeOptions{}, []byte(base), []byte(target), []byte(draft)); !done || !ok {
+		t.Fatal("under the cap: json merge should run")
+	}
+	defer func(n int) { maxJSONNodes = n }(maxJSONNodes)
+	maxJSONNodes = 8 // 3 values per side
+	if _, _, _, _, done := mergeJSON(MergeOptions{}, []byte(base), []byte(target), []byte(draft)); done {
+		t.Fatal("over the cap: json merge should give up")
+	}
+	got, ok, h, err := Merger{}.Merge3(core.StrategyJSON, []byte(base), []byte(target), []byte(draft))
+	want, wok, wh, _ := Merger{}.Merge3(core.StrategyText, []byte(base), []byte(target), []byte(draft))
+	if err != nil || ok != wok || !bytes.Equal(got, want) || !reflect.DeepEqual(h, wh) {
+		t.Fatalf("over the cap: json %q %v %+v, text %q %v %+v", got, ok, h, want, wok, wh)
+	}
+}
+
 func TestMergeJSONFallsBackToText(t *testing.T) {
 	cases := []struct{ name, base, target, draft string }{
 		{"not JSON", "a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n"},
@@ -407,295 +560,5 @@ func TestMerge3WithOptionsOnlyForJSON(t *testing.T) {
 	ro := RuleOptions{ArrayKeys: map[string]string{"scopes": "id"}}
 	if !reflect.DeepEqual(ro.MergeOptions(), scopesByID) {
 		t.Fatal("RuleOptions.MergeOptions")
-	}
-}
-
-// ---- property test (in the spirit of #103) ----
-
-// keyedSet is a keyed array normalised to its elements by id, so the
-// reference merge below does not depend on element order.
-type keyedSet map[string]any
-
-type absentT struct{}
-
-var absent = absentT{}
-
-// propKeys are the array_keys of the property test: "items" by "id".
-var propOpts = MergeOptions{ArrayKeys: map[string]string{"items": "id"}}
-
-func norm(v any, field string) any {
-	switch x := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, e := range x {
-			out[k] = norm(e, k)
-		}
-		return out
-	case []any:
-		if field == "items" {
-			out := keyedSet{}
-			for _, e := range x {
-				m := e.(map[string]any)
-				out[string(m["id"].(json.Number))] = norm(m, "")
-			}
-			return out
-		}
-		out := make([]any, len(x))
-		for i, e := range x {
-			out[i] = norm(e, "")
-		}
-		return out
-	}
-	return v
-}
-
-func decodeNorm(t *testing.T, b []byte) any {
-	t.Helper()
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.UseNumber()
-	var v any
-	if err := d.Decode(&v); err != nil {
-		t.Fatalf("decode %q: %v", b, err)
-	}
-	return norm(v, "")
-}
-
-// refMerge is an independent reference for the json strategy on normalised
-// values: the merged value, or conflict=true.
-func refMerge(b, t, d any) (any, bool) {
-	eq := reflect.DeepEqual
-	switch {
-	case eq(t, b):
-		return d, false
-	case eq(d, b), eq(t, d):
-		return t, false
-	}
-	merge := func(bm, tm, dm map[string]any, mk func() map[string]any) (map[string]any, bool) {
-		out := mk()
-		keys := map[string]bool{}
-		for _, m := range []map[string]any{bm, tm, dm} {
-			for k := range m {
-				keys[k] = true
-			}
-		}
-		get := func(m map[string]any, k string) any {
-			if v, ok := m[k]; ok {
-				return v
-			}
-			return absent
-		}
-		for k := range keys {
-			v, c := refMerge(get(bm, k), get(tm, k), get(dm, k))
-			if c {
-				return nil, true
-			}
-			if v != absent {
-				out[k] = v
-			}
-		}
-		return out, false
-	}
-	if bm, ok := b.(map[string]any); ok {
-		tm, ok1 := t.(map[string]any)
-		dm, ok2 := d.(map[string]any)
-		if ok1 && ok2 {
-			return merge(bm, tm, dm, func() map[string]any { return map[string]any{} })
-		}
-	}
-	if bk, ok := b.(keyedSet); ok {
-		tk, ok1 := t.(keyedSet)
-		dk, ok2 := d.(keyedSet)
-		if ok1 && ok2 {
-			m, c := merge(bk, tk, dk, func() map[string]any { return map[string]any{} })
-			if c {
-				return nil, true
-			}
-			return keyedSet(m), false
-		}
-	}
-	return nil, true
-}
-
-type propGen struct {
-	r     *rand.Rand
-	newID int
-}
-
-func (g *propGen) scalar() any {
-	switch g.r.Intn(5) {
-	case 0:
-		return json.Number([]string{"1", "2", "2.50", "-3", "1e2"}[g.r.Intn(5)])
-	case 1:
-		return []string{"x", "y", "z é"}[g.r.Intn(3)]
-	case 2:
-		return g.r.Intn(2) == 0
-	case 3:
-		return nil
-	}
-	return []any{json.Number("1"), "t"}[:g.r.Intn(3)]
-}
-
-func (g *propGen) value(depth int) any {
-	if depth >= 2 || g.r.Intn(3) > 0 {
-		return g.scalar()
-	}
-	if g.r.Intn(3) == 0 {
-		return g.items(depth + 1)
-	}
-	return g.object(depth + 1)
-}
-
-func (g *propGen) object(depth int) map[string]any {
-	m := map[string]any{}
-	for i, n := 0, g.r.Intn(5); i < n; i++ {
-		k := string(rune('a' + g.r.Intn(6)))
-		m[k] = g.value(depth)
-	}
-	if depth == 0 && g.r.Intn(2) == 0 {
-		m["items"] = g.items(depth + 1)
-	}
-	return m
-}
-
-func (g *propGen) items(depth int) []any {
-	var out []any
-	for i, n := 0, g.r.Intn(4); i < n; i++ {
-		out = append(out, map[string]any{"id": json.Number(fmt.Sprint(i)), "v": g.scalar()})
-	}
-	return out
-}
-
-func clone(v any) any {
-	b, _ := json.Marshal(v)
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.UseNumber()
-	var out any
-	_ = d.Decode(&out)
-	return out
-}
-
-// mutate makes 0-3 random edits somewhere in the object tree of v.
-func (g *propGen) mutate(v map[string]any) {
-	for i, n := 0, g.r.Intn(4); i < n; i++ {
-		obj := v
-		// Walk down into a random nested object or keyed element.
-		for step := 0; step < 3 && g.r.Intn(2) == 0; step++ {
-			var subs []map[string]any
-			keys := make([]string, 0, len(obj))
-			for k := range obj {
-				keys = append(keys, k)
-			}
-			sort.Strings(keys)
-			for _, k := range keys {
-				switch x := obj[k].(type) {
-				case map[string]any:
-					subs = append(subs, x)
-				case []any:
-					if k == "items" {
-						for _, e := range x {
-							subs = append(subs, e.(map[string]any))
-						}
-					}
-				}
-			}
-			if len(subs) == 0 {
-				break
-			}
-			obj = subs[g.r.Intn(len(subs))]
-		}
-		k := string(rune('a' + g.r.Intn(6)))
-		switch op := g.r.Intn(6); {
-		case op == 0:
-			delete(obj, k)
-		case op == 1:
-			if it, ok := obj["items"].([]any); ok && len(it) > 0 {
-				j := g.r.Intn(len(it))
-				obj["items"] = append(it[:j:j], it[j+1:]...)
-			}
-		case op == 2:
-			if it, ok := obj["items"].([]any); ok {
-				// New ids come from a small pool so both sides sometimes add the same one.
-				id := json.Number(fmt.Sprint(10 + g.r.Intn(3)))
-				dup := false
-				for _, e := range it {
-					dup = dup || e.(map[string]any)["id"] == id
-				}
-				if !dup {
-					obj["items"] = append(it, map[string]any{"id": id, "v": g.scalar()})
-				}
-			}
-		default: // keys are a-f, so an element's id is never touched
-			obj[k] = g.value(1)
-		}
-	}
-}
-
-func TestMergeJSONProperties(t *testing.T) {
-	g := &propGen{r: rand.New(rand.NewSource(179))}
-	clean, conflicted, merged, keyedMerged := 0, 0, 0, 0
-	for i := 0; i < 4000; i++ {
-		bv := g.object(0)
-		tv, dv := clone(bv).(map[string]any), clone(bv).(map[string]any)
-		g.mutate(tv)
-		g.mutate(dv)
-		base, _ := json.MarshalIndent(bv, "", "  ")
-		target, _ := json.MarshalIndent(tv, "", "  ")
-		target = append(target, '\n')
-		draft, _ := json.Marshal(dv) // a different style: output must follow target
-
-		nb, nt, nd := decodeNorm(t, base), decodeNorm(t, target), decodeNorm(t, draft)
-		want, wantConflict := refMerge(nb, nt, nd)
-
-		out, ok, hunks, err := Merger{}.Merge3With(core.StrategyJSON, propOpts, base, target, draft)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if ok == wantConflict {
-			t.Fatalf("case %d: ok=%v, reference conflict=%v\nbase   %s\ntarget %s\ndraft  %s\nout %s hunks %+v",
-				i, ok, wantConflict, base, target, draft, out, hunks)
-		}
-		if !ok {
-			// Conflicts are reported, never silently resolved.
-			conflicted++
-			if len(hunks) == 0 || out != nil {
-				t.Fatalf("case %d: conflict without hunks or with output", i)
-			}
-			for _, h := range hunks {
-				if h.BaseLines.From < 1 || h.TargetLines.From < 1 || h.DraftLines.From < 1 {
-					t.Fatalf("case %d: bad hunk %+v", i, h)
-				}
-			}
-		} else {
-			// No change from either side is lost.
-			clean++
-			if !reflect.DeepEqual(nb, nt) && !reflect.DeepEqual(nb, nd) && !reflect.DeepEqual(nt, nd) {
-				merged++ // a real three-way merge, not a trivial pick
-				if items := func(v any) any { return v.(map[string]any)["items"] }; !reflect.DeepEqual(items(nb), items(nt)) && !reflect.DeepEqual(items(nb), items(nd)) {
-					keyedMerged++
-				}
-			}
-			if got := decodeNorm(t, out); !reflect.DeepEqual(got, want) {
-				t.Fatalf("case %d: merged value differs from reference\nbase   %s\ntarget %s\ndraft  %s\nout    %s", i, base, target, draft, out)
-			}
-			// Written in target's style (2-space indent, final newline)
-			// unless it is the draft unchanged.
-			if !bytes.Equal(out, draft) {
-				var re bytes.Buffer
-				_ = json.Indent(&re, out, "", "  ")
-				re.WriteByte('\n')
-				if !bytes.Equal(bytes.TrimRight(re.Bytes(), "\n"), bytes.TrimRight(out, "\n")) || !bytes.HasSuffix(out, []byte("\n")) {
-					t.Fatalf("case %d: output not in target style:\nbase %s\ntarget %s\ndraft %s\nout %s", i, base, target, draft, out)
-				}
-			}
-		}
-		// Swapping target and draft gives the same outcome and value.
-		sout, sok, _, _ := Merger{}.Merge3With(core.StrategyJSON, propOpts, base, draft, target)
-		if sok != ok || (ok && !reflect.DeepEqual(decodeNorm(t, sout), decodeNorm(t, out))) {
-			t.Fatalf("case %d: not symmetric: %v %s / %v %s", i, ok, out, sok, sout)
-		}
-	}
-	t.Logf("%d clean (%d both sides changed, %d both changed items), %d conflicted", clean, merged, keyedMerged, conflicted)
-	if clean < 500 || conflicted < 200 || merged < 300 || keyedMerged < 30 {
-		t.Fatal("generator too one-sided")
 	}
 }

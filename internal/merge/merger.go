@@ -45,7 +45,10 @@ var _ core.FileMerger = Merger{}
 //     conflict.
 //   - json: three-way merge by object key (see json.go); one hunk per
 //     conflicting key or element. Falls back to text when a side is not a
-//     JSON object or array.
+//     JSON object or array. The hunk says where the conflict is only by line
+//     ranges: core.Hunk has no field for the JSON path ($.a.b), and adding
+//     one is a change to the shared contract (core, api/openapi.yaml), so it
+//     is left for that change; mergeJSON keeps the path internally.
 //   - append: when both sides only appended to the base (target = base+X,
 //     draft = base+Y) the result is base+X+Y, with a '\n' added after X if X
 //     does not end in one; anything else falls back to text.

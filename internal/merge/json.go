@@ -3,6 +3,7 @@ package merge
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 
@@ -15,7 +16,10 @@ import (
 //     key changed to the same value on both sides is fine; a key changed to
 //     different values, added on both sides with different values, or deleted
 //     on one side and changed on the other is a conflict at that key's path.
-//     Objects changed on both sides are merged recursively.
+//     Objects changed on both sides are merged recursively. A key both sides
+//     added, as two different objects, is a conflict and is not merged
+//     inside: with no base there is nothing to merge against (on purpose,
+//     conservative).
 //   - Arrays whose field is listed in MergeOptions.ArrayKeys are aligned by
 //     that key field and merged element by element (adding and removing
 //     elements also goes by key). Any other array, or a keyed one whose
@@ -24,20 +28,50 @@ import (
 //   - Scalars are compared by value: strings decoded, numbers, true, false
 //     and null by their text. Numbers are written back as they were written.
 //
-// The output keeps target's key order; keys the draft added go after the
-// draft key before them that target also has (or first). It is written in
-// target's style: indent unit (or compact), the text between key and value,
-// line endings, and whatever precedes and follows the top-level value. When
-// the result is exactly one side, that side's bytes are returned as is.
+// Object members keep target's order; keys the draft added go after the
+// draft key before them that target also has (or first). Key order carries
+// no meaning, so a reordering by the draft alone is not kept. Keyed array
+// elements are ordered the same way, except that element order does carry
+// meaning: when only the draft moved elements (the elements both base and
+// the draft have are in a different order), the draft's order is used and
+// target's new elements go after the target element before them; when both
+// sides moved elements and the elements they share end up in a different
+// order, the whole array is a conflict.
+//
+// Output bytes: a value taken unchanged from target is copied from target
+// byte for byte, whatever its layout, and so is whatever precedes and
+// follows the top-level value. A merged object or array is target's, edited
+// in place: members target has keep target's text around them (indentation,
+// the text between key and value, blank lines, the text between members),
+// and only members that are new or moved get separators borrowed from their
+// neighbours. This holds where target only relaid out what the draft
+// changed, too: the draft's changes are made on target's text. Other values
+// taken from the draft are copied from the draft byte for byte when the
+// draft is written in the same style as target (see jstyle); otherwise they
+// are rewritten in target's style: indent unit (or compact), the text
+// between key and value, line endings. When target or the draft is
+// byte-identical to base, or the two are identical (Merge3With), or the
+// merged value is one side's whole top-level value, that side's bytes are
+// returned as is.
 //
 // If any side is not valid JSON, has a top-level value that is not an object
-// or an array, or has an object with a duplicate key, the merge falls back to
-// the line-based text merge.
+// or an array, or has an object with a duplicate key, or the three sides
+// together have more than maxJSONNodes values, the merge falls back to the
+// line-based text merge.
 //
 // Each conflict is one hunk: the lines the conflicting member (key and value,
 // or array element) spans in each side. A side where it is absent has an
 // empty range before the line of the enclosing object's or array's closing
-// bracket. core.Hunk has no field for the JSON path; jsonConflict keeps it.
+// bracket. core.Hunk has no field for the JSON path (adding one changes the
+// shared contract); jsonConflict keeps it for tests and a later change.
+
+// maxJSONNodes caps the values parsed across base, target and draft. A
+// parsed value costs on the order of 150 bytes, so 2M values is a few
+// hundred MB; past it the merge falls back to the text merge, which only
+// holds lines. A side is at most MaxTextBytes, and a dense array such as
+// [1,1,1,...] has a value every two bytes, so without the cap three 8 MiB
+// sides could need about 12M nodes. A variable so tests can lower it.
+var maxJSONNodes = 2_000_000
 
 // MergeOptions are the per-rule settings Merge3With uses.
 type MergeOptions struct {
@@ -60,10 +94,19 @@ const (
 	jArray
 )
 
+// Which document a parsed node comes from; merged nodes have sideMerged.
+const (
+	sideMerged uint8 = iota
+	sideBase
+	sideTarget
+	sideDraft
+)
+
 // jnode is a parsed JSON value. Nodes built by the merge reuse the parsed
-// nodes of the sides they came from and have no positions.
+// nodes of the sides they came from, have no positions and have mi set.
 type jnode struct {
 	kind   jkind
+	side   uint8
 	raw    []byte         // jScalar, jString: the literal as written
 	keys   []string       // jObject: decoded keys
 	keyRaw [][]byte       // jObject: key literals as written
@@ -76,6 +119,15 @@ type jnode struct {
 	// inline: written on one line in a document that is not all on one
 	// line; such values are written back on one line.
 	inline bool
+	mi     *mergeInfo // merged objects and arrays only
+}
+
+// mergeInfo ties a merged object or array to target's: orig is target's
+// node, and oidx[i] is the index in orig.vals of output member i, or -1 for
+// a member target does not have.
+type mergeInfo struct {
+	orig *jnode
+	oidx []int
 }
 
 func (n *jnode) get(k string) *jnode {
@@ -86,19 +138,20 @@ func (n *jnode) get(k string) *jnode {
 }
 
 type jparser struct {
-	s   []byte
-	i   int
-	nl  int // newlines seen
-	dup bool
+	s    []byte
+	side uint8
+	i    int
+	nl   int // newlines seen
+	dup  bool
 }
 
 // parseJSONDoc parses a document that is valid JSON with an object or array
 // at the top and no duplicate keys; ok=false otherwise.
-func parseJSONDoc(s []byte) (*jnode, bool) {
+func parseJSONDoc(s []byte, side uint8) (*jnode, bool) {
 	if !json.Valid(s) {
 		return nil, false
 	}
-	p := &jparser{s: s}
+	p := &jparser{s: s, side: side}
 	p.ws()
 	n := p.value()
 	if p.dup || (n.kind != jObject && n.kind != jArray) {
@@ -146,7 +199,7 @@ func (p *jparser) str() {
 // value parses the value at p.i; the input is known to be valid JSON.
 func (p *jparser) value() *jnode {
 	start, nl := p.i, p.nl
-	n := &jnode{start: start, mstart: start, keyEnd: -1}
+	n := &jnode{side: p.side, start: start, mstart: start, keyEnd: -1}
 	switch p.s[p.i] {
 	case '{':
 		n.kind = jObject
@@ -283,24 +336,40 @@ type jmerger struct {
 // merge merges one value present on at least one side. field is the object
 // key the value sits under ("" for array elements and the top level). A nil
 // result means the value is gone, or a conflict was recorded.
+//
+// A value neither side changed is target's node, so it is written back with
+// target's bytes. A value only the draft changed is the draft's node, except
+// that an object or keyed array that is one on all three sides is merged
+// inside anyway: the result is the draft's value, but built on target's node,
+// so what the draft left alone keeps target's bytes even where target only
+// reformatted it (nothing inside can conflict, target changed nothing).
 func (m *jmerger) merge(path, field string, b, t, d, pb, pt, pd *jnode) *jnode {
+	onlyDraft := false
 	switch {
-	case jeq(t, b):
-		return d
 	case jeq(d, b), jeq(t, d):
 		return t
+	case jeq(t, b):
+		onlyDraft = true
 	}
+	// Only a value present on all three sides is merged inside. A key both
+	// sides added (b == nil) with two different objects is a conflict at
+	// that key, not merged key by key: there is no common ancestor, and
+	// treating it as an empty object would silently combine two unrelated
+	// values. This is on purpose, conservative.
 	if b != nil && t != nil && d != nil {
 		if b.kind == jObject && t.kind == jObject && d.kind == jObject {
 			return m.object(path, b, t, d)
 		}
 		if b.kind == jArray && t.kind == jArray && d.kind == jArray && field != "" {
 			if kf, ok := m.arrayKeys[field]; ok {
-				if out, ok := m.keyed(path, kf, b, t, d); ok {
+				if out, ok := m.keyed(path, kf, b, t, d, pb, pt, pd); ok {
 					return out
 				}
 			}
 		}
+	}
+	if onlyDraft {
+		return d
 	}
 	m.conflicts = append(m.conflicts, jsonConflict{path: path, b: b, t: t, d: d, pb: pb, pt: pt, pd: pd})
 	return nil
@@ -322,8 +391,9 @@ func union(b, t, d []string) []string {
 	return out
 }
 
-// mergeOrder orders the ids kept: target's order, with ids only the draft has
-// placed after the nearest draft id before them that target has.
+// mergeOrder orders the ids kept: the leading side's order (tIDs, usually
+// target's), with ids only the other side (dIDs) has placed after the
+// nearest id before them that the leading side also has.
 func mergeOrder(tIDs, dIDs []string, kept map[string]bool) []string {
 	tPos := make(map[string]int, len(tIDs))
 	for i, id := range tIDs {
@@ -366,14 +436,39 @@ func (m *jmerger) object(path string, b, t, d *jnode) *jnode {
 		}
 	}
 	order := mergeOrder(t.keys, d.keys, kept)
-	out := &jnode{kind: jObject, idx: make(map[string]int, len(order)), keyEnd: -1, inline: t.inline}
+	mi := &mergeInfo{orig: t, oidx: make([]int, len(order))}
+	out := &jnode{kind: jObject, idx: make(map[string]int, len(order)), keyEnd: -1, inline: t.inline, mi: mi}
 	for i, k := range order {
 		out.idx[k] = i
 		out.keys = append(out.keys, k)
 		out.keyRaw = append(out.keyRaw, raws[k])
 		out.vals = append(out.vals, vals[k])
+		mi.oidx[i] = -1
+		if j, ok := t.idx[k]; ok {
+			mi.oidx[i] = j
+		}
 	}
 	return out
+}
+
+// shared lists the ids of a that b also has, in a's order.
+func shared(a, b []string) []string {
+	in := make(map[string]bool, len(b))
+	for _, id := range b {
+		in[id] = true
+	}
+	out := make([]string, 0, min(len(a), len(b)))
+	for _, id := range a {
+		if in[id] {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// sameOrder reports whether the ids a and b share are in the same order.
+func sameOrder(a, b []string) bool {
+	return slices.Equal(shared(a, b), shared(b, a))
 }
 
 // keyedArray is an array whose elements are objects with a unique key.
@@ -381,10 +476,11 @@ type keyedArray struct {
 	ids  []string
 	raw  map[string][]byte // id -> key literal
 	elem map[string]*jnode
+	pos  map[string]int // id -> index in the array
 }
 
 func indexArray(a *jnode, kf string) (keyedArray, bool) {
-	ka := keyedArray{raw: map[string][]byte{}, elem: map[string]*jnode{}}
+	ka := keyedArray{raw: map[string][]byte{}, elem: map[string]*jnode{}, pos: map[string]int{}}
 	for _, e := range a.vals {
 		if e.kind != jObject {
 			return ka, false
@@ -408,6 +504,7 @@ func indexArray(a *jnode, kf string) (keyedArray, bool) {
 		if _, dup := ka.elem[id]; dup {
 			return ka, false
 		}
+		ka.pos[id] = len(ka.ids)
 		ka.ids = append(ka.ids, id)
 		ka.raw[id] = kv.raw
 		ka.elem[id] = e
@@ -415,12 +512,23 @@ func indexArray(a *jnode, kf string) (keyedArray, bool) {
 	return ka, true
 }
 
-func (m *jmerger) keyed(path, kf string, b, t, d *jnode) (*jnode, bool) {
+// keyed merges a keyed array element by element. ok=false means it is not
+// keyed on every side and is compared whole; a nil result with ok=true means
+// a conflict was recorded.
+func (m *jmerger) keyed(path, kf string, b, t, d, pb, pt, pd *jnode) (*jnode, bool) {
 	kb, ok1 := indexArray(b, kf)
 	kt, ok2 := indexArray(t, kf)
 	kd, ok3 := indexArray(d, kf)
 	if !ok1 || !ok2 || !ok3 {
 		return nil, false
+	}
+	// Element order: a side moved elements when the ones it shares with base
+	// are in a different order. Both moved, differently: one conflict for the
+	// whole array (element conflicts inside it would only repeat it).
+	tMoved, dMoved := !sameOrder(kb.ids, kt.ids), !sameOrder(kb.ids, kd.ids)
+	if tMoved && dMoved && !sameOrder(kt.ids, kd.ids) {
+		m.conflicts = append(m.conflicts, jsonConflict{path: path, b: b, t: t, d: d, pb: pb, pt: pt, pd: pd})
+		return nil, true
 	}
 	vals := map[string]*jnode{}
 	kept := map[string]bool{}
@@ -439,9 +547,18 @@ func (m *jmerger) keyed(path, kf string, b, t, d *jnode) (*jnode, bool) {
 			vals[id], kept[id] = v, true
 		}
 	}
-	out := &jnode{kind: jArray, keyEnd: -1, inline: t.inline}
-	for _, id := range mergeOrder(kt.ids, kd.ids, kept) {
+	order := mergeOrder(kt.ids, kd.ids, kept)
+	if dMoved && !tMoved {
+		order = mergeOrder(kd.ids, kt.ids, kept)
+	}
+	mi := &mergeInfo{orig: t, oidx: make([]int, len(order))}
+	out := &jnode{kind: jArray, keyEnd: -1, inline: t.inline, mi: mi}
+	for i, id := range order {
 		out.vals = append(out.vals, vals[id])
+		mi.oidx[i] = -1
+		if j, ok := kt.pos[id]; ok {
+			mi.oidx[i] = j
+		}
 	}
 	return out, true
 }
@@ -544,9 +661,110 @@ func firstPair(n *jnode, compact bool) *jnode {
 	return nil
 }
 
-// write writes n at nesting depth; oneLine is set inside a value written on
+// jwriter writes the merged tree (see the top of this file).
+type jwriter struct {
+	st            jstyle // target's style, for values rewritten
+	target, draft []byte
+	draftVerbatim bool // the draft is in target's style: copy its values
+	buf           bytes.Buffer
+}
+
+// value writes n at nesting depth; oneLine is set inside a value written on
 // one line.
-func (st *jstyle) write(buf *bytes.Buffer, n *jnode, depth int, oneLine bool) {
+func (w *jwriter) value(n *jnode, depth int, oneLine bool) {
+	switch {
+	case n.side == sideTarget:
+		w.buf.Write(w.target[n.start:n.end])
+	case n.side == sideDraft && w.draftVerbatim:
+		w.buf.Write(w.draft[n.start:n.end])
+	case n.mi != nil && len(n.mi.orig.vals) > 0 && len(n.vals) > 0:
+		w.splice(n, depth)
+	default:
+		w.restyle(n, depth, oneLine)
+	}
+}
+
+// splice writes a merged object or array as target's node edited in place:
+// target's text before the first member and after the last, each member
+// target has with target's text from its key to its value, and between two
+// members target's text between them when they are next to each other in
+// target. Elsewhere the separator is borrowed: the one before the member in
+// target, else the one after the member before it, else target's first
+// separator without blank lines (with one member: target's one-line
+// separator, or for a node on several lines a comma and the line break and
+// indent before that member).
+func (w *jwriter) splice(n *jnode, depth int) {
+	src, orig, oidx := w.target, n.mi.orig, n.mi.oidx
+	tv := orig.vals
+	last := len(tv) - 1
+	oneLine := bytes.IndexByte(src[orig.start:orig.end], '\n') < 0
+	prefix := src[orig.start:tv[0].mstart]
+	sepAfter := func(j int) []byte { return src[tv[j].end:tv[j+1].mstart] }
+	// defSep: target's first separator, or the text before its only member,
+	// with a comma and less any blank lines.
+	var defSep []byte
+	if last > 0 {
+		defSep = sepAfter(0)
+	} else if !oneLine {
+		defSep = prefix[1:]
+	}
+	if q := bytes.LastIndexByte(defSep, '\n'); q >= 0 {
+		nl := "\n"
+		if q > 0 && defSep[q-1] == '\r' {
+			nl = "\r\n"
+		}
+		defSep = append([]byte(","+nl), defSep[q+1:]...)
+	} else if last == 0 {
+		defSep = []byte(w.st.comma)
+	}
+	// The first member is not target's first: keep the line break before the
+	// first member, then the member's own indentation.
+	if j := oidx[0]; j > 0 {
+		s := sepAfter(j - 1)
+		if p, q := bytes.LastIndexByte(prefix, '\n'), bytes.LastIndexByte(s, '\n'); p >= 0 && q >= 0 {
+			prefix = append(prefix[:p:p], s[q:]...)
+		}
+	}
+	w.buf.Write(prefix)
+	near := 0 // the target member written last
+	for i, v := range n.vals {
+		j := oidx[i]
+		if i > 0 {
+			pj := oidx[i-1]
+			switch {
+			case pj >= 0 && j == pj+1:
+				w.buf.Write(sepAfter(pj))
+			case j > 0:
+				w.buf.Write(sepAfter(j - 1))
+			case pj >= 0 && pj < last:
+				w.buf.Write(sepAfter(pj))
+			default:
+				w.buf.Write(defSep)
+			}
+		}
+		if n.kind == jObject {
+			if j >= 0 {
+				w.buf.Write(src[tv[j].mstart:tv[j].start])
+				near = j
+			} else {
+				// A new key: the text between key and value of the target
+				// member written before it (or target's first member).
+				w.buf.Write(n.keyRaw[i])
+				if c := src[tv[near].keyEnd:tv[near].start]; bytes.IndexByte(c, '\n') < 0 {
+					w.buf.Write(c)
+				} else {
+					w.buf.WriteString(w.st.colon)
+				}
+			}
+		}
+		w.value(v, depth+1, oneLine)
+	}
+	w.buf.Write(src[tv[last].end:orig.end])
+}
+
+// restyle writes n in target's style.
+func (w *jwriter) restyle(n *jnode, depth int, oneLine bool) {
+	st, buf := &w.st, &w.buf
 	switch n.kind {
 	case jScalar, jString:
 		buf.Write(n.raw)
@@ -584,7 +802,7 @@ func (st *jstyle) write(buf *bytes.Buffer, n *jnode, depth int, oneLine bool) {
 			buf.Write(n.keyRaw[i])
 			buf.WriteString(st.colon)
 		}
-		st.write(buf, v, depth+1, oneLine)
+		w.value(v, depth+1, oneLine)
 	}
 	if !oneLine {
 		newline(depth)
@@ -639,9 +857,12 @@ func mergeJSON(opts MergeOptions, base, target, draft []byte) (out []byte, ok bo
 			return nil, false, nil, nil, false
 		}
 	}
-	rb, ok1 := parseJSONDoc(base)
-	rt, ok2 := parseJSONDoc(target)
-	rd, ok3 := parseJSONDoc(draft)
+	if countJSONValues(base)+countJSONValues(target)+countJSONValues(draft) > maxJSONNodes {
+		return nil, false, nil, nil, false
+	}
+	rb, ok1 := parseJSONDoc(base, sideBase)
+	rt, ok2 := parseJSONDoc(target, sideTarget)
+	rd, ok3 := parseJSONDoc(draft, sideDraft)
 	if !ok1 || !ok2 || !ok3 {
 		return nil, false, nil, nil, false
 	}
@@ -677,10 +898,27 @@ func mergeJSON(opts MergeOptions, base, target, draft []byte) (out []byte, ok bo
 	case len(rd.vals) > 0:
 		st = detectStyle(draft, rd)
 	}
-	var buf bytes.Buffer
-	buf.Grow(len(target) + max(len(draft)-len(base), 0) + 64)
-	buf.Write(target[:rt.start])
-	st.write(&buf, res, 0, false)
-	buf.Write(target[rt.end:])
-	return buf.Bytes(), true, nil, nil, true
+	w := &jwriter{st: st, target: target, draft: draft, draftVerbatim: detectStyle(draft, rd) == st}
+	w.buf.Grow(len(target) + max(len(draft)-len(base), 0) + 64)
+	w.buf.Write(target[:rt.start])
+	w.value(res, 0, false)
+	w.buf.Write(target[rt.end:])
+	return w.buf.Bytes(), true, nil, nil, true
+}
+
+// countJSONValues is an upper bound on the values in s, counted without
+// parsing: one, plus one per comma and per opening bracket outside strings.
+func countJSONValues(s []byte) int {
+	n, inStr := 1, false
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case inStr && c == '\\':
+			i++
+		case c == '"':
+			inStr = !inStr
+		case !inStr && (c == ',' || c == '[' || c == '{'):
+			n++
+		}
+	}
+	return n
 }
