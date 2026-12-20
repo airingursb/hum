@@ -812,7 +812,22 @@ func (s *Service) pruneBatch(ctx context.Context, tx pgx.Tx, st *txState, run co
 	if len(files) > core.EventFilesLimit {
 		files, truncated = files[:core.EventFilesLimit], true
 	}
-	if err := s.emit(ctx, tx, st, systemCaller, run.Now, outboxEvent{typ: core.EventRetentionPruned, refID: mainRefID, paths: prunedPaths,
+	// outbox.paths is exactly data.files: full file paths, never the repo
+	// prefix (R5, Airing in #hum-dev). Delivery (internal/store visibleTo)
+	// passes an event through unredacted when every touched path is visible
+	// to the key; with only "/kb/" as the touched path, a key covering just
+	// /kb/docs/ would count as seeing all of it and get every entry of files.
+	// With the file paths it sees the event only if it can read some of
+	// them, and files is cut to those.
+	//
+	// When files is truncated (FilesTruncated), paths is cut to the same
+	// first EventFilesLimit paths (conservative): the visibility decision is
+	// made on exactly the paths the event discloses, and the outbox row stays
+	// bounded however large the batch. The cost: a key that can read only
+	// paths past the cut does not get this event (it could have seen nothing
+	// but the counts); those paths are still pruned, and the audit entry's
+	// list_sha256 covers the whole batch.
+	if err := s.emit(ctx, tx, st, systemCaller, run.Now, outboxEvent{typ: core.EventRetentionPruned, refID: mainRefID, paths: files,
 		payload: retentionPrunedPayload{Repo: r.prefix, RuleSetSeq: rep.RuleSetSeq, PathCount: rep.Paths, VersionCount: rep.Rows,
 			Bytes: rep.Bytes, FromSeq: fromSeq, ToSeq: toSeq, Files: files, FilesTruncated: truncated}}); err != nil {
 		return err
@@ -1005,6 +1020,158 @@ SELECT u.sha256 FROM uploads u
  WHERE u.draft_id = ANY ((SELECT ids FROM live)::text[]) AND u.sha256 IN (SELECT sha FROM h)
    AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3`
 
+// reclaimRefPathsSQL is reclaimRefCheckSQL with the referencing paths: for
+// each hash of $1 that is still referenced, the distinct paths that
+// reference it (same tables, same live drafts, same $2/$3), and one row
+// with a NULL path when a live upload references it (an upload has no path:
+// its level is not known). ReclaimBlobs runs it instead of
+// reclaimRefCheckSQL when paths are not all at one level, to find the
+// levels each hash is referenced at.
+//
+// Unlike reclaimRefCheckSQL, which stops at the first path_versions row of a
+// hash, it reads every path_versions row of the hash to collect the paths:
+// content shared by very many versions (an empty file) costs as many index
+// entries. Only multi-level deployments pay it.
+const reclaimRefPathsSQL = `WITH live AS (SELECT coalesce(array_agg(draft_id), '{}') AS ids FROM drafts
+    WHERE state IN (1, 2, 3, 4) OR (state IN (6, 7) AND closed_at > $2)),
+  h AS (SELECT DISTINCT sha FROM unnest($1::bytea[]) AS h(sha)),
+  ref AS (
+SELECT pv.blob AS sha, pv.path_id FROM path_versions pv WHERE pv.blob IN (SELECT sha FROM h)
+UNION
+SELECT x.b, f.path_id FROM draft_files f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.new_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h)
+UNION
+SELECT x.b, f.path_id FROM draft_file_revs f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.new_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h)
+UNION
+SELECT x.b, f.path_id FROM draft_conflicts f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.target_blob), (f.draft_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h))
+SELECT ref.sha, p.path FROM ref JOIN paths p ON p.path_id = ref.path_id
+UNION
+SELECT u.sha256, NULL::text FROM uploads u
+ WHERE u.draft_id = ANY ((SELECT ids FROM live)::text[]) AND u.sha256 IN (SELECT sha FROM h)
+   AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3`
+
+// blobRefs is where one hash is still referenced: at every level (a live
+// upload, whose path is not known) or at the levels in levels.
+type blobRefs struct {
+	every  bool
+	levels map[int16]bool
+}
+
+// reclaimRefs re-checks the references of hs (the locked batch's hashes)
+// and returns, for each hash still referenced, the levels it is referenced
+// at: the current level (s.policy) of each path whose path_versions rows or
+// live drafts' blob columns hold it. A hash absent from the map has no
+// reference left.
+//
+// With a uniform policy every reference is at its one level, so the paths
+// are not needed: reclaimRefCheckSQL (one index probe per hash) answers.
+// Otherwise reclaimRefPathsSQL lists the paths.
+//
+// Levels are read from the policy here, in the job transaction after the
+// blobs rows are locked. This branch has no policy_head (levels are not
+// stored yet); when they are, its check goes before this read so the
+// levels used are the ones the check pinned.
+func (s *Service) reclaimRefs(ctx context.Context, tx q, hs [][]byte, run core.RetentionRun) (map[string]*blobRefs, error) {
+	out := map[string]*blobRefs{}
+	at := func(sha []byte) *blobRefs {
+		r := out[string(sha)]
+		if r == nil {
+			r = &blobRefs{levels: map[int16]bool{}}
+			out[string(sha)] = r
+		}
+		return r
+	}
+	if u, ok := s.policy.(uniformLevel); ok {
+		rows, err := tx.Query(ctx, reclaimRefCheckSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
+		if err != nil {
+			return nil, internal(err, "check blob references")
+		}
+		used, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+		if err != nil {
+			return nil, internal(err, "check blob references")
+		}
+		for _, sha := range used {
+			if sha != nil {
+				at(sha).levels[int16(u)] = true
+			}
+		}
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, reclaimRefPathsSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
+	if err != nil {
+		return nil, internal(err, "check blob references")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sha []byte
+		var path *string
+		if err := rows.Scan(&sha, &path); err != nil {
+			return nil, internal(err, "scan blob reference")
+		}
+		if sha == nil {
+			continue
+		}
+		r := at(sha)
+		if path == nil {
+			r.every = true
+			continue
+		}
+		r.levels[s.policy.LevelOf(*path)] = true
+	}
+	return out, internal(rows.Err(), "check blob references")
+}
+
+// aliveLevels reads the levels at which each hash of hs still has a copy
+// (a blobs row not reclaimed and not purged), the batch's own rows included.
+func aliveLevels(ctx context.Context, tx q, hs [][]byte) (map[string]map[int16]bool, error) {
+	out := map[string]map[int16]bool{}
+	if len(hs) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT sha256, level FROM blobs WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL`, hs)
+	if err != nil {
+		return nil, internal(err, "read blob copies")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sha []byte
+		var level int16
+		if err := rows.Scan(&sha, &level); err != nil {
+			return nil, internal(err, "scan blob copy")
+		}
+		if out[string(sha)] == nil {
+			out[string(sha)] = map[int16]bool{}
+		}
+		out[string(sha)][level] = true
+	}
+	return out, internal(rows.Err(), "read blob copies")
+}
+
+// keepCopy decides whether the copy (sha, level) must stay (R5, K-5 #177).
+// It stays when it is referenced at its level: some referencing path is
+// currently at level, or a live upload references the hash (level unknown,
+// so every level counts). A copy not referenced at its level still stays
+// while it may be the last copy of the content: some referencing path's
+// current level L' has no live (sha, L') row yet, and the regrade job that
+// writes that row copies it from a copy at another level, this one among
+// them. Content with no reference at all is deleted at every level.
+func keepCopy(refs *blobRefs, alive map[int16]bool, level int16) bool {
+	if refs == nil {
+		return false
+	}
+	if refs.every || refs.levels[level] {
+		return true
+	}
+	for l := range refs.levels {
+		if !alive[l] {
+			return true
+		}
+	}
+	return false
+}
+
 // reclaimDueSQL takes ReclaimBlobs' batch: $2 rows due at $1 (now). The
 // batch is the rows due longest (due, read without a lock); they are then
 // locked in (sha256, level) order, the order R4's writers use (ORDER BY is
@@ -1092,26 +1259,32 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 				hs = append(hs, c.sha)
 			}
 		}
-		// Reference re-check, after the blobs rows are locked, by sha256
-		// across levels: content still used at any level keeps every level
-		// (4.4 "保密级别"). One statement; see reclaimRefCheckSQL.
-		rows, err = tx.Query(ctx, reclaimRefCheckSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
+		// Reference re-check, after the blobs rows are locked, by (sha256,
+		// level) (R5, K-5 #177): a copy is kept when the content is still
+		// referenced at that level, or while it may be the content's last
+		// copy for a level some reference needs (keepCopy). One statement
+		// for the references (reclaimRefs), one for the live copies of the
+		// referenced hashes.
+		refs, err := s.reclaimRefs(ctx, tx, hs, run)
 		if err != nil {
-			return internal(err, "check blob references")
+			return err
 		}
-		used, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
-		if err != nil {
-			return internal(err, "check blob references")
-		}
-		// The statement only returns candidates; the seen test is a guard.
-		inUse := make(map[string]bool, len(used))
-		for _, u := range used {
-			if u != nil && seen[string(u)] {
-				inUse[string(u)] = true
+		var refd [][]byte
+		for _, sha := range hs {
+			if refs[string(sha)] != nil {
+				refd = append(refd, sha)
 			}
 		}
+		alive, err := aliveLevels(ctx, tx, refd)
+		if err != nil {
+			return err
+		}
 		for _, c := range cands {
-			if inUse[string(c.sha)] {
+			// A copy kept because it is the last one has reclaim_after
+			// cleared like a referenced one: it is out of the job's way
+			// until a prune marks it again; the regrade job, once it has
+			// written the copy at the new level, marks the old one.
+			if keepCopy(refs[string(c.sha)], alive[string(c.sha)], c.level) {
 				if _, err := tx.Exec(ctx, `UPDATE blobs SET reclaim_after = NULL WHERE sha256 = $1 AND level = $2`, c.sha, c.level); err != nil {
 					return internal(err, "keep blob")
 				}

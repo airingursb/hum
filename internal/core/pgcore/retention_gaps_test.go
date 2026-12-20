@@ -60,10 +60,12 @@ func (e *env) addLevel(content string, level int16) {
 	must(e.t, e.obj.Put(e.ctx, blobKey(hh, level, 0), int64(len(content)), bytes.NewReader([]byte(content))))
 }
 
-// Gap 1: one sha256 with blobs rows at levels 0, 1 and 2, all due. The
-// reference check is by sha256 across levels (4.4 "保密级别"): a reference to
-// the content keeps every level's row and object; with no reference every
-// level goes.
+// Gap 1: one sha256 with blobs rows at levels 0, 1 and 2, all due. Since R5
+// (K-5 #177) the reference check is by (sha256, level): a reference from a
+// path at level 1 (every path is, under the default policy) keeps the level
+// 1 row and object; the copies at levels 0 and 2 are referenced at no level
+// and level 1 has a live copy, so they go. With no reference every level
+// goes. TestRetentionReclaimPerLevel covers other policies.
 func TestRetentionReclaimLevelsBySHA(t *testing.T) {
 	t.Run("referenced", func(t *testing.T) {
 		// A main reference, written before the prune marks v0
@@ -75,7 +77,7 @@ func TestRetentionReclaimLevelsBySHA(t *testing.T) {
 		e.advance(7*day + time.Minute)
 		e.onlyRef(v0, "path_versions")
 		rep := e.reclaim()
-		if rep.Kept != 3 || rep.Deleted != 0 || rep.Failed != 0 || rep.Bytes != 0 {
+		if rep.Kept != 1 || rep.Deleted != 2 || rep.Failed != 0 || rep.Bytes != 2*int64(len(v0)) {
 			t.Fatalf("reclaim %+v", rep)
 		}
 		rows := e.blobRows(v0)
@@ -83,7 +85,8 @@ func TestRetentionReclaimLevelsBySHA(t *testing.T) {
 			t.Fatalf("blobs rows %+v", rows)
 		}
 		for _, r := range rows {
-			if r.reclaimAfter != nil || r.reclaimedAt != nil || !e.objectAt(v0, r.level) {
+			kept := r.level == blobLevel
+			if r.reclaimAfter != nil || (r.reclaimedAt == nil) != kept || e.objectAt(v0, r.level) != kept {
 				t.Fatalf("level %d: reclaim_after %v reclaimed_at %v object %v", r.level, r.reclaimAfter, r.reclaimedAt, e.objectAt(v0, r.level))
 			}
 		}

@@ -77,6 +77,9 @@ type Service struct {
 	// retentionHook runs inside PruneBatch ("prune:locked") and ReclaimBlobs
 	// ("reclaim:locked") after their locking reads (tests).
 	retentionHook func(stage string)
+	// policy gives each path's current confidentiality level (levels.go);
+	// uniformLevel(blobLevel) until directory levels exist.
+	policy LevelPolicy
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
@@ -98,6 +101,7 @@ func New(cfg Config) (*Service, error) {
 		notify:  cfg.Notifier,
 		clock:   cfg.Clock,
 		rand:    cfg.Rand,
+		policy:  uniformLevel(blobLevel),
 	}
 	if s.rand == nil {
 		s.rand = rand.Reader

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -944,7 +945,10 @@ func TestRetentionHoldErrorsAndIdem(t *testing.T) {
 }
 
 // More than EventFilesLimit pruned paths: files truncated to 200, sorted;
-// outbox.paths and the counts keep the whole batch.
+// the counts keep the whole batch. outbox.paths is cut to the same 200
+// paths as files (R5, conservative): delivery decides visibility on exactly
+// the paths the event names, so a key that can read only /kb/s/200, past
+// the cut, does not get this event at all (it would have seen only counts).
 func TestRetentionEventTruncated(t *testing.T) {
 	e := newRetEnv(t)
 	e.rules("retention:\n  - paths: [\"s/**\"]\n    keep_versions: 1\n")
@@ -972,8 +976,8 @@ func TestRetentionEventTruncated(t *testing.T) {
 	must(t, e.pool.QueryRow(e.ctx, `SELECT payload::text, paths FROM outbox WHERE type = 'retention.pruned'`).Scan(&payload, &paths))
 	var pl retentionPrunedPayload
 	must(t, json.Unmarshal([]byte(payload), &pl))
-	if !pl.FilesTruncated || len(pl.Files) != core.EventFilesLimit || pl.PathCount != n || pl.VersionCount != n || len(paths) != n ||
-		!sort.StringsAreSorted(pl.Files) || pl.Files[0] != "/kb/s/000" {
+	if !pl.FilesTruncated || len(pl.Files) != core.EventFilesLimit || pl.PathCount != n || pl.VersionCount != n || !slices.Equal(paths, pl.Files) ||
+		!sort.StringsAreSorted(pl.Files) || pl.Files[0] != "/kb/s/000" || slices.Contains(paths, "/kb/s/200") {
 		t.Fatalf("payload truncated=%v files=%d count=%d paths=%d", pl.FilesTruncated, len(pl.Files), pl.PathCount, len(paths))
 	}
 	e.checkInvariants()
