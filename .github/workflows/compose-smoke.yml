@@ -2,10 +2,20 @@ name: compose smoke
 
 # Acceptance row 1: the docker compose stack comes up from nothing, passes its
 # health checks, and serves a write/merge/read across a humd restart.
-# Like ci.yml: only on a v* tag, or by hand from the Actions tab.
 on:
   push:
-    tags: ['v*']
+    branches: [main]
+  pull_request:
+    paths:
+      - deploy/**
+      - Dockerfile
+      - .dockerignore
+      - cmd/**
+      - internal/**
+      - migrations/**
+      - go.mod
+      - go.sum
+      - .github/workflows/compose-smoke.yml
   workflow_dispatch:
 
 jobs:
