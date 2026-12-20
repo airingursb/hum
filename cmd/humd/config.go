@@ -61,6 +61,19 @@ import (
 //	                     link-local and other internal addresses (15.4);
 //	                     default refused
 //
+// Background jobs:
+//
+//	HUM_RECLASSIFY       "on" (default) runs the reclassify job, which copies
+//	                     history and drafts under a prefix to its new level
+//	                     after a .hum/policy.yaml change (13.4); "off" stops
+//	                     it on this instance. Reads are decided by the new
+//	                     level either way; until the job ran, content is
+//	                     read from its old level and a draft whose content
+//	                     sits only above its path's new level cannot merge.
+//	                     One instance at a time runs it (the reclassify lease).
+//	HUM_RECLASSIFY_INTERVAL how often an idle instance looks for jobs,
+//	                     default 30s
+//
 // Other:
 //
 //	HUM_LOG_LEVEL        debug | info (default) | warn | error
@@ -81,6 +94,9 @@ type Config struct {
 
 	WebhookAllowHTTP     bool
 	WebhookAllowInternal bool
+
+	Reclassify      bool          // HUM_RECLASSIFY
+	ReclassifyEvery time.Duration // HUM_RECLASSIFY_INTERVAL
 
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
@@ -114,6 +130,8 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		FS:              getenv("HUM_FS_DIR"),
 		LogLevel:        slog.LevelInfo,
 		ShutdownTimeout: 20 * time.Second,
+		Reclassify:      true,
+		ReclassifyEvery: 30 * time.Second,
 	}
 	if c.PGDSN == "" {
 		bad("HUM_PG_DSN", "required")
@@ -197,6 +215,21 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	// Separate from ALLOW_HTTP: a deployment trying http locally must not
 	// also let webhooks reach loopback, private or metadata addresses.
 	c.WebhookAllowInternal = getenv("HUM_WEBHOOK_ALLOW_INTERNAL") == "true"
+
+	switch v := or(getenv("HUM_RECLASSIFY"), "on"); v {
+	case "on":
+	case "off":
+		c.Reclassify = false
+	default:
+		bad("HUM_RECLASSIFY", "must be on or off")
+	}
+	if v := getenv("HUM_RECLASSIFY_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			bad("HUM_RECLASSIFY_INTERVAL", "must be a positive duration like 30s")
+		}
+		c.ReclassifyEvery = d
+	}
 
 	if v := getenv("HUM_LOG_LEVEL"); v != "" {
 		if err := c.LogLevel.UnmarshalText([]byte(v)); err != nil {
