@@ -3,8 +3,10 @@ package pgcore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -164,5 +166,69 @@ func TestUploadProbeAfterExactPut(t *testing.T) {
 				t.Fatalf("objects %d -> %d", before, n)
 			}
 		})
+	}
+}
+
+// patternReader yields n bytes of a fixed text pattern without holding them.
+// The content does not depend on how it is read.
+type patternReader struct{ left, off int64 }
+
+func (p *patternReader) Read(b []byte) (int, error) {
+	if p.left <= 0 {
+		return 0, io.EOF
+	}
+	const line = "0123456789abcdefghijklmnopqrstuvwxyz streamed upload line\n"
+	n := int(min(int64(len(b)), p.left))
+	for i := 0; i < n; {
+		c := copy(b[i:n], line[p.off%int64(len(line)):])
+		i += c
+		p.off += int64(c)
+	}
+	p.left -= int64(n)
+	return n, nil
+}
+
+// sinkStore keeps only the size of what is put.
+type sinkStore struct {
+	*memStore
+}
+
+func (s sinkStore) Put(ctx context.Context, key string, size int64, body io.Reader) error {
+	n, err := io.Copy(io.Discard, body)
+	if err == nil && n != size {
+		err = errors.New("short put")
+	}
+	return err
+}
+
+// #85 acceptance: what humd allocates for an upload does not grow with its
+// size; 10 MB and 100 MB differ by well under 16 MiB.
+func TestUploadMemoryFlat(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uploads 110 MB")
+	}
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	svc, err := New(Config{Pool: e.pool, Objects: sinkStore{e.obj}, Merger: &testMerger{}})
+	must(t, err)
+	d := e.open(a, "memory")
+	alloc := func(size int64) uint64 {
+		sum := sha256.New()
+		_, _ = io.Copy(sum, &patternReader{left: size})
+		var hs core.Hash
+		copy(hs[:], sum.Sum(nil))
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		_, err := svc.Upload(e.ctx, a, d.Draft.ID, hs, size, &patternReader{left: size})
+		runtime.ReadMemStats(&after)
+		must(t, err)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	small, big := alloc(10<<20), alloc(100<<20)
+	t.Logf("allocated %d bytes for 10 MB, %d for 100 MB", small, big)
+	if big > small+16<<20 {
+		t.Fatalf("100 MB upload allocated %d bytes, 10 MB %d: grows with the size", big, small)
 	}
 }
