@@ -119,3 +119,27 @@ jobs:
         env:
           REDOCLY_TELEMETRY: "off"
         run: npx --yes @redocly/cli lint api/openapi.yaml
+
+  web:
+    name: web (typecheck, test, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm --prefix web ci
+      - run: npm --prefix web run typecheck
+      - run: npm --prefix web test
+      - run: npm --prefix web run build
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: humd embeds the built UI
+        run: go test ./internal/webui && go build ./cmd/humd
