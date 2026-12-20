@@ -55,15 +55,15 @@
 
 | 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
 |---|---|---|---|---|---|---|
-| `INVALID_ARGUMENT` | 400 | 2 | 参数缺了、格式不对、取值不认（比如 v0.1 不认的版本名 `main-green`）；合入的草稿里 `.hum/merge.yaml` 写错了（比如保留策略两个数都没写、数字小于 1、路径模式写错） | `hum <命令> --help` | `{}` 或 `{field}`；配置写错时是 `ConfigInvalidDetails`：`file`、`line`、`field`、`reason` | 是 |
+| `INVALID_ARGUMENT` | 400 | 2 | 参数缺了、格式不对、取值不认（比如 v0.1 不认的版本名 `main-green`）；合入的草稿里 `.hum/merge.yaml` 写错了（比如保留策略两个数都没写、数字小于 1、路径模式写错）；v0.2 起合入的草稿里 `.hum/policy.yaml` 写错了（级别名不认识、子目录级别比上级低、`agent_read: labels` 没给标签）；签钥匙时 `max_level` 超过配置里最高的一档 | `hum <命令> --help` | `{}` 或 `{field}`；配置写错时是 `ConfigInvalidDetails`：`file`、`line`、`field`、`reason`（`policy.yaml` 多三个 `reason`：`unknown_level`、`below_parent_level`、`missing_labels`）。v0.2 起 `bad_value` 还用在：策略的仓名不合法、同一个仓有两份策略、规则前缀不规范或不以 `/` 结尾、前缀在仓外、同一份策略里前缀重复、`agent_read` 取值不认识；`unknown_level` 还用在：部署级别配置的默认级别不在配置的级别里，这时 `file` 为空、`field` 是 `default` | 是 |
 | `INVALID_PATH` | 400 | 2 | 路径不合规：有 `..`、`.`、空段、控制字符、反斜杠、超长、保留名，或者不在任何仓下面 | `hum help paths` | `InvalidPathDetails`：`path`、`reason` | 是 |
 | `IDEM_KEY_REQUIRED` | 400 | 2 | 写请求没带幂等键 | `hum <命令>`（命令行会自己带） | `{}` | 是 |
 | `UNAUTHENTICATED` | 401 | 3 | 没带钥匙、钥匙不对、已吊销 | `export HUM_KEY=<钥匙>`；`hum auth set --key-file <文件>` | `{}` | 是 |
 | `KEY_EXPIRED` | 401 | 3 | 钥匙过期（会话钥匙最常见） | 让发钥匙的人重新 `hum key create …` | `{key_id, expired_at}` | 是 |
-| `PATH_FORBIDDEN` | 403 | 3 | 钥匙的路径范围不包括这个路径。验收第 10 条要的就是它 | `hum key show` | `PathForbiddenDetails`：`path`、`need`、`key_id`、`key_paths` | 是 |
-| `OP_FORBIDDEN` | 403 | 3 | 钥匙没有这个操作（比如只有 read 去写）；v0.1 里改了 `.hum/merge.yaml` 保留策略那一段的草稿，合入要带 admin 的钥匙（见 DECISIONS D30） | `hum key show` | `PathForbiddenDetails`：`need`、`key_ops` | 是 |
+| `PATH_FORBIDDEN` | 403 | 3 | 钥匙的路径范围不包括这个路径。验收第 10 条要的就是它。v0.2 起还有：路径范围包括，但路径的级别高于钥匙的 `max_level`、或会话钥匙不满足目录的 agent 条件，且这一档不隐藏；写入时隐藏的档也回它；签钥匙时 `max_level` 高于自己的（带 admin 的除外）；导出时仓里有路径高于 `export_max_level`。路径范围不包括时一律回它，不论级别（见 DECISIONS D43） | `hum key show` | `PathForbiddenDetails`：`path`、`need`、`key_id`、`key_paths`；v0.2 起级别不够且这一档不隐藏时另带 `need_level`、`path_level`（整数，名字查 `GET /levels`）；`need` 仍是操作名（read/write/issue） | 是 |
+| `OP_FORBIDDEN` | 403 | 3 | 钥匙没有这个操作（比如只有 read 去写）；v0.1 里改了 `.hum/merge.yaml` 保留策略那一段的草稿，合入要带 admin 的钥匙（见 DECISIONS D30）；v0.2 起改了 `.hum/policy.yaml` 编译结果的草稿同样要 admin；签子钥匙时 `labels` 不是自己 labels 的子集也要 admin（D43） | `hum key show` | `PathForbiddenDetails`：`need`、`key_ops` | 是 |
 | `MERGE_NOT_ALLOWED` | 403 | 3 | 钥匙有 write 没有 merge，却去合入。草稿状态不变 | 让有 merge 的人跑 `hum submit <草稿> --rev <版本>` | `PathForbiddenDetails` | 是 |
-| `NOT_FOUND` | 404 | 5 | 路径、版本、草稿、变更、钥匙、任务、仓不存在 | `hum ls <上级目录>`；`hum draft list` | `{}` 或 `{kind, id}` | 是 |
+| `NOT_FOUND` | 404 | 5 | 路径、版本、草稿、变更、钥匙、任务、仓不存在。v0.2 起：钥匙路径范围包括、但级别或 agent 条件不过的路径，如果这一档是隐藏的（`conceal`），读的时候也回它，和真的不存在一模一样，不带 details（见 DECISIONS D43） | `hum ls <上级目录>`；`hum draft list` | `{}` 或 `{kind, id}`；隐藏级别时是 `{}` | 是 |
 | `ALREADY_EXISTS` | 409 | 5 | 建仓重名；仓已经导入过 | `hum repo list` | `{kind, id}` | 是（新加） |
 | `BASE_MISMATCH` | 409 | 4 | 写入时带的 `base_blob` 和草稿里这个文件现在的内容不一样：你改的是旧内容 | `hum cat <路径> --ref draft/<草稿>`；`hum sync <草稿>` | `BaseMismatchDetails`：每个路径的 `expected`、`actual` | 是 |
 | `BASE_TOO_OLD` | 409 | 4 | 基线落后主线太多。门槛没定，v0.1 默认不开（见 D10） | `hum sync <草稿>`；`hum submit <草稿>` | `{base_seq, head_seq, limit}` | 是（默认关） |
@@ -93,15 +93,16 @@
 - `hum resolve --take file` 是命令行的写法，意思是「用我本地这个文件的内容」，到接口上是 `take: content`。接口里冲突的三方一律叫 `base`（共同祖先）、`target`（要合进去的那一边）、`draft`（草稿自己），不用 ours/theirs，见 D9。
 - `RATE_LIMITED`、`UNAVAILABLE`、`REF_MOVED`、`IDEM_IN_PROGRESS`、`HASH_MISMATCH`、`INTERNAL` 标了可以原样重发；其中 `INTERNAL` 只建议重发一次。
 - `MERGE_NOT_ALLOWED` 在 v0.1 只是拒绝，草稿不变；第 7.1 节写的「转成待评审」要等 v0.2 做评审时再加，见 D11。
+- 保密级别（v0.2，D43）不加新码，只用 `PATH_FORBIDDEN`、`NOT_FOUND`、`OP_FORBIDDEN`、`INVALID_ARGUMENT`、`REF_MOVED`。合入预检之后策略被另一次合入改了，回 `REF_MOVED`，用同一个幂等键重发即可。
 - `SECRET_NOT_REPLAYABLE` 是「同一个键、同样的请求体回当时的结果」的例外（第 9.6 节）：响应里带明文的两个创建接口，幂等记录只存去掉明文的结果，重放回 409 和第一次建出来的编号，好让调用方吊销或删掉它再重新建。重放时响应头一样带 `Idempotent-Replayed: true`。
 
-## 四、现在就定、v0.2 才会返回的码
+## 四、v0.1 定、v0.2 开始返回的码
 
-「保留策略」指在仓的 `.hum/merge.yaml` 里给某些路径配「只保留最近几版」，更早版本的内容会被后台作业回收（方案第 6.13 节）。v0.1 只做配置、建表、导出时跳过，回收作业在 v0.2，所以这个码 v0.1 不会出现；但它报出来的结构现在就定死，v0.2 加上时接口不用改。
+「保留策略」指在仓的 `.hum/merge.yaml` 里给某些路径配「只保留最近几版」，更早版本的内容会被后台作业回收（方案第 6.13 节）。v0.1 只做配置、建表、导出时跳过，所以这个码 v0.1 不会出现。v0.2 加回收作业（部署默认关，`HUM_RETENTION=on` 才开），开了以后返回这个码（见 DECISIONS D42）。
 
 | 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
 |---|---|---|---|---|---|---|
-| `VERSION_PRUNED` | 410 | 5 | 读一个配了保留策略的路径的旧版本，而这一版已经被回收作业回收了（第 8.6 节）。批量读、列目录、看历史、比差异时不让整个请求失败，只在那几个文件上标出来 | `hum cat <路径> --ref <最早还能读的版本>`；`hum log <路径>` | `VersionPrunedDetails`：`path`、`version`、`pruned`（被回收的那一段 `from`、`to`、`changes`）、`oldest_kept`（最早还能读的版本）、`rule`（哪条策略） | 否（码先定，v0.2 发） |
+| `VERSION_PRUNED` | 410 | 5 | 读一个配了保留策略的路径的旧版本，而这一版已经被回收作业回收了（第 8.6 节）。批量读、列目录、看历史、比差异时不让整个请求失败，只在那几个文件上标出来。另外两种情况也回它：读已关闭草稿某个修订（`draft/<草稿>@rN`）时内容已被回收；草稿写入时基线视图里这个路径已被回收（显式旧基线的草稿和回收作业同时发生时），或 copy 的源版本已被回收 | 主线上：`hum cat <路径> --ref <最早还能读的版本>`；`hum log <路径>`。草稿修订：`hum draft show <草稿>`；`hum log <路径>`。草稿写入：`hum sync <草稿>` | `VersionPrunedDetails`：一定有 `path`、`version`；主线上还有 `pruned`（被回收的那一段 `from`、`to`、`changes`）、`oldest_kept`（这个路径在主线上最早还能读的版本，和 `GET /retention` 一致）、`rule`（哪条策略）。草稿修订的内容没有对应的回收段，只有 `path`、`version` | 否（v0.2 发） |
 
 为什么是 410 不是 404：404 的意思是「这里没有」，agent 会以为路径写错了去别处找；410 的意思是「有过、但没了」，下一步命令直接让它去读最早还在的那一版。
 

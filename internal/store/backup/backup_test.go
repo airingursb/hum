@@ -102,7 +102,7 @@ func (w *world) commit(c core.Caller, ch ...core.Change) int64 {
 
 func (w *world) blob(content string) *core.Hash {
 	w.t.Helper()
-	info, err := w.svc.PutBlob(w.ctx, int64(len(content)), strings.NewReader(content))
+	info, err := w.svc.PutBlob(w.ctx, 1, int64(len(content)), strings.NewReader(content))
 	w.must(err)
 	return &info.SHA256
 }

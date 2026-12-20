@@ -117,8 +117,25 @@ var tables = []tableSpec{
 	{"retention_rules", ModeSnapshot, "repo_id, source_seq, ord"},
 	{"pruned_ranges", ModeSnapshot, "ref_id, path_id, from_seq"},
 	{"retention_progress", ModeSnapshot, "repo_id"},
+	// The prune job's work list goes with its cursor (same snapshot):
+	// without it, paths queued but not yet due before the backup would
+	// never be pruned after a restore.
+	{"retention_queue", ModeSnapshot, "repo_id, path_id"},
 	{"bridge_jobs", ModeSnapshot, "job_id"},
+	// Confidentiality levels (0004). policy_head goes with the policy sets
+	// it versions; reclassify_jobs keeps its cursor so a restored instance
+	// resumes the backfill instead of leaving old versions at the old level.
+	{"policy_sets", ModeSnapshot, "repo_id, source_seq"},
+	{"policy_rules", ModeSnapshot, "repo_id, source_seq, ord"},
+	{"policy_head", ModeSnapshot, "one"},
+	{"levels_used", ModeSnapshot, "level"},
+	{"reclassify_jobs", ModeSnapshot, "job_id"},
 }
+
+// seedTables hold rows the migrations insert (0001: main, the root path,
+// the audit chain head; 0004: the policy head). Restore accepts a target
+// with only those rows and replaces them with the exported ones.
+var seedTables = []string{"refs", "paths", "audit_chain_head", "policy_head"}
 
 // skipped tables are deliberately not exported (see README.md).
 var skipped = map[string]string{

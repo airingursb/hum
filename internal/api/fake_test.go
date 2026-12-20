@@ -70,6 +70,7 @@ type fakeCore struct {
 	rebase       func(core.Caller, core.RebaseRequest) (core.WriteChangesResult, error)
 	resolve      func(core.Caller, core.ResolveRequest) (core.WriteChangesResult, error)
 	abandon      func(core.Caller, string) (core.Draft, error)
+	levels       func() core.LevelConfig
 }
 
 func newFakeCore() *fakeCore {
@@ -196,6 +197,14 @@ func (f *fakeCore) ListKeys(_ context.Context, _ core.Caller, req core.ListKeysR
 func (f *fakeCore) CreateRepo(_ context.Context, c core.Caller, req core.CreateRepoRequest) (core.Repo, error) {
 	f.record("CreateRepo", req.Idem)
 	return f.createRepo(c, req)
+}
+
+func (f *fakeCore) Levels() core.LevelConfig {
+	f.record("Levels", nil)
+	if f.levels == nil {
+		return core.DefaultLevelConfig()
+	}
+	return f.levels()
 }
 
 func (f *fakeCore) ListRepos(_ context.Context, c core.Caller) ([]core.Repo, error) {
