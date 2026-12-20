@@ -217,7 +217,7 @@ func buildHistory(t *testing.T, w *world) secrets {
 		_, err := w.svc.AppendImported(w.ctx, w.root, st)
 		w.must(err)
 	}
-	_, err = w.svc.SnapshotToMain(w.ctx, w.root, "docs", fakeSHA("c3"))
+	_, err = w.svc.SnapshotToMain(w.ctx, w.root, "docs", fakeSHA("c3"), core.ImportSource{})
 	w.must(err)
 
 	// an open draft with content, a conflicted draft, an abandoned draft
