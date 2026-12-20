@@ -61,7 +61,9 @@ jobs:
         run: go build ./...
 
       - name: go test
-        run: go test ./...
+        # -count=1: no test cache, so a re-run of the same commit runs the
+        # concurrency tests again instead of printing (cached).
+        run: go test -count=1 ./...
         env:
           # A skipped acceptance row fails the run (tests/e2e); row 1 needs
           # docker compose and is covered by compose-smoke.yml.
