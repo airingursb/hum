@@ -66,10 +66,16 @@ info:
       check on a level without `conceal` adds `need_level` and
       `path_level` to the details; a failed agent condition never does.
       Writes are never concealed. `admin` does not raise a key's level.
+    - Uploads (7.3, D12, D46): content up to 1 MB goes inline in a write;
+      up to 100 MB through PUT /drafts/{draft_id}/uploads/{upload}; above
+      that, up to 2 GiB (2147483648 bytes) per file, as a multipart upload
+      under the draft: `uploads:start`, then `/sign` for short-lived part
+      URLs the client PUTs to directly, `/complete` (202), and GET until
+      the server has read the content back and the state is `verified`.
+      Only verified content of the same draft can be named by `new_blob`.
 
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
-    GET /snapshots, POST /blobs/{sha256}:uploadUrl (multipart > 100 MB),
-    POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
+    GET /snapshots, POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
     POST /drafts/{id}/attestations, POST /commit, POST /revert,
     POST /drafts/{id}/approvals, GET /drafts/{id}/review-status, GET /mounts,
     POST /refs/{name}:freeze and :unfreeze, POST /admin/purge, OIDC login,
@@ -704,25 +710,137 @@ paths:
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
 
-  /api/v1/drafts/{draft_id}/uploads/{sha256}:
+  /api/v1/drafts/{draft_id}/uploads:start:
+    post:
+      tags: [drafts]
+      operationId: startUpload
+      summary: Start a multipart upload into the draft's staging area
+      description: |
+        For one file of more than 100 MB and at most 2 GiB (2147483648
+        bytes); smaller files use the PUT (400 INVALID_ARGUMENT, `next`
+        names it), bigger ones are 413 TOO_LARGE with `limit` and `actual`.
+        The key needs write on `path` (same check as uploads:check). The
+        server cuts the file into `part_count` parts of `part_size` bytes
+        (the last one shorter) and answers 201 with the upload in state
+        `receiving`; the upload must be completed before `expires_at`
+        (initially 24 hours), or it becomes `void`. When this draft already
+        has the same content verified, answers 200 with that upload and
+        starts nothing. Each start makes a new upload; send retries with
+        the same Idempotency-Key. 503 UNAVAILABLE when the deployment's
+        object storage has no multipart support (D46).
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UploadStartRequest' }
+      responses:
+        '200':
+          description: This draft already has the content verified; nothing to send.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Upload' }
+        '201':
+          description: Upload started, state `receiving`, with its part plan.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Upload' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/uploads/{upload}:
+    parameters:
+      - $ref: '#/components/parameters/DraftIdPath'
+      - name: upload
+        in: path
+        required: true
+        description: |
+          PUT: the content's hash, `sha256:<hex>` or bare 64 hex characters.
+          GET and DELETE: an upload id `u_...` of this draft.
+        schema: { type: string, pattern: '^((sha256:)?[0-9a-f]{64}|u_[0-9A-HJKMNP-TV-Z]{26})$' }
+    get:
+      tags: [drafts]
+      operationId: getUpload
+      summary: One upload of the draft
+      description: |
+        Any upload of the draft, made by the PUT or as a multipart upload.
+        Clients poll it after `/complete` until `state` is `verified` (use
+        it in a write) or `void` (`void_reason` says why; a content
+        mismatch also carries `error` with HASH_MISMATCH). The draft's owner
+        only, like the other upload calls.
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      responses:
+        '200':
+          description: The upload.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Upload' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [drafts]
+      operationId: abortUpload
+      summary: Give an upload up
+      description: |
+        The upload becomes `void` (`void_reason: aborted`); an unfinished
+        multipart upload is aborted in storage and anything staged is
+        deleted. An upload that is already void answers 204 again. An
+        `attached` upload belongs to a revision and cannot be given up (400
+        INVALID_ARGUMENT, details UploadStateDetails).
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204':
+          description: The upload is void.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
     put:
       tags: [drafts]
       operationId: uploadContent
       summary: Upload one content object into the draft's staging area
       description: |
-        Streams up to 100 MB (v0.1 has no multipart). `Content-Length` is
-        required. The server hashes while receiving; a mismatch is
-        HASH_MISMATCH and nothing is kept. Content-addressed, so no
-        Idempotency-Key; re-uploading the same content returns 200.
+        Streams up to 100 MB; bigger files (up to 2 GiB) use a multipart
+        upload (`uploads:start`). `Content-Length` is required. The server
+        hashes while receiving; a mismatch is HASH_MISMATCH and nothing is
+        kept. Content-addressed, so no Idempotency-Key; re-uploading the
+        same content returns 200. `{upload}` is the content's sha256.
       x-hum-ops: [write]
       x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, HASH_MISMATCH, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
-        - $ref: '#/components/parameters/DraftIdPath'
-        - name: sha256
-          in: path
-          required: true
-          description: '`sha256:<hex>` or bare 64 hex characters.'
-          schema: { type: string, pattern: '^(sha256:)?[0-9a-f]{64}$' }
         - name: Content-Length
           in: header
           required: true
@@ -742,6 +860,95 @@ paths:
               schema: { $ref: '#/components/schemas/Upload' }
         '201':
           description: Staged and verified.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Upload' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/uploads/{upload}/sign:
+    post:
+      tags: [drafts]
+      operationId: signUploadParts
+      summary: Signed URLs for parts of a multipart upload
+      description: |
+        Read-only POST, no Idempotency-Key (like uploads:check). Returns one
+        URL per requested part, each good for one PUT of exactly that
+        part's bytes until `expires_at` (5 minutes). Send the PUT with
+        `method`, to `url`, with every header in `headers`; the client never
+        gets storage credentials (13.1). A URL that ran out is signed again
+        with another call; parts may be signed and sent again any number of
+        times, so a 2 GiB file need not go up within 5 minutes. The upload
+        must be `receiving` and not past its `expires_at`, otherwise 400
+        INVALID_ARGUMENT with UploadStateDetails; part numbers outside
+        1..`part_count` are 400 INVALID_ARGUMENT.
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/UploadIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UploadSignRequest' }
+      responses:
+        '200':
+          description: One signed URL per requested part, in the order asked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UploadSignResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/uploads/{upload}/complete:
+    post:
+      tags: [drafts]
+      operationId: completeUpload
+      summary: Finish sending a multipart upload
+      description: |
+        The server asks the object store which parts it holds (the client
+        sends no ETags), checks them against the plan and joins them, then
+        answers 202 with the upload in state `received` and reads it back
+        in the background. Poll GET /drafts/{draft_id}/uploads/{upload}
+        until `verified` or `void`. Parts still missing: 422 BLOB_MISSING
+        with `upload_id` and `missing_parts`, the upload stays `receiving`
+        (send them, then complete with a new Idempotency-Key). Parts of the
+        wrong size: 400 INVALID_ARGUMENT (send them again). An upload
+        already `received`, `verified` or `attached` answers 202 as it is;
+        a `void` one is 400 INVALID_ARGUMENT with UploadStateDetails. The
+        request body is an empty object.
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/UploadIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UploadCompleteRequest' }
+      responses:
+        '202':
+          description: Parts joined; the server verifies the content in the background.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Upload' }
@@ -1828,6 +2035,12 @@ components:
       in: path
       required: true
       schema: { $ref: '#/components/schemas/KeyId' }
+    UploadIdPath:
+      name: upload
+      in: path
+      required: true
+      description: Upload id `u_...` of this draft.
+      schema: { $ref: '#/components/schemas/UploadId' }
     JobIdPath:
       name: job_id
       in: path
@@ -2191,7 +2404,9 @@ components:
             REF_MOVED -> RefMovedDetails; MERGE_CONFLICT -> ConflictDetails;
             VERSION_PRUNED -> VersionPrunedDetails; INVALID_ARGUMENT on a
             broken .hum/merge.yaml or .hum/policy.yaml -> ConfigInvalidDetails; HASH_MISMATCH ->
-            HashMismatchDetails; CASE_COLLISION / FILE_DIR_CONFLICT while
+            HashMismatchDetails; INVALID_ARGUMENT on a multipart call that
+            does not fit the upload's state -> UploadStateDetails;
+            CASE_COLLISION / FILE_DIR_CONFLICT while
             writing into a draft -> CollisionDetails (at merge time they come
             inside ConflictDetails); STACK_NOT_READY -> StackDetails;
             SECRET_NOT_REPLAYABLE -> SecretNotReplayableDetails.
@@ -2208,6 +2423,7 @@ components:
             - $ref: '#/components/schemas/VersionPrunedDetails'
             - $ref: '#/components/schemas/ConfigInvalidDetails'
             - $ref: '#/components/schemas/HashMismatchDetails'
+            - $ref: '#/components/schemas/UploadStateDetails'
             - $ref: '#/components/schemas/CollisionDetails'
             - $ref: '#/components/schemas/StackDetails'
             - $ref: '#/components/schemas/SecretNotReplayableDetails'
@@ -2279,10 +2495,41 @@ components:
         current: { type: integer }
     BlobMissingDetails:
       type: object
+      description: |
+        A write naming content not uploaded to the draft lists it in
+        `missing`. POST .../uploads/{upload}/complete with parts the object
+        store does not hold sets `upload_id` and `missing_parts` instead
+        (D46).
       properties:
         missing:
           type: array
-          items: { $ref: '#/components/schemas/UploadProbe' }
+          items: { $ref: '#/components/schemas/MissingContent' }
+        upload_id: { $ref: '#/components/schemas/UploadId' }
+        missing_parts:
+          type: array
+          items: { type: integer, minimum: 1 }
+    MissingContent:
+      type: object
+      required: [path, sha256, size]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        sha256: { $ref: '#/components/schemas/Sha256' }
+        size: { type: integer, format: int64, minimum: 0 }
+        upload_id:
+          $ref: '#/components/schemas/UploadId'
+          description: 'Set when the draft has a multipart upload of this content that is not verified yet; finish it or wait for it instead of uploading again.'
+        state:
+          type: string
+          enum: [receiving, received]
+          description: State of that upload.
+    UploadStateDetails:
+      type: object
+      description: "INVALID_ARGUMENT when a multipart call does not fit the upload's state (D46)."
+      properties:
+        upload_id: { $ref: '#/components/schemas/UploadId' }
+        state: { type: string, enum: [receiving, received, verified, attached, void] }
+        void_reason: { $ref: '#/components/schemas/UploadVoidReason' }
+        expires_at: { $ref: '#/components/schemas/Timestamp' }
     ScopeDetails:
       type: object
       properties:
@@ -2788,15 +3035,101 @@ components:
               path: { $ref: '#/components/schemas/Path' }
               sha256: { $ref: '#/components/schemas/Sha256' }
               need: { type: boolean, description: 'true = upload it.' }
+    UploadId:
+      type: string
+      pattern: '^u_[0-9A-HJKMNP-TV-Z]{26}$'
+    UploadVoidReason:
+      type: string
+      description: |
+        Why an upload is void: `hash_mismatch`, `too_short`, `too_long`
+        (read back after a multipart upload, content not as declared),
+        `aborted` (DELETE), `expired` (not completed before `expires_at`),
+        `draft_closed` (the draft was merged, abandoned or expired).
+      enum: [hash_mismatch, too_short, too_long, aborted, expired, draft_closed]
     Upload:
       type: object
       required: [upload_id, sha256, size, state]
+      description: |
+        `state`: `receiving` (multipart, parts being sent), `received`
+        (parts joined, being verified), `verified` (usable by `new_blob`),
+        `attached` (archived by a write), `void` (unusable, see
+        `void_reason`). The PUT answers `verified` only. The multipart
+        fields are set on multipart uploads.
       properties:
-        upload_id: { type: string, pattern: '^u_[0-9A-HJKMNP-TV-Z]{26}$' }
+        upload_id: { $ref: '#/components/schemas/UploadId' }
         sha256: { $ref: '#/components/schemas/Sha256' }
         size: { type: integer, format: int64 }
-        is_text: { type: boolean }
+        is_text: { type: boolean, description: 'Known from `verified` on.' }
         state: { type: string, enum: [receiving, received, verified, attached, void] }
+        part_size:
+          type: integer
+          format: int64
+          description: 'Multipart: bytes per part; every part but the last has exactly this size.'
+        part_count:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          description: 'Multipart: number of parts, numbered 1..part_count.'
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+          description: 'Multipart: complete the upload before this time, or it becomes void.'
+        verified_at:
+          $ref: '#/components/schemas/Timestamp'
+          description: When the content was verified.
+        void_reason: { $ref: '#/components/schemas/UploadVoidReason' }
+        error:
+          $ref: '#/components/schemas/Error'
+          description: 'Set when a read-back found the content not as declared (`void_reason` hash_mismatch, too_short or too_long); code HASH_MISMATCH.'
+    UploadStartRequest:
+      type: object
+      required: [path, sha256, size]
+      properties:
+        path:
+          $ref: '#/components/schemas/Path'
+          description: Where the content will be written; the key needs write on it.
+        sha256: { $ref: '#/components/schemas/Sha256' }
+        size:
+          type: integer
+          format: int64
+          minimum: 104857601
+          maximum: 2147483648
+          description: 'Bytes; more than 100 MB and at most 2 GiB.'
+    UploadSignRequest:
+      type: object
+      required: [parts]
+      properties:
+        parts:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          items: { type: integer, minimum: 1, maximum: 10000 }
+          description: Part numbers to sign.
+    UploadSignResponse:
+      type: object
+      required: [parts]
+      properties:
+        parts:
+          type: array
+          items: { $ref: '#/components/schemas/SignedPart' }
+    SignedPart:
+      type: object
+      required: [part, method, url, headers, expires_at]
+      properties:
+        part: { type: integer, minimum: 1 }
+        method: { type: string, enum: [PUT] }
+        url:
+          type: string
+          format: uri
+          description: "Accepts one PUT of exactly this part's bytes; points at object storage (or humd's object handler on a filesystem deployment)."
+        headers:
+          type: object
+          description: 'Headers to send exactly as given (for example Content-Length, which may be part of the signature).'
+          additionalProperties: { type: string }
+        expires_at: { $ref: '#/components/schemas/Timestamp' }
+    UploadCompleteRequest:
+      type: object
+      description: 'Empty; the server lists the parts the object store holds.'
     CopyFrom:
       type: object
       required: [path, version]
