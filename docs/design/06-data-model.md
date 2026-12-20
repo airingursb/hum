@@ -302,7 +302,9 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | key_id | text | 非空 | 开草稿用的钥匙 |
 | agent_session, agent_runtime, agent_model | text | 可空 | 从钥匙取；冲突事件按这个推回原会话 |
 | ticket | text | 可空 |  |
-| kind | smallint | 非空，默认 1 | 1 普通，2 后台直接提交建的临时草稿（7.8，v0.1 以后） |
+| kind | smallint | 非空，默认 1 | 1 是普通草稿，2 是 `POST /commit` 创建的临时草稿（v0.2，7.8） |
+| commit_scope | bytea | 可空 | 直接提交的幂等范围，取自 `idempotency_keys.scope_hash`。重试时用它查找临时草稿。幂等记录可能先于草稿过期，因此不设外键 |
+| commit_request | bytea | 可空 | 规范化请求体的 SHA-256。重试时用它核对请求内容。`kind = 2 AND commit_request IS NOT NULL` 表示服务端还在处理这次提交 |
 | last_active_at | timestamptz | 非空 | 最近一次交改动、同步、读草稿的时间；活跃改动提示按它判过期 |
 | expires_at | timestamptz | 非空 | 默认最后一次改动后 14 天 |
 | merged_seq | bigint | 可空 | 合成了哪个版本 |
@@ -311,6 +313,8 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | created_at, updated_at | timestamptz | 非空 |  |
 
 索引：`(stacked_on) WHERE stacked_on IS NOT NULL`（底下的草稿变了，找叠在它上面的）；`(state, expires_at)`（过期作业）；`(agent_session)`；`(owner, state)`。
+
+直接提交另有唯一索引 `drafts_commit_scope`，定义为 `UNIQUE (commit_scope) WHERE kind = 2`。普通草稿的两列都为空。临时草稿合入（含无改动）、转为有冲突、放弃或过期时，同一事务把 `commit_scope` 和 `commit_request` 都置为 `NULL`。这样即使冲突解决后草稿重新打开，原键也查不到它（见 [D45](../DECISIONS.md#d45-后台程序直接提交-post-commitv0284)）。
 
 为什么「叠草稿」和「子草稿」用同一列 `stacked_on`：两者看到的「底」都是另一个草稿，跟上那个草稿的做法也一样（7.6）；区别只在做完合进哪里，用 `target_kind` 分。少一套逻辑。
 

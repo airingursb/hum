@@ -580,31 +580,55 @@ agent 超时重试很常见：多 agent 写的仓里，常能看到说明一字�
 
 ## 7.8 后台程序直接提交
 
-> v0.1 不做这个接口（往主线写只有"开草稿 → 交改动 → 合入"这一条路）；`drafts.kind = 2`（临时草稿）先在表里留着。下面是以后的设计。
+v0.2 的 `POST /commit` 让后台程序用一次请求把一批改动合入 `main`。服务端开临时草稿、写入一个修订、合入主线，三步共用请求头里的 `Idempotency-Key`（见 [D45](../DECISIONS.md#d45-后台程序直接提交-post-commitv0284)）。
 
-后台程序（比如一个知识库仓里定时建档、登记、回写结果的程序）不想管草稿，用 `POST /commit` 一次请求完成：服务端建一个临时草稿（`kind = 2`）、交改动、按规则判、马上合入。
+> #84 的契约和核心实现已包含下述行为。HTTP 接入完成前，`POST /commit` 返回 503 `UNAVAILABLE`，不占用幂等键。
 
 ```
 POST /commit
 Idempotency-Key: kb-indexer:wq_88213
 {
   "ref": "main",
-  "base": "main@1030",              // the version the caller read; default = head
+  "base": "main@1030",
   "message": "kb: register design doc for HUM-12",
   "ticket": "HUM-12",
-  "on_behalf_of": "user:alice",     // only if the key has act_for (reserved op)
-  "on_conflict": "keep_draft",      // "keep_draft" (default) | "abandon"
+  "on_conflict": "keep_draft",
   "changes": [ { "path": "/kb/topics/foo/owners.json", "op": "modify",
-                 "base_blob": "sha256:...", "content_b64": "..." } ]
+                 "base_blob": "sha256:1a2b000000000000000000000000000000000000000000000000000000000000",
+                 "content_b64": "e30K" } ]
 }
 ```
 
-- 前提：钥匙对这些路径有 `write` 和 `merge`；评审规则允许这个主体免评审（第十四节）。
-- `base` 是调用方读文件时的版本：临时草稿以它为基线，之后主线上别人改过同一个文件，合入时照常三方合并，而不是直接报基线对不上。
-- 合不上：默认保留这个临时草稿（进"有冲突"，14 天过期），返回草稿号和结构化冲突，调用方可以接着同步、解决；`on_conflict: "abandon"` 就直接放弃。
+### 请求和权限
+
+- 开草稿前检查钥匙的 `write`、`merge` 和每个改动路径的写权限。有 `write` 但没有 `merge` 回 403 `MERGE_NOT_ALLOWED`。v0.2 不检查评审规则。改动 `.hum/merge.yaml` 的保留策略或改变 `.hum/policy.yaml` 的编译结果，合入时还要有 `admin`。
+- `message` 必填，既是临时草稿的标题，也是变更集说明。`changes` 含 1～1000 条改动，服务端用其中的路径声明草稿范围。身份取自钥匙，钥匙没带工单号时才用请求里的 `ticket`。v0.2 不接受 `on_behalf_of`。
+- `add` 和 `modify` 用 `content_b64`（解码后每个文件最多 1 MB）或 `copy_from` 提供内容。按 D41，临时草稿创建前无法向它上传内容，传 `new_blob` 回 400 `INVALID_ARGUMENT`。`resolve: true` 也回这个错误。大文件要先开草稿，再上传、交改动、合入。
+- `base` 可指定读文件时的版本 `main@N`。省略或写 `main` 时取开草稿时的主线头。`add` 要求路径在基线上不存在。`modify`、`delete` 和 `chmod` 要求 `base_blob` 与基线上的文件内容一致。写入时检查不通过就放弃临时草稿，回 409 `BASE_MISMATCH`。基线之后主线上的改动在合入时做三方合并。
+
+### 合入结果
+
+| 结果 | 响应和草稿状态 | 事件 |
+|---|---|---|
+| 产生新版本 | 200，合入结果另带 `draft_id`。`seq` 是新版本号，`auto_merged` 列出自动合并的文件 | `changeset.merged` |
+| 所有文件都和主线一致 | 200，带 `draft_id` 和 `unchanged: true`。`seq` 是当前版本号，`changeset_hash` 为 `null`，不产生新版本（7.14） | `draft.state_changed` |
+| 合入冲突 | 409 `MERGE_CONFLICT`，`details` 带 `draft_id` 和 `draft_state`。默认 `on_conflict: keep_draft`，草稿为 `conflicted`。选 `abandon` 时为 `abandoned` | `draft.conflict` |
+
+两种冲突处理方式都保存冲突明细。保留的草稿 14 天过期，可用 `hum sync`、`hum resolve` 和 `hum submit` 继续处理。放弃的草稿要先用 `hum draft restore` 恢复。
+
+临时草稿不发 `draft.created` 和 `draft.revised`，整次提交只记一条 `commit` 操作记录。提交期间，默认的 `GET /drafts` 和活跃改动提示都不显示它。保留的冲突草稿按普通草稿的规则显示，解决冲突后仍然可见。要查已合入的临时草稿，用 `GET /drafts?kind=commit&state=merged`。
+
+### 中断和重试
+
+1. 开草稿、写入、合入各用一个事务。进程中断后，原键重试先按 `commit_scope` 查临时草稿，再核对 `commit_request`（6.6）。草稿仍打开且请求体哈希相同时，`rev = 0` 就从写入继续，`rev > 0` 就直接合入。`REF_MOVED` 等可重试错误保留草稿。
+2. 合入事务同时保存合入结果或冲突。幂等记录有效时，用原键重发相同请求体，已完成就回放结果，仍在处理就回 409 `IDEM_IN_PROGRESS`。换了请求体回 422 `IDEM_KEY_REUSED`（7.7）。
+3. 提交结束时清空草稿上的两列。幂等记录过期后重发已完成的请求会重新执行，写入时重新检查基线。若旧请求中断后幂等记录已释放或过期，复用原键提交不同内容会放弃旧的临时草稿，另开一份。
+
+### 后台程序的写入队列
+
 - 和已有写入队列的对应：很多团队的后台程序原来就有一个写入队列，每一行是"整份文件 + 读的时候的基线提交 + 写入号"，对上来就是 `changes` + `base` + `Idempotency-Key`。
 - 后台程序写的数据建议分三类（建议，待接入方确认，见第 15.11 节和 docs/DECISIONS.md 的 D34）：沉淀和流水（每轮的讨论摘要、时间线、会议纪要）留在 hum、完整保留历史，走这条、配"只追加"；别处有原件的副本（外部文档的快照、从别的系统同步来的字段、由配置生成的文件）和登记记录进接入方自己的数据库，其中必须以文件给 agent 读的副本走这条、配"只保留最近 1 版"（6.13）。
-- 后台程序反复写同样内容时，按 7.14 不产生新版本，调用方拿到 `unchanged: true` 就知道这次不用往下游通知。
+- 返回 `unchanged: true` 时没有新版本，后台程序不用通知下游。
 
 ## 7.9 活跃改动提示
 
