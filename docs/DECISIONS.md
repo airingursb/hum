@@ -350,6 +350,7 @@
   - **级别**：档数、名字、每档是否隐藏（`conceal`）、归档是否固定耗时（`constant_time_archive`）、存储位置放部署配置 `HUM_LEVELS_FILE`；不给就是默认三档 0 public / 1 internal / 2 restricted，路径和新钥匙默认 1，只有 2 隐藏（第 23 节第 12 题选 B）。接口里级别一律是整数；响应里不带 `*_name`，客户端查 `GET /levels`（siyao）。
   - **Q1 不做按主体的规则**：v0.2 不做 13.2 的 `read:`/`write:` 主体列表和 `group:`。「明确给了谁」= 签发方给钥匙 `max_level` 加上路径范围。表叫 `policy_rules`，不叫 `acl_rules`；以后要主体再加表。
   - **Q2 子目录不能比上级低**，解析报 `INVALID_ARGUMENT`（`ConfigInvalidDetails`，`reason: below_parent_level`）。`.hum/policy.yaml`、`.hum/merge.yaml` 本身的级别 = 文件里出现的最高级别，读不到最高级别的人看不到这两个文件。
+  - **规则没写 `agent_read` 就继承上级**：取前缀更短、写了 `agent_read` 的那条，都没写就是允许。表里 `policy_rules.agent_read` 存 0 表示继承（`core.AgentInherit`，列默认值 0），不能存成 1（允许）：否则从表重载规则时，只写了级别的子目录会把上级的 `deny` 放开。
   - **Q3 子钥匙的 `labels`**（siyao）：不写照旧继承父钥匙的，写 `{}` 表示不带；写了就必须是父钥匙 labels 的子集（键值都一样），带 `admin` 的可以任意给；否则 403 `OP_FORBIDDEN`、`need: admin`。检查放 `internal/auth` 的 `CheckNarrower`。
   - **Q4 `admin` 不越过级别**：`admin` 管操作，不管内容级别。现有「`admin` 直接放行」「钥匙盖住 `/` 直接放行」的地方都要先看级别。
   - **Q5 一个文件都看不到的变更集**回 200 占位（siyao）：openapi 里是单独的 `HiddenChangeset`（`hidden: true`、`ref`、`seq`、`created_at`），和 `Changeset` 用 `oneOf`，不放宽 `Changeset` 的必填字段。`HistoryEntry` 不加 `hidden`：历史本来就是按能读的路径查的。
