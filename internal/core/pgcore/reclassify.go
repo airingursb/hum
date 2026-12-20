@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 )
 
@@ -204,17 +205,36 @@ func (s *Service) startReclassifyJob(ctx context.Context, now time.Time) (reclas
 	return j, found, err
 }
 
-// noteReclassifyError keeps the error on the job for GET
+// noteReclassifyError keeps a short reason on the job for GET
 // /admin/reclassifications; the job stays open and resumes from its cursor.
+// The reason is the code and message of the core.Error, never its cause,
+// which may carry object store keys, endpoints or SQL; the step returns the
+// whole error, and humd's reclassify loop logs it. A step cut short by
+// shutdown (the context ended) records nothing: it is not a failure of
+// the job.
 func (s *Service) noteReclassifyError(ctx context.Context, jobID string, cause error) {
-	msg := cause.Error()
-	if len(msg) > 1000 {
-		msg = msg[:1000]
+	if ctx.Err() != nil || errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+		return
+	}
+	_, _ = s.pool.Exec(context.WithoutCancel(ctx), `UPDATE reclassify_jobs SET last_error = $2 WHERE job_id = $1 AND state IN (1, 2)`,
+		jobID, reclassifyReason(cause))
+}
+
+// reclassifyReason is what last_error shows for err: "CODE: message" of a
+// core.Error, cut to 200 bytes; any other error is an internal error.
+func reclassifyReason(err error) string {
+	var ce *core.Error
+	if !errors.As(err, &ce) {
+		return string(apierr.Internal) + ": internal error"
+	}
+	msg := string(ce.Code) + ": " + ce.Message
+	if len(msg) > 200 {
+		msg = msg[:200]
 		for !utf8.ValidString(msg) {
 			msg = msg[:len(msg)-1]
 		}
 	}
-	_, _ = s.pool.Exec(context.WithoutCancel(ctx), `UPDATE reclassify_jobs SET last_error = $2 WHERE job_id = $1 AND state IN (1, 2)`, jobID, msg)
+	return msg
 }
 
 // reclassifyBatch is one batch of job j (phase 1, phase 2, or finishing).

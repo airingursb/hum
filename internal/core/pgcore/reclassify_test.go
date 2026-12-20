@@ -220,7 +220,7 @@ type copyFailStore struct {
 
 func (s *copyFailStore) Copy(ctx context.Context, src, dst string) error {
 	if s.fail.Load() {
-		return errors.New("injected copy failure")
+		return errors.New("injected copy failure at https://objects.internal.example/bucket/" + dst)
 	}
 	return s.ObjectStore.Copy(ctx, src, dst)
 }
@@ -250,9 +250,10 @@ func TestReclassifyBatchesAndResume(t *testing.T) {
 		}
 	}
 	j := p.job("/kb/vault/")
-	if j.cursorPath != before.cursorPath || j.copied != 2 || j.lastError == nil || !strings.Contains(*j.lastError, "copy failed") ||
+	// last_error is the reason, without the cause (keys, endpoints)
+	if j.cursorPath != before.cursorPath || j.copied != 2 || j.lastError == nil || *j.lastError != "UNAVAILABLE: object storage copy failed" ||
 		j.state != core.ReclassifyRunning {
-		t.Fatalf("after failures %+v", j)
+		t.Fatalf("after failures %+v (last_error %v)", j, deref(j.lastError))
 	}
 	fs.fail.Store(false)
 	steps := p.runJobs(1)
@@ -465,4 +466,11 @@ func TestReclassifyPolicyMovedMidBatch(t *testing.T) {
 	}
 	p.runJobs(0)
 	p.wantStored(h("v\n"), "v\n", 1, 3)
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return "<nil>"
+	}
+	return *s
 }
