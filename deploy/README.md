@@ -56,6 +56,8 @@ hum cat /demo/hello.txt
 | `HUM_PUBLIC_URL` | `http://localhost:8080` | 外面怎么访问 humd |
 | `HUM_S3_PUBLIC_ENDPOINT` | `http://localhost:8333` | 大文件的下载链接指向这里，要让客户端能连到 |
 | `HUM_PORT` / `HUM_S3_PORT` | `8080` / `8333` | 映射到本机的端口 |
+| `HUM_RECLASSIFY` | `on` | 改了 `.hum/policy.yaml` 以后，把目录下的历史和草稿内容拷到新级别的后台作业。`off` 时这台实例不跑；读取照样按新级别判 |
+| `HUM_RECLASSIFY_INTERVAL` | `30s` | 没有作业时多久查一次 |
 | `HUM_GIT_COMMITTER_NAME` / `HUM_GIT_COMMITTER_EMAIL` | `hum` / `hum@localhost` | 导出到 git 的提交用的提交者 |
 | `HUM_GIT_HOST` / `HUM_GIT_USERNAME` / `HUM_GIT_PASSWORD_FILE_HOST` | 空 | 导出推到 GitHub 用的 https 凭据，只发给 `HUM_GIT_HOST` 这一个主机。令牌放在一个单独的文件里（uid 65532 能读），`HUM_GIT_PASSWORD_FILE_HOST` 写它的路径；compose 把它挂成密钥文件，不进容器的环境变量。建议用只勾镜像仓、内容读写的细粒度令牌。从公开仓或服务器上的目录导入不用填 |
 
