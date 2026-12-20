@@ -22,6 +22,17 @@ type Keys interface {
 	// `hum key create`): paths are covered by the caller's paths, ops are a
 	// subset, expiry no later than the caller's. Requires OpIssue. Session
 	// keys require AgentSession and ExpiresIn (max 12h suggested).
+	//
+	// MaxLevel (D43): nil = min(caller's MaxLevel, LevelConfig.KeyDefault).
+	// Above the caller's MaxLevel is 403 PATH_FORBIDDEN (need: issue,
+	// need_level), except for a caller with OpAdmin, who may issue up to the
+	// highest configured level; that is audited, and the admin key itself
+	// still reads only up to its own MaxLevel. Above the highest configured
+	// level is INVALID_ARGUMENT.
+	//
+	// Labels (D43): nil = inherit the caller's labels; an empty map = none.
+	// Otherwise every pair must be in the caller's labels, unless the
+	// caller has OpAdmin; if not, 403 OP_FORBIDDEN with need: admin.
 	IssueKey(ctx context.Context, c Caller, req IssueKeyRequest) (IssuedKey, error)
 
 	// GetKey returns a key without its secret (GET /keys/{id}; GET /whoami when
@@ -57,6 +68,7 @@ type IssueKeyRequest struct {
 	AgentModel   string
 	Ticket       string
 	Labels       map[string]string
+	MaxLevel     *Level // nil = default, see IssueKey
 	Idem         *Idempotency
 }
 
@@ -81,6 +93,7 @@ type KeyInfo struct {
 	AgentModel    string
 	Ticket        string
 	Labels        map[string]string
+	MaxLevel      Level
 	ExpiresAt     *time.Time
 	RevokedAt     *time.Time
 	RevokedReason string

@@ -41,11 +41,13 @@ type Drafts interface {
 
 	// CheckUploads tells which (path, hash) pairs still need an upload into
 	// this draft's staging area (POST /drafts/{id}/uploads:check, 7.3 step 1).
-	// The caller must hold write on every path. v0.1 has a single level, so the
-	// answer is truthful; restricted levels will always answer "upload".
+	// The caller must hold write on every path. Only content uploaded and
+	// verified in this draft counts as present; everything else answers
+	// "upload", on every level (7.3, 13.5).
 	CheckUploads(ctx context.Context, c Caller, draftID string, probes []UploadProbe) ([]UploadProbeResult, error)
 
-	// Upload streams content into staging/{draft}/{upload} while computing
+	// Upload streams content into staging/l{level}/{draft}/{upload} (see
+	// ObjectStore for the level) while computing
 	// sha256, git sha1, text detection and zstd compression (PUT
 	// /drafts/{id}/uploads/{sha256}). Hash mismatch -> HASH_MISMATCH and the
 	// staged object is discarded. size must equal Content-Length and be <=

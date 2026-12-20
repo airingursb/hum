@@ -17,7 +17,7 @@ import (
 type ImportRequest struct {
 	Repo      string // repo name, e.g. "hum"; must exist with no content on main
 	RemoteURL string // https URL or an absolute server path, plain or file:///abs/path (D22)
-	Branch    string // default: the remote's HEAD branch
+	Branch    string // default: the remote's HEAD branch; the one used is stored as repos.default_branch
 	// Resume continues after this commit of the first-parent chain (from
 	// bridge_jobs.progress.last_git_sha); nil starts from the root. Commits
 	// already in git_map are idempotent anyway (AppendImported).
@@ -279,7 +279,10 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		}
 		res.LegacyHeadSeq = lh.HeadSeq
 	}
-	snap, err := b.core.SnapshotToMain(ctx, c, req.Repo, head)
+	// Record the source so export pushes back to the branch imported here,
+	// not to a guessed "main" (12.4). req.RemoteURL passed ValidateRemote: an
+	// https URL without user info or a server path, so no credentials.
+	snap, err := b.core.SnapshotToMain(ctx, c, req.Repo, head, core.ImportSource{RemoteURL: req.RemoteURL, SourceBranch: branch})
 	if err != nil {
 		return res, err
 	}
@@ -450,13 +453,18 @@ func (im *importer) files(changes []change) ([]core.ImportedFile, error) {
 	return append(dels, rest...), nil
 }
 
+// importLevel is the level imports store content at until the importer
+// asks core.Bridge.LevelOf for each path (#130 S-4). 1 is what every import
+// wrote before levels existed.
+const importLevel core.Level = 1
+
 // storeContent stores a blob (streamed from cat-file) or, for a gitlink, the
 // submodule commit id as 40 hex characters.
 func (im *importer) storeContent(e FileEntry) (core.Hash, error) {
 	ctx := im.ctx
 	if e.Mode == ModeGitlink {
 		s := Hex(e.ID)
-		info, err := im.b.core.PutBlob(ctx, int64(len(s)), strings.NewReader(s))
+		info, err := im.b.core.PutBlob(ctx, importLevel, int64(len(s)), strings.NewReader(s))
 		return info.SHA256, err
 	}
 	if h, ok := im.blobs[e.ID]; ok {
@@ -469,7 +477,7 @@ func (im *importer) storeContent(e FileEntry) (core.Hash, error) {
 	if typ != "blob" {
 		return core.Hash{}, fmt.Errorf("object %s is a %s, want blob", Hex(e.ID), typ)
 	}
-	info, err := im.b.core.PutBlob(ctx, size, r)
+	info, err := im.b.core.PutBlob(ctx, importLevel, size, r)
 	if ferr := im.cat.finish(); err == nil {
 		err = ferr
 	}

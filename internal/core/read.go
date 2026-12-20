@@ -37,6 +37,10 @@ type Reader interface {
 	// Files over InlineContentLimit return a DownloadURL instead of Content.
 	// Paths outside the key's scope fail the whole call with PATH_FORBIDDEN;
 	// paths inside scope that do not exist come back with Exists = false.
+	// A path the key's paths cover but whose level or agent condition does
+	// not pass: on a concealed level it is answered exactly like a path that
+	// does not exist (Exists = false; GET /files 404), otherwise the whole
+	// call fails with PATH_FORBIDDEN (D43).
 	// A pruned version comes back with Pruned set and no content; GET /files
 	// turns that into 410 VERSION_PRUNED, batchGet keeps 200 and marks the
 	// item (8.6).
@@ -44,7 +48,8 @@ type Reader interface {
 
 	// ListTree lists a directory (GET /tree). Files from path_versions and
 	// subdirectories from dir_versions, merged and sorted by UTF-8 bytes.
-	// Subdirectories the caller cannot read are omitted, not reported.
+	// Subdirectories the caller cannot read (paths, level or agent
+	// condition) are omitted, not reported, and not counted.
 	// Old versions also list pruned files (pruned_ranges via pr_dir) with
 	// Pruned = true and no hash or size.
 	ListTree(ctx context.Context, c Caller, req ListTreeRequest) (TreePage, error)
@@ -57,7 +62,8 @@ type Reader interface {
 	History(ctx context.Context, c Caller, req HistoryRequest) (HistoryPage, error)
 
 	// Changeset returns one changeset; files the caller cannot read are
-	// omitted (GET /changesets/{seq}?ref=).
+	// omitted (GET /changesets/{seq}?ref=). When the caller can read none of
+	// its files it gets a placeholder with Hidden set (13.4, D43).
 	Changeset(ctx context.Context, c Caller, ref string, seq int64) (Changeset, error)
 
 	// Diff returns per-path first-old/last-new hashes between two versions
@@ -169,6 +175,9 @@ type FileResult struct {
 	Ranges      []LineSlice
 	DownloadURL string // whole file larger than InlineContentLimit; valid DownloadURLLifetime
 	Truncated   bool   // a requested range ran past the end of the file
+	// Level is the current level of the path (13.4), for client caches and
+	// snapshot packs. Set when Exists.
+	Level Level
 	// Pruned is set when the requested version of this file was reclaimed by
 	// retention (v0.2+). Exists stays true; Content, Ranges and Blob are empty.
 	Pruned *VersionPrunedDetails
@@ -204,6 +213,7 @@ type TreeEntry struct {
 	Size     int64
 	Children []TreeEntry // when Depth > 1
 	Pruned   bool        // file existed at this version but its content was reclaimed (v0.2+)
+	Level    Level       // current level of the file or directory (13.4)
 }
 
 type TreePage struct {
@@ -291,7 +301,11 @@ const (
 	ChangesetImport ChangesetKind = 3
 )
 
+// Changeset is one changeset. With Hidden set (the caller can read none of
+// its files, 13.4) only Ref, Seq and CreatedAt are filled; the API sends it
+// as HiddenChangeset.
 type Changeset struct {
+	Hidden          bool
 	Ref             string
 	Seq             int64
 	Hash            Hash
