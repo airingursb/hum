@@ -588,3 +588,130 @@ func TestReclassifySourceGoneBeforeRegister(t *testing.T) {
 		t.Fatalf("done %+v", j)
 	}
 }
+
+// A crash between the copy and the transaction (here: shutdown cancels the
+// step) leaves no row and no last_error; the rerun copies that batch's
+// objects once more, registers each pair once, and counts each reference
+// once.
+func TestReclassifyCrashAfterCopy(t *testing.T) {
+	p := newPolicyEnv(t)
+	p.commit(p.a3, put("/kb/vault/b1.md", "b1\n"), put("/kb/vault/b2.md", "b2\n"))
+	_, err := p.mergePolicyFile(p.a3, vaultAt3)
+	must(t, err)
+	st := p.counting()
+	rows := p.blobRows()
+	p.stepUntil("/kb/vault/", 1, func(j jobState) bool { return j.copied == 1 })
+	before := p.job("/kb/vault/")
+
+	ctx, cancel := context.WithCancel(p.ctx)
+	p.svc.afterReclassifyCopy = cancel
+	_, err = p.svc.ReclassifyStep(ctx, time.Now(), 1)
+	p.svc.afterReclassifyCopy = nil
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled step: %v", err)
+	}
+	j := p.job("/kb/vault/")
+	if j.cursorPath != before.cursorPath || j.copied != 1 || j.skipped != before.skipped || j.lastError != nil {
+		t.Fatalf("after the crash %+v (last_error %v)", j, deref(j.lastError))
+	}
+	var crashed []string // copied by the crashed batch, not registered
+	for _, c := range []string{"v\n", "b1\n", "b2\n"} {
+		if st.written(blobKey(h(c), 3, 0)) == 1 && !slices.Contains(p.blobLevels(h(c)), 3) {
+			crashed = append(crashed, c)
+		}
+	}
+	if len(crashed) != 1 {
+		t.Fatalf("crashed batch copied %v", crashed)
+	}
+
+	p.runJobs(1)
+	j = p.job("/kb/vault/")
+	if j.state != core.ReclassifyDone || j.copied != 3 || j.copied+j.skipped != p.refs("/kb/vault/") || j.lastError != nil {
+		t.Fatalf("done %+v", j)
+	}
+	if got := p.blobRows() - rows; got != 3 {
+		t.Fatalf("%d rows added, want 3", got)
+	}
+	for _, c := range []string{"v\n", "b1\n", "b2\n"} {
+		p.wantStored(h(c), c, 1, 3)
+		want := 1
+		if c == crashed[0] {
+			want = 2 // the redone batch copies it again
+		}
+		if n := st.written(blobKey(h(c), 3, 0)); n != want {
+			t.Fatalf("%q copied %d times, want %d", c, n, want)
+		}
+	}
+}
+
+// Two instances step the job at once. The second runs three minutes
+// ahead, so it sees the first one's lease as expired and takes it over in
+// the middle of the job. Each batch commits under one holder only: no row
+// is added twice, every reference is counted once, and both stop cleanly
+// once the job is done.
+func TestReclassifyTwoInstances(t *testing.T) {
+	p := newPolicyEnv(t)
+	var chs []core.Change
+	var contents []string
+	for i := range 12 {
+		c := "f" + string(rune('a'+i)) + "\n"
+		contents = append(contents, c)
+		chs = append(chs, put("/kb/vault/f"+string(rune('a'+i))+".md", c))
+	}
+	p.commit(p.a3, chs...)
+	_, err := p.mergePolicyFile(p.a3, vaultAt3)
+	must(t, err)
+	st := p.counting()
+	rows := p.blobRows()
+	lc := levelTestConfig()
+	other, err := New(Config{Pool: p.pool, Objects: st, Merger: &testMerger{}, Levels: &lc, LeaseHolder: "other-instance"})
+	must(t, err)
+
+	allDone := func() (bool, error) {
+		var open int
+		err := p.pool.QueryRow(p.ctx, `SELECT count(*) FROM reclassify_jobs WHERE state IN (1, 2)`).Scan(&open)
+		return open == 0, err
+	}
+	run := func(svc *Service, skew time.Duration) error {
+		for range 5000 {
+			done, err := svc.ReclassifyStep(p.ctx, time.Now().Add(skew), 1)
+			if err != nil {
+				return err
+			}
+			if done {
+				if ok, err := allDone(); err != nil || ok {
+					return err
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		return errors.New("never finished")
+	}
+	errs := make(chan error, 2)
+	go func() { errs <- run(p.svc, 0) }()
+	go func() { errs <- run(other, 3*time.Minute) }()
+	for range 2 {
+		must(t, <-errs)
+	}
+
+	j := p.job("/kb/vault/")
+	if j.state != core.ReclassifyDone || j.lastError != nil || j.copied != int64(len(contents))+1 ||
+		j.copied+j.skipped != p.refs("/kb/vault/") {
+		t.Fatalf("job %+v, %d references", j, p.refs("/kb/vault/"))
+	}
+	if got := p.blobRows() - rows; int64(got) != j.copied {
+		t.Fatalf("%d rows added, copied %d", got, j.copied)
+	}
+	for _, c := range append(contents, "v\n") {
+		p.wantStored(h(c), c, 1, 3)
+		// at most the batch the takeover cut short is copied twice
+		if n := st.written(blobKey(h(c), 3, 0)); n < 1 || n > 2 {
+			t.Fatalf("%q copied %d times", c, n)
+		}
+	}
+	var leases int
+	must(t, p.pool.QueryRow(p.ctx, `SELECT count(*) FROM leases WHERE name = 'reclassify'`).Scan(&leases))
+	if leases != 0 {
+		t.Fatal("reclassify lease kept with no job left")
+	}
+}
