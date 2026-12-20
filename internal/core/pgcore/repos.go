@@ -65,6 +65,11 @@ func (s *Service) createRepo(ctx context.Context, c core.Caller, req core.Create
 	if err := noNewline("export_remote", req.ExportRemote); err != nil {
 		return core.Repo{}, err
 	}
+	// export_max_level is stored and enforced with the export check of
+	// #130; until then refuse it instead of creating a repo without it.
+	if req.ExportMaxLevel != nil {
+		return core.Repo{}, cerr(apierr.InvalidArgument, "export_max_level is not supported yet; leave it out")
+	}
 	now := s.now()
 	var out core.Repo
 	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {

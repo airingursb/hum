@@ -39,7 +39,7 @@ func TestListEvents(t *testing.T) {
 		t.Fatalf("next_after went back: %s", r.body)
 	}
 	calls := h.core.count("ListEvents")
-	for _, q := range []string{"?after=-1", "?types=retention.pruned", "?types=nope", "?prefix=hum", "?wait=61", "?wait=-1", "?limit=0"} {
+	for _, q := range []string{"?after=-1", "?types=no.such_type", "?types=nope", "?prefix=hum", "?wait=61", "?wait=-1", "?limit=0"} {
 		h.do("GET", "/api/v1/events"+q, secretReadOnly, "", nil).errObj(t, 400, apierr.InvalidArgument)
 	}
 	h.do("GET", "/api/v1/events", secretNoRead, "", nil).errObj(t, 403, apierr.OpForbidden)
@@ -85,7 +85,7 @@ func TestCreateWebhook(t *testing.T) {
 		map[string]any{"url": "http://ci.example.com/"}, // https only by default
 		map[string]any{"url": "/relative"},
 		map[string]any{"url": "https://u:p@ci.example.com/"},
-		map[string]any{"url": "https://ci.example.com/", "types": []string{"retention.pruned"}},
+		map[string]any{"url": "https://ci.example.com/", "types": []string{"no.such_type"}},
 		map[string]any{"url": "https://ci.example.com/", "prefixes": []string{"hum/"}},
 		"{",
 	} {
