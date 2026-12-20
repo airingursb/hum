@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
@@ -67,7 +68,8 @@ type Config struct {
 	Now              func() time.Time
 	Rand             io.Reader
 	// Logger receives every 5xx with its request_id and internal cause, and
-	// panics. nil means slog.Default().
+	// panics. Paths on concealed levels are written as hashes (logmask.go).
+	// nil means slog.Default().
 	Logger *slog.Logger
 }
 
@@ -87,6 +89,9 @@ type Server struct {
 	rand    io.Reader
 	log     *slog.Logger
 	handler http.Handler
+	// lastPolicy is the last policy read for masking a log line, used when
+	// the next read fails (logmask.go).
+	lastPolicy atomic.Pointer[core.PolicySnapshot]
 
 	events   Events
 	webhooks Webhooks
@@ -255,7 +260,8 @@ func (s *Server) table() []route {
 // endpoint authenticates, checks x-hum-ops, then serves a read or a write.
 func (s *Server) endpoint(rt route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rc := &reqCtx{s: s, w: w, r: r, ec: errorContext{requestID: requestID(r.Context()), draftID: r.PathValue("draft_id"), log: s.log}}
+		lm := s.newLogMask(r)
+		rc := &reqCtx{s: s, w: w, r: r, ec: errorContext{requestID: requestID(r.Context()), draftID: r.PathValue("draft_id"), log: s.log, mask: lm}}
 		c, err := s.authenticate(r)
 		if err != nil {
 			writeError(w, err, rc.ec)
@@ -273,6 +279,7 @@ func (s *Server) endpoint(rt route) http.Handler {
 				return
 			}
 			rc.body = b
+			lm.body = b
 		}
 		if rt.write != nil {
 			s.serveWrite(rc, rt)
@@ -347,7 +354,7 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
-	ec := errorContext{requestID: requestID(r.Context()), log: s.log}
+	ec := errorContext{requestID: requestID(r.Context()), log: s.log, mask: s.newLogMask(r)}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	h := wireHealth{Status: "ok", Version: s.version, PG: "ok", ObjectStore: "ok"}
