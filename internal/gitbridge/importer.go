@@ -92,6 +92,9 @@ func unixTime(sec int64) time.Time { return time.Unix(sec, 0).UTC() }
 // Import fetches the source repository into a temporary bare repo, appends
 // its first-parent history to legacy/<repo> one changeset per commit,
 // verifies every tree, then writes the import snapshot on main (12.2).
+// A history whose new commits (side commits included) add, change or delete
+// .hum/policy.yaml, or whose head has it, is refused with INVALID_ARGUMENT
+// before anything is written (scanPolicy).
 func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (ImportResult, error) {
 	var res ImportResult
 	req.RemoteURL = NormalizeRemote(req.RemoteURL)
@@ -151,12 +154,6 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		return res, invalid("source branch has no commits")
 	}
 
-	legacy, err := b.core.EnsureLegacyRef(ctx, c, req.Repo)
-	if err != nil {
-		return res, err
-	}
-	res.LegacyRef = legacy.Name
-
 	cat, err := g.startCatFile(ctx, dir)
 	if err != nil {
 		return res, err
@@ -193,6 +190,23 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		start = idx + 1
 	}
 
+	// Refuse a history that touches .hum/policy.yaml before anything is
+	// written: no legacy ref, content or metadata (see policyscan.go).
+	sides := map[int][]core.SHA1{}
+	hit, err := scanPolicy(ctx, im, chain, start, prevTree, sides)
+	if err != nil {
+		return res, err
+	}
+	if hit != nil {
+		return res, policyRefused(hit, repo.Prefix)
+	}
+
+	legacy, err := b.core.EnsureLegacyRef(ctx, c, req.Repo)
+	if err != nil {
+		return res, err
+	}
+	res.LegacyRef = legacy.Name
+
 	var last core.ChangesetRef
 	for i := start; i < len(chain); i++ {
 		id := chain[i]
@@ -221,9 +235,7 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		var side []core.SHA1
 		var sideMeta []core.GitCommitMeta
 		if len(pc.Parents) > 1 {
-			if side, err = im.sideCommits(ctx, pc.Parents); err != nil {
-				return res, err
-			}
+			side = sides[i] // listed by scanPolicy
 			if sideMeta, err = im.commitMetas(side); err != nil {
 				return res, err
 			}
