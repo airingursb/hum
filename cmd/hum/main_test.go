@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -422,5 +423,60 @@ func TestMCPNoServer(t *testing.T) {
 	}
 	if !strings.Contains(r.stderr, `"code":"INVALID_ARGUMENT"`) || !strings.Contains(r.stderr, "HUM_SERVER") {
 		t.Fatalf("stderr = %s", r.stderr)
+	}
+}
+
+func TestWarnsOnOpenKeyFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no mode bits on Windows")
+	}
+	srv := clienttest.New(nil)
+	defer srv.Close()
+	key := filepath.Join(t.TempDir(), "siyao.key")
+	if err := os.WriteFile(key, []byte(clienttest.Key+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(key, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := run(t, srv, env{"HUM_KEY": "", "HUM_KEY_FILE": key}, "", "whoami")
+	if r.code != 0 || r.out(t)["ok"] != true {
+		t.Fatalf("whoami with a 644 key file must still work: %d %s", r.code, r.stdout)
+	}
+	if !strings.Contains(r.stderr, "hum: warning: key file "+key) || !strings.Contains(r.stderr, "chmod 600") {
+		t.Fatalf("no warning on stderr: %q", r.stderr)
+	}
+
+	if err := os.Chmod(key, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := run(t, srv, env{"HUM_KEY": "", "HUM_KEY_FILE": key}, "", "whoami"); r.code != 0 || r.stderr != "" {
+		t.Fatalf("mode 600: code %d stderr %q", r.code, r.stderr)
+	}
+}
+
+// The key file warning is printed once per process, however many clients
+// one command (or one hum mcp session) builds.
+func TestKeyFileWarningOncePerProcess(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no mode bits on Windows")
+	}
+	key := filepath.Join(t.TempDir(), "siyao.key")
+	if err := os.WriteFile(key, []byte(clienttest.Key+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(key, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	vars := map[string]string{"HOME": t.TempDir(), "HUM_SERVER": "https://h.example", "HUM_KEY_FILE": key}
+	var stderr bytes.Buffer
+	a := &app{stderr: &stderr, getenv: func(k string) string { return vars[k] }}
+	for i := 0; i < 3; i++ {
+		if _, err := a.client(&globals{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(stderr.String(), "hum: warning: key file"); n != 1 {
+		t.Fatalf("warned %d times, want once: %q", n, stderr.String())
 	}
 }

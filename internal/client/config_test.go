@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -124,5 +125,48 @@ func TestSetConfigValues(t *testing.T) {
 	}, Overrides{})
 	if cfg.Server != "https://new.example.com" || cfg.KeyFile != "/k/a #b" || err == nil {
 		t.Fatalf("load: %+v %v (want a key file read error)", cfg, err)
+	}
+}
+
+func TestLoadConfigWarnsOnOpenKeyFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no mode bits on Windows")
+	}
+	home := t.TempDir()
+	key := filepath.Join(home, "siyao.key")
+	writeFile(t, key, "hum_k\n")
+	env := envOf(map[string]string{"HOME": home, "HUM_SERVER": "https://h.example", "HUM_KEY_FILE": key})
+
+	cfg, err := LoadConfig(env, Overrides{})
+	if err != nil || len(cfg.Warnings) != 0 {
+		t.Fatalf("mode 600: warnings %v, err %v", cfg.Warnings, err)
+	}
+
+	if err := os.Chmod(key, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadConfig(env, Overrides{})
+	if err != nil || cfg.Key != "hum_k" {
+		t.Fatalf("mode 644 must still load: %+v %v", cfg, err)
+	}
+	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "can be accessed by other users (mode 0644)") ||
+		!strings.Contains(cfg.Warnings[0], "chmod 600 "+key) {
+		t.Fatalf("mode 644: warnings %v", cfg.Warnings)
+	}
+
+	// 0620: others cannot read it, but the group can write it; the text
+	// must not claim it is readable.
+	if err := os.Chmod(key, 0o620); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = LoadConfig(env, Overrides{})
+	if err != nil || len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "can be accessed by other users (mode 0620)") {
+		t.Fatalf("mode 620: warnings %v, err %v", cfg.Warnings, err)
+	}
+
+	// HUM_KEY is not a file: nothing to check.
+	cfg, err = LoadConfig(envOf(map[string]string{"HOME": home, "HUM_SERVER": "https://h.example", "HUM_KEY": "hum_k"}), Overrides{})
+	if err != nil || len(cfg.Warnings) != 0 {
+		t.Fatalf("HUM_KEY: warnings %v, err %v", cfg.Warnings, err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
@@ -90,6 +91,9 @@ type app struct {
 	// sleepFn and nowFn, if set, replace the clock for polling (tests).
 	sleepFn func(context.Context, time.Duration) error
 	nowFn   func() time.Time
+	// warnOnce prints the config warnings (such as an open key file) once
+	// per process, however many clients a command builds.
+	warnOnce sync.Once
 }
 
 func (a *app) now() time.Time {
@@ -319,6 +323,13 @@ func (a *app) client(g *globals) (*client.Client, error) {
 		return nil, localError(apierr.Unauthenticated, err.Error())
 	case err != nil:
 		return nil, localError(apierr.InvalidArgument, err.Error(), "hum help")
+	}
+	if len(cfg.Warnings) > 0 {
+		a.warnOnce.Do(func() {
+			for _, w := range cfg.Warnings {
+				fmt.Fprintln(a.stderr, "hum: warning:", w)
+			}
+		})
 	}
 	if cfg.Output == "human" {
 		g.human = true
