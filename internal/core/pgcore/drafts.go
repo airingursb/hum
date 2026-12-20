@@ -65,7 +65,7 @@ func (s *Service) toDraft(ctx context.Context, tx q, d draftRow, withFiles bool)
 	if err != nil {
 		return core.Draft{}, err
 	}
-	out := core.Draft{ID: d.id, Ref: ref, State: d.state, Rev: d.rev, BaseSeq: d.baseSeq, BaseFrom: core.BaseFrom(d.baseFrom),
+	out := core.Draft{ID: d.id, Kind: d.kind, Ref: ref, State: d.state, Rev: d.rev, BaseSeq: d.baseSeq, BaseFrom: core.BaseFrom(d.baseFrom),
 		StackedOn: d.stackedOn, StackedOnRev: d.stackedRev, Title: d.title, Ticket: d.ticket, Owner: d.owner,
 		By:    core.Provenance{Author: d.owner, KeyID: d.keyID, AgentSession: d.session, AgentRuntime: d.runtime, AgentModel: d.model, Ticket: d.ticket},
 		Paths: d.scope, Conflicts: d.conflictsCnt, MergedSeq: d.mergedSeq, MergedUnchanged: d.unchanged,
@@ -294,10 +294,23 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 	limit := clampLimit(req.Page.Limit)
 	args := []any{owner, states, limit + 1}
 	sql := `SELECT ` + draftColumns + ` FROM drafts d WHERE d.owner = $1 AND d.state = ANY($2)`
+	if len(req.Kinds) > 0 {
+		kinds := make([]int16, len(req.Kinds))
+		for i, k := range req.Kinds {
+			kinds[i] = int16(k)
+		}
+		args = append(args, kinds)
+		sql += fmt.Sprintf(` AND d.kind = ANY($%d)`, len(args))
+	} else {
+		// #84: temporary drafts of POST /commit are listed only while live
+		// (or in review); merged and abandoned ones stay out unless asked for.
+		sql += ` AND (d.kind <> 2 OR d.state IN (1, 2, 3, 4))`
+	}
 	if req.Prefix != "" {
 		args = append(args, likePrefix(req.Prefix))
-		sql += ` AND (EXISTS (SELECT 1 FROM draft_scopes s WHERE s.draft_id = d.draft_id AND s.prefix LIKE $4)
-		   OR EXISTS (SELECT 1 FROM draft_files f JOIN paths p ON p.path_id = f.path_id WHERE f.draft_id = d.draft_id AND p.path LIKE $4))`
+		n := len(args)
+		sql += fmt.Sprintf(` AND (EXISTS (SELECT 1 FROM draft_scopes s WHERE s.draft_id = d.draft_id AND s.prefix LIKE $%d)
+		   OR EXISTS (SELECT 1 FROM draft_files f JOIN paths p ON p.path_id = f.path_id WHERE f.draft_id = d.draft_id AND p.path LIKE $%d))`, n, n)
 	}
 	if req.Page.Cursor != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(req.Page.Cursor)
@@ -645,7 +658,7 @@ func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, hs [
 // ---------- write changes ----------
 
 func (s *Service) WriteChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest) (core.WriteChangesResult, error) {
-	r, err := s.writeChanges(ctx, c, req)
+	r, err := s.writeChanges(ctx, c, req, false)
 	if err != nil {
 		s.auditDenied(ctx, c, "draft.changes", "draft/"+req.DraftID, req.Idem, err)
 	}
@@ -658,7 +671,11 @@ type pendingFile struct {
 	resolve bool
 }
 
-func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest) (core.WriteChangesResult, error) {
+// writeChanges adds one revision. quiet is the write step of POST /commit
+// (#84): no draft.revised event, no audit row and no idempotent result (the
+// commit stores those once, at its last step); req.Idem only goes into
+// draft_revisions.idem_key.
+func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest, quiet bool) (core.WriteChangesResult, error) {
 	var res core.WriteChangesResult
 	if len(req.Changes) == 0 {
 		return res, cerr(apierr.InvalidArgument, "no changes")
@@ -876,6 +893,9 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 			return err
 		}
 		res = core.WriteChangesResult{DraftID: d.id, Rev: rev, State: state, Changed: changed, Active: active, AutoMerged: fr.auto}
+		if quiet {
+			return nil
+		}
 		if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftRevised, refID: d.refID, draftID: d.id, paths: paths,
 			payload: map[string]any{"draft_id": d.id, "rev": rev, "kind": wRevKind(core.RevChanges), "paths": paths}}); err != nil {
 			return err

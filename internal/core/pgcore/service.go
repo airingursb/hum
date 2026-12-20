@@ -73,6 +73,11 @@ type Service struct {
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
+
+	// commitHook, when set (tests only), is called at each crash point of
+	// POST /commit (commitPoint*); an error stops the commit there, as if
+	// humd had exited.
+	commitHook func(point string) error
 }
 
 var _ core.Service = (*Service)(nil)
