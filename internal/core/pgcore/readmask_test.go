@@ -815,13 +815,18 @@ func TestResolveGitConcealedCommit(t *testing.T) {
 func TestListDraftsPagingSkipsHidden(t *testing.T) {
 	f := newMaskFix(t)
 	want := []string{f.pubD}
+	// drafts on /kb/secret/ are opened by a level-2 key (K-1: a key may
+	// not open a draft on a level it cannot write) and hidden from the
+	// level-1 admin listing them
+	a2 := f.admin
+	a2.MaxLevel = 2
 	for i := 0; i < 3; i++ {
-		f.open(f.admin, "secret", "/kb/secret/")
-		f.open(f.admin, "secret too", "/kb/secret/x/")
+		f.open(a2, "secret", "/kb/secret/")
+		f.open(a2, "secret too", "/kb/secret/x/")
 		want = append(want, f.open(f.admin, "public", "/kb/pub/").Draft.ID)
 	}
-	f.open(f.admin, "secret last", "/kb/secret/") // the newest is hidden
-	slices.Reverse(want)                          // newest first
+	f.open(a2, "secret last", "/kb/secret/") // the newest is hidden
+	slices.Reverse(want)                     // newest first
 	all, err := f.svc.ListDrafts(f.ctx, f.admin, core.ListDraftsRequest{Page: core.Page{Limit: 100}})
 	must(t, err)
 	var ids []string

@@ -363,6 +363,10 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	if in.policy, err = s.preparePolicy(ctx, c, &in); err != nil {
 		return res, err
 	}
+	// step 3: the write decision with levels and agent conditions
+	if err := s.checkWrites(c, in.policy.after, paths...); err != nil {
+		return res, err
+	}
 	// The draft's content is archived at the level of its path now (4.2
 	// step 4 of #130): copy_from referenced the source's copy, and a level
 	// may have changed since the write. Outside the transaction, like
@@ -1175,9 +1179,16 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 		return res, err
 	}
 	// Content is archived at the level of its path (13.4, 4.3 of #130).
-	levels, err := s.pathLevels(ctx, paths)
+	snap, err := s.Policy(ctx)
 	if err != nil {
 		return res, err
+	}
+	if err := s.checkWrites(c, snap, paths...); err != nil {
+		return res, err
+	}
+	levels := make([]core.Level, len(paths))
+	for i, p := range paths {
+		levels[i] = snap.LevelOf(p)
 	}
 	inline := map[int]core.Hash{}
 	for i, r := range req.Resolutions {

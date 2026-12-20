@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -89,6 +90,27 @@ func (p *policyEnv) jobs() []jobRow {
 	}
 	must(p.t, rows.Err())
 	return out
+}
+
+// wantWriteForbidden checks 403 PATH_FORBIDDEN for a write on path; level
+// != nil checks need_level and path_level (both level), nil that they are
+// absent.
+func wantWriteForbidden(t *testing.T, err error, path string, need, at *core.Level) {
+	t.Helper()
+	ce := wantCode(t, err, apierr.PathForbidden)
+	d, ok := ce.Details.(*core.PathForbiddenDetails)
+	if !ok {
+		t.Fatalf("details %T, want *PathForbiddenDetails", ce.Details)
+	}
+	if d.Path != path || d.Need != core.OpWrite {
+		t.Fatalf("details path %q need %q, want %q write", d.Path, d.Need, path)
+	}
+	switch {
+	case need == nil && (d.NeedLevel != nil || d.PathLevel != nil):
+		t.Fatalf("details carry levels %v/%v, want none (%s)", d.NeedLevel, d.PathLevel, ce.Message)
+	case need != nil && (d.NeedLevel == nil || d.PathLevel == nil || *d.NeedLevel != *need || *d.PathLevel != *at):
+		t.Fatalf("details levels %v/%v, want %d/%d", d.NeedLevel, d.PathLevel, *need, *at)
+	}
 }
 
 const vaultPolicy = `# levels of kb
@@ -307,7 +329,9 @@ func TestPolicyMergeRejectsBadFile(t *testing.T) {
 	}
 }
 
-// Changing the compiled policy needs admin (13.3, D30).
+// Changing the compiled policy needs admin (13.3, D30); an admin key also
+// needs the level of the file it writes (D43 Q2: the file is at the
+// highest level it names; Q4: admin does not raise the level).
 func TestPolicyMergeNeedsAdmin(t *testing.T) {
 	p := newPolicyEnv(t)
 	w3 := p.leveled(3, core.IssueKeyRequest{Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge}})
@@ -316,6 +340,8 @@ func TestPolicyMergeNeedsAdmin(t *testing.T) {
 	if d, ok := ce.Details.(*core.PathForbiddenDetails); !ok || d.Need != core.OpAdmin || d.Path != policyPath {
 		t.Fatalf("details %+v", ce.Details)
 	}
+	_, err = p.mergePolicyFile(p.admin, vaultPolicy) // admin at level 1
+	wantWriteForbidden(t, err, policyPath, lv(3), lv(3))
 	if p.policyHead() != 0 {
 		t.Fatalf("policy head moved to %d", p.policyHead())
 	}
@@ -352,4 +378,81 @@ func TestPolicyHeadRace(t *testing.T) {
 		t.Fatalf("retry merged at %d", m.Seq)
 	}
 	p.wantStored(h(x), x, 1, 3)
+}
+
+// Writes are decided by policy.CanWrite (4.4): a level the key cannot
+// reach is 403 PATH_FORBIDDEN, with the levels unless the level is
+// concealed (D43 Q6), at open, at scope change, at write and at merge.
+func TestWritesCheckLevels(t *testing.T) {
+	p := newPolicyEnv(t)
+	_, err := p.mergePolicyFile(p.a3, `rules:
+  - prefix: /kb/vault/
+    classification: vault
+  - prefix: /kb/secret/
+    classification: restricted
+  - prefix: /kb/agent/
+    agent_read: deny
+`)
+	must(t, err)
+	rw := []core.Op{core.OpRead, core.OpWrite, core.OpMerge}
+	a1 := p.leveled(1, core.IssueKeyRequest{Paths: []string{"/kb/"}, Ops: rw})
+
+	// open: a scope the key cannot write
+	_, err = p.svc.OpenDraft(p.ctx, a1, core.OpenDraftRequest{Title: "vault", Paths: []string{"/kb/vault/"}})
+	wantWriteForbidden(t, err, "/kb/vault/", lv(3), lv(3))
+	_, err = p.svc.OpenDraft(p.ctx, a1, core.OpenDraftRequest{Title: "secret", Paths: []string{"/kb/secret/"}})
+	wantWriteForbidden(t, err, "/kb/secret/", nil, nil)
+	_, err = p.svc.OpenDraft(p.ctx, a1, core.OpenDraftRequest{Title: "secret file", Paths: []string{"/kb/secret/n.md"}})
+	wantWriteForbidden(t, err, "/kb/secret/n.md", nil, nil)
+	// a scope that only contains a higher directory is fine, and the draft
+	// stays visible to its owner
+	d := p.open(a1, "kb", "/kb/")
+	if _, err := p.svc.GetDraft(p.ctx, a1, d.Draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = p.svc.SetScope(p.ctx, a1, core.ScopeRequest{DraftID: d.Draft.ID, Add: []string{"/kb/secret/x/"}})
+	wantWriteForbidden(t, err, "/kb/secret/x/", nil, nil)
+
+	// write: each path
+	try := func(c core.Caller, id string, ch core.Change) error {
+		_, err := p.svc.WriteChanges(p.ctx, c, core.WriteChangesRequest{DraftID: id, Changes: []core.Change{ch}})
+		return err
+	}
+	wantWriteForbidden(t, try(a1, d.Draft.ID, put("/kb/vault/n.md", "n\n")), "/kb/vault/n.md", lv(3), lv(3))
+	wantWriteForbidden(t, try(a1, d.Draft.ID, put("/kb/secret/n.md", "n\n")), "/kb/secret/n.md", nil, nil)
+	wantWriteForbidden(t, try(a1, d.Draft.ID, core.Change{Path: "/kb/vault/v.md", Op: core.OpDelete, BaseBlob: ptr(h("v\n"))}),
+		"/kb/vault/v.md", lv(3), lv(3))
+	if g, _ := p.svc.GetDraft(p.ctx, a1, d.Draft.ID); g.Rev != 0 {
+		t.Fatalf("refused writes moved the draft to rev %d", g.Rev)
+	}
+	must(t, try(a1, d.Draft.ID, put("/kb/docs/n.md", "n\n")))
+
+	// a session key fails agent_read: deny on write too, without levels
+	s1 := p.leveled(1, core.IssueKeyRequest{Kind: core.KeySession, AgentSession: "s_1", ExpiresIn: time.Hour,
+		Paths: []string{"/kb/"}, Ops: rw})
+	ds := p.open(s1, "agent")
+	wantWriteForbidden(t, try(s1, ds.Draft.ID, put("/kb/agent/n.md", "n\n")), "/kb/agent/n.md", nil, nil)
+	must(t, try(s1, ds.Draft.ID, put("/kb/docs/s.md", "s\n")))
+
+	// merge: written at 1, then the directory goes to 3
+	dm := p.open(a1, "late")
+	wm := p.write(a1, dm.Draft.ID, 0, put("/kb/low/n.md", "n\n"))
+	_, err = p.mergePolicyFile(p.a3, `rules:
+  - prefix: /kb/vault/
+    classification: vault
+  - prefix: /kb/secret/
+    classification: restricted
+  - prefix: /kb/agent/
+    agent_read: deny
+  - prefix: /kb/low/
+    classification: vault
+`)
+	must(t, err)
+	// The owner can no longer see a draft on a level above its key (K-3's
+	// canSeeDraft decides reads and writes on the same level), so the
+	// merge answers NOT_FOUND before its own CanWrite. That CanWrite under
+	// the merged policy is what refuses a policy file naming a level the
+	// key lacks (TestPolicyMergeNeedsAdmin).
+	_, err = p.svc.Merge(p.ctx, a1, core.MergeRequest{DraftID: dm.Draft.ID, Rev: wm.Rev})
+	wantNotFound(t, err)
 }
