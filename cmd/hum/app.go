@@ -59,6 +59,8 @@ Usage:
   hum export-git /<repo>/ [--push <remote>|--no-push] [--wait]
   hum import-git|export-git --job <job> [--wait] [--poll 2s] [--timeout 1h]
   hum events [--after N] [--types T,...] [--prefix P] [--limit N] [--follow] [--wait S] [--jsonl]
+  hum follow <prefix> <dir> [--once] [--state FILE] [--wait S] [--verify-every 10m]
+                                               (keep dir a read-only copy of prefix on main)
   hum webhook add <url> [--types T,...] [--prefix P,...]   (also: create)
   hum webhook list
   hum webhook rm <hook>                        (also: delete)
@@ -198,6 +200,7 @@ var commands = map[string]command{
 	"import-git":     {"import-git", (*app).importGit},
 	"export-git":     {"export-git", (*app).exportGit},
 	"events":         {"events", (*app).events},
+	"follow":         {"follow", (*app).follow},
 	"webhook add":    {"webhook add", (*app).webhookAdd},
 	"webhook create": {"webhook add", (*app).webhookAdd},
 	"webhook list":   {"webhook list", (*app).webhookList},

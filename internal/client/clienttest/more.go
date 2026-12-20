@@ -461,6 +461,11 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if after > 0 && after < s.eventFloor {
+		// the cursor points into events already cleaned up (ExpireEvents)
+		s.writeError(w, 410, CursorExpired, fmt.Sprintf("events up to %d are cleaned up", s.eventFloor), nil)
+		return
+	}
 	events, next := []any{}, after
 	for _, e := range s.events {
 		id := e["id"].(int64)

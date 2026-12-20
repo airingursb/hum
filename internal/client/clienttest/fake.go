@@ -135,6 +135,17 @@ type Server struct {
 	events    []map[string]any
 	hooks     map[string]map[string]any
 	hookOrder []string
+
+	// Modes and large files, for hum follow (follow.go). modes holds the
+	// paths of main whose mode is not "file"; modeVers the same per seq.
+	modes    map[string]string
+	modeVers map[int64]map[string]string
+	// InlineLimit, when > 0, makes batch reads of larger files return a
+	// download_url (served under /_objects/) instead of the content.
+	InlineLimit int
+	objects     map[string]string // object name -> content
+	failObjects int               // next downloads that answer 403
+	eventFloor  int64             // events up to this id are cleaned up
 }
 
 // New starts a fake humd with the given files on main at seq 1.
@@ -154,6 +165,9 @@ func New(files map[string]string) *Server {
 		gitMap:    map[string]int64{},
 		jobs:      map[string]*job{},
 		hooks:     map[string]map[string]any{},
+		modes:     map[string]string{},
+		modeVers:  map[int64]map[string]string{},
+		objects:   map[string]string{},
 	}
 	s.addRepo("hum", "")
 	for p, c := range files {
@@ -205,6 +219,7 @@ func Blob(content string) string {
 func (s *Server) snapshot(draftID, message string, prev map[string]string) {
 	v := copyFiles(s.main)
 	s.versions[s.seq] = v
+	s.snapshotModes()
 	s.csets[s.seq] = changeset{seq: s.seq, draftID: draftID, message: message, files: diffViews(prev, v, "/")}
 }
 
@@ -265,6 +280,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		IdempotencyKey: r.Header.Get("Idempotency-Key"), Body: string(body)})
 
 	route := r.Method + " " + path
+	if strings.HasPrefix(r.URL.Path, "/_objects/") {
+		s.serveObject(w, r) // signed URL: no key, no failures queue
+		return
+	}
 	if q := s.failures[route]; len(q) > 0 {
 		f := q[0]
 		s.failures[route] = q[1:]
@@ -518,7 +537,7 @@ func (s *Server) batchGet(w http.ResponseWriter, body []byte) {
 	}
 	files := []any{}
 	for _, f := range req.Files {
-		files = append(files, s.fileResult(view, f.Path))
+		files = append(files, s.withMode(req.Ref, s.fileResult(view, f.Path)))
 	}
 	writeJSON(w, 200, map[string]any{"ref": refName(req.Ref), "seq": s.seq, "draft_rev": nil,
 		"files": files, "active_changes": []any{}})
@@ -530,7 +549,8 @@ func (s *Server) tree(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 400, apierr.InvalidPath, "directory must end with /", []string{"hum help paths"})
 		return
 	}
-	view, _, err := s.view(r.URL.Query().Get("ref"))
+	ref := r.URL.Query().Get("ref")
+	view, _, err := s.view(ref)
 	if err != nil {
 		s.writeError(w, 400, apierr.InvalidArgument, err.Error(), nil)
 		return
@@ -544,7 +564,11 @@ func (s *Server) tree(w http.ResponseWriter, r *http.Request) {
 		if name, _, isDir := strings.Cut(rest, "/"); isDir {
 			seen[name] = map[string]any{"name": name, "type": "dir"}
 		} else {
-			seen[rest] = map[string]any{"name": rest, "type": "file", "mode": "file", "blob": Blob(c), "size": len(c)}
+			mode, typ := s.modeAt(ref, p), "file"
+			if mode == "symlink" || mode == "gitlink" {
+				typ = mode
+			}
+			seen[rest] = map[string]any{"name": rest, "type": typ, "mode": mode, "blob": Blob(c), "size": len(c)}
 		}
 	}
 	if len(seen) == 0 && dir != "/" {
@@ -556,13 +580,14 @@ func (s *Server) tree(w http.ResponseWriter, r *http.Request) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	names, next := pageNames(names, r.URL.Query().Get("cursor"), r.URL.Query().Get("limit"))
 	entries := []any{}
 	for _, n := range names {
 		entries = append(entries, seen[n])
 	}
 	w.Header().Set("X-Hum-Seq", strconv.FormatInt(s.seq, 10))
-	writeJSON(w, 200, map[string]any{"ref": refName(r.URL.Query().Get("ref")), "seq": s.seq,
-		"path": dir, "entries": entries, "next_cursor": nil})
+	writeJSON(w, 200, map[string]any{"ref": refName(ref), "seq": s.seq,
+		"path": dir, "entries": entries, "next_cursor": next})
 }
 
 func (s *Server) openDraft(w http.ResponseWriter, body []byte) {
@@ -919,7 +944,7 @@ func (s *Server) diff(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		var to map[string]string
 		if to, _, err = s.view(q.Get("to")); err == nil {
-			entries := diffViews(from, to, q.Get("prefix"))
+			entries := s.diffModes(q.Get("from"), q.Get("to"), from, to, q.Get("prefix"))
 			if unified {
 				addUnified(entries, from, to)
 			}
