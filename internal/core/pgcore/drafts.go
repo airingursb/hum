@@ -1,9 +1,7 @@
 package pgcore
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -564,18 +562,14 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	if !live(d.state) {
 		return res, closedErr(d)
 	}
-	buf, err := io.ReadAll(io.LimitReader(body, size+1))
-	if err != nil {
-		return res, cerr(apierr.InvalidArgument, "could not read upload body")
-	}
-	actual := core.Hash(sha256.Sum256(buf))
-	if int64(len(buf)) != size || actual != sum {
-		return res, withDetails(cerr(apierr.HashMismatch, "uploaded content does not match its sha256 or size"),
-			&core.HashMismatchDetails{Declared: sum, Actual: actual, Size: int64(len(buf))})
-	}
+	// The body is read once, as it streams into the object store; the
+	// hashes and the text check are taken on the way, so an upload never
+	// sits in memory (#85).
+	src := newUploadReader(body, size)
 	// 9.2: the same content already verified in this draft's staging area
 	// (state 3) or already attached to a write (4) is not stored again; the
-	// existing upload answers, and the API says 200 instead of 201.
+	// existing upload answers, and the API says 200 instead of 201. The body
+	// is still checked against the declared hash.
 	var prev string
 	var prevText bool
 	var prevState int16
@@ -583,6 +577,12 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	  ORDER BY created_at DESC LIMIT 1`, d.id, sum[:]).Scan(&prev, &prevText, &prevState)
 	switch {
 	case err == nil:
+		if _, err := io.Copy(io.Discard, src); err != nil {
+			return res, cerr(apierr.InvalidArgument, "could not read upload body")
+		}
+		if err := src.check(sum); err != nil {
+			return res, err
+		}
 		return core.UploadResult{UploadID: prev, SHA256: sum, Size: size, IsText: prevText, State: prevState, AlreadyStaged: true}, nil
 	case !isNoRows(err):
 		return res, internal(err, "find staged upload")
@@ -592,14 +592,31 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	if s.objects == nil {
 		return res, internal(fmt.Errorf("no object store configured"), "upload")
 	}
-	if err := s.objects.Put(ctx, key, size, bytes.NewReader(buf)); err != nil {
-		return res, &core.Error{Code: apierr.Unavailable, Message: "object storage write failed", Cause: err}
+	putErr := s.objects.Put(ctx, key, size, src)
+	if putErr == nil {
+		// A store may stop at size bytes; anything after them is a longer
+		// body than declared.
+		var one [1]byte
+		if n, _ := src.Read(one[:]); n > 0 {
+			putErr = errUploadTooLong
+		}
+	}
+	if putErr != nil || src.check(sum) != nil {
+		_ = s.objects.Delete(context.WithoutCancel(ctx), key) // the object, if any, promises nothing
+		switch {
+		case src.readErr != nil:
+			return res, cerr(apierr.InvalidArgument, "could not read upload body")
+		case src.check(sum) != nil:
+			return res, src.check(sum)
+		default:
+			return res, &core.Error{Code: apierr.Unavailable, Message: "object storage write failed", Cause: putErr}
+		}
 	}
 	now := s.now()
-	text := isText(buf)
+	text := src.isText()
 	if _, err := s.pool.Exec(ctx, `INSERT INTO uploads (upload_id, draft_id, key_id, sha256, size, state, staging_key, git_sha1, is_text,
 	    compression, stored_size, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, 3, $6, $7, $8, 0, $5, $9, $10)`,
-		id, d.id, c.KeyID, sum[:], size, key, gitBlobSHA1(buf), text, now, now.Add(7*24*time.Hour)); err != nil {
+		id, d.id, c.KeyID, sum[:], size, key, src.gitSHA1(), text, now, now.Add(7*24*time.Hour)); err != nil {
 		return res, internal(err, "record upload")
 	}
 	return core.UploadResult{UploadID: id, SHA256: sum, Size: size, IsText: text, State: 3}, nil

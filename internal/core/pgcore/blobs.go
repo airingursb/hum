@@ -71,8 +71,8 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 
 // isText is git's heuristic: no NUL byte in the first 8000 bytes.
 func isText(b []byte) bool {
-	if len(b) > 8000 {
-		b = b[:8000]
+	if len(b) > textProbeBytes {
+		b = b[:textProbeBytes]
 	}
 	return bytes.IndexByte(b, 0) < 0
 }
