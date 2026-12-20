@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strconv"
@@ -40,6 +41,15 @@ type ruleRow struct {
 }
 
 // rulesFor returns the compiled merge rules of every repo (merge_rules).
+//
+// options is NULL on rows written before merge_rules.options was filled in
+// (and on rules without options): such rules run json without array_keys.
+// array_keys only take effect after that repo's .hum/merge.yaml is merged
+// again or an import snapshot recompiles it (recompileConfigs).
+//
+// options that do not decode (not the shape OptionsJSON writes) are ignored
+// with a warning, as if the rule had no array_keys: one bad row must not stop
+// every merge on the server.
 func (s *Service) rulesFor(ctx context.Context, tx q) (map[int16][]ruleRow, error) {
 	rows, err := tx.Query(ctx, `SELECT repo_id, pattern, strategy, allow_auto_merge, options FROM merge_rules ORDER BY repo_id, ord`)
 	if err != nil {
@@ -60,9 +70,11 @@ func (s *Service) rulesFor(ctx context.Context, tx q) (map[int16][]ruleRow, erro
 				ArrayKeys map[string]string `json:"array_keys"`
 			}
 			if err := json.Unmarshal(opts, &o); err != nil {
-				return nil, internal(err, "decode merge rule options")
+				slog.Warn("pgcore: ignoring undecodable merge_rules.options; rule runs without array_keys",
+					"repo_id", id, "pattern", r.Pattern, "options", string(opts), "err", err)
+			} else {
+				r.arrayKeys = o.ArrayKeys
 			}
-			r.arrayKeys = o.ArrayKeys
 		}
 		out[id] = append(out[id], r)
 	}

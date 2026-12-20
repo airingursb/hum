@@ -1,8 +1,11 @@
 package pgcore
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/airingursb/hum/internal/apierr"
@@ -363,5 +366,111 @@ func TestJSONMergePlainMerger(t *testing.T) {
 	}
 	if got := string(e.read(a, "", p).Content); got != "[1,\n2,\n3,\n" {
 		t.Fatalf("merged %q", got)
+	}
+}
+
+// options that do not decode are ignored with a warning: the rule runs json
+// without array_keys and merges on the server keep working.
+func TestJSONMergeBadOptionsIgnored(t *testing.T) {
+	e, a := jsonEnv(t)
+	// Valid jsonb, but not the shape OptionsJSON writes.
+	if _, err := e.pool.Exec(e.ctx, `UPDATE merge_rules SET options = '{"array_keys": ["scopes"]}'::jsonb WHERE repo_id = 1 AND pattern = 'topics/*/owners.json'`); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	rules, err := e.svc.rulesFor(e.ctx, e.pool)
+	must(t, err)
+	if r := rules[1]; len(r) != 2 || r[0].Pattern != "topics/*/owners.json" || r[0].Strategy != core.StrategyJSON || r[0].arrayKeys != nil {
+		t.Fatalf("rulesFor %+v", r)
+	}
+	if s := logs.String(); !strings.Contains(s, "level=WARN") || !strings.Contains(s, "topics/*/owners.json") {
+		t.Fatalf("want a warning naming the rule, got %q", s)
+	}
+
+	p := "/kb/topics/t1/owners.json"
+	e.commit(a, put(p, ownersBase))
+	// Different keys still merge with strategy json.
+	target := strings.Replace(ownersBase, `"name": "x"`, `"name": "renamed"`, 1)
+	draft := strings.Replace(ownersBase, `"owner": "a"`, `"owner": "b"`, 1)
+	_, id, rev := e.twoDrafts(a, p, ownersBase, target, draft)
+	m, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: id, Rev: rev})
+	must(t, err)
+	if len(m.AutoMerged) != 1 || m.AutoMerged[0].Strategy != core.StrategyJSON {
+		t.Fatalf("auto merged %+v", m.AutoMerged)
+	}
+	// Without array_keys the scopes array is one value: changes to different
+	// elements conflict instead of merging by id.
+	base2 := string(e.read(a, "", p).Content)
+	t2 := strings.Replace(base2, `{"id": "s1", "level": 1}`, `{"id": "s1", "level": 2}`, 1)
+	d2 := strings.Replace(base2, `{"id": "s2", "level": 1}`, `{"id": "s2", "level": 3}`, 1)
+	if t2 == base2 || d2 == base2 {
+		t.Fatalf("test edits did not apply to\n%s", base2)
+	}
+	_, id2, rev2 := e.twoDrafts(a, p, base2, t2, d2)
+	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: id2, Rev: rev2})
+	ce := wantCode(t, err, apierr.MergeConflict)
+	if cs := ce.Details.(*core.ConflictDetails).Conflicts; len(cs) != 1 || cs[0].Path != p || cs[0].Strategy != core.StrategyJSON {
+		t.Fatalf("conflicts %+v", cs)
+	}
+}
+
+// An import snapshot recompiles .hum/merge.yaml like a merge, options
+// included: merge_rules.options carries array_keys and merges use them.
+func TestJSONImportSnapshotOptions(t *testing.T) {
+	e := newEnv(t)
+	e.svc.merger = merge.Merger{}
+	e.svc.parser = merge.ConfigParser{}
+	e.importChain()
+	cfg := "rules:\n" +
+		"  - paths: [\"topics/*/owners.json\"]\n" +
+		"    strategy: json\n" +
+		"    array_keys: { scopes: id }\n" +
+		"  - paths: [\"plain/*.json\"]\n" +
+		"    strategy: json\n"
+	p := "/kb/topics/t1/owners.json"
+	_, err := e.svc.AppendImported(e.ctx, e.admin, e.imported("c4", []string{"c3"},
+		addFile("/kb/.hum/merge.yaml", e.blob(cfg), core.ModeFile),
+		addFile(p, e.blob(ownersBase), core.ModeFile)))
+	must(t, err)
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"))
+	must(t, err)
+
+	var opts []byte
+	var src int64
+	must(t, e.pool.QueryRow(e.ctx, `SELECT options, source_seq FROM merge_rules WHERE repo_id = 1 AND ord = 1`).Scan(&opts, &src))
+	var o map[string]any
+	must(t, json.Unmarshal(opts, &o))
+	if !reflect.DeepEqual(o, map[string]any{"array_keys": map[string]any{"scopes": "id"}}) || src != snap.Seq {
+		t.Fatalf("options %s source_seq %d, snapshot %d", opts, src, snap.Seq)
+	}
+	var plain []byte
+	must(t, e.pool.QueryRow(e.ctx, `SELECT options FROM merge_rules WHERE repo_id = 1 AND ord = 2`).Scan(&plain))
+	if plain != nil {
+		t.Fatalf("plain rule options %s, want NULL", plain)
+	}
+	rules, err := e.svc.rulesFor(e.ctx, e.pool)
+	must(t, err)
+	if r := rules[1]; len(r) != 2 || !reflect.DeepEqual(r[0].arrayKeys, map[string]string{"scopes": "id"}) || r[1].arrayKeys != nil {
+		t.Fatalf("rulesFor %+v", r)
+	}
+
+	// The keys reach the merge: changes to different elements merge by id.
+	a := e.agent("/kb/")
+	target := strings.Replace(ownersBase, `{"id": "s1", "level": 1}`, `{"id": "s1", "level": 2}`, 1)
+	draft := strings.Replace(ownersBase, `{"id": "s2", "level": 1}`, `{"id": "s2", "level": 3}`, 1)
+	_, id, rev := e.twoDrafts(a, p, ownersBase, target, draft)
+	m, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: id, Rev: rev})
+	must(t, err)
+	if len(m.AutoMerged) != 1 || m.AutoMerged[0].Strategy != core.StrategyJSON {
+		t.Fatalf("auto merged %+v", m.AutoMerged)
+	}
+	want := map[string]any{"name": "x", "owner": "a", "scopes": []any{
+		map[string]any{"id": "s1", "level": 2.0}, map[string]any{"id": "s2", "level": 3.0}}}
+	if got := decodeJSON(t, e.read(a, "", p).Content); !reflect.DeepEqual(got, want) {
+		t.Fatalf("merged %v", got)
 	}
 }
