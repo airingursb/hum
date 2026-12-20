@@ -15,6 +15,11 @@
 // (route, CLI command) is not built yet is a skip that starts "partial:",
 // so a pass always means the row is done as 19.7 describes it.
 //
+// HUM_E2E_STRICT=1 makes a skipped row fail the run, so CI can't go green
+// on rows that never ran; HUM_E2E_ALLOW_SKIP lists row numbers that may
+// still skip (comma-separated, e.g. "1": in-process there is no docker
+// compose, and compose smoke covers row 1).
+//
 // HUM_E2E_SERVER_LOG=1 sends the in-process server's log to stderr.
 //
 // tests/e2e/run.sh starts a throwaway PostgreSQL, runs this package and
@@ -31,6 +36,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -64,7 +70,37 @@ func TestMain(m *testing.M) {
 		return m.Run()
 	}()
 	writeReport()
+	if code == 0 && strictSkips(results, os.Getenv("HUM_E2E_STRICT"), os.Getenv("HUM_E2E_ALLOW_SKIP"), os.Stderr) {
+		code = 1
+	}
 	os.Exit(code)
+}
+
+// strictSkips reports, when strict is "1", whether a row skipped that allow
+// doesn't list, and prints those rows. A skip is otherwise a pass for go
+// test, so CI would stay green on a row that never ran.
+func strictSkips(results map[int]*result, strict, allow string, w io.Writer) bool {
+	if strict != "1" {
+		return false
+	}
+	ok := map[string]bool{}
+	for _, n := range strings.Split(allow, ",") {
+		ok[strings.TrimSpace(n)] = true
+	}
+	var bad []string
+	for n, res := range results {
+		if res.status == "skip" && !ok[strconv.Itoa(n)] {
+			bad = append(bad, fmt.Sprintf("row %d: %s", n, res.reason))
+		}
+	}
+	if len(results) == 0 {
+		bad = append(bad, "no row ran")
+	}
+	sort.Strings(bad)
+	for _, b := range bad {
+		fmt.Fprintf(w, "HUM_E2E_STRICT: %s\n", b)
+	}
+	return len(bad) > 0
 }
 
 func (e *env) setup() func() {

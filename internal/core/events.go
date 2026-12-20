@@ -25,6 +25,14 @@ const (
 	// actor is the system principal app:humd with the other fields empty.
 	// Caches drop old versions of the listed paths.
 	EventRetentionPruned EventType = "retention.pruned" // v0.2
+
+	// EventPolicyChanged is written in the merge transaction that changes a
+	// compiled .hum/policy.yaml (13.2, v0.2). Instances reload their policy
+	// snapshot early on it; correctness does not depend on it (D43).
+	EventPolicyChanged EventType = "policy.changed"
+	// EventReclassifyDone is written when a backfill job after a level
+	// change finishes (13.4, v0.2).
+	EventReclassifyDone EventType = "reclassify.done"
 )
 
 // EventActor is the "actor" object of every event, taken from the key.
@@ -84,6 +92,22 @@ type DraftStateChangedData struct {
 	To        DraftState
 	MergedSeq int64 // when To is merged
 	Unchanged bool  // merged without a new version (7.14)
+}
+
+// PolicyChangedData: policy.changed. Filtered per prefix like every event
+// (D38): a subscriber only sees prefixes it may read now, and no event when
+// it may read none of them.
+type PolicyChangedData struct {
+	Repo            string
+	SourceSeq       int64
+	ChangedPrefixes []string // prefixes whose effective level or agent condition changed
+}
+
+// ReclassifyDoneData: reclassify.done. Filtered by Prefix (D38).
+type ReclassifyDoneData struct {
+	JobID  string
+	Prefix string
+	To     Level
 }
 
 type DraftRevisedData struct {
