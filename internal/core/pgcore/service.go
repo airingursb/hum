@@ -33,6 +33,7 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/core/policy"
 )
 
 // Config wires a Service.
@@ -58,6 +59,9 @@ type Config struct {
 	// Rand is the randomness source for key secrets and ids. nil means
 	// crypto/rand.
 	Rand io.Reader
+	// Levels is the deployment level config (HUM_LEVELS_FILE, 13.4). nil
+	// means core.DefaultLevelConfig.
+	Levels *core.LevelConfig
 }
 
 // Service implements core.Service.
@@ -73,6 +77,14 @@ type Service struct {
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
+
+	// levels is the deployment level config; policy is the snapshot that
+	// Policy returns (levels_stub.go).
+	levels core.LevelConfig
+	policy core.PolicySnapshot
+	// levelsUsed caches levels known to be in levels_used (core.Level ->
+	// true), so each level is inserted once per process (blobs.go).
+	levelsUsed sync.Map
 }
 
 var _ core.Service = (*Service)(nil)
@@ -101,6 +113,15 @@ func New(cfg Config) (*Service, error) {
 	if s.parser == nil {
 		s.parser = ConfigParser{}
 	}
+	s.levels = core.DefaultLevelConfig()
+	if cfg.Levels != nil {
+		s.levels = *cfg.Levels
+	}
+	snap, err := policy.Compile(s.levels, 0, nil)
+	if err != nil {
+		return nil, fmt.Errorf("pgcore: level config: %w", err)
+	}
+	s.policy = snap
 	return s, nil
 }
 
