@@ -1,0 +1,686 @@
+package merge
+
+import (
+	"bytes"
+	"encoding/json"
+	"sort"
+	"strings"
+
+	"github.com/airingursb/hum/internal/core"
+)
+
+// The json strategy (design 7.5): a three-way merge by object key.
+//
+//   - Objects merge key by key: a key changed on one side takes that side; a
+//     key changed to the same value on both sides is fine; a key changed to
+//     different values, added on both sides with different values, or deleted
+//     on one side and changed on the other is a conflict at that key's path.
+//     Objects changed on both sides are merged recursively.
+//   - Arrays whose field is listed in MergeOptions.ArrayKeys are aligned by
+//     that key field and merged element by element (adding and removing
+//     elements also goes by key). Any other array, or a keyed one whose
+//     elements are not all objects with a unique string or number key, is a
+//     single value: changed differently on both sides means a conflict.
+//   - Scalars are compared by value: strings decoded, numbers, true, false
+//     and null by their text. Numbers are written back as they were written.
+//
+// The output keeps target's key order; keys the draft added go after the
+// draft key before them that target also has (or first). It is written in
+// target's style: indent unit (or compact), the text between key and value,
+// line endings, and whatever precedes and follows the top-level value. When
+// the result is exactly one side, that side's bytes are returned as is.
+//
+// If any side is not valid JSON, has a top-level value that is not an object
+// or an array, or has an object with a duplicate key, the merge falls back to
+// the line-based text merge.
+//
+// Each conflict is one hunk: the lines the conflicting member (key and value,
+// or array element) spans in each side. A side where it is absent has an
+// empty range before the line of the enclosing object's or array's closing
+// bracket. core.Hunk has no field for the JSON path; jsonConflict keeps it.
+
+// MergeOptions are the per-rule settings Merge3With uses.
+type MergeOptions struct {
+	// ArrayKeys maps an array field name (at any depth) to the field that
+	// identifies its elements, as in .hum/merge.yaml array_keys (json only).
+	ArrayKeys map[string]string
+}
+
+// MergeOptions returns the merge options of a rule.
+func (o RuleOptions) MergeOptions() MergeOptions {
+	return MergeOptions{ArrayKeys: o.ArrayKeys}
+}
+
+type jkind uint8
+
+const (
+	jScalar jkind = iota // number, true, false, null
+	jString
+	jObject
+	jArray
+)
+
+// jnode is a parsed JSON value. Nodes built by the merge reuse the parsed
+// nodes of the sides they came from and have no positions.
+type jnode struct {
+	kind   jkind
+	raw    []byte         // jScalar, jString: the literal as written
+	keys   []string       // jObject: decoded keys
+	keyRaw [][]byte       // jObject: key literals as written
+	vals   []*jnode       // jObject values, jArray elements
+	idx    map[string]int // jObject: key -> index
+	start  int            // value span [start, end) in the source
+	end    int
+	mstart int // start of the member (its key) in the parent object, else start
+	keyEnd int // end of the key literal of a member, else -1
+	// inline: written on one line in a document that is not all on one
+	// line; such values are written back on one line.
+	inline bool
+}
+
+func (n *jnode) get(k string) *jnode {
+	if i, ok := n.idx[k]; ok {
+		return n.vals[i]
+	}
+	return nil
+}
+
+type jparser struct {
+	s   []byte
+	i   int
+	nl  int // newlines seen
+	dup bool
+}
+
+// parseJSONDoc parses a document that is valid JSON with an object or array
+// at the top and no duplicate keys; ok=false otherwise.
+func parseJSONDoc(s []byte) (*jnode, bool) {
+	if !json.Valid(s) {
+		return nil, false
+	}
+	p := &jparser{s: s}
+	p.ws()
+	n := p.value()
+	if p.dup || (n.kind != jObject && n.kind != jArray) {
+		return nil, false
+	}
+	if n.inline {
+		clearInline(n) // a one-line document says nothing about layout
+	}
+	return n, true
+}
+
+func clearInline(n *jnode) {
+	n.inline = false
+	for _, v := range n.vals {
+		clearInline(v)
+	}
+}
+
+func (p *jparser) ws() {
+	for p.i < len(p.s) {
+		switch p.s[p.i] {
+		case '\n':
+			p.nl++
+			p.i++
+		case ' ', '\t', '\r':
+			p.i++
+		default:
+			return
+		}
+	}
+}
+
+// str skips a string literal; the input is known to be valid.
+func (p *jparser) str() {
+	p.i++
+	for p.s[p.i] != '"' {
+		if p.s[p.i] == '\\' {
+			p.i++
+		}
+		p.i++
+	}
+	p.i++
+}
+
+// value parses the value at p.i; the input is known to be valid JSON.
+func (p *jparser) value() *jnode {
+	start, nl := p.i, p.nl
+	n := &jnode{start: start, mstart: start, keyEnd: -1}
+	switch p.s[p.i] {
+	case '{':
+		n.kind = jObject
+		p.i++
+		p.ws()
+		if p.s[p.i] == '}' {
+			p.i++
+			break
+		}
+		n.idx = map[string]int{}
+		for {
+			ks := p.i
+			p.str()
+			ke := p.i
+			p.ws()
+			p.i++ // ':'
+			p.ws()
+			v := p.value()
+			v.mstart, v.keyEnd = ks, ke
+			kraw := p.s[ks:ke]
+			key := decodeJSONString(kraw)
+			if _, dup := n.idx[key]; dup {
+				p.dup = true
+			}
+			n.idx[key] = len(n.keys)
+			n.keys = append(n.keys, key)
+			n.keyRaw = append(n.keyRaw, kraw)
+			n.vals = append(n.vals, v)
+			p.ws()
+			if p.s[p.i] == ',' {
+				p.i++
+				p.ws()
+				continue
+			}
+			p.i++ // '}'
+			break
+		}
+	case '[':
+		n.kind = jArray
+		p.i++
+		p.ws()
+		if p.s[p.i] == ']' {
+			p.i++
+			break
+		}
+		for {
+			n.vals = append(n.vals, p.value())
+			p.ws()
+			if p.s[p.i] == ',' {
+				p.i++
+				p.ws()
+				continue
+			}
+			p.i++ // ']'
+			break
+		}
+	case '"':
+		n.kind = jString
+		p.str()
+		n.raw = p.s[start:p.i]
+	default:
+		n.kind = jScalar
+		for p.i < len(p.s) && strings.IndexByte(",]} \t\r\n", p.s[p.i]) < 0 {
+			p.i++
+		}
+		n.raw = p.s[start:p.i]
+	}
+	n.end = p.i
+	// {} and [] are always on one line; that says nothing about layout.
+	n.inline = p.nl == nl && (n.kind == jScalar || n.kind == jString || len(n.vals) > 0)
+	return n
+}
+
+func decodeJSONString(raw []byte) string {
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return string(raw[1 : len(raw)-1])
+	}
+	var s string
+	_ = json.Unmarshal(raw, &s) // raw is a valid string literal
+	return s
+}
+
+// jeq reports whether a and b are the same JSON value; nil is an absent value.
+// Object key order does not matter, array order does.
+func jeq(a, b *jnode) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case jScalar:
+		return bytes.Equal(a.raw, b.raw)
+	case jString:
+		return bytes.Equal(a.raw, b.raw) || decodeJSONString(a.raw) == decodeJSONString(b.raw)
+	case jObject:
+		if len(a.keys) != len(b.keys) {
+			return false
+		}
+		for i, k := range a.keys {
+			if !jeq(a.vals[i], b.get(k)) {
+				return false
+			}
+		}
+		return true
+	default:
+		if len(a.vals) != len(b.vals) {
+			return false
+		}
+		for i := range a.vals {
+			if !jeq(a.vals[i], b.vals[i]) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// jsonConflict is one conflicting value: its path, the node on each side
+// (nil where absent) and the enclosing object or array on each side (nil at
+// the top level).
+type jsonConflict struct {
+	path       string
+	b, t, d    *jnode
+	pb, pt, pd *jnode
+}
+
+type jmerger struct {
+	arrayKeys map[string]string
+	conflicts []jsonConflict
+}
+
+// merge merges one value present on at least one side. field is the object
+// key the value sits under ("" for array elements and the top level). A nil
+// result means the value is gone, or a conflict was recorded.
+func (m *jmerger) merge(path, field string, b, t, d, pb, pt, pd *jnode) *jnode {
+	switch {
+	case jeq(t, b):
+		return d
+	case jeq(d, b), jeq(t, d):
+		return t
+	}
+	if b != nil && t != nil && d != nil {
+		if b.kind == jObject && t.kind == jObject && d.kind == jObject {
+			return m.object(path, b, t, d)
+		}
+		if b.kind == jArray && t.kind == jArray && d.kind == jArray && field != "" {
+			if kf, ok := m.arrayKeys[field]; ok {
+				if out, ok := m.keyed(path, kf, b, t, d); ok {
+					return out
+				}
+			}
+		}
+	}
+	m.conflicts = append(m.conflicts, jsonConflict{path: path, b: b, t: t, d: d, pb: pb, pt: pt, pd: pd})
+	return nil
+}
+
+// union lists target's ids, then the draft's not in target, then the base's
+// in neither.
+func union(b, t, d []string) []string {
+	seen := make(map[string]bool, len(t)+len(d))
+	out := make([]string, 0, len(t)+len(d))
+	for _, ids := range [][]string{t, d, b} {
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+// mergeOrder orders the ids kept: target's order, with ids only the draft has
+// placed after the nearest draft id before them that target has.
+func mergeOrder(tIDs, dIDs []string, kept map[string]bool) []string {
+	tPos := make(map[string]int, len(tIDs))
+	for i, id := range tIDs {
+		tPos[id] = i
+	}
+	after := map[int][]string{}
+	anchor := -1
+	for _, id := range dIDs {
+		if i, ok := tPos[id]; ok {
+			anchor = i
+		} else if kept[id] {
+			after[anchor] = append(after[anchor], id)
+		}
+	}
+	out := make([]string, 0, len(kept))
+	out = append(out, after[-1]...)
+	for i, id := range tIDs {
+		if kept[id] {
+			out = append(out, id)
+		}
+		out = append(out, after[i]...)
+	}
+	return out
+}
+
+func (m *jmerger) object(path string, b, t, d *jnode) *jnode {
+	vals := map[string]*jnode{}
+	raws := map[string][]byte{}
+	kept := map[string]bool{}
+	for _, k := range union(b.keys, t.keys, d.keys) {
+		v := m.merge(path+jsonKeyPath(k), k, b.get(k), t.get(k), d.get(k), b, t, d)
+		if v == nil {
+			continue
+		}
+		vals[k], kept[k] = v, true
+		if i, ok := t.idx[k]; ok {
+			raws[k] = t.keyRaw[i]
+		} else {
+			raws[k] = d.keyRaw[d.idx[k]]
+		}
+	}
+	order := mergeOrder(t.keys, d.keys, kept)
+	out := &jnode{kind: jObject, idx: make(map[string]int, len(order)), keyEnd: -1, inline: t.inline}
+	for i, k := range order {
+		out.idx[k] = i
+		out.keys = append(out.keys, k)
+		out.keyRaw = append(out.keyRaw, raws[k])
+		out.vals = append(out.vals, vals[k])
+	}
+	return out
+}
+
+// keyedArray is an array whose elements are objects with a unique key.
+type keyedArray struct {
+	ids  []string
+	raw  map[string][]byte // id -> key literal
+	elem map[string]*jnode
+}
+
+func indexArray(a *jnode, kf string) (keyedArray, bool) {
+	ka := keyedArray{raw: map[string][]byte{}, elem: map[string]*jnode{}}
+	for _, e := range a.vals {
+		if e.kind != jObject {
+			return ka, false
+		}
+		kv := e.get(kf)
+		if kv == nil {
+			return ka, false
+		}
+		var id string
+		switch kv.kind {
+		case jString:
+			id = "s" + decodeJSONString(kv.raw)
+		case jScalar:
+			if c := kv.raw[0]; c != '-' && (c < '0' || c > '9') {
+				return ka, false // true, false, null
+			}
+			id = "n" + string(kv.raw)
+		default:
+			return ka, false
+		}
+		if _, dup := ka.elem[id]; dup {
+			return ka, false
+		}
+		ka.ids = append(ka.ids, id)
+		ka.raw[id] = kv.raw
+		ka.elem[id] = e
+	}
+	return ka, true
+}
+
+func (m *jmerger) keyed(path, kf string, b, t, d *jnode) (*jnode, bool) {
+	kb, ok1 := indexArray(b, kf)
+	kt, ok2 := indexArray(t, kf)
+	kd, ok3 := indexArray(d, kf)
+	if !ok1 || !ok2 || !ok3 {
+		return nil, false
+	}
+	vals := map[string]*jnode{}
+	kept := map[string]bool{}
+	for _, id := range union(kb.ids, kt.ids, kd.ids) {
+		raw := kt.raw[id]
+		if raw == nil {
+			raw = kd.raw[id]
+		}
+		if raw == nil {
+			raw = kb.raw[id]
+		}
+		// $.scopes[id="a"]: the element whose key field has this value.
+		p := path + "[" + kf + "=" + string(raw) + "]"
+		v := m.merge(p, "", kb.elem[id], kt.elem[id], kd.elem[id], b, t, d)
+		if v != nil {
+			vals[id], kept[id] = v, true
+		}
+	}
+	out := &jnode{kind: jArray, keyEnd: -1, inline: t.inline}
+	for _, id := range mergeOrder(kt.ids, kd.ids, kept) {
+		out.vals = append(out.vals, vals[id])
+	}
+	return out, true
+}
+
+// jsonKeyPath is ".k" for an identifier-like key, else `["k"]`.
+func jsonKeyPath(k string) string {
+	ident := k != ""
+	for i, c := range k {
+		if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && c >= '0' && c <= '9') {
+			ident = false
+			break
+		}
+	}
+	if ident {
+		return "." + k
+	}
+	q, _ := json.Marshal(k)
+	return "[" + string(q) + "]"
+}
+
+// jstyle is how target is written.
+type jstyle struct {
+	nl      string // line ending
+	lead    string // indentation of the line the top-level value starts on
+	indent  string // one level
+	colon   string // between a key and its value
+	comma   string // between members written on one line
+	compact bool   // the whole document on one line
+}
+
+func detectStyle(src []byte, root *jnode) jstyle {
+	st := jstyle{nl: "\n", indent: "  ", colon: ": ", comma: ","}
+	if bytes.Contains(src, []byte("\r\n")) {
+		st.nl = "\r\n"
+	}
+	ls := bytes.LastIndexByte(src[:root.start], '\n') + 1
+	if lead := src[ls:root.start]; isBlank(lead) {
+		st.lead = string(lead)
+	}
+	st.compact = bytes.IndexByte(src[root.start:root.end], '\n') < 0
+	if st.compact {
+		st.colon = ":"
+	} else if len(root.vals) > 0 {
+		ms := root.vals[0].mstart
+		ws := src[bytes.LastIndexByte(src[:ms], '\n')+1 : ms]
+		if isBlank(ws) && strings.HasPrefix(string(ws), st.lead) {
+			st.indent = string(ws)[len(st.lead):]
+		}
+	}
+	if m := firstMember(root); m != nil {
+		if sep := src[m.keyEnd:m.start]; bytes.IndexByte(sep, '\n') < 0 && bytes.IndexByte(sep, '\r') < 0 {
+			st.colon = string(sep)
+		}
+	}
+	st.comma = ","
+	if !st.compact {
+		st.comma = ", "
+	}
+	if c := firstPair(root, st.compact); c != nil {
+		if sep := src[c.vals[0].end:c.vals[1].mstart]; bytes.IndexByte(sep, '\n') < 0 && bytes.IndexByte(sep, '\r') < 0 {
+			st.comma = string(sep)
+		}
+	}
+	return st
+}
+
+func isBlank(b []byte) bool {
+	for _, c := range b {
+		if c != ' ' && c != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+// firstMember is the first object member in document order.
+func firstMember(n *jnode) *jnode {
+	if n.kind == jObject && len(n.vals) > 0 {
+		return n.vals[0]
+	}
+	for _, v := range n.vals {
+		if m := firstMember(v); m != nil {
+			return m
+		}
+	}
+	return nil
+}
+
+// firstPair is the first object or array on one line with two or more
+// members (in a one-line document, any).
+func firstPair(n *jnode, compact bool) *jnode {
+	if len(n.vals) >= 2 && (compact || n.inline) {
+		return n
+	}
+	for _, v := range n.vals {
+		if c := firstPair(v, compact); c != nil {
+			return c
+		}
+	}
+	return nil
+}
+
+// write writes n at nesting depth; oneLine is set inside a value written on
+// one line.
+func (st *jstyle) write(buf *bytes.Buffer, n *jnode, depth int, oneLine bool) {
+	switch n.kind {
+	case jScalar, jString:
+		buf.Write(n.raw)
+		return
+	}
+	oneLine = oneLine || st.compact || n.inline
+	open, closeCh := byte('['), byte(']')
+	if n.kind == jObject {
+		open, closeCh = '{', '}'
+	}
+	buf.WriteByte(open)
+	if len(n.vals) == 0 {
+		buf.WriteByte(closeCh)
+		return
+	}
+	newline := func(d int) {
+		buf.WriteString(st.nl)
+		buf.WriteString(st.lead)
+		for i := 0; i < d; i++ {
+			buf.WriteString(st.indent)
+		}
+	}
+	for i, v := range n.vals {
+		if i > 0 {
+			if oneLine {
+				buf.WriteString(st.comma)
+			} else {
+				buf.WriteByte(',')
+			}
+		}
+		if !oneLine {
+			newline(depth + 1)
+		}
+		if n.kind == jObject {
+			buf.Write(n.keyRaw[i])
+			buf.WriteString(st.colon)
+		}
+		st.write(buf, v, depth+1, oneLine)
+	}
+	if !oneLine {
+		newline(depth)
+	}
+	buf.WriteByte(closeCh)
+}
+
+// jsrc maps byte offsets of one side to lines.
+type jsrc struct {
+	b      []byte
+	starts []int // offset of each line
+}
+
+func newJSrc(b []byte) jsrc {
+	s := jsrc{b: b, starts: []int{0}}
+	for i, c := range b {
+		if c == '\n' && i+1 < len(b) {
+			s.starts = append(s.starts, i+1)
+		}
+	}
+	return s
+}
+
+// line is the 1-based line of offset off.
+func (s jsrc) line(off int) int {
+	return sort.Search(len(s.starts), func(i int) bool { return s.starts[i] > off })
+}
+
+// span is the line range and text of node n (or, when n is absent, an empty
+// range before the closing bracket of parent).
+func (s jsrc) span(n, parent *jnode) (core.LineRange, string) {
+	if n == nil {
+		if parent == nil {
+			return core.LineRange{From: 1, To: 0}, ""
+		}
+		l := s.line(parent.end - 1)
+		return core.LineRange{From: l, To: l - 1}, ""
+	}
+	from, to := s.line(n.mstart), s.line(n.end-1)
+	end := len(s.b)
+	if to < len(s.starts) {
+		end = s.starts[to]
+	}
+	return core.LineRange{From: from, To: to}, string(s.b[s.starts[from-1]:end])
+}
+
+// mergeJSON is the json strategy. done=false means a side could not be
+// parsed and the caller should fall back to the text merge.
+func mergeJSON(opts MergeOptions, base, target, draft []byte) (out []byte, ok bool, hunks []core.Hunk, conflicts []jsonConflict, done bool) {
+	for _, s := range [][]byte{base, target, draft} {
+		if len(s) > MaxTextBytes {
+			return nil, false, nil, nil, false
+		}
+	}
+	rb, ok1 := parseJSONDoc(base)
+	rt, ok2 := parseJSONDoc(target)
+	rd, ok3 := parseJSONDoc(draft)
+	if !ok1 || !ok2 || !ok3 {
+		return nil, false, nil, nil, false
+	}
+	m := &jmerger{arrayKeys: opts.ArrayKeys}
+	res := m.merge("$", "", rb, rt, rd, nil, nil, nil)
+	if len(m.conflicts) > 0 {
+		sb, st, sd := newJSrc(base), newJSrc(target), newJSrc(draft)
+		for _, c := range m.conflicts {
+			var h core.Hunk
+			h.BaseLines, h.Base = sb.span(c.b, c.pb)
+			h.TargetLines, h.Target = st.span(c.t, c.pt)
+			h.DraftLines, h.Draft = sd.span(c.d, c.pd)
+			if len(h.Base)+len(h.Target)+len(h.Draft) > HunkTextLimit {
+				h.Base, h.Target, h.Draft, h.Truncated = "", "", "", true
+			}
+			hunks = append(hunks, h)
+		}
+		return nil, false, hunks, m.conflicts, true
+	}
+	switch res {
+	case rt:
+		return target, true, nil, nil, true
+	case rd:
+		return draft, true, nil, nil, true
+	}
+	// An empty top-level {} or [] says nothing about layout: then the style
+	// comes from base, or else the draft.
+	st := detectStyle(target, rt)
+	switch {
+	case len(rt.vals) > 0:
+	case len(rb.vals) > 0:
+		st = detectStyle(base, rb)
+	case len(rd.vals) > 0:
+		st = detectStyle(draft, rd)
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(target) + max(len(draft)-len(base), 0) + 64)
+	buf.Write(target[:rt.start])
+	st.write(&buf, res, 0, false)
+	buf.Write(target[rt.end:])
+	return buf.Bytes(), true, nil, nil, true
+}
