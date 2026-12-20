@@ -125,7 +125,7 @@ git fetch && git branch -r          # 有没有分支在做同一块（分支名
 
 ## 分支和合入
 
-- **`main` 只经 PR 合入**，不直接推，不 force push。合入前 CI 要绿，至少有一个别人点了同意（改共享约定要另外两人都同意）。
+- **`main` 只经 PR 合入**，不直接推，不 force push。合入前在本地把「提交前跑」那几条跑通（GitHub 上的 CI 只在推 `v*` 标签发版时跑，PR 不跑），在 PR 里写一句已跑过，至少有一个别人点了同意（改共享约定要另外两人都同意）。
 - **分支名** `<人>/<issue 号>-<做什么>`，比如 `airing/12-merge-config`、`siyao/20-api-idem`。一张 issue 一个分支、一个 PR；一个 PR 只关它自己那张 issue。
 - **从最新的 `main` 拉分支**。要叠在别人还没合的 PR 上，就把 PR 的目标分支设成那个分支，并在正文写明「叠在 #<号> 上」；那个 PR 合进 `main` 后，改回目标 `main`。
 - **合入方式用 Squash and merge**：一个 PR 在 `main` 上变成一个提交，提交标题就是 PR 标题，所以 PR 标题也按 Conventional Commits 写，末尾带 `(#<PR 号>)`。
