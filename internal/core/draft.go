@@ -17,7 +17,8 @@ type Drafts interface {
 	//   1. paths must be covered by the key (PATH_FORBIDDEN) and every path
 	//      must fall under a registered repo (INVALID_PATH, reason outside_repo);
 	//   2. base: "" or "main" -> main head (v0.1 default, DECISIONS D3),
-	//      "main@N" -> explicit; StackedOn -> stacked draft (7.6, max
+	//      "main-green" -> the green line's version (v0.2, D44; NOT_FOUND
+	//      before main-green first moves), "main@N" -> explicit; StackedOn -> stacked draft (7.6, max
 	//      MaxStackDepth layers, base_seq copied from the draft below);
 	//   3. writes drafts, draft_scopes, outbox draft.created, audit, idempotency;
 	//   4. returns active-change hints for the declared paths (best effort).
@@ -118,7 +119,7 @@ type BaseFrom int16
 
 const (
 	BaseMainHead BaseFrom = 1
-	BaseGreen    BaseFrom = 2 // reserved
+	BaseGreen    BaseFrom = 2 // base "main-green", v0.2 (D44)
 	BaseExplicit BaseFrom = 3
 )
 

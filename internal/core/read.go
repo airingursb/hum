@@ -26,7 +26,11 @@ type Reader interface {
 	//   "draft/d_...@r3"    -> fixed draft revision
 	//   "git:<sha>"         -> via git_map (at least 7 hex chars, must be unique)
 	// "main-green", tags and release lines are rejected in v0.1 with
-	// INVALID_ARGUMENT (DECISIONS D3).
+	// INVALID_ARGUMENT (DECISIONS D3). From the green line (v0.2, D44):
+	//   "main-green"        -> main@N of the pointers row (moves); NOT_FOUND
+	//                          {kind: pointer, id: main-green} before the
+	//                          first move, never a fallback to main
+	// Tags and release lines stay INVALID_ARGUMENT.
 	ResolveVersion(ctx context.Context, c Caller, spec string) (ResolvedVersion, error)
 
 	// Refs lists lines with their head (GET /refs). v0.1: main and legacy/*.
