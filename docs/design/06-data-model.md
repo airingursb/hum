@@ -303,7 +303,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | agent_session, agent_runtime, agent_model | text | 可空 | 从钥匙取；冲突事件按这个推回原会话 |
 | ticket | text | 可空 |  |
 | kind | smallint | 非空，默认 1 | 1 普通，2 后台直接提交建的临时草稿（7.8，v0.2，D45） |
-| commit_scope | bytea | 可空，只有 kind = 2 能填 | 建这个临时草稿的那次 `POST /commit` 的幂等记录 `scope_hash`；`kind = 2` 里唯一。重试时按它找回上次的临时草稿，进程在写入和合入之间退出也只会有一个（迁移 0006，D45） |
+| commit_scope | bytea | 可空，只有 kind = 2 能填 | 建这个临时草稿的那次 `POST /commit` 的幂等记录 `scope_hash`；`kind = 2` 里唯一。重试时按它找回上次的临时草稿，进程在写入和合入之间退出也只会有一个；幂等记录过期后同一个键再用时清掉（迁移 0006，D45） |
 | last_active_at | timestamptz | 非空 | 最近一次交改动、同步、读草稿的时间；活跃改动提示按它判过期 |
 | expires_at | timestamptz | 非空 | 默认最后一次改动后 14 天 |
 | merged_seq | bigint | 可空 | 合成了哪个版本 |

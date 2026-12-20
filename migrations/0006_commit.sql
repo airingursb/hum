@@ -17,7 +17,7 @@ ALTER TABLE drafts ADD CONSTRAINT drafts_commit_scope_kind
 CREATE UNIQUE INDEX drafts_commit_scope ON drafts (commit_scope) WHERE kind = 2;
 
 COMMENT ON COLUMN drafts.kind IS '1 normal (POST /drafts), 2 temporary draft of POST /commit (7.8, D45).';
-COMMENT ON COLUMN drafts.commit_scope IS 'kind = 2 only: idempotency_keys.scope_hash of the POST /commit that opened the draft; a retry with the same key finds the draft by it (D45). Kept after the key record expires, so it stays unique.';
+COMMENT ON COLUMN drafts.commit_scope IS 'kind = 2 only: idempotency_keys.scope_hash of the POST /commit that opened the draft; a retry with the same key finds the draft by it (D45). Cleared when the key is used again after its record expired.';
 
 -- +goose Down
 -- Temporary drafts stay as kind = 2 rows (0001 already allows them); only
