@@ -1060,6 +1060,9 @@ func (s *Service) checkNames(ctx context.Context, tx q, v *view, entries map[str
 			others = append(others, p)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return internal(err, "check names")
+		}
 		for _, o := range others {
 			if ov, ok := v.byPath[o]; ok && ov.newBlob == nil {
 				continue // deleted in the draft

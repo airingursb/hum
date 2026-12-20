@@ -18,7 +18,7 @@ import (
 type ImportRequest struct {
 	Repo      string // repo name, e.g. "hum"; must exist with no content on main
 	RemoteURL string // https URL or an absolute server path, plain or file:///abs/path (D22)
-	Branch    string // default: the remote's HEAD branch
+	Branch    string // default: the remote's HEAD branch; the one used is stored as repos.default_branch
 	// Resume continues after this commit of the first-parent chain (from
 	// bridge_jobs.progress.last_git_sha); nil starts from the root. Commits
 	// already in git_map are idempotent anyway (AppendImported).
@@ -303,7 +303,10 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		}
 		res.LegacyHeadSeq = lh.HeadSeq
 	}
-	snap, err := b.core.SnapshotToMain(ctx, c, req.Repo, head)
+	// Record the source so export pushes back to the branch imported here,
+	// not to a guessed "main" (12.4). req.RemoteURL passed ValidateRemote: an
+	// https URL without user info or a server path, so no credentials.
+	snap, err := b.core.SnapshotToMain(ctx, c, req.Repo, head, core.ImportSource{RemoteURL: req.RemoteURL, SourceBranch: branch})
 	if err != nil {
 		return res, err
 	}

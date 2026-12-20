@@ -85,7 +85,9 @@ func notFound(what string) error {
 }
 
 func (f *fakeCore) addRepo(name string) *core.Repo {
-	r := &core.Repo{ID: int16(len(f.repos) + 1), Name: name, Prefix: "/" + name + "/", Mode: core.RepoNormal, DefaultBranch: "main"}
+	// DefaultBranch stays empty like a fresh repos row: only an import
+	// (SnapshotToMain with an ImportSource) records it.
+	r := &core.Repo{ID: int16(len(f.repos) + 1), Name: name, Prefix: "/" + name + "/", Mode: core.RepoNormal}
 	f.repos[name] = r
 	return r
 }
@@ -314,10 +316,16 @@ func (f *fakeCore) AppendImported(_ context.Context, _ core.Caller, req core.Imp
 	return core.ChangesetRef{Ref: l.name, Seq: cs.Seq}, nil
 }
 
-func (f *fakeCore) SnapshotToMain(_ context.Context, _ core.Caller, repo string, head core.SHA1) (core.ChangesetRef, error) {
+func (f *fakeCore) SnapshotToMain(_ context.Context, _ core.Caller, repo string, head core.SHA1, source core.ImportSource) (core.ChangesetRef, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	r := f.repos[repo]
+	if source.RemoteURL != "" {
+		r.RemoteURL = source.RemoteURL
+	}
+	if source.SourceBranch != "" {
+		r.DefaultBranch = source.SourceBranch
+	}
 	legacy := f.lines["legacy/"+repo]
 	main := f.lines["main"]
 	cur := main.versions[len(main.versions)-1]

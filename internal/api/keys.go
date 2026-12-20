@@ -13,6 +13,13 @@ import (
 // chain, admin, narrower-than-parent) is core's (Keys comments); the HTTP
 // layer checks only x-hum-ops.
 
+// MaxKeyExpiresIn caps expires_in at 36500 days, in seconds. The value is
+// multiplied into a time.Duration, which overflows past about 292 years;
+// without a cap a huge expires_in wraps into a short or negative TTL
+// (issue #150). api/openapi.yaml gives no maximum yet; hum key create uses
+// the same cap.
+const MaxKeyExpiresIn = 36500 * 24 * 60 * 60
+
 func (rc *reqCtx) whoami() (int, any, error) {
 	k, err := rc.s.core.GetKey(rc.r.Context(), rc.caller, rc.caller.KeyID)
 	if err != nil {
@@ -103,6 +110,9 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 	if req.ExpiresIn != nil {
 		if *req.ExpiresIn < MinKeyExpiresIn {
 			return writeOp{}, badArg("expires_in must be at least 60 seconds")
+		}
+		if *req.ExpiresIn > MaxKeyExpiresIn {
+			return writeOp{}, badArg("expires_in must be at most 3153600000 seconds (36500 days)")
 		}
 		in.ExpiresIn = time.Duration(*req.ExpiresIn) * time.Second
 	}

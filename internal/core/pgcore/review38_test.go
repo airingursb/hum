@@ -178,9 +178,21 @@ func TestVerifyAuditUnderWrites(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	a := e.agent("/kb/")
+	const (
+		wantChecks = 40               // checks to aim for; a slow machine may stop short
+		minChecks  = 5                // checks that must run: the check was repeated
+		minOverlap = 3                // merges that must land while a check runs
+		limit      = 20 * time.Second // give up instead of hanging
+	)
 	ctx, cancel := context.WithCancel(e.ctx)
 	var wg sync.WaitGroup
+	// Stop the writers before newEnv's cleanup closes the pool, also when
+	// the test fails half way.
+	stop := sync.OnceFunc(func() { cancel(); wg.Wait() })
+	defer stop()
 	var writes atomic.Int64
+	merged := make(chan struct{}) // closed once the first merge lands
+	var first sync.Once
 	for w := 0; w < 3; w++ {
 		wg.Add(1)
 		go func(w int) {
@@ -196,34 +208,58 @@ func TestVerifyAuditUnderWrites(t *testing.T) {
 				}
 				if _, err := e.svc.Merge(ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: r.Rev}); err == nil {
 					writes.Add(1)
+					first.Do(func() { close(merged) })
 				}
 			}
 		}(w)
 	}
-	for deadline := time.Now().Add(20 * time.Second); writes.Load() < 3; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			cancel()
-			wg.Wait()
-			t.Fatal("writers made no progress")
-		}
+	deadline := time.Now().Add(limit)
+	select {
+	case <-merged:
+	case <-time.After(time.Until(deadline)):
+		t.Fatal("writers made no progress")
 	}
-	before := writes.Load()
-	bad := 0
-	for i := 0; i < 40; i++ {
+	head := func() int64 {
+		var id int64
+		must(t, e.pool.QueryRow(e.ctx, `SELECT id FROM audit_chain_head`).Scan(&id))
+		return id
+	}
+	// Check until enough merges have landed while a check was running: a
+	// busy machine may need more rounds than an idle one. grew counts checks
+	// after which the chain head had moved past the rows the check read:
+	// audited writes committed while its snapshot was open. A check gets
+	// slower as the chain grows, so wantChecks is only a target: running
+	// out of time short of it is logged, not failed.
+	start := time.Now()
+	checks, overlap, grew, bad := 0, int64(0), 0, 0
+	for checks < wantChecks || overlap < minOverlap || grew == 0 {
+		if time.Now().After(deadline) {
+			break
+		}
+		before, headBefore := writes.Load(), head()
 		rep, err := e.svc.VerifyAudit(e.ctx, e.admin, core.VerifyOptions{})
 		must(t, err)
+		overlap += writes.Load() - before
+		if headAfter := head(); headAfter > headBefore && headAfter > rep.AuditChecked {
+			grew++
+		}
 		if !rep.OK {
 			bad++
-			t.Logf("verify %d: %+v", i, rep.FirstFailure)
+			t.Logf("verify %d: %+v", checks, rep.FirstFailure)
 		}
+		checks++
 	}
-	cancel()
-	wg.Wait()
-	if writes.Load() == before {
-		t.Fatal("no writes ran alongside the checks")
+	took := time.Since(start)
+	stop()
+	if checks < wantChecks {
+		t.Logf("ran %d of %d checks in %v", checks, wantChecks, took)
+	}
+	if checks < minChecks || overlap < minOverlap || grew == 0 {
+		t.Fatalf("not enough concurrency in %v: %d checks (want %d), %d merges during checks (want %d), %d checks outrun by the chain head (want 1)",
+			took, checks, minChecks, overlap, minOverlap, grew)
 	}
 	if bad > 0 {
-		t.Fatalf("%d of 40 checks reported tampering", bad)
+		t.Fatalf("%d of %d checks reported tampering", bad, checks)
 	}
 }
 
@@ -260,16 +296,16 @@ func TestStackLocksDraftBelow(t *testing.T) {
 func TestSnapshotToMainFinalSync(t *testing.T) {
 	e := newEnv(t)
 	e.importChain()
-	first, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	first, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
 	must(t, err)
-	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
 	must(t, err)
 	if again.Seq != first.Seq {
 		t.Fatalf("same head should return the same snapshot: %+v %+v", first, again)
 	}
 	_, err = e.svc.AppendImported(e.ctx, e.admin, e.imported("c4", []string{"c3"}, addFile("/kb/new.md", e.blob("new\n"), core.ModeFile)))
 	must(t, err)
-	second, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"))
+	second, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"), core.ImportSource{})
 	must(t, err)
 	if second.Seq != first.Seq+1 {
 		t.Fatalf("final sync snapshot %+v after %+v", second, first)
@@ -287,7 +323,7 @@ func TestSnapshotToMainFinalSync(t *testing.T) {
 	e.commit(a, put("/kb/hum.md", "written in hum\n"))
 	_, err = e.svc.AppendImported(e.ctx, e.admin, e.imported("c5", []string{"c4"}, addFile("/kb/late.md", e.blob("late\n"), core.ModeFile)))
 	must(t, err)
-	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c5"))
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c5"), core.ImportSource{})
 	wantCode(t, err, apierr.AlreadyExists)
 }
 

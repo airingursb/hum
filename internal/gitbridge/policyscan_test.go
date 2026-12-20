@@ -35,9 +35,9 @@ func (w *writeCountingCore) AppendImported(ctx context.Context, c core.Caller, r
 	return w.fakeCore.AppendImported(ctx, c, req)
 }
 
-func (w *writeCountingCore) SnapshotToMain(ctx context.Context, c core.Caller, repo string, head core.SHA1) (core.ChangesetRef, error) {
+func (w *writeCountingCore) SnapshotToMain(ctx context.Context, c core.Caller, repo string, head core.SHA1, src core.ImportSource) (core.ChangesetRef, error) {
 	w.writes = append(w.writes, "SnapshotToMain")
-	return w.fakeCore.SnapshotToMain(ctx, c, repo, head)
+	return w.fakeCore.SnapshotToMain(ctx, c, repo, head, src)
 }
 
 func (w *writeCountingCore) RecordExport(ctx context.Context, rec core.ExportRecord) error {
