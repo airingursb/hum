@@ -623,9 +623,10 @@ paths:
       operationId: checkUploads
       summary: Which contents still need uploading
       description: |
-        Read-only, no Idempotency-Key. The key needs write on every path. v0.1
-        has one confidentiality level, so the answer is truthful; restricted
-        levels (later) always answer `need: true` (7.3, 13.5).
+        Read-only, no Idempotency-Key. The key needs write on every path. Only
+        contents uploaded and verified in this draft count as present; any
+        other content answers `need: true`, on every level, even when the
+        server already stores it (7.3, 13.5).
       x-hum-ops: [write]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, RATE_LIMITED, INTERNAL]
       parameters:
