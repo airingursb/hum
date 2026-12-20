@@ -369,6 +369,9 @@ func (s *Service) VerifyAudit(ctx context.Context, c core.Caller, opts core.Veri
 		all = append(all, r)
 	}
 	refs.Close()
+	if err := refs.Err(); err != nil {
+		return core.VerifyReport{}, internal(err, "list refs")
+	}
 	for _, r := range all {
 		lv, fail, err := s.verifyLine(ctx, tx, r.id, r.name, r.head, r.hash)
 		if err != nil {

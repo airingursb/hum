@@ -2,11 +2,15 @@ package backup
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/airingursb/hum/internal/store"
 	"github.com/airingursb/hum/internal/store/pgtest"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // The confidentiality level state from migration 0004 survives export and
@@ -33,9 +37,10 @@ func TestExportRestoreLevelState(t *testing.T) {
 	// State the v0.2 merge and backfill would leave: kb's policy moved
 	// /kb/deep/ to level 2 at seq 4 with a label condition, the backfill
 	// is in phase 1 at some path, level 2 has been written once, and app
-	// may export up to level 1. (Level 1 is not in levels_used: the test
-	// schema was migrated with no blobs, and v0.1 code does not record
-	// levels.)
+	// may export up to level 1. Whether level 1 is in levels_used depends
+	// on whether the write path records levels (it does from K-2 on), so
+	// the test reads the table before export and compares row sets after
+	// restore instead of fixing a row count.
 	exec(`INSERT INTO policy_sets (repo_id, source_seq, default_level, rule_count, file_sha256, created_at)
 	      SELECT repo_id, 4, 1, 2, '\x0102'::bytea, timestamptz '2026-12-01 10:00:00+00' FROM repos WHERE name = 'kb'`)
 	exec(`INSERT INTO policy_rules (repo_id, source_seq, ord, prefix, level, agent_read, agent_labels)
@@ -43,11 +48,15 @@ func TestExportRestoreLevelState(t *testing.T) {
 	exec(`INSERT INTO policy_rules (repo_id, source_seq, ord, prefix, level, agent_read)
 	      SELECT repo_id, 4, 1, '/kb/deep/a/', NULL, 3 FROM repos WHERE name = 'kb'`)
 	exec(`UPDATE policy_head SET version = 4, updated_at = timestamptz '2026-12-01 10:00:00+00'`)
-	exec(`INSERT INTO levels_used (level, first_used) VALUES (2, timestamptz '2026-12-01 10:00:01+00')`)
+	exec(`INSERT INTO levels_used (level, first_used) VALUES (2, timestamptz '2026-12-01 10:00:01+00') ON CONFLICT (level) DO NOTHING`)
 	exec(`INSERT INTO reclassify_jobs (job_id, prefix, from_level, to_level, source_seq, state, phase, cursor_path, copied, skipped, last_error, created_at)
 	      VALUES ('j_01', '/kb/deep/', 1, 2, 4, 2, 1, 7, 3, 1, 'copy timed out', timestamptz '2026-12-01 10:00:00+00')`)
 	exec(`UPDATE repos SET export_max_level = 1 WHERE name = 'app'`)
 
+	used1 := levelsUsed(t, src.db.Pool)
+	if !slices.ContainsFunc(used1, func(r string) bool { return strings.HasPrefix(r, "2 ") }) {
+		t.Fatalf("source levels_used %v, want level 2 in it", used1)
+	}
 	w1, err := Export(ctx, src.db.Pool, objects, "bk", Watermark{})
 	if err != nil {
 		t.Fatal(err)
@@ -57,6 +66,9 @@ func TestExportRestoreLevelState(t *testing.T) {
 		t.Fatal(err)
 	}
 	compare(t, src, dst1, s)
+	if got := levelsUsed(t, dst1.db.Pool); !slices.Equal(got, used1) {
+		t.Fatalf("restored levels_used %v, want %v as exported", got, used1)
+	}
 
 	// The job finishes, a second policy change supersedes the first, the
 	// head moves. The incremental export must carry the new snapshots.
@@ -68,6 +80,7 @@ func TestExportRestoreLevelState(t *testing.T) {
 	exec(`UPDATE policy_head SET version = 6, updated_at = timestamptz '2026-12-02 09:00:00+00'`)
 	exec(`UPDATE repos SET export_max_level = NULL WHERE name = 'app'`)
 	exec(`UPDATE repos SET export_max_level = 0 WHERE name = 'docs'`)
+	used2 := levelsUsed(t, src.db.Pool)
 	if _, err := Export(ctx, src.db.Pool, objects, "bk", w1); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +88,7 @@ func TestExportRestoreLevelState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]int64{"policy_sets": 2, "policy_rules": 2, "policy_head": 1, "levels_used": 1, "reclassify_jobs": 2}
+	want := map[string]int64{"policy_sets": 2, "policy_rules": 2, "policy_head": 1, "levels_used": int64(len(used2)), "reclassify_jobs": 2}
 	last := idx.Exports[len(idx.Exports)-1]
 	var m Manifest
 	if err := getJSON(ctx, objects, manifestKey("bk", last.ID), &m); err != nil {
@@ -96,6 +109,9 @@ func TestExportRestoreLevelState(t *testing.T) {
 		t.Fatal(err)
 	}
 	compare(t, src, dst2, s)
+	if got := levelsUsed(t, dst2.db.Pool); !slices.Equal(got, used2) {
+		t.Fatalf("restored levels_used %v, want %v as exported", got, used2)
+	}
 	var version int64
 	var labels string
 	var jobs, held int64
@@ -119,6 +135,31 @@ func TestExportRestoreLevelState(t *testing.T) {
 	if err := Restore(ctx, dst3.db.Pool, objects, "bk"); err == nil || !strings.Contains(err.Error(), "not empty") {
 		t.Fatalf("restore into a target with a moved policy head: %v, want a not-empty error", err)
 	}
+}
+
+// levelsUsed returns the rows of levels_used as "level first_used",
+// ordered by level, so two databases can be compared row for row.
+func levelsUsed(t *testing.T, pool *pgxpool.Pool) []string {
+	t.Helper()
+	rows, err := pool.Query(context.Background(),
+		`SELECT level, first_used FROM levels_used ORDER BY level`)
+	if err != nil {
+		t.Fatalf("read levels_used: %v", err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var level int16
+		var first time.Time
+		if err := rows.Scan(&level, &first); err != nil {
+			t.Fatalf("scan levels_used: %v", err)
+		}
+		out = append(out, fmt.Sprintf("%d %s", level, first.UTC().Format(time.RFC3339Nano)))
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("read levels_used: %v", err)
+	}
+	return out
 }
 
 // policy_head must hold exactly one row after restore. Restore clears the
