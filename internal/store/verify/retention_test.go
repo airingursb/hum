@@ -282,7 +282,7 @@ func TestPrunedLatestVersionPerLine(t *testing.T) {
 	}
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	for i, content := range []string{"legacy 1\n", "legacy 2\n"} {
-		info, err := e.svc.PutBlob(e.ctx, int64(len(content)), strings.NewReader(content))
+		info, err := e.svc.PutBlob(e.ctx, testBlobLevel, int64(len(content)), strings.NewReader(content))
 		if err != nil {
 			t.Fatalf("put blob: %v", err)
 		}
@@ -368,7 +368,7 @@ func TestBlobReclaimedOtherLine(t *testing.T) {
 		t.Fatalf("legacy ref: %v", err)
 	}
 	const content = "only on legacy\n"
-	info, err := e.svc.PutBlob(e.ctx, int64(len(content)), strings.NewReader(content))
+	info, err := e.svc.PutBlob(e.ctx, testBlobLevel, int64(len(content)), strings.NewReader(content))
 	if err != nil {
 		t.Fatalf("put blob: %v", err)
 	}
@@ -514,7 +514,7 @@ func TestPrunedRangesPerLine(t *testing.T) {
 	}
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	for i, content := range []string{"legacy 1\n", "legacy 2\n"} {
-		info, err := e.svc.PutBlob(e.ctx, int64(len(content)), strings.NewReader(content))
+		info, err := e.svc.PutBlob(e.ctx, testBlobLevel, int64(len(content)), strings.NewReader(content))
 		if err != nil {
 			t.Fatalf("put blob: %v", err)
 		}

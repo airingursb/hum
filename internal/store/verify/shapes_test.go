@@ -55,6 +55,10 @@ func TestRenamePasses(t *testing.T) {
 
 func gitSHA(s string) core.SHA1 { return sha1.Sum([]byte(s)) }
 
+// testBlobLevel is the level tests store content at: core keeps only
+// level 1 until content is stored per level (#130 K-2).
+const testBlobLevel core.Level = 1
+
 // An imported line (refs.kind 3, changesets.kind 3) written through core's
 // import interface, then the import snapshot onto main (also kind 3).
 func TestImportLinePasses(t *testing.T) {
@@ -63,7 +67,7 @@ func TestImportLinePasses(t *testing.T) {
 		t.Fatalf("legacy ref: %v", err)
 	}
 	blob := func(content string) *core.Hash {
-		info, err := e.svc.PutBlob(e.ctx, int64(len(content)), strings.NewReader(content))
+		info, err := e.svc.PutBlob(e.ctx, testBlobLevel, int64(len(content)), strings.NewReader(content))
 		if err != nil {
 			t.Fatalf("put blob: %v", err)
 		}
@@ -105,7 +109,7 @@ func TestImportLinePasses(t *testing.T) {
 	}
 	e.wantCleanEverywhere("legacy/kb")
 
-	if _, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", gitSHA("c3")); err != nil {
+	if _, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", gitSHA("c3"), core.ImportSource{}); err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
 	var n int
