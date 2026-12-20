@@ -548,7 +548,10 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 	det := &core.ConflictDetails{DraftID: in.d.id, Rev: in.d.rev, BaseSeq: in.d.baseSeq, Against: "main@" + strconv.FormatInt(h, 10), Conflicts: cs}
 	next := []string{"hum conflicts " + in.d.id, "hum sync " + in.d.id}
 	// POST /commit with on_conflict abandon closes its temporary draft
-	// instead; the conflicts travel in the error only.
+	// instead. Its conflicts are recorded all the same, so after a restore
+	// GET /drafts/{id}/conflicts shows them and resolve or sync goes on from
+	// there (merging it answers CONFLICT_UNRESOLVED until then), as for a
+	// conflicted draft that expired and was restored.
 	to, abandon := core.DraftConflicted, in.commit.abandons()
 	if abandon {
 		to, next = core.DraftAbandoned, []string{"hum draft restore " + in.d.id}
@@ -569,7 +572,11 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 		if abandon {
 			closed = &now
 		}
-		tag, err := tx.Exec(ctx, `UPDATE drafts SET state = $4, closed_at = $5, updated_at = $3 WHERE draft_id = $1 AND rev = $2 AND state IN (1, 4)`,
+		// A commit's temporary draft leaves the commit here, conflicted or
+		// abandoned: it is the owner's now and a later request with the same
+		// key opens a new one (#84), so commit_scope is cleared.
+		tag, err := tx.Exec(ctx, `UPDATE drafts SET state = $4, closed_at = $5, updated_at = $3, commit_scope = NULL, commit_request = NULL
+		  WHERE draft_id = $1 AND rev = $2 AND state IN (1, 4)`,
 			in.d.id, in.d.rev, now, int16(to), closed)
 		if err != nil {
 			return internal(err, "mark draft conflicted")
@@ -577,10 +584,8 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 		if tag.RowsAffected() == 0 {
 			return cerrf(apierr.RevMismatch, "draft %s changed during the merge", in.d.id)
 		}
-		if !abandon {
-			if err := writeConflicts(ctx, tx, in.d.id, in.d.rev, det.Against, cs, ids, targetModes, now); err != nil {
-				return err
-			}
+		if err := writeConflicts(ctx, tx, in.d.id, in.d.rev, det.Against, cs, ids, targetModes, now); err != nil {
+			return err
 		}
 		if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftConflict, refID: mainRefID, seq: h, draftID: in.d.id, paths: paths,
 			payload: map[string]any{"conflict": wConflicts(*det), "next": next}}); err != nil {
@@ -614,7 +619,8 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 func (s *Service) closeUnchanged(ctx context.Context, c core.Caller, req core.MergeRequest, in mergeInput, h int64, res core.MergeResult) error {
 	now := s.now()
 	return s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
-		tag, err := tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, merged_unchanged = true, closed_at = $4, updated_at = $4
+		tag, err := tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, merged_unchanged = true, closed_at = $4, updated_at = $4,
+		    commit_scope = NULL, commit_request = NULL
 		  WHERE draft_id = $1 AND rev = $2 AND state = 1 AND stacked_on IS NULL`, in.d.id, in.d.rev, h, now)
 		if err != nil {
 			return internal(err, "close draft")
@@ -695,7 +701,7 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 		if err := s.writeLineFiles(ctx, tx, mainRefID, h, seq, in.entries, out); err != nil {
 			return err
 		}
-		tag, err = tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, closed_at = $4, updated_at = $4
+		tag, err = tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, closed_at = $4, updated_at = $4, commit_scope = NULL, commit_request = NULL
 		  WHERE draft_id = $1 AND rev = $2 AND state = 1 AND stacked_on IS NULL`, in.d.id, in.d.rev, seq, now)
 		if err != nil {
 			return internal(err, "close draft")

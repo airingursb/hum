@@ -44,6 +44,7 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 	up := schemaShape(t, db)
 	for _, want := range []string{
 		"column drafts.commit_scope bytea -- idempotency_keys.scope_hash of the POST /commit request",
+		"column drafts.commit_request bytea -- sha256 of the canonical POST /commit request",
 		"column drafts.kind smallint NOT NULL DEFAULT 1 -- 1 normal, 2 temporary draft opened by POST /commit",
 		"index drafts_commit_scope CREATE UNIQUE INDEX drafts_commit_scope ON " + db.Schema + ".drafts USING btree (commit_scope) WHERE (kind = 2)",
 	} {
@@ -51,9 +52,9 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 			t.Errorf("missing after up: %s", want)
 		}
 	}
-	// Only drafts.kind's comment and the new column and index differ.
+	// Only drafts.kind's comment and the new columns and index differ.
 	onlyBefore, onlyUp := shapeDiff(before, up)
-	if len(onlyBefore) != 1 || !strings.HasPrefix(onlyBefore[0], "column drafts.kind ") || len(onlyUp) != 3 {
+	if len(onlyBefore) != 1 || !strings.HasPrefix(onlyBefore[0], "column drafts.kind ") || len(onlyUp) != 4 {
 		t.Fatalf("0005 changed more than it should:\nremoved:\n  %s\nadded:\n  %s", strings.Join(onlyBefore, "\n  "), strings.Join(onlyUp, "\n  "))
 	}
 	var scope []byte

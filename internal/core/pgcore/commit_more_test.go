@@ -67,9 +67,22 @@ func TestCommitConflict(t *testing.T) {
 				t.Fatalf("head moved: %d", e.head())
 			}
 			if tc.state == core.DraftAbandoned {
-				if d.ClosedAt == nil || e.count(`SELECT count(*) FROM draft_conflicts WHERE draft_id = $1`, d.ID) != 0 {
+				// S4: the conflicts are kept, so a restore shows them
+				if d.ClosedAt == nil || d.Conflicts != 1 {
 					t.Fatalf("abandoned draft %+v", d)
 				}
+				rd, err := e.svc.Restore(e.ctx, svc, d.ID, nil)
+				must(t, err)
+				if rd.State != core.DraftOpen || rd.Conflicts != 1 {
+					t.Fatalf("restored %+v", rd)
+				}
+				cd, err := e.svc.Conflicts(e.ctx, svc, d.ID)
+				must(t, err)
+				if len(cd.Conflicts) != 1 || cd.Conflicts[0].Path != "/kb/state.md" || cd.Against != "main@2" {
+					t.Fatalf("conflicts after restore %+v", cd)
+				}
+				_, err = e.svc.Merge(e.ctx, svc, core.MergeRequest{DraftID: d.ID, Rev: rd.Rev})
+				wantCode(t, err, apierr.ConflictUnresolved)
 				return
 			}
 			// the kept draft goes on like any other: resolve, then submit

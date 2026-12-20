@@ -30,7 +30,13 @@ import "context"
 // row records Idem.ScopeHash (drafts.commit_scope, unique for kind 2), so a
 // retry with the same key after a crash finds the same temporary draft: it
 // skips the steps already done and the line moves at most once. Only the
-// last step stores the idempotent result.
+// last step stores the idempotent result. The draft holds the scope only
+// while the commit is in flight: merged, unchanged, conflicted, abandoned
+// and expired clear it, and a request that reuses the key with another body
+// (after the record expired or was released) abandons the in-flight draft
+// and opens a new one. A second attempt racing on the same draft (lease
+// taken over) answers IDEM_IN_PROGRESS and leaves the draft alone. While in
+// flight the draft is not listed, not an active change and sends no event.
 type Committer interface {
 	Commit(ctx context.Context, c Caller, req CommitRequest) (CommitResult, error)
 }

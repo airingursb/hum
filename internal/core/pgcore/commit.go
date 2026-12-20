@@ -1,7 +1,10 @@
 package pgcore
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,6 +30,7 @@ type commitRun struct {
 
 // Crash points a test hook can fail at (Service.commitHook).
 const (
+	commitPointOpening = "opening" // no draft found for the scope, about to insert one
 	commitPointOpened  = "opened"  // the temporary draft is committed, nothing written
 	commitPointWritten = "written" // the revision is committed, not merged
 	commitPointMerge   = "merge"   // the merge decided everything, before its transaction
@@ -123,7 +127,7 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 	}
 
 	// 1 find or open the temporary draft
-	d, err := s.commitDraft(ctx, c, req, scope)
+	d, err := s.commitDraft(ctx, c, req, scope, commitRequestHash(req, cr.onConflict))
 	if err != nil {
 		return res, err
 	}
@@ -131,30 +135,12 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 	if err := cr.point(commitPointOpened); err != nil {
 		return res, err
 	}
-	switch d.state {
-	case core.DraftOpen:
-	case core.DraftMerged:
-		// An earlier attempt merged but its reply was lost with the
-		// idempotency record (only possible once the record expired).
-		return s.commitDone(ctx, d)
-	case core.DraftConflicted:
-		det, err := s.loadConflicts(ctx, s.pool, d)
-		if err != nil {
-			return res, err
-		}
-		det.DraftState = d.state
-		e := withDetails(cerrf(apierr.MergeConflict, "%d file(s) conflict with %s", len(det.Conflicts), det.Against), det)
-		e.Next = []string{"hum conflicts " + d.id, "hum sync " + d.id}
-		return res, e
-	default:
-		return res, closedErr(d)
-	}
 
 	// 2 write, unless an earlier attempt did
 	if d.rev == 0 {
 		if _, err := s.writeChanges(ctx, c, core.WriteChangesRequest{DraftID: d.id, ExpectedRev: 0, Message: req.Message,
 			Changes: req.Changes, Idem: req.Idem}, true); err != nil {
-			return res, s.dropCommitDraft(ctx, d.id, err)
+			return res, s.commitFailed(ctx, d.id, req.Idem, err)
 		}
 		if err := cr.point(commitPointWritten); err != nil {
 			return res, err
@@ -170,21 +156,64 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 		if coreCode(err) == apierr.MergeConflict {
 			return res, err // the draft is conflicted or abandoned already
 		}
-		return res, s.dropCommitDraft(ctx, d.id, err)
+		return res, s.commitFailed(ctx, d.id, req.Idem, err)
 	}
 	res.MergeResult = m
 	return res, nil
 }
 
-// commitDraft returns the temporary draft of this request: the one an
-// earlier attempt with the same idempotency scope opened, or a new one. A
-// new draft sends no draft.created and writes no audit row (#84).
-func (s *Service) commitDraft(ctx context.Context, c core.Caller, req core.CommitRequest, scope []string) (draftRow, error) {
+// commitRequestHash is the sha256 of the canonical commit request, kept in
+// drafts.commit_request while the commit is in flight. A retry whose body
+// differs (the idempotency record expired or was released, and the key was
+// reused for other content) must not resume the old temporary draft.
+func commitRequestHash(req core.CommitRequest, on core.OnConflict) []byte {
+	type canon struct {
+		Ref, Base, Message, Ticket string
+		OnConflict                 core.OnConflict
+		Changes                    []core.Change
+	}
+	b, err := json.Marshal(canon{Ref: "main", Base: req.Base, Message: req.Message, Ticket: req.Ticket, OnConflict: on, Changes: req.Changes})
+	if err != nil {
+		panic("pgcore: encode commit request: " + err.Error()) // plain data, cannot fail
+	}
+	sum := sha256.Sum256(b)
+	return sum[:]
+}
+
+// errCommitBusy is the non-final answer when another attempt with the same
+// idempotency key is working on the temporary draft (its lease was taken
+// over) or has finished. The client's retry gets the stored result.
+func errCommitBusy(id string) error {
+	return cerrf(apierr.IdemInProgress, "another request with this idempotency key is working on temporary draft %s or has finished; retry to get its result", id)
+}
+
+// commitDraft returns the temporary draft of this request, open and in
+// flight: the one an earlier attempt with the same idempotency scope and
+// the same request opened, or a new one. A new draft sends no
+// draft.created and writes no audit row (#84).
+func (s *Service) commitDraft(ctx context.Context, c core.Caller, req core.CommitRequest, scope []string, reqHash []byte) (draftRow, error) {
 	var key []byte
 	if req.Idem != nil && len(req.Idem.ScopeHash) > 0 {
 		key = req.Idem.ScopeHash
-		if d, ok, err := s.findCommitDraft(ctx, key); err != nil || ok {
+		if d, ok, err := s.findCommitDraft(ctx, key, reqHash); err != nil || ok {
 			return d, err
+		}
+		// The key's result is stored already (core is called again only
+		// without the API, which replays the result): open nothing.
+		if req.Idem.Encode != nil {
+			var st int16
+			err := s.pool.QueryRow(ctx, `SELECT state FROM idempotency_keys WHERE scope_hash = $1`, key).Scan(&st)
+			if err != nil && !isNoRows(err) {
+				return draftRow{}, internal(err, "read idempotency record")
+			}
+			if err == nil && st == 2 {
+				return draftRow{}, cerr(apierr.IdemInProgress, "another request with this idempotency key already finished; retry to get its result")
+			}
+		}
+	}
+	if s.commitHook != nil {
+		if err := s.commitHook(commitPointOpening); err != nil {
+			return draftRow{}, err
 		}
 	}
 	ticket := c.Ticket
@@ -203,10 +232,10 @@ func (s *Service) commitDraft(ctx context.Context, c core.Caller, req core.Commi
 			return err
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO drafts (draft_id, ref_id, base_seq, base_from, rev, state, title, owner, key_id,
-		    agent_session, agent_runtime, agent_model, ticket, last_active_at, expires_at, created_at, updated_at, kind, commit_scope)
-		  VALUES ($1, $2, $3, $4, 0, 1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $12, $12, 2, $14)`,
+		    agent_session, agent_runtime, agent_model, ticket, last_active_at, expires_at, created_at, updated_at, kind, commit_scope, commit_request)
+		  VALUES ($1, $2, $3, $4, 0, 1, $5, $6, $7, $8, $9, $10, $11, $12, $13, $12, $12, 2, $14, $15)`,
 			id, mainRefID, base, from, req.Message, c.Principal, c.KeyID, nullStr(c.AgentSession), nullStr(c.AgentRuntime),
-			nullStr(c.AgentModel), nullStr(ticket), now, now.Add(core.DraftTTL), key); err != nil {
+			nullStr(c.AgentModel), nullStr(ticket), now, now.Add(core.DraftTTL), key, reqHash); err != nil {
 			return err
 		}
 		for _, p := range scope {
@@ -217,10 +246,11 @@ func (s *Service) commitDraft(ctx context.Context, c core.Caller, req core.Commi
 		return nil
 	})
 	if isUniqueViolation(err) && key != nil {
-		// Another attempt with the same scope got there first.
-		d, ok, ferr := s.findCommitDraft(ctx, key)
+		// Another attempt with the same scope (behind the API: the same
+		// body) got there first; go on with its draft.
+		d, ok, ferr := s.findCommitDraft(ctx, key, reqHash)
 		if ferr == nil && !ok {
-			ferr = internal(err, "find temporary draft")
+			ferr = errCommitBusy("")
 		}
 		return d, ferr
 	}
@@ -230,15 +260,37 @@ func (s *Service) commitDraft(ctx context.Context, c core.Caller, req core.Commi
 	return s.loadDraft(ctx, s.pool, id, false)
 }
 
-func (s *Service) findCommitDraft(ctx context.Context, key []byte) (draftRow, bool, error) {
-	d, err := scanDraft(s.pool.QueryRow(ctx, `SELECT `+draftColumns+` FROM drafts d WHERE d.commit_scope = $1 AND d.kind = 2`, key))
+// findCommitDraft finds the in-flight temporary draft of an idempotency
+// scope. Every way out of the commit (merged, unchanged, conflicted,
+// abandoned, expired) clears commit_scope in the same transaction, so a
+// draft found here is open. One whose recorded request differs from this
+// one belongs to an earlier request with the same key that never got a
+// final result (its idempotency record expired, or was released after a
+// non-final error): it is not resumed but let go (scope cleared, abandoned
+// so it does not sit hidden for 14 days; restorable as usual) and ok is
+// false, so the caller opens a new draft.
+func (s *Service) findCommitDraft(ctx context.Context, key, reqHash []byte) (draftRow, bool, error) {
+	var id string
+	var state int16
+	var rh []byte
+	err := s.pool.QueryRow(ctx, `SELECT draft_id, state, commit_request FROM drafts WHERE commit_scope = $1 AND kind = 2`, key).Scan(&id, &state, &rh)
 	if isNoRows(err) {
-		return d, false, nil
+		return draftRow{}, false, nil
 	}
 	if err != nil {
-		return d, false, internal(err, "find temporary draft")
+		return draftRow{}, false, internal(err, "find temporary draft")
 	}
-	return d, true, nil
+	if core.DraftState(state) != core.DraftOpen || !bytes.Equal(rh, reqHash) {
+		if _, err := s.pool.Exec(ctx, `UPDATE drafts SET commit_scope = NULL, commit_request = NULL,
+		    state = CASE WHEN state = 1 THEN 6 ELSE state END,
+		    closed_at = CASE WHEN state = 1 THEN $3 ELSE closed_at END, updated_at = $3
+		  WHERE draft_id = $1 AND commit_scope = $2`, id, key, s.now()); err != nil {
+			return draftRow{}, false, internal(err, "release temporary draft")
+		}
+		return draftRow{}, false, nil
+	}
+	d, err := s.loadDraft(ctx, s.pool, id, false)
+	return d, err == nil, err
 }
 
 // mainBase resolves "" | "main" | "main@N" against main's head.
@@ -256,32 +308,42 @@ func mainBase(b string, head int64) (int64, int16, error) {
 	return 0, 0, cerrf(apierr.InvalidArgument, "base %q is not supported (use main or main@N)", b)
 }
 
-// dropCommitDraft abandons the temporary draft when the commit failed for
-// good (the error would be stored as the idempotent reply), so it does not
-// sit open for 14 days. Retryable failures (REF_MOVED, 5xx, ...) keep it for
-// the retry. The draft was never announced, so no event is sent. Returns
-// cause.
-func (s *Service) dropCommitDraft(ctx context.Context, id string, cause error) error {
-	code := coreCode(cause)
-	if !finalOutcome(apierr.HTTPStatus(code), cause) {
+// commitFailed handles an error of the write or merge step and returns
+// what the commit answers:
+//
+//   - REV_MISMATCH, DRAFT_CLOSED: another attempt with the same key moved
+//     the draft (it took over the lease). The draft is that attempt's to
+//     finish, so it is left alone and the answer is the non-final
+//     IDEM_IN_PROGRESS; the retry gets the stored result.
+//   - IDEM_IN_PROGRESS: another attempt stored the key's result first and
+//     this transaction rolled back. If the key is done and this draft is
+//     still in flight under it, the draft is a leftover of the race and is
+//     abandoned.
+//   - Any other final error (stored as the idempotent reply): the draft is
+//     abandoned so it does not sit open for 14 days.
+//   - Retryable errors (REF_MOVED, 5xx, ...) keep the draft for the retry.
+//
+// The draft was never announced, so nothing here sends an event.
+func (s *Service) commitFailed(ctx context.Context, id string, idem *core.Idempotency, cause error) error {
+	switch coreCode(cause) {
+	case apierr.RevMismatch, apierr.DraftClosed:
+		return errCommitBusy(id)
+	case apierr.IdemInProgress:
+		if idem != nil && len(idem.ScopeHash) > 0 {
+			s.dropCommitDraft(ctx, id, ` AND commit_scope = $3 AND EXISTS (SELECT 1 FROM idempotency_keys WHERE scope_hash = $3 AND state = 2)`, idem.ScopeHash)
+		}
 		return cause
 	}
-	now := s.now()
-	_, _ = s.pool.Exec(context.WithoutCancel(ctx), `UPDATE drafts SET state = 6, closed_at = $2, updated_at = $2
-	  WHERE draft_id = $1 AND kind = 2 AND state IN (1, 4)`, id, now)
+	if finalOutcome(apierr.HTTPStatus(coreCode(cause)), cause) {
+		s.dropCommitDraft(ctx, id, ``)
+	}
 	return cause
 }
 
-// commitDone rebuilds the reply of a temporary draft that is already merged.
-func (s *Service) commitDone(ctx context.Context, d draftRow) (core.CommitResult, error) {
-	res := core.CommitResult{DraftID: d.id, MergeResult: core.MergeResult{Ref: "main", Seq: d.mergedSeq, Unchanged: d.unchanged,
-		AutoMerged: []core.AutoMergedFile{}, Dropped: []string{}, Attempts: 1}}
-	if !d.unchanged {
-		var hb []byte
-		if err := s.pool.QueryRow(ctx, `SELECT hash FROM changesets WHERE ref_id = 1 AND seq = $1`, d.mergedSeq).Scan(&hb); err != nil {
-			return res, internal(err, "read changeset")
-		}
-		res.ChangesetHash = mustHash(hb)
-	}
-	return res, nil
+// dropCommitDraft abandons a temporary draft that is still in flight and
+// lets go of its idempotency scope. extra narrows the update ($3 on).
+func (s *Service) dropCommitDraft(ctx context.Context, id, extra string, args ...any) {
+	now := s.now()
+	_, _ = s.pool.Exec(context.WithoutCancel(ctx), `UPDATE drafts SET state = 6, closed_at = $2, updated_at = $2, commit_scope = NULL, commit_request = NULL
+	  WHERE draft_id = $1 AND kind = 2 AND state = 1 AND commit_request IS NOT NULL`+extra, append([]any{id, now}, args...)...)
 }

@@ -187,8 +187,9 @@ func TestCommitRetryAfterCrash(t *testing.T) {
 			if r.DraftID != first.DraftID || r.Seq != 1 || r.Unchanged {
 				t.Fatalf("retry %+v, first draft %s", r, first.DraftID)
 			}
-			if n := e.count(`SELECT count(*) FROM drafts WHERE kind = 2 AND commit_scope = $1`, idem.ScopeHash); n != 1 {
-				t.Fatalf("%d temporary drafts for one key", n)
+			// merged: the draft let go of the key's scope (B2)
+			if n := e.count(`SELECT count(*) FROM drafts WHERE kind = 2 AND commit_scope IS NULL AND commit_request IS NULL`); n != 1 {
+				t.Fatalf("%d temporary drafts out of the commit", n)
 			}
 			if n := e.count(`SELECT count(*) FROM drafts`); n != 1 {
 				t.Fatalf("%d drafts", n)
@@ -200,12 +201,10 @@ func TestCommitRetryAfterCrash(t *testing.T) {
 				t.Fatalf("idem row %d %d", st, status)
 			}
 			// What core does if the call reaches it again (the API replays
-			// the stored reply instead): the same answer, nothing new.
-			again := e.directCommit(svc, req)
-			if again.DraftID != r.DraftID || again.Seq != r.Seq || again.ChangesetHash != r.ChangesetHash {
-				t.Fatalf("again %+v vs %+v", again, r)
-			}
-			if e.head() != 1 || e.count(`SELECT count(*) FROM changesets`) != 1 {
+			// the stored reply instead): IDEM_IN_PROGRESS, nothing new.
+			_, err = e.svc.Commit(e.ctx, svc, req)
+			wantCode(t, err, apierr.IdemInProgress)
+			if e.head() != 1 || e.count(`SELECT count(*) FROM changesets`) != 1 || e.count(`SELECT count(*) FROM drafts`) != 1 {
 				t.Fatalf("head %d", e.head())
 			}
 			if got := e.eventTypes(r.DraftID); !slices.Equal(got, []string{string(core.EventChangesetMerged)}) {
