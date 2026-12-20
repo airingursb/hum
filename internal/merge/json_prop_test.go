@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -241,7 +242,7 @@ func (g *propGen) value(depth int) any {
 		return g.scalar()
 	}
 	if g.r.Intn(3) == 0 {
-		return g.items() // under a key other than "items": compared whole
+		return g.items(1) // under a key other than "items": compared whole
 	}
 	return g.object(depth + 1)
 }
@@ -252,14 +253,15 @@ func (g *propGen) object(depth int) map[string]any {
 		m[g.key()] = g.value(depth)
 	}
 	if depth == 0 && g.r.Intn(3) > 0 {
-		m["items"] = g.items()
+		m["items"] = g.items(0)
 	}
 	return m
 }
 
 // items is a keyed array, now and then one that is not: a duplicate id, an
-// id that is not a string or number, an element that is not an object.
-func (g *propGen) items() []any {
+// id that is not a string or number, an element that is not an object. At
+// depth 0 an element sometimes has a keyed array "items" of its own.
+func (g *propGen) items(depth int) []any {
 	n := g.r.Intn(5)
 	out := make([]any, 0, n+1)
 	strIDs := g.r.Intn(3) == 0
@@ -268,7 +270,11 @@ func (g *propGen) items() []any {
 		if strIDs {
 			id = fmt.Sprint("s", i)
 		}
-		out = append(out, map[string]any{"id": id, "v": g.scalar()})
+		e := map[string]any{"id": id, "v": g.scalar()}
+		if depth == 0 && g.r.Intn(3) == 0 {
+			e["items"] = g.items(depth + 1)
+		}
+		out = append(out, e)
 	}
 	g.r.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
 	if n > 0 && g.r.Intn(10) == 0 {
@@ -433,6 +439,113 @@ func (g *propGen) roughen(b []byte, nl string) []byte {
 		}
 	}
 	return out
+}
+
+// leadCommas moves every comma that ends a line to the start of the next
+// one, after its indentation: `1,\n  "b"` becomes `1\n  , "b"`.
+func leadCommas(b []byte, nl string) []byte {
+	var out []byte
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		switch {
+		case c == '"':
+			j := i + 1
+			for ; b[j] != '"'; j++ {
+				if b[j] == '\\' {
+					j++
+				}
+			}
+			out = append(out, b[i:j+1]...)
+			i = j
+		case c == ',' && bytes.HasPrefix(b[i+1:], []byte(nl)):
+			j := i + 1 + len(nl)
+			for j < len(b) && (b[j] == ' ' || b[j] == '\t') {
+				j++
+			}
+			out = append(out, nl...)
+			out = append(out, b[i+1+len(nl):j]...)
+			out = append(out, ", "...)
+			i = j - 1
+		default:
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// wantOrder is the exact element order of a merged keyed array, worked out
+// apart from mergeOrder: start from the leading side's ids; walk the other
+// side's, and put each id the leading side lacks right after the last id
+// the walk passed (or first); then drop the ids not kept.
+func wantOrder(lead, other []string, kept map[string]bool) []string {
+	res := slices.Clone(lead)
+	at := -1
+	for _, id := range other {
+		if i := slices.Index(res, id); i >= 0 {
+			at = i
+			continue
+		}
+		at++
+		res = slices.Insert(res, at, id)
+	}
+	return slices.DeleteFunc(res, func(id string) bool { return !kept[id] })
+}
+
+// checkOrder walks the merged value o alongside base, target and draft (all
+// normalised) and checks the exact element order of every keyed array the
+// four have at the same place: the leading side's order (target's, or the
+// draft's when only the draft moved elements, see json.go) with the other
+// side's new elements after their neighbour; an element both added stays at
+// the leading side's place.
+func checkOrder(o, b, t, d any) error {
+	switch ox := o.(type) {
+	case map[string]any:
+		bm, ok1 := b.(map[string]any)
+		tm, ok2 := t.(map[string]any)
+		dm, ok3 := d.(map[string]any)
+		if !ok1 || !ok2 || !ok3 {
+			return nil
+		}
+		for k, v := range ox {
+			bv, ok1 := bm[k]
+			tv, ok2 := tm[k]
+			dv, ok3 := dm[k]
+			if ok1 && ok2 && ok3 {
+				if err := checkOrder(v, bv, tv, dv); err != nil {
+					return fmt.Errorf("%s%w", jsonKeyPath(k), err)
+				}
+			}
+		}
+	case keyedList:
+		bk, ok1 := b.(keyedList)
+		tk, ok2 := t.(keyedList)
+		dk, ok3 := d.(keyedList)
+		if !ok1 || !ok2 || !ok3 {
+			return nil
+		}
+		lead, other := tk.ids, dk.ids
+		if !sameRel(bk.ids, dk.ids) && sameRel(bk.ids, tk.ids) {
+			lead, other = dk.ids, tk.ids
+		}
+		kept := map[string]bool{}
+		for _, id := range ox.ids {
+			kept[id] = true
+		}
+		if want := wantOrder(lead, other, kept); !slices.Equal(ox.ids, want) {
+			return fmt.Errorf(": element order %v, want %v (base %v, target %v, draft %v)", ox.ids, want, bk.ids, tk.ids, dk.ids)
+		}
+		for _, id := range ox.ids {
+			be, ok1 := bk.elem[id]
+			te, ok2 := tk.elem[id]
+			de, ok3 := dk.elem[id]
+			if ok1 && ok2 && ok3 {
+				if err := checkOrder(ox.elem[id], be, te, de); err != nil {
+					return fmt.Errorf("[%s]%w", id, err)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // checkKept walks out alongside target, base and draft: a value the draft
@@ -658,7 +771,7 @@ func checkHunkSide(doc []byte, st propStyle, layout bool, path string, r core.Li
 func TestMergeJSONProperties(t *testing.T) {
 	g := &propGen{r: rand.New(rand.NewSource(179))}
 	base2 := propStyle{indent: "  ", nl: "\n", html: true}
-	var clean, conflicted, merged, keyedMerged, draftMoved, orderConflicts, rough, verbatimDraft, notKeyed, scalarOnly int
+	var clean, conflicted, merged, keyedMerged, draftMoved, orderConflicts, rough, leading, verbatimDraft, notKeyed, scalarOnly, nestedKeyed int
 	for i := 0; i < 6000; i++ {
 		bv := g.object(0)
 		tv, dv := clone(bv).(map[string]any), clone(bv).(map[string]any)
@@ -680,7 +793,12 @@ func TestMergeJSONProperties(t *testing.T) {
 		isRough := g.r.Intn(4) == 0
 		if isRough {
 			rough++
-			target = g.roughen(target, tst.nl)
+			if g.r.Intn(2) == 0 {
+				leading++
+				target = leadCommas(target, tst.nl)
+			} else {
+				target = g.roughen(target, tst.nl)
+			}
 		}
 
 		nb, nt, nd := decodeNorm(t, base, ""), decodeNorm(t, target, ""), decodeNorm(t, draft, "")
@@ -700,6 +818,11 @@ func TestMergeJSONProperties(t *testing.T) {
 		}
 		if ok == wantConflict {
 			fail("ok=%v, reference conflict=%v", ok, wantConflict)
+		}
+		// The outcome is the json merge's own: its last check on the
+		// output (writtenAs) never had to fall back to the text merge.
+		if _, _, _, _, done := mergeJSON(propOpts, base, target, draft); !done {
+			fail("json merge fell back to the text merge")
 		}
 
 		// Element order of $.items: the side that moved elements leads.
@@ -759,13 +882,21 @@ func TestMergeJSONProperties(t *testing.T) {
 			if !reflect.DeepEqual(toSet(got), toSet(want)) {
 				fail("merged value differs from reference")
 			}
-			if oi, ok := got.(map[string]any)["items"].(keyedList); keyed && ok {
-				lead := ti.ids
-				if dMoved && !tMoved {
-					lead = di.ids
-				}
-				if !sameRel(oi.ids, lead) {
-					fail("items order %v does not follow %v", oi.ids, lead)
+			if err := checkOrder(got, nb, nt, nd); err != nil {
+				fail("$%v", err)
+			}
+			if keyed {
+				for _, id := range bi.ids {
+					inner := func(k keyedList) any {
+						if e, ok := k.elem[id].(map[string]any); ok {
+							return e["items"]
+						}
+						return nil
+					}
+					if _, ok := inner(bi).(keyedList); ok && !reflect.DeepEqual(inner(bi), inner(ti)) && !reflect.DeepEqual(inner(bi), inner(di)) {
+						nestedKeyed++ // a nested keyed array both sides changed
+						break
+					}
 				}
 			}
 			// Unchanged regions keep their bytes (target identical to base
@@ -811,9 +942,9 @@ func TestMergeJSONProperties(t *testing.T) {
 			fail("not symmetric: %v %q", sok, sout)
 		}
 	}
-	t.Logf("%d clean (%d both sides changed, %d both changed items, %d kept a draft-only move, %d with the draft in target's layout, %d line-checked), %d conflicted (%d on element order); %d rough targets, %d unkeyed items",
-		clean, merged, keyedMerged, draftMoved, verbatimDraft, scalarOnly, conflicted, orderConflicts, rough, notKeyed)
-	if clean < 1000 || conflicted < 500 || merged < 500 || keyedMerged < 100 || draftMoved < 50 || orderConflicts < 10 || verbatimDraft < 300 || notKeyed < 50 || scalarOnly < 300 {
+	t.Logf("%d clean (%d both sides changed, %d both changed items, %d both changed a nested items, %d kept a draft-only move, %d with the draft in target's layout, %d line-checked), %d conflicted (%d on element order); %d rough targets (%d leading commas), %d unkeyed items",
+		clean, merged, keyedMerged, nestedKeyed, draftMoved, verbatimDraft, scalarOnly, conflicted, orderConflicts, rough, leading, notKeyed)
+	if clean < 1000 || conflicted < 500 || merged < 500 || keyedMerged < 100 || nestedKeyed < 20 || draftMoved < 50 || orderConflicts < 10 || verbatimDraft < 300 || notKeyed < 50 || scalarOnly < 300 || leading < 300 {
 		t.Fatal("generator too one-sided")
 	}
 }

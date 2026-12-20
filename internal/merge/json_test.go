@@ -234,6 +234,24 @@ func TestMergeJSONTable(t *testing.T) {
 			want: `{"scopes": [{"id": "c"}, {"id": "t"}, {"id": "b"}, {"id": "a"}, {"id": "d"}]}`,
 		},
 		{
+			// On purpose: adding is not moving, so the element goes where
+			// target has it.
+			name:   "keyed array: both added the same element at different places",
+			opts:   scopesByID,
+			base:   `{"scopes": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}`,
+			target: `{"scopes": [{"id": "a"}, {"id": "n", "v": 1}, {"id": "b"}, {"id": "c"}]}`,
+			draft:  `{"scopes": [{"id": "a"}, {"id": "b"}, {"id": "c"}, {"id": "n", "v": 1}], "x": 1}`,
+			want:   `{"scopes": [{"id": "a"}, {"id": "n", "v": 1}, {"id": "b"}, {"id": "c"}], "x": 1}`,
+		},
+		{
+			name:   "keyed array: both added the same element, only the draft moved",
+			opts:   scopesByID,
+			base:   `{"scopes": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}`,
+			target: `{"scopes": [{"id": "a"}, {"id": "n", "v": 1}, {"id": "b"}, {"id": "c"}]}`,
+			draft:  `{"scopes": [{"id": "c"}, {"id": "a"}, {"id": "b"}, {"id": "n", "v": 1}]}`,
+			want:   `{"scopes": [{"id": "c"}, {"id": "a"}, {"id": "b"}, {"id": "n", "v": 1}]}`,
+		},
+		{
 			name:   "keyed array: both moved elements the same way",
 			opts:   scopesByID,
 			base:   `{"scopes": [{"id": "a", "v": 1}, {"id": "b", "v": 2}, {"id": "c", "v": 3}]}`,
@@ -546,6 +564,177 @@ func TestMergeJSONFallsBackToText(t *testing.T) {
 			t.Fatalf("%s: json %q %v %+v, text %q %v %+v", c.name, got, ok, h, want, wok, wh)
 		}
 	}
+}
+
+// mjClean is mj for a merge that must come out clean from the json merge
+// itself (not from the fallback to the text merge).
+func mjClean(t *testing.T, opts MergeOptions, base, target, draft, want string) {
+	t.Helper()
+	if _, ok, _, _, done := mergeJSON(opts, []byte(base), []byte(target), []byte(draft)); !done || !ok {
+		t.Fatalf("json merge: done=%v ok=%v", done, ok)
+	}
+	out, ok, _, paths := mj(t, opts, base, target, draft)
+	if !ok || out != want {
+		t.Fatalf("ok=%v paths=%v\n%q\nwant\n%q", ok, paths, out, want)
+	}
+}
+
+// Target writes the comma at the start of the next line ("\n  , "). A
+// separator borrowed from it must not get a second comma before the break.
+func TestMergeJSONLeadingCommas(t *testing.T) {
+	const base = "{\n  \"a\": 1\n  , \"b\": 2\n  , \"c\": 3\n}\n"
+	cases := []struct {
+		name                string
+		opts                MergeOptions
+		base, target, draft string
+		want                string
+	}{
+		{
+			name:   "member added at the end",
+			base:   base,
+			target: "{\n  \"a\": 10\n  , \"b\": 2\n  , \"c\": 3\n}\n",
+			draft:  "{\n  \"a\": 1\n  , \"b\": 2\n  , \"c\": 3\n  , \"d\": 4\n}\n",
+			want:   "{\n  \"a\": 10\n  , \"b\": 2\n  , \"c\": 3\n  , \"d\": 4\n}\n",
+		},
+		{
+			name:   "member added in the middle, draft compact",
+			base:   base,
+			target: "{\n  \"a\": 10\n  , \"b\": 2\n  , \"c\": 3\n}\n",
+			draft:  `{"a":1,"n":{"x":[1]},"b":2,"c":3}`,
+			want:   "{\n  \"a\": 10\n  , \"n\": {\n    \"x\": [\n      1\n    ]\n  }\n  , \"b\": 2\n  , \"c\": 3\n}\n",
+		},
+		{
+			// Target's object has one member, so no separator of its own:
+			// the document's leading-comma style is used.
+			name:   "member added to a one-member object",
+			base:   "{\n  \"x\": {\n    \"a\": 1\n  }\n  , \"y\": 2\n}\n",
+			target: "{\n  \"x\": {\n    \"a\": 1\n  }\n  , \"y\": 20\n}\n",
+			draft:  "{\n  \"x\": {\n    \"a\": 1\n    , \"b\": 2\n  }\n  , \"y\": 2\n}\n",
+			want:   "{\n  \"x\": {\n    \"a\": 1\n    , \"b\": 2\n  }\n  , \"y\": 20\n}\n",
+		},
+		{
+			name:   "first member deleted",
+			base:   base,
+			target: "{\n  \"a\": 1\n  , \"b\": 2\n  , \"c\": 30\n}\n",
+			draft:  "{\n  \"b\": 2\n  , \"c\": 3\n}\n",
+			want:   "{\n  \"b\": 2\n  , \"c\": 30\n}\n",
+		},
+		{
+			name:   "last member deleted",
+			base:   base,
+			target: "{\n  \"a\": 10\n  , \"b\": 2\n  , \"c\": 3\n}\n",
+			draft:  "{\n  \"a\": 1\n  , \"b\": 2\n}\n",
+			want:   "{\n  \"a\": 10\n  , \"b\": 2\n}\n",
+		},
+		{
+			name:   "keyed array: element moved first and one appended",
+			opts:   scopesByID,
+			base:   "{ \"scopes\":\n  [ {\"id\": \"a\"}\n  , {\"id\": \"b\"}\n  ]\n, \"n\": 0\n}\n",
+			target: "{ \"scopes\":\n  [ {\"id\": \"a\"}\n  , {\"id\": \"b\"}\n  ]\n, \"n\": 1\n}\n",
+			draft:  "{ \"scopes\":\n  [ {\"id\": \"b\"}\n  , {\"id\": \"a\"}\n  , {\"id\": \"c\"}\n  ]\n, \"n\": 0\n}\n",
+			want:   "{ \"scopes\":\n  [ {\"id\": \"b\"}\n  , {\"id\": \"a\"}\n  , {\"id\": \"c\"}\n  ]\n, \"n\": 1\n}\n",
+		},
+		{
+			name:   "CRLF",
+			base:   strings.ReplaceAll(base, "\n", "\r\n"),
+			target: "{\r\n  \"a\": 10\r\n  , \"b\": 2\r\n  , \"c\": 3\r\n}\r\n",
+			draft:  "{\r\n  \"a\": 1\r\n  , \"b\": 2\r\n  , \"c\": 3\r\n  , \"d\": 4\r\n}\r\n",
+			want:   "{\r\n  \"a\": 10\r\n  , \"b\": 2\r\n  , \"c\": 3\r\n  , \"d\": 4\r\n}\r\n",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mjClean(t, c.opts, c.base, c.target, c.draft, c.want)
+		})
+	}
+}
+
+// Line endings: a document's own is that of its first line break; a value
+// rewritten into a target object or array gets that node's line endings.
+func TestMergeJSONLineEndings(t *testing.T) {
+	for _, c := range []struct{ src, nl string }{
+		{"{\n  \"a\": 1\n}\r\n", "\n"},
+		{"{\r\n  \"a\": 1\n}\n", "\r\n"},
+		{"{\"a\": 1}", "\n"},
+	} {
+		root, _ := parseJSONDoc([]byte(c.src), sideTarget)
+		if got := detectStyle([]byte(c.src), root).nl; got != c.nl {
+			t.Errorf("detectStyle(%q).nl = %q, want %q", c.src, got, c.nl)
+		}
+	}
+	cases := []struct{ name, base, target, draft, want string }{
+		{
+			// One stray CRLF at the end does not make new values CRLF.
+			name:   "LF with a final CRLF",
+			base:   "{\n  \"a\": 1,\n  \"b\": 2\n}\r\n",
+			target: "{\n  \"a\": 10,\n  \"b\": 2\n}\r\n",
+			draft:  `{"a":1,"b":2,"c":{"x":[1]}}`,
+			want:   "{\n  \"a\": 10,\n  \"b\": 2,\n  \"c\": {\n    \"x\": [\n      1\n    ]\n  }\n}\r\n",
+		},
+		{
+			name:   "CRLF document with an LF object inside",
+			base:   "{\r\n  \"a\": 1,\r\n  \"o\": {\n    \"p\": 1\n  }\r\n}\r\n",
+			target: "{\r\n  \"a\": 10,\r\n  \"o\": {\n    \"p\": 1\n  }\r\n}\r\n",
+			draft:  `{"a":1,"o":{"p":1,"q":{"r":1}},"z":{"y":1}}`,
+			want:   "{\r\n  \"a\": 10,\r\n  \"o\": {\n    \"p\": 1,\n    \"q\": {\n      \"r\": 1\n    }\n  },\r\n  \"z\": {\r\n    \"y\": 1\r\n  }\r\n}\r\n",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mjClean(t, MergeOptions{}, c.base, c.target, c.draft, c.want)
+		})
+	}
+}
+
+// The written output is checked last: if it is not valid JSON, or is but not
+// the merged value, the merge falls back to the text merge.
+func TestMergeJSONChecksOutput(t *testing.T) {
+	res, _ := parseJSONDoc([]byte(`{"a": [1, 2], "s": "é"}`), sideMerged)
+	for _, c := range []struct {
+		out  string
+		want bool
+	}{
+		{`{"a": [1, 2], "s": "é"}`, true},
+		{"{\"s\":\"\\u00e9\",\n \"a\":[1,2]}\n", true}, // layout, key order, escapes
+		{`{"a": [2, 1], "s": "é"}`, false},             // element order
+		{`{"a": [1, 2], "s": "e"}`, false},
+		{`{"a": [1, 2]}`, false},
+		{`{"a": [1, 2], "s": "é",}`, false},          // not JSON
+		{`{"a": [1, 2], , "s": "é"}`, false},         // not JSON
+		{`{"a": [1, 2], "s": "é", "s": "é"}`, false}, // duplicate key
+		{`[{"a": [1, 2], "s": "é"}]`, false},
+	} {
+		if got := writtenAs([]byte(c.out), res); got != c.want {
+			t.Errorf("writtenAs(%q) = %v, want %v", c.out, got, c.want)
+		}
+	}
+
+	// A clean merge whose output got mangled falls back to the text merge.
+	const base = "{\n  \"a\": 1\n  , \"b\": 2\n  , \"c\": 3\n}\n"
+	const target = "{\n  \"a\": 10\n  , \"b\": 2\n  , \"c\": 3\n}\n"
+	const draft = "{\n  \"a\": 1\n  , \"b\": 2\n  , \"c\": 3\n  , \"d\": 4\n}\n"
+	defer func() { testMangleJSON = nil }()
+	for name, mangle := range map[string]func([]byte) []byte{
+		// What the writer did before leading commas were handled.
+		"double comma": func(b []byte) []byte { return bytes.Replace(b, []byte("\n  , \"d\""), []byte(",\n  , \"d\""), 1) },
+		"other value":  func(b []byte) []byte { return bytes.Replace(b, []byte(": 4"), []byte(": 5"), 1) },
+		"dup key":      func(b []byte) []byte { return bytes.Replace(b, []byte("\"d\""), []byte("\"a\""), 1) },
+	} {
+		testMangleJSON = mangle
+		if _, _, _, _, done := mergeJSON(MergeOptions{}, []byte(base), []byte(target), []byte(draft)); done {
+			t.Fatalf("%s: mangled output returned", name)
+		}
+		got, ok, h, err := Merger{}.Merge3(core.StrategyJSON, []byte(base), []byte(target), []byte(draft))
+		want, wok, wh, _ := Merger{}.Merge3(core.StrategyText, []byte(base), []byte(target), []byte(draft))
+		if err != nil || ok != wok || !bytes.Equal(got, want) || !reflect.DeepEqual(h, wh) {
+			t.Fatalf("%s: json %q %v %+v, text %q %v %+v", name, got, ok, h, want, wok, wh)
+		}
+		if ok && !json.Valid(got) {
+			t.Fatalf("%s: fallback output not JSON: %q", name, got)
+		}
+	}
+	testMangleJSON = nil
+	mjClean(t, MergeOptions{}, base, target, draft, "{\n  \"a\": 10\n  , \"b\": 2\n  , \"c\": 3\n  , \"d\": 4\n}\n")
 }
 
 func TestMerge3WithOptionsOnlyForJSON(t *testing.T) {

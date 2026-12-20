@@ -36,7 +36,10 @@ import (
 // the draft have are in a different order), the draft's order is used and
 // target's new elements go after the target element before them; when both
 // sides moved elements and the elements they share end up in a different
-// order, the whole array is a conflict.
+// order, the whole array is a conflict. An element both sides added (same
+// key, same value) at different places goes where the leading side has it,
+// target's unless only the draft moved elements: on purpose, adding is not
+// moving, and target is what is already there.
 //
 // Output bytes: a value taken unchanged from target is copied from target
 // byte for byte, whatever its layout, and so is whatever precedes and
@@ -49,7 +52,10 @@ import (
 // taken from the draft are copied from the draft byte for byte when the
 // draft is written in the same style as target (see jstyle); otherwise they
 // are rewritten in target's style: indent unit (or compact), the text
-// between key and value, line endings. When target or the draft is
+// between key and value, line endings (those of the target object or array
+// the value goes into; at the top level, target's first line ending). A
+// separator borrowed in leading-comma style ("\n  , ") keeps its comma after
+// the line break. When target or the draft is
 // byte-identical to base, or the two are identical (Merge3With), or the
 // merged value is one side's whole top-level value, that side's bytes are
 // returned as is.
@@ -57,7 +63,9 @@ import (
 // If any side is not valid JSON, has a top-level value that is not an object
 // or an array, or has an object with a duplicate key, or the three sides
 // together have more than maxJSONNodes values, the merge falls back to the
-// line-based text merge.
+// line-based text merge. So does a clean merge whose written output is not
+// valid JSON or does not parse back to the merged value (a last check; see
+// writtenAs).
 //
 // Each conflict is one hunk: the lines the conflicting member (key and value,
 // or array element) spans in each side. A side where it is absent has an
@@ -393,7 +401,9 @@ func union(b, t, d []string) []string {
 
 // mergeOrder orders the ids kept: the leading side's order (tIDs, usually
 // target's), with ids only the other side (dIDs) has placed after the
-// nearest id before them that the leading side also has.
+// nearest id before them that the leading side also has. An id both sides
+// have keeps the leading side's place, also when both added it (see the top
+// of this file).
 func mergeOrder(tIDs, dIDs []string, kept map[string]bool) []string {
 	tPos := make(map[string]int, len(tIDs))
 	for i, id := range tIDs {
@@ -581,18 +591,27 @@ func jsonKeyPath(k string) string {
 
 // jstyle is how target is written.
 type jstyle struct {
-	nl      string // line ending
+	nl      string // line ending: that of the first line break
 	lead    string // indentation of the line the top-level value starts on
 	indent  string // one level
 	colon   string // between a key and its value
 	comma   string // between members written on one line
 	compact bool   // the whole document on one line
+	// leadComma: the first separator that spans lines has its comma after
+	// the line break ("\n  , "); it is that separator's text from the comma
+	// on (", "), else "".
+	leadComma string
 }
 
 func detectStyle(src []byte, root *jnode) jstyle {
-	st := jstyle{nl: "\n", indent: "  ", colon: ": ", comma: ","}
-	if bytes.Contains(src, []byte("\r\n")) {
-		st.nl = "\r\n"
+	st := jstyle{nl: lineEnding(src), indent: "  ", colon: ": ", comma: ","}
+	if st.nl == "" {
+		st.nl = "\n"
+	}
+	if sep := firstBrokenSep(src, root); sep != nil {
+		if c := bytes.IndexByte(sep, ','); c > bytes.LastIndexByte(sep, '\n') {
+			st.leadComma = string(sep[c:])
+		}
 	}
 	ls := bytes.LastIndexByte(src[:root.start], '\n') + 1
 	if lead := src[ls:root.start]; isBlank(lead) {
@@ -623,6 +642,56 @@ func detectStyle(src []byte, root *jnode) jstyle {
 		}
 	}
 	return st
+}
+
+// lineEnding is the line ending of the first line break in b ("\r\n" or
+// "\n"), or "" when b has none. A document with mixed line endings is taken
+// to use its first one.
+func lineEnding(b []byte) string {
+	i := bytes.IndexByte(b, '\n')
+	switch {
+	case i < 0:
+		return ""
+	case i > 0 && b[i-1] == '\r':
+		return "\r\n"
+	}
+	return "\n"
+}
+
+// firstBrokenSep is the first text between two members (in n, then inside
+// its members, in order) that has a line break, or nil.
+func firstBrokenSep(src []byte, n *jnode) []byte {
+	for i := 0; i+1 < len(n.vals); i++ {
+		if sep := src[n.vals[i].end:n.vals[i+1].mstart]; bytes.IndexByte(sep, '\n') >= 0 {
+			return sep
+		}
+	}
+	for _, v := range n.vals {
+		if sep := firstBrokenSep(src, v); sep != nil {
+			return sep
+		}
+	}
+	return nil
+}
+
+// joinSep is the separator sep between two members with any blank lines
+// dropped: the text after its last line break, with the comma and that line
+// break before it. A separator whose comma comes after the line break
+// (leading-comma style, "\n  , ") keeps its comma where it is: putting one
+// before the line break too would make two.
+func joinSep(sep []byte) []byte {
+	q := bytes.LastIndexByte(sep, '\n')
+	if q < 0 {
+		return sep
+	}
+	nl := "\n"
+	if q > 0 && sep[q-1] == '\r' {
+		nl = "\r\n"
+	}
+	if bytes.IndexByte(sep, ',') > q {
+		return append([]byte(nl), sep[q+1:]...)
+	}
+	return append([]byte(","+nl), sep[q+1:]...)
 }
 
 func isBlank(b []byte) bool {
@@ -666,7 +735,10 @@ type jwriter struct {
 	st            jstyle // target's style, for values rewritten
 	target, draft []byte
 	draftVerbatim bool // the draft is in target's style: copy its values
-	buf           bytes.Buffer
+	// nl is the line ending values are rewritten with: that of the target
+	// node they are written into (see splice), else st.nl.
+	nl  string
+	buf bytes.Buffer
 }
 
 // value writes n at nesting depth; oneLine is set inside a value written on
@@ -692,36 +764,45 @@ func (w *jwriter) value(n *jnode, depth int, oneLine bool) {
 // target, else the one after the member before it, else target's first
 // separator without blank lines (with one member: target's one-line
 // separator, or for a node on several lines a comma and the line break and
-// indent before that member).
+// indent before that member; in a leading-comma document, the line break and
+// indent, then the comma). Separators in leading-comma style ("\n  , ") keep
+// their comma after the line break (see joinSep). Values rewritten inside
+// the node get the node's line ending.
 func (w *jwriter) splice(n *jnode, depth int) {
 	src, orig, oidx := w.target, n.mi.orig, n.mi.oidx
 	tv := orig.vals
 	last := len(tv) - 1
 	oneLine := bytes.IndexByte(src[orig.start:orig.end], '\n') < 0
+	if nl := lineEnding(src[orig.start:orig.end]); nl != "" {
+		defer func(old string) { w.nl = old }(w.nl)
+		w.nl = nl
+	}
 	prefix := src[orig.start:tv[0].mstart]
 	sepAfter := func(j int) []byte { return src[tv[j].end:tv[j+1].mstart] }
 	// defSep: target's first separator, or the text before its only member,
 	// with a comma and less any blank lines.
 	var defSep []byte
-	if last > 0 {
-		defSep = sepAfter(0)
-	} else if !oneLine {
-		defSep = prefix[1:]
-	}
-	if q := bytes.LastIndexByte(defSep, '\n'); q >= 0 {
-		nl := "\n"
-		if q > 0 && defSep[q-1] == '\r' {
-			nl = "\r\n"
+	switch {
+	case last > 0:
+		defSep = joinSep(sepAfter(0))
+	case !oneLine && bytes.IndexByte(prefix, '\n') >= 0:
+		// prefix has no comma: joinSep puts one before the break (",\n  ").
+		defSep = joinSep(prefix[1:])
+		if w.st.leadComma != "" {
+			// After the indent instead: "\n  , ".
+			defSep = append(defSep[1:len(defSep):len(defSep)], w.st.leadComma...)
 		}
-		defSep = append([]byte(","+nl), defSep[q+1:]...)
-	} else if last == 0 {
+	default:
 		defSep = []byte(w.st.comma)
 	}
 	// The first member is not target's first: keep the line break before the
-	// first member, then the member's own indentation.
+	// first member, then the member's own indentation. In leading-comma style
+	// the text before the member holds its comma; target's own first member's
+	// layout is kept then.
 	if j := oidx[0]; j > 0 {
 		s := sepAfter(j - 1)
-		if p, q := bytes.LastIndexByte(prefix, '\n'), bytes.LastIndexByte(s, '\n'); p >= 0 && q >= 0 {
+		p, q := bytes.LastIndexByte(prefix, '\n'), bytes.LastIndexByte(s, '\n')
+		if p >= 0 && q >= 0 && bytes.IndexByte(s, ',') < q {
 			prefix = append(prefix[:p:p], s[q:]...)
 		}
 	}
@@ -781,7 +862,7 @@ func (w *jwriter) restyle(n *jnode, depth int, oneLine bool) {
 		return
 	}
 	newline := func(d int) {
-		buf.WriteString(st.nl)
+		buf.WriteString(w.nl)
 		buf.WriteString(st.lead)
 		for i := 0; i < d; i++ {
 			buf.WriteString(st.indent)
@@ -898,12 +979,33 @@ func mergeJSON(opts MergeOptions, base, target, draft []byte) (out []byte, ok bo
 	case len(rd.vals) > 0:
 		st = detectStyle(draft, rd)
 	}
-	w := &jwriter{st: st, target: target, draft: draft, draftVerbatim: detectStyle(draft, rd) == st}
+	w := &jwriter{st: st, target: target, draft: draft, draftVerbatim: detectStyle(draft, rd) == st, nl: st.nl}
 	w.buf.Grow(len(target) + max(len(draft)-len(base), 0) + 64)
 	w.buf.Write(target[:rt.start])
 	w.value(res, 0, false)
 	w.buf.Write(target[rt.end:])
-	return w.buf.Bytes(), true, nil, nil, true
+	out = w.buf.Bytes()
+	if testMangleJSON != nil {
+		out = testMangleJSON(out)
+	}
+	if !writtenAs(out, res) {
+		return nil, false, nil, nil, false
+	}
+	return out, true, nil, nil, true
+}
+
+// testMangleJSON, when set (tests only), edits the written output before it
+// is checked, to exercise the fallback.
+var testMangleJSON func([]byte) []byte
+
+// writtenAs is the last check on the output: it must be valid JSON (with no
+// duplicate key) that parses back to the merged value. The output is spliced
+// from pieces of target's and the draft's text, so a layout the writer does
+// not handle could produce text that is not that value; the merge then falls
+// back to the text merge rather than return it.
+func writtenAs(out []byte, res *jnode) bool {
+	got, ok := parseJSONDoc(out, sideMerged) // json.Valid first, then parsed
+	return ok && jeq(got, res)
 }
 
 // countJSONValues is an upper bound on the values in s, counted without
