@@ -45,8 +45,11 @@ info:
       with `unchanged: true` and the current `seq` (7.14).
     - Retention ("keep only the latest versions", 6.13): v0.1 compiles the
       `retention:` section of `/<repo>/.hum/merge.yaml`, serves GET /retention
-      and skips those paths in git export. The prune job, 410 VERSION_PRUNED
-      and the `pruned` marks on reads arrive in v0.2; their shapes are fixed here.
+      and skips those paths in git export. v0.2 adds the prune job (off by
+      default; the deployment turns it on with `HUM_RETENTION=on`), 410
+      VERSION_PRUNED and the `pruned` marks on reads, the event
+      `retention.pruned`, and GET /admin/retention, POST
+      /admin/retention:hold and :release (D42).
     - Confidentiality levels (13.2-13.5, v0.2, D43): levels are integers
       (`GET /levels` maps them to names); `/<repo>/.hum/policy.yaml` gives
       directories a level and an agent condition, and a key reads or writes
@@ -70,8 +73,8 @@ info:
     POST /drafts/{id}/attestations, POST /commit, POST /revert,
     POST /drafts/{id}/approvals, GET /drafts/{id}/review-status, GET /mounts,
     POST /refs/{name}:freeze and :unfreeze, POST /admin/purge, OIDC login,
-    server-side MCP (/mcp), the event `retention.pruned` (with the v0.2 prune
-    job), and the version names `main-green`, `tag/*`, `release/*`.
+    server-side MCP (/mcp), POST /admin/retention:restore (v0.3, D42), and
+    the version names `main-green`, `tag/*`, `release/*`.
   license:
     name: Apache-2.0
     identifier: Apache-2.0
@@ -91,7 +94,7 @@ tags:
   - name: drafts
     description: Drafts, uploads, revisions, conflicts and merge (section 7).
   - name: admin
-    description: Repos, keys, git import/export, audit (sections 6.8, 12, 13).
+    description: Repos, keys, git import/export, audit, retention job (sections 6.8, 6.13, 12, 13).
   - name: events
     description: Event pull and webhooks (section 15).
 
@@ -197,7 +200,9 @@ paths:
         (text files only). `blob` is always the whole-file hash, usable as
         `base_blob` for a later write. Active-change hints are included by default.
         A version reclaimed by retention answers 410 VERSION_PRUNED with the
-        oldest version still readable (8.6; from v0.2).
+        oldest version still readable (8.6). So does a closed draft's revision
+        whose content was reclaimed; its details then carry only `path` and
+        `version` (D42).
         Levels (v0.2): a path on a concealed level that the key may not read
         answers 404 NOT_FOUND exactly like a missing path; on other levels
         403 PATH_FORBIDDEN, with `need_level` and `path_level` only when the
@@ -357,7 +362,9 @@ paths:
         `legacy/<repo>` before the import snapshot. Each entry carries session
         and ticket from the key that wrote it. Consecutive versions reclaimed
         by retention are folded into one entry of `kind: pruned` unless
-        `expand=true` (8.6; from v0.2). A path on a concealed level the key
+        `expand=true` (8.6). A folded run counts as one entry for `limit`
+        and is never split across pages.
+        A path on a concealed level the key
         may not read answers 404 NOT_FOUND; on other levels 403
         PATH_FORBIDDEN, with `need_level` and `path_level` only when the
         key's level (not the agent condition) was the reason (v0.2).
@@ -466,9 +473,11 @@ paths:
       summary: Which retention rule applies to a path (hum retention show)
       description: |
         Matches the path against the rule set in force at `ref` (6.13). No
-        match returns `{"keep":"all"}`. Before any prune (always in v0.1)
-        `oldest_kept` is the path's first version. Keys that cannot read the
-        path (paths, level or agent condition) get 404 on every level (13.11).
+        match returns `{"keep":"all"}`. `oldest_kept` is the path's oldest
+        version still readable on `main` (before any prune, its first
+        version); `pruned_ranges` and `pruned_changes` count what the prune
+        job reclaimed for the path. Keys that cannot read the path (paths, level or agent condition)
+        get 404 on every level, as for reads (13.11).
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -609,6 +618,10 @@ paths:
       tags: [drafts]
       operationId: draftDiff
       summary: What a draft revision changed
+      description: |
+        A side whose content was reclaimed by retention (a closed draft's
+        old revision) is marked `pruned: true` with no line diff; the call
+        stays 200 (D42).
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -753,9 +766,13 @@ paths:
         state, declared scope, path rules, stacked parent caught up,
         `expected_rev`, each `base_blob` against the draft view, unresolved
         conflicts, content available. `base_blob` guarantees an agent never
-        overwrites content it has not seen.
+        overwrites content it has not seen. 410 VERSION_PRUNED when the
+        draft's base view has a path whose version was reclaimed by
+        retention (a draft opened on an explicit old base while the prune
+        job ran), or when a `copy_from` source version was reclaimed; `next`
+        then suggests `hum sync <draft>`.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, VERSION_PRUNED, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -777,6 +794,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/MergeConflict' }
+        '410': { $ref: '#/components/responses/Gone' }
         '412': { $ref: '#/components/responses/PreconditionFailed' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
@@ -1471,6 +1489,130 @@ paths:
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
 
+  /api/v1/admin/retention:
+    get:
+      tags: [admin]
+      operationId: getRetentionStatus
+      summary: Prune job state of a repo (hum retention status)
+      description: |
+        Whether the prune job is on for this deployment (`enabled`, off by
+        default), whether the repo is on hold, how far the job got, and how
+        much content waits for the grace period before it is deleted (6.13,
+        D42). Read this before turning the job on. The queue and pruned
+        counts are for this repo; `reclaim_pending`, `reclaim_pending_bytes`
+        and `reclaimed` are for all repos together. The key's paths must
+        cover the whole repo root `/<repo>/` (PATH_FORBIDDEN otherwise), as
+        for POST /exports.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: repo
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/RepoName' }
+      responses:
+        '200':
+          description: Prune job state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/admin/retention:hold:
+    post:
+      tags: [admin]
+      operationId: holdRetention
+      summary: Stop pruning and reclaiming a repo until a time (hum retention hold)
+      description: |
+        Sets the repo's hold until `until`, which must be later than now
+        and at most HUM_RETENTION_MAX_HOLD ahead (default 30 days), otherwise
+        400 INVALID_ARGUMENT: one held repo pauses content deletion for the
+        whole deployment, so a hold cannot be open-ended. Used for a migration rollback
+        window and while a wrong retention rule is fixed (6.13, D42). Holding
+        a held repo replaces `until` and `reason`. The reply comes once no
+        prune or reclaim transaction is in flight: after it, no version of
+        the repo is pruned until the hold ends.
+
+        Side effect on the whole deployment: while any repo is on hold, no
+        object is deleted for any repo (`reclaim_held` is true in every
+        repo's status). Deletion is only postponed; nothing is lost, and it
+        resumes once no repo is on hold.
+
+        The key's paths must cover the whole repo root `/<repo>/`
+        (PATH_FORBIDDEN otherwise), as for POST /exports.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RetentionHoldRequest' }
+      responses:
+        '200':
+          description: Held; the state after the hold.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/admin/retention:release:
+    post:
+      tags: [admin]
+      operationId: releaseRetention
+      summary: End a repo's retention hold (hum retention release)
+      description: |
+        Clears the hold; pruning resumes on the next round, and so does
+        deleting objects once no other repo is on hold. Releasing a repo
+        with no hold succeeds and changes nothing. The key's paths must cover
+        the whole repo root `/<repo>/` (PATH_FORBIDDEN otherwise), as for
+        POST /exports.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RetentionReleaseRequest' }
+      responses:
+        '200':
+          description: Released; the state after the release.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /api/v1/events:
     get:
       tags: [events]
@@ -1820,7 +1962,11 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     Gone:
-      description: 'VERSION_PRUNED (from v0.2): the version was reclaimed by retention. details: VersionPrunedDetails.'
+      description: |
+        VERSION_PRUNED: the version was reclaimed by retention (8.6).
+        details: VersionPrunedDetails. Content of a closed draft's revision
+        has no pruned range: details then carry only `path` and `version`,
+        and `next` points to `hum draft show <draft>` / `hum log <path>` (D42).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -1997,8 +2143,8 @@ components:
       enum: [main, release, legacy]
     EventType:
       type: string
-      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done]
-      description: policy.changed and reclassify.done from v0.2.
+      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned]
+      description: '`retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43) are sent from v0.2.'
     ReclassifyState:
       type: string
       enum: [pending, running, done, superseded, failed]
@@ -2018,7 +2164,7 @@ components:
         TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, HASH_MISMATCH, NOT_TEXT,
         OUT_OF_DRAFT_SCOPE, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE,
         SECRET_NOT_REPLAYABLE (409, D40).
-        Defined now, first sent in v0.2: VERSION_PRUNED (410).
+        VERSION_PRUNED (410, sent from v0.2).
         Reserved: REVIEW_REQUIRED, CHECKS_REQUIRED, SECRET_BLOCKED, PURGED,
         MOUNT_READ_ONLY, SESSION_PAUSED, CHILD_DRAFTS_OPEN, USE_FOLD.
 
@@ -2194,12 +2340,16 @@ components:
         keep_days: { type: [integer, 'null'] }
     VersionPrunedDetails:
       type: object
-      required: [path, version, pruned, oldest_kept]
+      description: |
+        Reads on `main` carry `pruned`, `oldest_kept` and `rule`. Content read
+        through a closed draft's revision or a draft diff has no pruned range:
+        only `path` and `version` are sent (D42).
+      required: [path, version]
       properties:
         path: { $ref: '#/components/schemas/Path' }
         version: { type: string }
         pruned: { $ref: '#/components/schemas/PrunedRange' }
-        oldest_kept: { type: string, description: 'Oldest version still readable for this path.' }
+        oldest_kept: { type: string, description: 'Oldest version still readable for this path on main; the same value as GET /retention `oldest_kept`.' }
         rule: { $ref: '#/components/schemas/RetentionRuleRef' }
     SecretNotReplayableDetails:
       type: object
@@ -2332,7 +2482,7 @@ components:
           items: { $ref: '#/components/schemas/TreeEntry' }
         pruned:
           type: boolean
-          description: The file existed at this version but its content was reclaimed; no blob or size (from v0.2).
+          description: The file existed at this version but its content was reclaimed; no blob or size.
         level:
           allOf: [{ $ref: '#/components/schemas/Level' }]
           description: Current level of the file or directory (v0.2).
@@ -2367,7 +2517,7 @@ components:
         truncated: { type: boolean, description: 'A requested range ran past the end of the file.' }
         error:
           type: string
-          description: 'Batch reads only: `VERSION_PRUNED` when this version was reclaimed (from v0.2). `exists` stays true.'
+          description: 'Batch reads only: `VERSION_PRUNED` when this version was reclaimed. `exists` stays true.'
         pruned: { $ref: '#/components/schemas/VersionPrunedDetails' }
         level:
           allOf: [{ $ref: '#/components/schemas/Level' }]
@@ -2427,7 +2577,7 @@ components:
             added or deleted side) and `\ No newline at end of file` after a
             last line without one. Left out for binary files, files over 1 MB,
             pruned sides and mode-only changes.
-        pruned: { type: boolean, description: 'One side''s content was reclaimed; no line diff (from v0.2).' }
+        pruned: { type: boolean, description: 'One side''s content was reclaimed; no line diff.' }
     DiffResponse:
       type: object
       required: [from, to, entries]
@@ -2486,7 +2636,7 @@ components:
       required: [kind, ref]
       description: |
         `kind: change` entries carry seq, op, blobs, message, by, created_at.
-        `kind: pruned` (from v0.2) folds consecutive reclaimed versions and
+        `kind: pruned` folds consecutive reclaimed versions and
         carries `pruned` only; pass `expand=true` to list them one by one.
       properties:
         kind: { type: string, enum: [change, pruned] }
@@ -3100,6 +3250,24 @@ components:
         to: { $ref: '#/components/schemas/DraftState' }
         merged_seq: { type: [integer, 'null'] }
         unchanged: { type: boolean, description: 'Merged without a new version (7.14).' }
+    RetentionPrunedData:
+      type: object
+      description: |
+        One prune batch of one repo (6.13, D42). No contents. Caches drop
+        their old versions of the listed paths. Filtering by the key's paths
+        (D38) removes the `files` entries the key cannot read; the counts
+        and the seq range stay those of the whole batch.
+      required: [repo, rule_set_seq, path_count, version_count, bytes, from_seq, to_seq, files, files_truncated]
+      properties:
+        repo: { $ref: '#/components/schemas/DirPath' }
+        rule_set_seq: { type: integer, format: int64, description: 'main seq of the rule set that set the limits (the one at the head of main).' }
+        path_count: { type: integer, description: 'Paths with pruned versions in the whole batch.' }
+        version_count: { type: integer, description: 'Versions pruned in the whole batch.' }
+        bytes: { type: integer, format: int64, description: 'Size of the pruned versions'' content; it is deleted after the grace period.' }
+        from_seq: { type: integer, format: int64, description: 'Smallest main seq of the pruned versions.' }
+        to_seq: { type: integer, format: int64, description: 'Largest end seq of the pruned versions (exclusive).' }
+        files: { type: array, items: { $ref: '#/components/schemas/Path' }, description: 'Pruned paths, sorted; at most 200.' }
+        files_truncated: { type: boolean, description: 'The batch pruned more than 200 paths; `files` holds the first 200.' }
     PolicyChangedData:
       type: object
       description: |
@@ -3136,6 +3304,7 @@ components:
             - $ref: '#/components/schemas/DraftCreatedData'
             - $ref: '#/components/schemas/DraftRevisedData'
             - $ref: '#/components/schemas/DraftStateChangedData'
+            - $ref: '#/components/schemas/RetentionPrunedData'
             - $ref: '#/components/schemas/PolicyChangedData'
             - $ref: '#/components/schemas/ReclassifyDoneData'
     EventList:
@@ -3201,6 +3370,43 @@ components:
         repo: { $ref: '#/components/schemas/DirPath' }
         rule: { $ref: '#/components/schemas/RetentionRule' }
         rule_set_seq: { type: integer, format: int64, description: 'main seq from which this rule set applies.' }
+        oldest_kept: { type: string, description: 'Oldest version still readable on main: the smallest start seq of the path''s kept versions.' }
+        pruned_ranges: { type: integer, description: 'Pruned ranges of the path.' }
+        pruned_changes: { type: integer, format: int64, description: 'Versions of the path pruned, summed over its ranges.' }
+    RetentionStatus:
+      type: object
+      description: |
+        Prune job state of one repo (GET /admin/retention, D42). The queue
+        and pruned counts are this repo's; `reclaim_pending`,
+        `reclaim_pending_bytes` and `reclaimed` are for all repos together,
+        because a content blob records no repo and may be shared by several.
+      required: [repo, enabled, reclaim_held, last_seq, queue_due, queue_total, pruned_ranges, pruned_changes, reclaim_pending, reclaim_pending_bytes, reclaimed]
+      properties:
+        repo: { $ref: '#/components/schemas/DirPath' }
+        enabled: { type: boolean, description: 'The prune job is on for this deployment (`HUM_RETENTION=on`; off by default). When false nothing is pruned or deleted; the counts show what would be.' }
+        hold_until: { type: [string, 'null'], format: date-time, description: 'End of the hold; null when the repo is not on hold now.' }
+        hold_reason: { type: [string, 'null'] }
+        reclaim_held: { type: boolean, description: 'Deleting content is paused for every repo because some repo (this or another) is on hold; pruning of repos not on hold goes on.' }
+        last_seq: { type: integer, format: int64, description: 'Last main seq of this repo the job has queued paths from.' }
+        queue_due: { type: integer, format: int64, description: 'Paths of this repo due for pruning now.' }
+        queue_total: { type: integer, format: int64, description: 'Paths of this repo queued, due now or later.' }
+        pruned_ranges: { type: integer, format: int64, description: 'Pruned ranges of this repo.' }
+        pruned_changes: { type: integer, format: int64, description: 'Versions of this repo pruned so far.' }
+        reclaim_pending: { type: integer, format: int64, description: 'All repos together: contents pruned that wait for the grace period before deletion. Same value in every repo''s status.' }
+        reclaim_pending_bytes: { type: integer, format: int64, description: 'All repos together: size of the contents counted in `reclaim_pending`.' }
+        reclaimed: { type: integer, format: int64, description: 'All repos together: pruned contents already deleted.' }
+    RetentionHoldRequest:
+      type: object
+      required: [repo, until]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
+        until: { $ref: '#/components/schemas/Timestamp', description: 'Must be later than now.' }
+        reason: { type: string, maxLength: 500 }
+    RetentionReleaseRequest:
+      type: object
+      required: [repo]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
         oldest_kept: { type: string, description: 'Oldest version still readable.' }
         pruned_ranges: { type: integer, description: 'Always 0 in v0.1.' }
         pruned_changes: { type: integer, format: int64, description: 'Always 0 in v0.1.' }

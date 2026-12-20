@@ -105,7 +105,7 @@ func TestImportLinePasses(t *testing.T) {
 	}
 	e.wantCleanEverywhere("legacy/kb")
 
-	if _, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", gitSHA("c3")); err != nil {
+	if _, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", gitSHA("c3"), core.ImportSource{}); err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
 	var n int
