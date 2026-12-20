@@ -91,6 +91,22 @@ func (p *policyEnv) blobRows() int {
 	return n
 }
 
+// refs is the number of references under prefix, the unit of copied +
+// skipped: each (path, content) of the history on every line, and each
+// (draft, path, content) of the drafts' files, revisions and conflicts.
+func (p *policyEnv) refs(prefix string) int64 {
+	p.t.Helper()
+	var hist, drafts int64
+	must(p.t, p.pool.QueryRow(p.ctx, `SELECT count(*) FROM (SELECT DISTINCT pv.path_id, pv.blob FROM path_versions pv
+	  JOIN paths x ON x.path_id = pv.path_id WHERE NOT x.is_dir AND x.path LIKE $1 || '%') y`, prefix).Scan(&hist))
+	must(p.t, p.pool.QueryRow(p.ctx, `SELECT count(*) FROM (SELECT DISTINCT y.draft_id, y.path_id, y.h FROM (
+	    SELECT draft_id, path_id, unnest(ARRAY[base_blob, new_blob]) AS h FROM draft_files
+	    UNION ALL SELECT draft_id, path_id, unnest(ARRAY[base_blob, new_blob]) FROM draft_file_revs
+	    UNION ALL SELECT draft_id, path_id, unnest(ARRAY[base_blob, target_blob, draft_blob]) FROM draft_conflicts
+	  ) y JOIN paths x ON x.path_id = y.path_id WHERE y.h IS NOT NULL AND x.path LIKE $1 || '%') z`, prefix).Scan(&drafts))
+	return hist + drafts
+}
+
 // hashArg is a hash as a query argument.
 func hashArg(s string) []byte {
 	sum := h(s)
@@ -154,11 +170,16 @@ func TestReclassifyHistory(t *testing.T) {
 		t.Fatalf("purged content stored at %v", got)
 	}
 	// phase 1: v, v2, legacy, r2, p2 copied; i (at 3), r, p skipped.
-	// phase 2, the merged drafts under vault/: v, v2, i, r, r2, p, p2 all
-	// skipped (already there, or nothing left to copy).
+	// phase 2, the merged drafts under vault/: each of their references
+	// skipped (already there, or nothing left to copy). copied + skipped
+	// is every reference, each counted once.
+	refs := p.refs("/kb/vault/")
 	j := p.job("/kb/vault/")
-	if j.state != core.ReclassifyDone || !j.finished || j.copied != 5 || j.skipped != 10 || j.lastError != nil {
-		t.Fatalf("vault job %+v", j)
+	if j.state != core.ReclassifyDone || !j.finished || j.copied != 5 || j.copied+j.skipped != refs || j.lastError != nil {
+		t.Fatalf("vault job %+v, %d references", j, refs)
+	}
+	if refs <= 8 {
+		t.Fatalf("%d references: the drafts' should count besides the 8 of the history", refs)
 	}
 
 	// reclassify.done, filtered by the prefix; the audit row
@@ -178,7 +199,7 @@ func TestReclassifyHistory(t *testing.T) {
 		Scan(&detail, &principal))
 	var ad map[string]any
 	must(t, json.Unmarshal([]byte(detail), &ad))
-	if principal != "app:humd" || ad["job_id"] != j.id || ad["copied"] != float64(5) || ad["skipped"] != float64(10) ||
+	if principal != "app:humd" || ad["job_id"] != j.id || ad["copied"] != float64(5) || ad["skipped"] != float64(j.skipped) ||
 		ad["from"] != float64(1) || ad["to"] != float64(2) || ad["source_seq"] != float64(m.Seq) {
 		t.Fatalf("audit %s by %s", detail, principal)
 	}
@@ -199,7 +220,7 @@ func TestReclassifyHistory(t *testing.T) {
 	  copied = 0, skipped = 0, finished_at = NULL WHERE job_id = $1`, j.id)
 	must(t, err)
 	p.runJobs(0)
-	if r := p.job("/kb/vault/"); r.state != core.ReclassifyDone || r.copied != 0 || r.skipped != 15 {
+	if r := p.job("/kb/vault/"); r.state != core.ReclassifyDone || r.copied != 0 || r.skipped != refs {
 		t.Fatalf("rerun %+v", r)
 	}
 	if p.blobRows() != rows {
@@ -259,9 +280,10 @@ func TestReclassifyBatchesAndResume(t *testing.T) {
 	steps := p.runJobs(1)
 	j = p.job("/kb/vault/")
 	// phase 1: v, b1..b4 copied one path a batch; phase 2: the two drafts
-	// that wrote them, everything already there
-	if j.state != core.ReclassifyDone || j.copied != 5 || j.skipped != 5 || j.lastError != nil {
-		t.Fatalf("done %+v", j)
+	// that wrote them, everything already there. The failed batches added
+	// nothing to the counts.
+	if refs := p.refs("/kb/vault/"); j.state != core.ReclassifyDone || j.copied != 5 || j.skipped != refs-5 || j.lastError != nil {
+		t.Fatalf("done %+v, %d references", j, refs)
 	}
 	if steps < 6 {
 		t.Fatalf("%d steps; budget 1 should take a batch per path", steps)

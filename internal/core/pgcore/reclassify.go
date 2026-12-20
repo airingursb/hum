@@ -36,7 +36,20 @@ import (
 // may have moved a path again. A (sha256, level) pair that already has a
 // blobs row is skipped, whatever its state; a pair whose content has no
 // live row left (reclaimed by retention or purged, 13.11) is skipped too,
-// since there is nothing to copy. Both count in skipped.
+// since there is nothing to copy.
+//
+// Counts. A reference is one content of one place: in phase 1 a
+// (path, content) on any line, in phase 2 a (draft, path, content). Every
+// reference under the prefix is looked at exactly once per run, since the
+// cursors split the paths and the drafts into disjoint batches and only a
+// committed batch adds to the counts. copied is the number of blobs rows
+// the job inserted; skipped is every other reference looked at (its pair
+// was already there, possibly copied for an earlier reference of the same
+// content, or had nothing live to copy from). So copied + skipped is the
+// number of references under the prefix, the same on every run whatever
+// crashes, retries or lease takeovers happened; a second run has copied 0.
+// The same content at the same level in two places counts once in copied
+// and once in skipped.
 //
 // Objects are copied from a live row at another level outside any
 // transaction (storeObjects). The batch transaction then renews the
@@ -290,9 +303,9 @@ func (s *Service) reclassifyBatch(ctx context.Context, clock func() time.Time, j
 		if err != nil {
 			return err
 		}
-		// Pairs the plan left out, and rows a concurrent archive inserted
-		// first, are skipped: copied + skipped is every pair looked at.
-		copied, skip := n, int64(len(b.pairs))-n
+		// Every other reference is skipped: pairs the plan left out and
+		// rows a concurrent archive inserted first (see Counts above).
+		copied, skip := n, b.refs-n
 		switch {
 		case !b.end && j.phase == 1:
 			_, err = tx.Exec(ctx, `UPDATE reclassify_jobs SET cursor_path = $2, copied = copied + $3, skipped = skipped + $4, last_error = NULL WHERE job_id = $1`,
@@ -335,6 +348,7 @@ func (s *Service) finishReclassify(ctx context.Context, tx pgx.Tx, st *txState, 
 // reclassifyWork is what one batch looks at.
 type reclassifyWork struct {
 	pairs      []blobAt // distinct (content, target level)
+	refs       int64    // references the pairs stand for (see Counts above)
 	end        bool     // nothing left in this phase: pairs is empty
 	cursorPath int64    // phase 1: last path_id of the batch
 	cursorText string   // phase 2: last draft_id of the batch
@@ -437,6 +451,7 @@ func (s *Service) historyBatch(ctx context.Context, snap core.PolicySnapshot, j 
 			break
 		}
 		pb.add(group)
+		w.refs += int64(len(group))
 		w.cursorPath = p.id
 	}
 	w.pairs = pb.pairs
@@ -506,6 +521,7 @@ func (s *Service) draftBatch(ctx context.Context, snap core.PolicySnapshot, j re
 			break
 		}
 		pb.add(groups[id])
+		w.refs += int64(len(groups[id]))
 		w.cursorText = id
 	}
 	w.pairs = pb.pairs
