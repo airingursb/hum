@@ -21,7 +21,7 @@ func shaBytes(s string) []byte {
 
 func (e *env) blob(content string) *core.Hash {
 	e.t.Helper()
-	info, err := e.svc.PutBlob(e.ctx, int64(len(content)), strings.NewReader(content))
+	info, err := e.svc.PutBlob(e.ctx, 1, int64(len(content)), strings.NewReader(content))
 	if err != nil {
 		e.t.Fatalf("put blob: %v", err)
 	}
