@@ -1,69 +1,69 @@
-# 二十二、另一个 agent 的分析：逐条结论
+# 22. Another agent's analysis: point-by-point conclusions
 
-写这份设计的早一版时，请另一个 agent 独立读了一遍，挑出它认为有问题的地方。下面逐条写结论，并写清改在本设计稿第几节。它的意见里有几条只和"长期镜像到另一个 git 托管平台、借那边的合并请求做评审"的早期做法有关，hum 现在不这么做了，标"已不存在"，留着当"为什么不要镜像"的理由。
+When an earlier version of this design was written, another agent was asked to read it independently and pick out what it saw as problems. Below are the conclusions point by point, with the design section where each change lands. Several of its comments relate only to the early approach of "mirroring long term to another git host and borrowing its merge requests for review". hum no longer does that; those are marked "no longer applies" and kept as reasons for "why not mirror".
 
-结论分五种：**真 bug**（照早一版写一定会出问题）、**采纳**、**部分采纳**、**不采纳**、**已不存在**（现在的设计里没有这个问题了）。
+There are five kinds of conclusion: **real bug** (the earlier version, as written, would certainly have broken), **adopted**, **partly adopted**, **not adopted**, **no longer applies** (the current design no longer has the problem).
 
-**总的结论**：大部分采纳。8 条硬伤里，「大小写撞名和文件目录冲突」「合入时自动合并绕过审批」「指令型注释被当成只改注释」「同级跨组试探」4 条是真 bug，直接改；「共享库清理被卡」的风险成立，但「一开始就上单写入者排队」不采纳；「目录改名写放大」不算问题。格局层面的 13 条里，3 条跟镜像、借别处的合并请求有关，在现在的设计里都不存在了。
+**Overall**: mostly adopted. Of the 8 critical flaws, 4 are real bugs and are fixed directly: "case-collision names and file/directory conflicts", "auto-merge at merge time bypasses approval", "directive comments treated as comment-only", and "cross-group probing at the same level". The "shared database vacuum gets blocked" risk is real, but "start with a single-writer queue" is not adopted. "Write amplification on directory rename" is not a problem. Of the 13 big-picture points, 3 relate to mirroring and borrowing merge requests elsewhere, and none of them apply to the current design.
 
-## 22.1 格局层面：5 个方面、13 条
+## 22.1 Big picture: 5 areas, 13 points
 
-按说的是哪方面归成 5 组。
+Grouped into 5 areas by topic.
 
-**① 合并的语义：只按文件和行判够不够**
+**① Merge semantics: is judging only by file and line enough**
 
-| 它说的 | 结论 | 怎么改 | 改在 |
+| What it said | Conclusion | Change | Where |
 |---|---|---|---|
-| 冲突只按文件和行判；同一文件末尾各追加一个函数必撞；改函数签名和按旧签名调用会都合进去 | 部分采纳 | 「各追加一段」这类用语法树合并：import、独立函数、导出列表、路由、单测，Go 和 TS 先做，放 hum v0.8。跨文件的语义冲突合并算法解决不了，靠两件事：绿线（主线打红时别人基于验证过的版本开工）；高风险目录在合并结果上跑合入前检查。按符号建索引交给外部代码索引服务，hum 里不再做一份 | 第七节（合并方式）、第十四节（合入前检查）、第二十节 v0.8 |
-| 要能按行、按符号读 | 部分采纳 | 按行区间读很便宜，已经进了 v0.1 的读接口（`hum cat 路径 --lines 10-40`）；按符号读交给外部代码索引服务 | 第八节、第九节 |
+| Conflicts are judged only by file and line; two functions appended at the end of the same file will always collide; changing a function signature and calling with the old signature both merge | Partly adopted | Cases like "each appends a block" use syntax-tree merge: imports, standalone functions, export lists, routes, unit tests; Go and TS first, in hum v0.8. Cross-file semantic conflicts cannot be solved by a merge algorithm; two things cover them: the green line (when mainline goes red, others start from a verified version) and pre-merge checks on the merged result for high-risk directories. Symbol indexing is left to an external code index service; hum does not keep its own | Section 7 (merge modes), section 14 (pre-merge checks), section 20 v0.8 |
+| Need reads by line and by symbol | Partly adopted | Reading by line range is cheap and is already in the v0.1 read API (`hum cat path --lines 10-40`); reading by symbol is left to an external code index service | Sections 8, 9 |
 
-**② 验证和协作：平台知道很多，却用得太晚**
+**② Verification and collaboration: the platform knows a lot but uses it too late**
 
-| 它说的 | 结论 | 怎么改 | 改在 |
+| What it said | Conclusion | Change | Where |
 |---|---|---|---|
-| 没有把「最新合入」和「验证过的版本」分开 | 采纳 | 线的指针加一种绿线 `main-green`：最近一个通过检查的主线版本，检查通过就自动往前推。代价是基线更旧一点，合入时冲突略多。agent 默认基于绿线还是主线，待定 | 第五节（概念）、第七节、第十四节；默认与否见第二十三节；v0.2 做 |
-| 平台知道谁在改什么，却等合入才报冲突 | 采纳 | 活跃改动提示：开草稿、读文件时返回「这些草稿也在改这个文件」。先做到文件级，只提示不加锁，提示带过期时间（草稿不活动了提示就消失）。行级要每次交改动时算 diff，放到按需再做。v0.1 已做文件级 | 第七节、第九节 |
-| 验证证据要做成一等数据 | 采纳 | 新表 `attestations`，绑在（草稿、修订号、基线编号）上：跑了什么检查、在哪个基线上、结果链接。`review.yaml` 可以要求「有证据才能自动过」 | 第六节（表结构）、第十四节；v0.2 建表，v0.5 用于评审 |
-| 改动要带意图和决策链 | 部分采纳 | 不另造字段。改动已经挂了会话号和外部工单引用（hum 里从钥匙取，见第十三节），会话记录和单子描述就是意图；在历史、blame 接口里把这两样直接带出来。工单号是通用的「外部引用」，由接入方的对接件签钥匙时填 | 第六节（来源字段）、第九节（历史接口）、第十三节 |
-| 叠草稿只有字段没有设计；缺子草稿汇总、从修订分叉 | 采纳 | 说得对。补上三种：在别人的草稿上叠；从某个修订分叉；子草稿合进父草稿、父草稿再合进主线。规则写进草稿与合入那一节 | 第七节；v0.1 做最简单的叠法，v0.2 做完整 |
+| "Latest merged" and "verified version" are not separated | Adopted | Add a kind of line pointer, the green line `main-green`: the latest mainline version that passed checks, advanced automatically when checks pass. The cost is a slightly older base and somewhat more conflicts at merge time. Whether agents default to the green line or mainline is open | Section 5 (concepts), section 7, section 14; the default is in section 23; done in v0.2 |
+| The platform knows who is changing what, but reports conflicts only at merge time | Adopted | Active-change hints: opening a draft or reading a file returns "these drafts are also changing this file". File level first, hint only, no lock; hints expire (they disappear when a draft goes inactive). Line level needs a diff on every change submitted, so it waits until needed. v0.1 already does file level | Sections 7, 9 |
+| Attestations should be first-class data | Adopted | New table `attestations`, bound to (draft, revision, base): which check ran, on which base, link to results. `review.yaml` can require "auto-pass only with attestations" | Section 6 (schema), section 14; table in v0.2, used by review in v0.5 |
+| Changes should carry intent and a decision chain | Partly adopted | No new field. Changes already carry the session ID and an external ticket reference (taken from the key in hum, see section 13); the session log and ticket description are the intent. The history and blame APIs return both directly. The ticket ID is a generic "external reference", filled in by the adopter's adapter when it issues the key | Section 6 (origin fields), section 9 (history API), section 13 |
+| Stacked drafts have fields but no design; missing child-draft rollup and forking from a revision | Adopted | Correct. Add three: stack on someone else's draft; fork from a revision; merge child drafts into a parent draft, then the parent into mainline. The rules go in the drafts and merges section | Section 7; v0.1 does the simplest stacking, v0.2 the full version |
 
-**③ 和镜像、借别处合并请求绑在一起的**
+**③ Tied to mirroring and borrowing merge requests elsewhere**
 
-| 它说的 | 结论 | 为什么 | 改在 |
+| What it said | Conclusion | Why | Where |
 |---|---|---|---|
-| 跨仓草稿没法在另一个平台的一个合并请求上评 | 已不存在 | 对早一版是个真漏洞。现在不借别处的合并请求，hum 自己的评审页按草稿看，跨目录一样评 | 第十四节 |
-| 镜像会击穿目录保密级别和彻底删除（受限目录的内容、被彻底删掉的内容，镜像里还有） | 已不存在 | 现在没有持续镜像；迁移期回退时推回原平台，只推回原来同级别的仓。hum 的导出是按需的（推到任意 git 远端），导出时按请求方权限过滤，受限目录和已彻底删除的内容不会被一个低权限的导出带出去 | 第十二节（导出）、第十三节、第二十节（回退） |
-| 跨仓导出不原子 | 已不存在 | 没有持续导出到多个仓了；hum 里一次改动本来就能跨目录原子合入 | 第十二节 |
+| A cross-repo draft cannot be reviewed in a single merge request on another platform | No longer applies | A real gap in the earlier version. Now hum does not borrow merge requests elsewhere; hum's own review page works per draft and reviews across directories just the same | Section 14 |
+| Mirroring breaks directory confidentiality levels and purge (content from restricted directories and purged content stays in the mirror) | No longer applies | There is no ongoing mirror now. During a migration rollback, pushes go back to the original platform only into repos of the same level as before. hum's export is on demand (push to any git remote) and is filtered by the requester's permissions, so a low-permission export cannot carry out restricted directories or purged content | Section 12 (export), section 13, section 20 (rollback) |
+| Cross-repo export is not atomic | No longer applies | There is no ongoing export to multiple repos any more; a single change in hum already merges atomically across directories | Section 12 |
 
-**④ 工具生态：没有 `.git`、不知道带哪些依赖**
+**④ Tool ecosystem: no `.git`, and no way to know which dependencies to bring**
 
-| 它说的 | 结论 | 怎么改 | 改在 |
+| What it said | Conclusion | Change | Where |
 |---|---|---|---|
-| 大量工具依赖 `.git` | 采纳 | 不要镜像以后更要紧。本地 git 外壳：`hum checkout` 在工作区里建一个只在本机的 `.git`，HEAD 是基线版本的确定性导出，不连任何远端。接入方在切代码仓前盘点各仓脚本里的 git 调用。做不做外壳在第二十三节还列着，建议做 | 第十节、第十二节；第二十节 v0.6 和接入 0 期、3 期 |
-| 按需检出不知道要带哪些依赖才能编过 | 采纳 | 每个顶层目录放 `.hum/workspace.yaml` 写常用的检出组合，以后从 pnpm workspace、`go.mod` 自动推 | 第十节；第二十节 v0.6 |
+| Many tools depend on `.git` | Adopted | Even more important without a mirror. Local git shell: `hum checkout` creates a local-only `.git` in the workspace, whose HEAD is the deterministic export of the base version and which connects to no remote. Adopters inventory git calls in each repo's scripts before cutting over code repos. Whether to build the shell is still listed in section 23; the proposal is to build it | Sections 10, 12; section 20 v0.6 and phases 0 and 3 |
+| On-demand checkout does not know which dependencies are needed to build | Adopted | Each top-level directory has a `.hum/workspace.yaml` listing common checkout combinations; later infer them from pnpm workspace and `go.mod` | Section 10; section 20 v0.6 |
 
-**⑤ 量和节奏**
+**⑤ Load and pace**
 
-| 它说的 | 结论 | 怎么改 | 改在 |
+| What it said | Conclusion | Change | Where |
 |---|---|---|---|
-| 真实量只有每天几百次合入；先在小范围跑稳，再公开 | 部分采纳 | 量的估算大致对：一个中等规模团队的代码仓，去掉合并提交后每天几百次合入。保留它的本意：先私有、先让第一个接入方跑稳，再公开。README 的说法用"给 agent 用的版本化文件库，代码和文档都能放"，不写"某某的 Go 版" | 第十八节（开源）、第二十节 v1.0、第二十三节（公开时机） |
+| Real load is only a few hundred merges a day; run stable at small scale first, then go public | Partly adopted | The load estimate is roughly right: a mid-sized team's code repo has a few hundred merges a day after removing merge commits. Keep its intent: stay private first, get the first adopter running stably, then go public. The README describes hum as "a versioned file store for agents, for both code and docs", not "a Go version of X" | Section 18 (open source), section 20 v1.0, section 23 (when to go public) |
 
-## 22.2 八条硬伤
+## 22.2 Eight critical flaws
 
-| # | 它说的 | 结论 | 怎么改 | 改在 |
+| # | What it said | Conclusion | Change | Where |
 |---|---|---|---|---|
-| 1 | 两个草稿分别新增 `Foo.ts` 和 `foo.ts`，或者一个加文件 `bar`、一个加 `bar/baz.ts`，都能合进去 | 真 bug | 合入事务里按目录校验两件事：折叠大小写后不能同名；同一个名字不能既是文件又是目录。别用 PG 的 `lower()`（只管 ASCII），在应用里做 Unicode 大小写折叠后存一列，再给「当前有效行」建唯一索引。冲突返回结构化冲突对象，和普通内容冲突一样处理 | 第六节（多一列和唯一索引）、第七节（合入事务）；第二十节 v0.2 |
-| 2 | 合入时自动三方合并出的新内容，没人审、没扫密钥、没跑检查 | 真 bug | 自动合出的内容一律重扫密钥、过语法检查；`human_only` 和高风险目录只要发生自动合并就退回评审；配了合入前检查的目录在合并结果上重跑；`review.yaml` 加一项「这个目录允不允许合入时自动合并」 | 第七节、第十三节（密钥扫描）、第十四节；第二十节 v0.3、v0.5 |
-| 3A | 发布线怎么读没写，复制百万行或者叠加查询让索引失效 | 部分采纳 | 缺口对，「索引失效」说过头了。发布线只存分出以后的改动；读一个文件先查发布线，没有再查父线在分出那一刻的状态，是两次走索引的点查；列目录是两组结果合并 | 第六节（常用查询）、第八节；第二十节 v0.7 |
-| 3B | 单文件查询没写排序和只取一行；历史大目录要扫死行 | 采纳 | 单文件查询改成 `from_seq <= N ORDER BY from_seq DESC LIMIT 1`。列很老版本的大目录慢，是区间表设计里已经接受的取舍（读老版本整目录很少见，回滚、二分用快照包），真慢了再上区间索引或定期打目录检查点 | 第六节（常用查询和设计取舍） |
-| 3C | 目录改名写放大 | 不采纳 | 2,000 个文件的目录改名是 4,000 行（每个文件关掉一行旧区间、开一行新区间），PG 一个事务的事；git 里也是 2,000 个文件变了。不算硬伤 | 第六节（写清为什么不算问题） |
-| 4 | 和别的服务共用一个 PG 库，别人一条长事务就卡住主线指针那行的清理；应该一开始就上单写入者排队 | 部分采纳 | 风险对：PG 回收死行看的是同一个库里最老的事务，别的 schema 卡一条长事务，主线指针那一行的死行也清不掉。<br>但「一开始就上单写入者」不采纳：按每天几百次合入的量，抢一行根本不是问题；单写入者在多实例下还要选主。留作扩容手段：合入重试率长期超过 30% 才先上批量合入，再往后才考虑单写入者。<br>hum 自带建表，部署的人给一个 PG 库，「和别的服务共库」只是某一份部署的选择。hum 的部署文档写明：和别的服务共库时，所有账号设空闲事务超时、监控回收落后量；倾向独立实例 | 第十六节（部署要求、监控、扩容）、第二十节、第二十三节（PG 放哪） |
-| 5 | 只分两个保密级别，同有受限权限但不同组的人能用哈希互相试探；上传时还不知道级别 | 真 bug | 采纳它的解法。hum 用通用的「目录保密级别」（例：公开 / 内部 / 受限），接入方的对接件把自己的级别对上去。受限目录不做客户端可见的去重：`POST /drafts/{id}/uploads:check` 永远回「请上传」，服务端内部照样去重。上传先进草稿自己的暂存区，交改动把内容挂到路径上、知道了级别，再归档到对应级别的前缀 | 第九节（上传接口）、第十三节（保密级别）；第二十节 v0.2 |
-| 6 | 「只改注释自动过」会放过 `//go:build`、`//go:generate`、`@ts-ignore`、`eslint-disable`，注释还能藏提示词注入 | 真 bug | 指令型注释一律算改逻辑：`//go:`、`// +build`、`@ts-`、`eslint-`、`nolint`、sqlc 的 `-- name:`、各种代码生成标记；注释里出现大段自然语言指令也不自动过；高风险目录默认关掉「只改注释自动过」这条规则 | 第十四节；第二十节 v0.5 |
-| 7 | 权限按哪一版策略判没写；孤儿内容没人回收；2 GB 上传会撑爆实例 | 采纳 | 永远按当前规则判，不按历史规则；目录级别上调时后台把这个目录历史上的内容补存到新级别。没挂上路径、过期草稿的内容标记后过宽限期（建议 7 天）再删。100 MB 以上分片直传草稿暂存区，接口按流处理 | 第十三节（权限）、第十六节（垃圾回收）、第九节（分片上传）；第二十节 v0.2、v0.3 |
-| 8 | 幂等键没算进方法和路由；回退漏了进行中的草稿；客户端工作量低估 | 采纳 | 幂等范围按「钥匙主体 + 方法 + 路由 + 键」算，同一个键换了请求体回 422 `IDEM_KEY_REUSED`；记录统一保留 14 天（见 docs/DECISIONS.md 的 D1、D21）。<br>回退时进行中的草稿留在 hum，导成补丁交给作者，不搬进原平台。<br>客户端工作量确实比早一版估的大：本地 git 外壳、工作区配置都在客户端这块（第十节） | 第七节、第九节（幂等）；第十二节、第二十节（回退）；第十节（客户端） |
+| 1 | Two drafts adding `Foo.ts` and `foo.ts`, or one adding file `bar` and the other `bar/baz.ts`, both merge | Real bug | The merge transaction checks two things per directory: no duplicate names after case folding; the same name cannot be both a file and a directory. Do not use PG's `lower()` (ASCII only); do Unicode case folding in the application, store it in a column, and put a unique index on "currently valid rows". Conflicts return a structured conflict object, handled like ordinary content conflicts | Section 6 (extra column and unique index), section 7 (merge transaction); section 20 v0.2 |
+| 2 | New content from auto three-way merge at merge time has not been reviewed, scanned for secrets, or checked | Real bug | Auto-merged content is always rescanned for secrets and syntax-checked; `human_only` and high-risk directories go back to review whenever an auto-merge happens; directories with pre-merge checks rerun them on the merge result; `review.yaml` gets an option "whether this directory allows auto-merge at merge time" | Section 7, section 13 (secret scanning), section 14; section 20 v0.3, v0.5 |
+| 3A | How to read a release line is not written; copying millions of rows or stacked queries would break the index | Partly adopted | The gap is real; "break the index" is an overstatement. A release line stores only changes after the fork; reading a file checks the release line first and, if absent, the parent line's state at the fork, two indexed point lookups; listing a directory merges two result sets | Section 6 (common queries), section 8; section 20 v0.7 |
+| 3B | The single-file query has no ordering or single-row limit; large historical directories scan dead rows | Adopted | Change the single-file query to `from_seq <= N ORDER BY from_seq DESC LIMIT 1`. Listing a large directory at a very old version being slow is a trade-off already accepted in the interval table design (reading a whole directory at an old version is rare; revert and bisect use snapshot bundles). If it gets slow, add an interval index or periodic directory checkpoints | Section 6 (common queries and design trade-offs) |
+| 3C | Write amplification on directory rename | Not adopted | Renaming a directory of 2,000 files is 4,000 rows (each file closes one old interval row and opens a new one), a single PG transaction; in git, 2,000 files change too. Not a critical flaw | Section 6 (explains why it is not a problem) |
+| 4 | When sharing a PG database with other services, one long transaction elsewhere blocks vacuum of the mainline pointer row; a single-writer queue should be used from the start | Partly adopted | The risk is right: PG reclaims dead rows based on the oldest transaction in the same database, so a long transaction stuck in another schema keeps dead rows of the mainline pointer row from being cleaned.<br>But "start with a single writer" is not adopted: at a few hundred merges a day, contention on one row is not a problem at all, and a single writer needs leader election across instances. Keep it as a scaling tool: only when the merge retry rate stays above 30% add batched merges first, and only after that consider a single writer.<br>hum creates its own tables and the deployer provides a PG database; "sharing a database with other services" is just one deployment's choice. hum's deployment docs state: when sharing a database, set an idle-in-transaction timeout on all accounts and monitor vacuum lag; prefer a dedicated instance | Section 16 (deployment requirements, monitoring, scaling), section 20, section 23 (where PG lives) |
+| 5 | Only two confidentiality levels; people with restricted access but in different groups can probe each other with hashes; the level is not known at upload time | Real bug | Adopt its fix. hum uses generic "directory confidentiality levels" (e.g. public / internal / restricted), and the adopter's adapter maps its own levels onto them. Restricted directories do no client-visible dedup: `POST /drafts/{id}/uploads:check` always returns "please upload", while the server still dedups internally. Uploads first go to the draft's own staging area; when the change is submitted and the content attaches to a path, the level is known, and the content is archived under the prefix for that level | Section 9 (upload API), section 13 (confidentiality levels); section 20 v0.2 |
+| 6 | "Comment-only changes auto-pass" lets through `//go:build`, `//go:generate`, `@ts-ignore`, `eslint-disable`, and comments can hide prompt injection | Real bug | Directive comments always count as logic changes: `//go:`, `// +build`, `@ts-`, `eslint-`, `nolint`, sqlc's `-- name:`, various codegen markers. Long natural-language instructions in comments do not auto-pass either. High-risk directories turn off the "comment-only auto-pass" rule by default | Section 14; section 20 v0.5 |
+| 7 | Which version of the policy permissions are judged by is not written; orphaned content is never reclaimed; a 2 GB upload would blow up an instance | Adopted | Always judge by current rules, never historical ones; when a directory's level is raised, a background job re-stores the directory's historical content at the new level. Content not attached to a path, and content of expired drafts, is marked and deleted after a grace period (proposal: 7 days). Uploads over 100 MB go in chunks directly to the draft staging area, and the API streams them | Section 13 (permissions), section 16 (garbage collection), section 9 (chunked upload); section 20 v0.2, v0.3 |
+| 8 | The Idempotency-Key does not include method and route; rollback misses in-progress drafts; client workload is underestimated | Adopted | Idempotency scope is "key principal + method + route + key"; the same key with a different request body returns 422 `IDEM_KEY_REUSED`; records are kept for 14 days across the board (see D1, D21 in docs/DECISIONS.md).<br>On rollback, in-progress drafts stay in hum and are exported as patches for their authors, not moved into the original platform.<br>Client workload is indeed larger than the earlier estimate: the local git shell and workspace config are both on the client side (section 10) | Section 7, section 9 (idempotency); section 12, section 20 (rollback); section 10 (client) |
 
-## 22.3 它没说到、要补的，和它自己矛盾的地方
+## 22.3 What it missed and needs adding, and where it contradicts itself
 
-- **没说到、要补的**：不要镜像以后，构建怎么取代码、Go 模块按原平台路径互相引用怎么办、原平台上挂的扫描怎么接。这三件都是接入方的事，写在第二十节接入 0 期和第二十一节。
-- **前后矛盾**：它一边说「真实量比 Anthropic 低两个数量级」（每天几百次合入），一边要一开始就上单写入者去解决抢行。按它自己的量，抢一行不是问题，所以不需要。共享库清理被卡这件事，用空闲事务超时 + 监控回收落后量来防（硬伤 4）。
+- **Missed, needs adding**: without a mirror, how builds fetch code, what to do about Go modules referencing each other by original-platform paths, and how to hook up scans attached to the original platform. All three are the adopter's concern, written in phase 0 of section 20 and in section 21.
+- **Self-contradiction**: it says "real load is two orders of magnitude below Anthropic's" (a few hundred merges a day), and also wants a single writer from the start to solve row contention. By its own numbers, contention on one row is not a problem, so it is not needed. The shared-database vacuum blocking is prevented with idle-in-transaction timeouts + monitoring vacuum lag (flaw 4).

@@ -1,38 +1,38 @@
-# 用 docker compose 在一台机器上跑 hum
+# Run hum on one machine with docker compose
 
-三个容器：
+Three containers:
 
-| 容器 | 是什么 | 数据放哪 |
+| Container | What it is | Where data lives |
 |---|---|---|
-| `humd` | hum 服务端（镜像里也带命令行 `hum`） | 不存数据 |
-| `postgres` | PostgreSQL 16，放元数据：版本、草稿、钥匙、操作记录 | 卷 `pgdata` |
-| `s3` | SeaweedFS，兼容 S3 接口的对象存储，放文件内容 | 卷 `s3data` |
+| `humd` | The hum server (the image also includes the `hum` CLI) | Stores no data |
+| `postgres` | PostgreSQL 16, holds metadata: versions, drafts, keys, ops log | Volume `pgdata` |
+| `s3` | SeaweedFS, S3-compatible object storage, holds file content | Volume `s3data` |
 
-为什么不是 MinIO：MinIO 社区版已经归档、不再发镜像（见 `docs/DECISIONS.md` 的 D39）。humd 只用标准 S3 接口，想换别的对象存储，改 `humd` 的 `HUM_S3_*` 变量、去掉 `s3` 容器就行。
+Why not MinIO: the MinIO community edition has been archived and no longer ships images (see D39 in `docs/DECISIONS.md`). humd only uses the standard S3 API; to switch to another object store, change `humd`'s `HUM_S3_*` variables and drop the `s3` container.
 
-## 起来
+## Start it
 
-在仓库根目录：
+From the repo root:
 
 ```sh
-cp deploy/.env.example deploy/.env      # 改里面的密码；只是本机试用可以跳过这步，全用默认值
+cp deploy/.env.example deploy/.env      # change the passwords inside; for a local trial you can skip this and use all defaults
 docker compose -f deploy/docker-compose.yml up -d --build --wait
 curl http://localhost:8080/readyz       # {"status":"ok",...,"pg":"ok","object_store":"ok"}
 ```
 
-`--wait` 会等三个容器的健康检查都通过才返回。humd 启动时自己建表、自己在对象存储里建桶。
+`--wait` returns only after all three containers pass their health checks. humd creates its tables and its object storage bucket by itself at startup.
 
-## 第一把钥匙和第一个仓
+## First key and first repo
 
 ```sh
 dc() { docker compose -f deploy/docker-compose.yml "$@"; }
 dc exec humd humd bootstrap --principal user:me --author-name "Me" --author-email me@example.com
-# 打出来的钥匙只显示这一次，存好
-export HUM_KEY=<上面的钥匙>
+# the printed key is shown only this once, save it
+export HUM_KEY=<the key above>
 dc exec -e HUM_KEY humd humd repo create demo
 ```
 
-之后在本机用命令行 `hum`（`go build -o bin/ ./cmd/hum`）连 `http://localhost:8080`：
+Then use the `hum` CLI locally (`go build -o bin/ ./cmd/hum`) against `http://localhost:8080`:
 
 ```sh
 export HUM_SERVER=http://localhost:8080
@@ -42,33 +42,33 @@ hum submit
 hum cat /demo/hello.txt
 ```
 
-## 设置
+## Settings
 
-都在 `deploy/.env`（compose 自动读），没写的用开发默认值：
+All in `deploy/.env` (compose reads it automatically); anything not set uses the development default:
 
-| 变量 | 默认 | 说明 |
+| Variable | Default | Description |
 |---|---|---|
-| `HUM_PG_PASSWORD` | `hum-dev-password` | PostgreSQL 密码 |
-| `HUM_S3_ACCESS_KEY` / `HUM_S3_SECRET_KEY` | `hum` / `hum-dev-secret` | 对象存储的访问钥匙，两个容器共用 |
-| `HUM_MASTER_KEY` | 空 | 32 字节（`openssl rand -hex 32`）。加密 webhook 密钥；空着就不发 webhook |
-| `HUM_WEBHOOK_ALLOW_HTTP` | 空 | `true` 时 webhook 地址可以是 `http://`（本机试用）；默认只收 `https://` |
-| `HUM_WEBHOOK_ALLOW_INTERNAL` | 空 | `true` 时 webhook 可以发到本机、内网、云上元数据这类内部地址；默认拒绝。和上一个分开配：本机试 http 不等于放开内网 |
-| `HUM_PUBLIC_URL` | `http://localhost:8080` | 外面怎么访问 humd |
-| `HUM_S3_PUBLIC_ENDPOINT` | `http://localhost:8333` | 大文件的下载链接指向这里，要让客户端能连到 |
-| `HUM_PORT` / `HUM_S3_PORT` | `8080` / `8333` | 映射到本机的端口 |
-| `HUM_GIT_COMMITTER_NAME` / `HUM_GIT_COMMITTER_EMAIL` | `hum` / `hum@localhost` | 导出到 git 的提交用的提交者 |
-| `HUM_GIT_HOST` / `HUM_GIT_USERNAME` / `HUM_GIT_PASSWORD_FILE_HOST` | 空 | 导出推到 GitHub 用的 https 凭据，只发给 `HUM_GIT_HOST` 这一个主机。令牌放在一个单独的文件里（uid 65532 能读），`HUM_GIT_PASSWORD_FILE_HOST` 写它的路径；compose 把它挂成密钥文件，不进容器的环境变量。建议用只勾镜像仓、内容读写的细粒度令牌。从公开仓或服务器上的目录导入不用填 |
+| `HUM_PG_PASSWORD` | `hum-dev-password` | PostgreSQL password |
+| `HUM_S3_ACCESS_KEY` / `HUM_S3_SECRET_KEY` | `hum` / `hum-dev-secret` | Object storage access keys, shared by both containers |
+| `HUM_MASTER_KEY` | empty | 32 bytes (`openssl rand -hex 32`). Encrypts webhook secrets; if empty, no webhooks are sent |
+| `HUM_WEBHOOK_ALLOW_HTTP` | empty | When `true`, webhook URLs may be `http://` (local trials); by default only `https://` is accepted |
+| `HUM_WEBHOOK_ALLOW_INTERNAL` | empty | When `true`, webhooks may go to internal addresses such as localhost, private networks and cloud metadata; rejected by default. Configured separately from the previous one: trying http locally does not mean opening up the internal network |
+| `HUM_PUBLIC_URL` | `http://localhost:8080` | How humd is reached from outside |
+| `HUM_S3_PUBLIC_ENDPOINT` | `http://localhost:8333` | Download links for large files point here; clients must be able to reach it |
+| `HUM_PORT` / `HUM_S3_PORT` | `8080` / `8333` | Ports mapped on the host |
+| `HUM_GIT_COMMITTER_NAME` / `HUM_GIT_COMMITTER_EMAIL` | `hum` / `hum@localhost` | Committer used for commits exported to git |
+| `HUM_GIT_HOST` / `HUM_GIT_USERNAME` / `HUM_GIT_PASSWORD_FILE_HOST` | empty | https credentials for pushing exports to GitHub, sent only to the single host `HUM_GIT_HOST`. Put the token in its own file (readable by uid 65532) and set `HUM_GIT_PASSWORD_FILE_HOST` to its path; compose mounts it as a secret file, not a container environment variable. A fine-grained token with only the mirror repo selected and Contents read/write is recommended. Not needed for importing from a public repo or a directory on the server |
 
-humd 的全部配置见 `cmd/humd/config.go` 开头。
+For all humd settings, see the top of `cmd/humd/config.go`.
 
-## 自检
+## Self-check
 
-`deploy/smoke.sh` 从零起整套服务，发钥匙、建仓、写入、合入、重启 humd 后再读回来；再在容器里建一个小 git 仓导进 hum、改一笔、导出回去，核对导出是接在原来历史后面的快进；最后全部删掉（`KEEP=1` 留着不删）。
+`deploy/smoke.sh` starts the whole stack from scratch, issues a key, creates a repo, writes, merges, restarts humd and reads back; then it creates a small git repo in the container, imports it into hum, changes one thing, exports back, and verifies the export is a fast-forward on top of the original history; finally it deletes everything (`KEEP=1` keeps it).
 
-**不要在正式部署的机器上跑。** 收尾是 `docker compose down -v`，会删卷。脚本为此用单独的 compose 项目 `hum-smoke`（`HUM_SMOKE_PROJECT` 可改，设成正式部署用的 `hum` 会直接拒绝），只删它自己建的卷；端口默认 `18080`、`18333`（`HUM_SMOKE_PORT`、`HUM_SMOKE_S3_PORT`），不看 `deploy/.env` 里的 `HUM_PORT`、`HUM_S3_PORT`，免得和正式部署抢端口。但它仍会读 `deploy/.env` 的其它配置、在同一个 Docker 里起容器，所以只在开发机和 CI 上跑。
+**Do not run it on a production machine.** It ends with `docker compose down -v`, which deletes volumes. For that reason the script uses a separate compose project `hum-smoke` (changeable with `HUM_SMOKE_PROJECT`; setting it to `hum`, the production project name, is refused outright) and deletes only the volumes it created. Ports default to `18080` and `18333` (`HUM_SMOKE_PORT`, `HUM_SMOKE_S3_PORT`) and ignore `HUM_PORT` and `HUM_S3_PORT` in `deploy/.env`, so it does not fight a production deployment for ports. But it still reads the other settings in `deploy/.env` and starts containers in the same Docker, so run it only on dev machines and in CI.
 
-GitHub Actions 的 `compose smoke` 每次改到相关代码都跑它。
+The GitHub Actions `compose smoke` job runs it whenever related code changes.
 
-## 备份
+## Backup
 
-只要备份两个卷：`pgdata` 和 `s3data`。humd 本身不存东西，删了重建就行。
+Only two volumes need backing up: `pgdata` and `s3data`. humd itself stores nothing; delete and recreate it freely.

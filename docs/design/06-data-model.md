@@ -1,144 +1,144 @@
-# 六、数据模型
+# 6. Data model
 
-hum 的数据只有三样是「真」的，其余都能从它们重算：
+Only three kinds of hum data are "real"; everything else can be recomputed from them:
 
-| 真数据 | 是什么 | 怎么存、怎么用 |
+| Real data | What it is | How it is stored and used |
 |---|---|---|
-| 变更日志 | 每条线（主线 main、发布线、旧历史线）上的改动按顺序连续编号，一次合入就是一个变更集，写作 `main@1043` | 每个变更集带一串链式哈希（每一条的哈希都算进了上一条的哈希），改了中间任何一个，后面全对不上 |
-| 区间表 | `path_versions` 记「某个文件在第几版到第几版之间是什么内容」 | 读某版某文件、列某版某目录，都是一次走索引的查询。不存 git 那种目录树对象 |
-| 内容对象 | 文件内容本身 | 按 sha256 存进对象存储（任何兼容 S3 接口的都行，开发用本机磁盘或 MinIO），同样的内容只存一份。PG 里只登记大小、git 的 sha1 等元数据 |
+| Change log | Changes on each line (mainline main, release lines, legacy history lines) are numbered consecutively in order; one merge is one changeset, written `main@1043` | Each changeset carries a chained hash (each hash includes the previous one), so altering anything in the middle breaks everything after it |
+| Interval table | `path_versions` records "what content a file has between version X and version Y" | Reading a file at a version or listing a directory at a version is one indexed query. No git-style tree objects are stored |
+| Content objects | The file content itself | Stored by sha256 in the object store (any S3-compatible one works; local disk or MinIO for development); identical content is stored once. PG only registers metadata such as size and git sha1 |
 
-草稿、钥匙、幂等记录、操作记录、待发事件这些是写入和管理要用的状态，也在同一个 PG 库里。
+Drafts, keys, idempotency records, audit records and pending events are state used for writes and administration. They live in the same PG database.
 
-一个例外是配了「只保留最近几版」的路径（6.13）：它们的变更日志照样全留、哈希链不断，但更早版本的区间行和内容会被后台作业回收，只留一条「这里有过几次改动」的记录。这是按路径主动选的，不是丢数据。
+One exception is paths configured with "keep only the latest few versions" (6.13): their change log is kept in full and the hash chain stays intact, but interval rows and content of older versions are reclaimed by a background job, leaving only a "K changes happened here" record. This is opted into per path; it is not data loss.
 
-hum 自带建表：部署的人给一个空的 PG 库（或库里一个空 schema），`humd` 启动时用 goose（Go 的建表迁移工具）跑 `migrations/` 下的迁移文件。hum 的库是放独立实例还是和别的系统共用一个实例，由部署的人自己定；建议单独一个实例，理由见 6.12 最后一行。
+hum creates its own tables: the deployer provides an empty PG database (or an empty schema in one), and `humd` runs the migration files under `migrations/` at startup with goose (a Go schema migration tool). Whether hum's database gets its own instance or shares an instance with other systems is up to the deployer; a dedicated instance is recommended, for the reasons in the last row of 6.12.
 
-> 本节是终态设计，表比 v0.1 多。v0.1 实际建哪些表、每张表有哪些列，以 `migrations/0001_init.sql` 为准；两边不一样的地方在各表下面注明，取舍理由见 `docs/DECISIONS.md`。
+> This section is the end-state design and has more tables than v0.1. Which tables v0.1 actually creates and which columns each has follow `migrations/0001_init.sql`; differences are noted under each table, and the reasons are in `docs/DECISIONS.md`.
 
-## 6.1 表一览
+## 6.1 Tables at a glance
 
-「量级」一栏是按一个写入很密的部署估算的：比如一个由很多后台程序和 agent 同时写的大知识库仓，每天上万次合入、每次改几个文件、主干上百万个文件。这里只写各表之间的相对量级，读量和峰值倍数都是假设。最后一列写这个周末的 v0.1 建不建、用不用。
+The "scale" column is estimated for a write-heavy deployment: for example a large knowledge-base repo written by many background programs and agents at once, with tens of thousands of merges a day, a few files per merge, and millions of files on the trunk. Only the relative scale between tables is given here; read volume and peak multipliers are assumptions. The last column says whether this weekend's v0.1 creates and uses the table.
 
-| 分组 | 表 | 放什么 | 量级（估算） | v0.1 |
+| Group | Table | What it holds | Scale (estimate) | v0.1 |
 |---|---|---|---|---|
-| 版本线和变更日志 | `refs` | 每条线的头版本号、头哈希、比较并交换用的版本计数、冻结标记 | 几十行 | 建、用（只有 main 和导入的旧历史线） |
-| 版本线和变更日志 | `pointers` | 指到某条线某个版本的「指针」：绿线 `main-green`、标签 | 几十到几千行 | 不建（字段在这里先定，绿线 v0.2 起做，见 docs/DECISIONS.md 的 D3、D25） |
-| 版本线和变更日志 | `changesets` | 变更集元数据、来源（人、钥匙、会话、模型、工单）、链式哈希 | 每次合入一行 | 建、用 |
-| 版本线和变更日志 | `changeset_files` | 每个变更集改了哪些文件、改前改后的内容哈希、是不是自动合出来的 | 合入次数 × 平均每次改的文件数 | 建、用 |
-| 文件状态 | `paths` | 路径登记（文件和目录），带「折叠大小写后的名字」 | 和主干文件数同量级（百万级） | 建、用 |
-| 文件状态 | `path_versions` | 区间表：某文件在 [from_seq, to_seq) 这段版本里是什么内容 | 和 changeset_files 同量级 | 建、用 |
-| 文件状态 | `dir_versions` | 目录存在的区间、下面还有几项 | 远小于文件 | 建、用 |
-| 内容 | `blobs` | 内容对象登记：大小、压缩后大小、git sha1、行数、保密级别、扫描状态 | 不超过 changeset_files（同样的内容只登记一次） | 建、用 |
-| 内容 | `uploads` | 上传暂存区：按草稿分开，内容挂到路径之前先放这里 | 和打开的草稿数同量级 | 建、用（只做流式上传） |
-| 草稿 | `drafts` | 草稿：基线、状态、叠在谁上、合进谁、从哪个修订分叉、过期时间 | 同时打开几千个；合入或过期后保留 1 年 | 建、用 |
-| 草稿 | `draft_scopes` | 开草稿时声明的路径范围（活跃改动提示也用它） | 每个草稿几行 | 建、用 |
-| 草稿 | `draft_files` | 草稿现在的样子：每个改过的路径一行 | 每个草稿几到几百行 | 建、用 |
-| 草稿 | `draft_revisions` | 每交一次改动留一行修订记录 | 每个草稿几到几十行 | 建、用 |
-| 草稿 | `draft_file_revs` | 每个修订改了哪些文件（按文件存，不存成一列 JSON） | draft_files 的几倍 | 建、用 |
-| 草稿 | `draft_conflicts` | 草稿上还没解决的冲突（结构化，给 agent 照着处理） | 很少 | 建、用 |
-| 草稿 | `approvals` | 审批，绑在（草稿, 修订, 每个文件当时的内容哈希）上 | 每个修订几行 | 不建（第十四节，见 D25） |
-| 草稿 | `attestations` | 验证证据：跑了什么检查、在哪个修订和哪个基线版本上、结果在哪 | 每个修订几行 | 不建（字段在这里先定，见 D25） |
-| 接入和审计 | `access_keys` | 访问钥匙：路径范围、能做的操作、过期时间、谁签发、给哪个会话 | 几千行（短期会话钥匙过期后定期清） | 建、用 |
-| 接入和审计 | `idempotency_keys` | 幂等记录：按（人, 方法, 路径, 客户端给的键）定位，存请求体哈希和当时的结果 | 和写请求数同量级，保留 14 天 | 建、用 |
-| 接入和审计 | `audit_log` + `audit_chain_head` | 操作记录（写和管理操作），每条存前一条的哈希，串成一条链 | 和写请求数同量级；按月分区，长期保留 | 建、用（先不分区） |
-| 接入和审计 | `outbox` | 待发事件，和业务写入在同一个事务里写 | 和写请求数同量级，投递完保留 30 天 | 建、用 |
-| 接入和审计 | `webhooks` | 推送地址，连同每个地址的投递进度 | 几十行 | 建、用（原来单列的 `webhook_deliveries` 并进这张表，见 D19） |
-| 规则 | `merge_rules` | 按路径的合并方式（三方合并 / 只追加 / 重新生成…），从 `.hum/merge.yaml` 编译来 | 几百行 | 建、用（三方合并和只追加） |
-| 规则 | `acl_rules` | 目录权限和保密级别，从 `.hum/policy.yaml` 编译来（第十三节） | 几百行 | 不建（v0.1 只看钥匙上的路径范围和操作，见 D25） |
-| 保留策略（6.13） | `retention_rule_sets` | 每次 `.hum/merge.yaml` 的 `retention:` 段被合入，记一行「从第几版起用这一套」；段删掉也记一行（规则数 0） | 几十到几百行 | 建、用（只编译，不回收） |
-| 保留策略（6.13） | `retention_rules` | 按路径的保留策略：保留最近几版、最近几天、导不导出到 git。旧的规则集不删，导出和回收要查「第 N 版时是哪套规则」 | 几百到几千行 | 建、用（导出时跳过这类路径） |
-| 保留策略（6.13） | `pruned_ranges` | 被回收的版本区间：某路径在 [from_seq, to_seq) 之间一直存在、有过几次改动、内容已回收 | 每个配了策略的路径一两行（相邻的区间会并成一行） | 建表，v0.1 一直是空的，回收作业 v0.2 做（见 D32） |
-| 保留策略（6.13） | `retention_progress` | 回收作业每个仓看到第几版了、上次按天数全扫是什么时候 | 每个仓一行 | 建表，v0.1 一直是空的，v0.2 用（见 D32） |
-| git 桥和派生数据 | `repos` | 仓：命名空间里的一个顶层前缀，带导入来源、导出目标、旧历史线、模式（第五节和第十二节叫「挂载点」mount） | 几十行 | 建、用 |
-| git 桥和派生数据 | `git_map` | git 提交号 → 变更集 | 和导入的旧提交数同量级，起步就是几万到几十万行 | 建、用 |
-| git 桥和派生数据 | `git_commits`、`export_trees` | 旧提交的原始元数据；导出器每个目录的 git 树哈希 | 旧提交数；目录数 | 建、用（第十二节） |
-| git 桥和派生数据 | `bridge_jobs` | 导入、导出这类后台任务的进度和结果 | 每次导入导出一行 | 建、用（见 D22） |
-| git 桥和派生数据 | `snapshots` | 快照包登记（第八节） | 每个常用前缀保留几份 | 不建（见 D25） |
-| git 桥和派生数据 | `leases` | 后台任务租约：多实例时谁在跑哪个后台任务 | 几十行 | 建、用 |
+| Lines and change log | `refs` | Each line's head seq, head hash, version counter for compare-and-swap, frozen flag | Tens of rows | Created, used (only main and imported legacy history lines) |
+| Lines and change log | `pointers` | "Pointers" to a version of a line: the green line `main-green`, tags | Tens to thousands of rows | Not created (fields defined here first; the green line starts in v0.2, see D3, D25 in docs/DECISIONS.md) |
+| Lines and change log | `changesets` | Changeset metadata, provenance (person, key, session, model, ticket), chained hash | One row per merge | Created, used |
+| Lines and change log | `changeset_files` | Which files each changeset changed, content hashes before and after, whether it was auto-merged | Merges × average files per merge | Created, used |
+| File state | `paths` | Path registry (files and directories), with a "case-folded name" | Same order as trunk file count (millions) | Created, used |
+| File state | `path_versions` | Interval table: what content a file has in the version range [from_seq, to_seq) | Same order as changeset_files | Created, used |
+| File state | `dir_versions` | Intervals in which a directory exists, and how many entries it has | Far fewer than files | Created, used |
+| Content | `blobs` | Content object registry: size, compressed size, git sha1, line count, confidentiality level, scan state | At most changeset_files (identical content registered once) | Created, used |
+| Content | `uploads` | Upload staging: per draft; content goes here before it is attached to a path | Same order as open drafts | Created, used (streaming upload only) |
+| Drafts | `drafts` | Drafts: base, state, what it is stacked on, what it merges into, which revision it forked from, expiry | Thousands open at once; kept 1 year after merge or expiry | Created, used |
+| Drafts | `draft_scopes` | Path scope declared when opening a draft (also used for active-change hints) | A few rows per draft | Created, used |
+| Drafts | `draft_files` | What the draft looks like now: one row per changed path | A few to a few hundred rows per draft | Created, used |
+| Drafts | `draft_revisions` | One revision row per submitted change | A few to a few dozen rows per draft | Created, used |
+| Drafts | `draft_file_revs` | Which files each revision changed (stored per file, not as one JSON column) | A few times draft_files | Created, used |
+| Drafts | `draft_conflicts` | Unresolved conflicts on a draft (structured, for agents to act on) | Very few | Created, used |
+| Drafts | `approvals` | Approvals, bound to (draft, revision, each file's content hash at the time) | A few rows per revision | Not created (section 14, see D25) |
+| Drafts | `attestations` | Verification evidence: which check ran, on which revision and base version, where the result is | A few rows per revision | Not created (fields defined here first, see D25) |
+| Access and audit | `access_keys` | Access keys: path scope, allowed ops, expiry, issuer, which session it is for | Thousands of rows (short-lived session keys cleaned periodically after expiry) | Created, used |
+| Access and audit | `idempotency_keys` | Idempotency records: located by (principal, method, path, client-supplied key), storing the request body hash and the result at the time | Same order as write requests, kept 14 days | Created, used |
+| Access and audit | `audit_log` + `audit_chain_head` | Audit records (writes and admin ops), each storing the previous record's hash to form a chain | Same order as write requests; partitioned monthly, kept long-term | Created, used (not partitioned yet) |
+| Access and audit | `outbox` | Pending events, written in the same transaction as the business write | Same order as write requests, kept 30 days after delivery | Created, used |
+| Access and audit | `webhooks` | Push endpoints, with each endpoint's delivery progress | Tens of rows | Created, used (the separate `webhook_deliveries` was folded into this table, see D19) |
+| Rules | `merge_rules` | Per-path merge strategy (three-way / append-only / regenerate…), compiled from `.hum/merge.yaml` | Hundreds of rows | Created, used (three-way and append-only) |
+| Rules | `acl_rules` | Directory permissions and confidentiality levels, compiled from `.hum/policy.yaml` (section 13) | Hundreds of rows | Not created (v0.1 only checks the key's path scope and ops, see D25) |
+| Retention (6.13) | `retention_rule_sets` | Each time the `retention:` section of `.hum/merge.yaml` is merged, one row records "this set applies from seq N"; removing the section also records a row (0 rules) | Tens to hundreds of rows | Created, used (compile only, no prune) |
+| Retention (6.13) | `retention_rules` | Per-path retention: keep the latest N versions, the latest N days, whether to export to git. Old rule sets are not deleted; export and prune ask "which rule set applied at seq N" | Hundreds to thousands of rows | Created, used (export skips these paths) |
+| Retention (6.13) | `pruned_ranges` | Pruned version ranges: a path existed throughout [from_seq, to_seq), had K changes, content reclaimed | One or two rows per path with a policy (adjacent ranges merge into one row) | Table created, always empty in v0.1; the prune job is in v0.2 (see D32) |
+| Retention (6.13) | `retention_progress` | Which seq the prune job has reached for each repo, and when the last full sweep by days ran | One row per repo | Table created, always empty in v0.1, used in v0.2 (see D32) |
+| Git bridge and derived data | `repos` | Repos: a top-level prefix in the namespace, with import source, export target, legacy history line, mode (sections 5 and 12 call it a "mount") | Tens of rows | Created, used |
+| Git bridge and derived data | `git_map` | git commit ID → changeset | Same order as imported old commits; tens of thousands to hundreds of thousands of rows from the start | Created, used |
+| Git bridge and derived data | `git_commits`, `export_trees` | Raw metadata of old commits; the exporter's git tree hash for each directory | Old commits; directories | Created, used (section 12) |
+| Git bridge and derived data | `bridge_jobs` | Progress and results of background jobs such as import and export | One row per import or export | Created, used (see D22) |
+| Git bridge and derived data | `snapshots` | Snapshot bundle registry (section 8) | A few kept per commonly used prefix | Not created (see D25) |
+| Git bridge and derived data | `leases` | Background job leases: which instance runs which background job when there are several | Tens of rows | Created, used |
 
-## 6.2 通用约定
+## 6.2 General conventions
 
-| 约定 | 怎么做 | 为什么 |
+| Convention | How | Why |
 |---|---|---|
-| 一个部署一个命名空间 | 表里不带租户列。一个 `humd` 部署就是一棵树，顶层目录是「仓」（`/hum/`、`/kb/`）。多租户以后要的话再加列（待确认） | hum 是自己部署的，一份部署一个团队，先不背每张表都带租户列的复杂度 |
-| 不建外键 | 「引用哪张表」写在字段说明里；孤儿行由校验作业查（第十六节） | 热路径表写入多，外键检查要加锁、拖慢合入事务；以后给大表分区时外键也是麻烦 |
-| 哈希 | sha256 和 sha1 都存 `bytea`（32 / 20 字节）。接口里写成 `sha256:<64 位十六进制>` | 比存十六进制文本省一半空间，索引更小 |
-| 编号 | 版本号 `seq` 用 `bigint`，每条线从 1 开始连续加一；草稿、钥匙、上传等用「前缀 + ULID」的文本（ULID：按时间排序的 128 位随机编号），前缀是 `d_` 草稿、`k_` 钥匙、`u_` 上传、`wh_` 推送地址、`j_` 导入导出任务，以后的 `ap_` 审批、`at_` 验证证据，如 `d_01JF…`、`k_01JF…` | 版本号一眼看出新旧；ULID 不用中心发号，按时间排序方便翻页。钥匙前缀用 `k_`，见 docs/DECISIONS.md 的 D4 |
-| 枚举 | 一律 `smallint`，每个值的意思写在字段说明里，Go 里定义成常量 | 比 PG 的 enum 类型好加值，不用改类型 |
-| 时间 | `timestamptz`，一律存 UTC；进哈希的时间用 RFC 3339 微秒精度的 UTC 文本 | 哈希要能在任何机器上重算出来 |
-| 路径 | 以 `/` 开头、不以 `/` 结尾的绝对路径，统一成 Unicode NFC（一种统一字符写法的规则；macOS 文件名用的是 NFD，不统一会出现「看着一样的两个文件」）；不能有 `..`、控制字符；整条不超过 4,096 字节，每一段不超过 255 字节 | 和 git 的规则对齐，导出时不出错 |
-| 折叠大小写的名字 | `name_fold` = 路径最后一段先做 NFC，再做 Unicode 大小写折叠（Go 里用 `golang.org/x/text/cases` 的 `Fold`），再做一次 NFC。在应用里算好存进列，不用 PG 的 `lower()` | `lower()` 只管 ASCII，管不住「Ä」和「ä」这类。算法写进迁移说明，以后改算法要整列重算 |
-| 迁移 | goose 的 SQL 迁移文件，`migrations/0001_init.sql` 起。表结构周六上午三人一起定，之后改要三人都同意；以后加表、加列走新的迁移文件，不改 0001（D25） | 见第十九节分工 |
+| One namespace per deployment | No tenant column in tables. One `humd` deployment is one tree; top-level directories are "repos" (`/hum/`, `/kb/`). Add a column if multi-tenancy is needed later (to be confirmed) | hum is self-hosted, one deployment per team; skip the complexity of a tenant column on every table for now |
+| No foreign keys | "Which table it references" is written in the field description; orphan rows are found by a verify job (section 16) | Hot-path tables take many writes; foreign key checks take locks and slow down the merge transaction; they also get in the way when partitioning large tables later |
+| Hashes | Both sha256 and sha1 are stored as `bytea` (32 / 20 bytes). The API writes them as `sha256:<64 hex digits>` | Half the space of hex text, smaller indexes |
+| IDs | The seq `seq` is `bigint`, starting at 1 on each line and increasing by one; drafts, keys, uploads and so on use "prefix + ULID" text (ULID: a time-sortable 128-bit random ID). Prefixes are `d_` draft, `k_` key, `u_` upload, `wh_` push endpoint, `j_` import/export job, and later `ap_` approval, `at_` verification evidence, e.g. `d_01JF…`, `k_01JF…` | The seq shows newer vs. older at a glance; ULIDs need no central issuer and sort by time for paging. The key prefix is `k_`, see D4 in docs/DECISIONS.md |
+| Enums | Always `smallint`; the meaning of each value is in the field description and defined as constants in Go | Easier to add values than a PG enum type; no type change needed |
+| Time | `timestamptz`, always stored in UTC; times that go into hashes are RFC 3339 UTC text with microsecond precision | Hashes must be recomputable on any machine |
+| Paths | Absolute paths that start with `/` and do not end with `/`, normalized to Unicode NFC (a rule that unifies how characters are written; macOS file names use NFD, and without normalization you get "two files that look the same"); no `..`, no control characters; at most 4,096 bytes in total and 255 bytes per segment | Aligned with git's rules, so export does not fail |
+| Case-folded names | `name_fold` = the last path segment, first NFC, then Unicode case folding (in Go, `Fold` from `golang.org/x/text/cases`), then NFC again. Computed in the application and stored in the column; PG's `lower()` is not used | `lower()` only handles ASCII and cannot handle pairs like "Ä" and "ä". The algorithm is written into the migration notes; changing it later means recomputing the whole column |
+| Migrations | goose SQL migration files, starting with `migrations/0001_init.sql`. The schema is agreed by all three people together on Saturday morning; after that, changes need all three to agree; later tables and columns go into new migration files, 0001 is not changed (D25) | See the split of work in section 19 |
 
-## 6.3 版本线和变更日志
+## 6.3 Lines and change log
 
-### refs：每条线一行
+### refs: one row per line
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| ref_id | smallint | 主键 | 线的编号；main 固定是 1（迁移文件里预先插好这一行） |
-| name | text | 非空，唯一 | `main` / `release/2026-12` / `legacy/hum` |
-| kind | smallint | 非空 | 1 主线，2 发布线（v0.1 预留），3 旧历史线（只读） |
-| fork_ref_id | smallint | 可空 | 发布线从哪条线分出（refs.ref_id） |
-| fork_seq | bigint | 可空 | 分出时那条线的版本号 |
-| head_seq | bigint | 非空，默认 0 | 头版本号；0 表示空线 |
-| head_hash | bytea | 非空 | 头版本的链式哈希；空线是 32 个零字节 |
-| version | bigint | 非空，默认 0 | 每移动一次加一，比较并交换用（见 7.4） |
-| frozen | boolean | 非空，默认 false | 冻结写入（迁移切换窗口、事故时用） |
-| frozen_reason | text | 可空 | 为什么冻结，谁冻的 |
-| created_at | timestamptz | 非空 |  |
+| ref_id | smallint | Primary key | Line ID; main is always 1 (the migration file pre-inserts this row) |
+| name | text | Not null, unique | `main` / `release/2026-12` / `legacy/hum` |
+| kind | smallint | Not null | 1 mainline, 2 release line (reserved in v0.1), 3 legacy history line (read-only) |
+| fork_ref_id | smallint | Nullable | Which line a release line forked from (refs.ref_id) |
+| fork_seq | bigint | Nullable | The seq on that line at the fork |
+| head_seq | bigint | Not null, default 0 | Head seq; 0 means an empty line |
+| head_hash | bytea | Not null | Chained hash of the head version; 32 zero bytes for an empty line |
+| version | bigint | Not null, default 0 | Incremented on every move, used for compare-and-swap (see 7.4) |
+| frozen | boolean | Not null, default false | Writes frozen (during a migration cutover window or an incident) |
+| frozen_reason | text | Nullable | Why it was frozen and who froze it |
+| created_at | timestamptz | Not null |  |
 
-为什么 `version` 和 `head_seq` 分开：现在每次移动两个都加一，看起来重复；但以后冻结、解冻、改 fork 这类管理动作也要让正在算合并的人「作废重来」，单独一个计数器语义更清楚，比较并交换只看它。
+Why `version` and `head_seq` are separate: today both increase by one on every move, which looks redundant. But later, admin actions such as freeze, unfreeze and changing the fork must also make anyone computing a merge "discard and redo". A separate counter has clearer semantics, and compare-and-swap looks only at it.
 
-### pointers：绿线和标签
+### pointers: green line and tags
 
-> v0.1 不建这张表（见 docs/DECISIONS.md 的 D3、D25）；v0.1 开草稿只认主线，传 `main-green`、`tag/*` 回 `INVALID_ARGUMENT`。字段先在这里定。
+> v0.1 does not create this table (see D3, D25 in docs/DECISIONS.md); in v0.1 opening a draft only accepts mainline, and passing `main-green` or `tag/*` returns `INVALID_ARGUMENT`. The fields are defined here first.
 
-绿线（`main-green`）指「最近一个通过检查的主线版本」，标签指一个固定版本。它们不是线，自己没有变更集，只是指向某条线的某个版本，所以单独一张表，不塞进 `refs`。
+The green line (`main-green`) points to "the latest mainline version that passed checks"; a tag points to a fixed version. They are not lines and have no changesets of their own; they only point to a version of some line. So they get a separate table instead of being stuffed into `refs`.
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| name | text | 主键 | `main-green`、`tag/v0.1` |
-| kind | smallint | 非空 | 1 绿线（只能往前挪），2 标签（建了不能挪） |
-| ref_id | smallint | 非空 | 指向哪条线 |
-| seq | bigint | 非空 | 指向这条线的哪个版本 |
-| version | bigint | 非空，默认 0 | 挪绿线时比较并交换用，防两个后台任务同时挪 |
-| moved_by | text | 非空 | 谁挪的（后台任务名或人） |
-| reason | jsonb | 可空 | 凭哪几条验证证据挪的（attestation_id 列表） |
-| moved_at | timestamptz | 非空 |  |
+| name | text | Primary key | `main-green`, `tag/v0.1` |
+| kind | smallint | Not null | 1 green line (forward only), 2 tag (cannot move once created) |
+| ref_id | smallint | Not null | Which line it points to |
+| seq | bigint | Not null | Which version of that line it points to |
+| version | bigint | Not null, default 0 | Compare-and-swap when moving the green line, so two background jobs cannot move it at once |
+| moved_by | text | Not null | Who moved it (background job name or person) |
+| reason | jsonb | Nullable | Which verification evidence the move was based on (list of attestation_id) |
+| moved_at | timestamptz | Not null |  |
 
-索引：`(ref_id, seq)`，查「某版本上有哪些标签」。
+Index: `(ref_id, seq)`, for "which tags are on this version".
 
-### changesets：一次原子改动
+### changesets: one atomic change
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| ref_id, seq | smallint, bigint | 联合主键 | 哪条线的第几版 |
-| hash | bytea | 非空，唯一 | 链式哈希 = sha256(上一个的 hash ‖ 本次的规范编码)，编码见下 |
-| parent_hash | bytea | 非空 | 上一个变更集的 hash（第一个是 32 个零字节） |
-| kind | smallint | 非空 | 1 普通，2 回滚，3 导入，4 拣选（从别的线拿一个改动过来），5 彻底删除留下的占位。v0.1 只用 1 和 3 |
-| message | text | 非空 | 说明。合入时统一成 UTF-8、`\n` 换行、去掉行尾空格和首尾空行，导出 git 时直接拼（12.4） |
-| author | text | 非空 | 主体名：人是 `user:<名字>`，后台程序是 `app:<名字>`；从钥匙上取，不信请求头。导入的旧提交用映射好的身份，映射不到写 `import:<邮箱>` |
-| author_name | text | 非空 | 显示名快照，导出 git 时用（12.4）。合入时从钥匙上抄，导入时从 git 提交里取。迁移文件比早一版的 6.9 多出的列，见 D8 |
-| author_email | text | 非空 | 邮箱快照，用途同上（D8）。导出只读变更集，不回头查钥匙（钥匙会被改或撤） |
-| on_behalf_of | text | 可空 | 后台程序代谁写（钥匙允许代写时才记） |
-| actor_kind | smallint | 非空 | 1 人，2 agent，3 后台程序，4 导入（来源未知） |
-| key_id | text | 可空 | 用哪把钥匙写的（access_keys.key_id）；导入时为空 |
-| agent_session | text | 可空 | agent 会话号，从短期会话钥匙上取 |
-| agent_runtime | text | 可空 | `claude-code` / `codex` / …，从钥匙上取 |
-| agent_model | text | 可空 | 模型名，从钥匙上取 |
-| ticket | text | 可空 | 工单号或需求名（任意文本，hum 不解释） |
-| labels | jsonb | 可空 | 签发钥匙的一方写进钥匙的额外标签，只允许「字符串 → 字符串」。例：接入方的对接件写 `{"source":"sync-bot"}` |
-| draft_id, draft_rev | text, int | 可空 | 从哪个草稿的哪个修订合进来的 |
-| auto_merged_files | int | 非空，默认 0 | 有几个文件是合入时自动合出来的（评审页、告警用） |
-| approvals | jsonb | 可空 | 合入那一刻的审批快照（谁批的、哪些文件是规则自动放行的）。v0.1 一直为空 |
-| file_count | int | 非空 | 改了几个文件 |
-| created_at | timestamptz | 非空 | 合入时间，进哈希；导出 git 时截到秒（12.4） |
+| ref_id, seq | smallint, bigint | Composite primary key | Which version of which line |
+| hash | bytea | Not null, unique | Chained hash = sha256(previous hash ‖ this changeset's canonical encoding); encoding below |
+| parent_hash | bytea | Not null | Hash of the previous changeset (32 zero bytes for the first) |
+| kind | smallint | Not null | 1 normal, 2 revert, 3 import, 4 cherry-pick (take one change from another line), 5 placeholder left by permanent deletion. v0.1 uses only 1 and 3 |
+| message | text | Not null | Message. Normalized at merge to UTF-8, `\n` line endings, trailing spaces and leading/trailing blank lines removed; used as-is when exporting to git (12.4) |
+| author | text | Not null | Principal name: `user:<name>` for a person, `app:<name>` for a background program; taken from the key, request headers are not trusted. Imported old commits use the mapped identity, or `import:<email>` if no mapping |
+| author_name | text | Not null | Display name snapshot, used for git export (12.4). Copied from the key at merge, taken from the git commit at import. A column the migration file has beyond the earlier 6.9, see D8 |
+| author_email | text | Not null | Email snapshot, same purpose (D8). Export reads only the changeset and never looks back at the key (keys can be changed or revoked) |
+| on_behalf_of | text | Nullable | Whom a background program writes for (recorded only when the key allows acting for others) |
+| actor_kind | smallint | Not null | 1 person, 2 agent, 3 background program, 4 import (source unknown) |
+| key_id | text | Nullable | Which key wrote it (access_keys.key_id); null for imports |
+| agent_session | text | Nullable | Agent session ID, taken from the short-lived session key |
+| agent_runtime | text | Nullable | `claude-code` / `codex` / …, taken from the key |
+| agent_model | text | Nullable | Model name, taken from the key |
+| ticket | text | Nullable | Ticket ID or requirement name (free text, hum does not interpret it) |
+| labels | jsonb | Nullable | Extra labels the key issuer wrote into the key; only "string → string" is allowed. Example: an adopter's adapter writes `{"source":"sync-bot"}` |
+| draft_id, draft_rev | text, int | Nullable | Which draft and which revision it was merged from |
+| auto_merged_files | int | Not null, default 0 | How many files were auto-merged at merge time (for the review page and alerts) |
+| approvals | jsonb | Nullable | Snapshot of approvals at merge time (who approved, which files were auto-passed by rules). Always null in v0.1 |
+| file_count | int | Not null | How many files changed |
+| created_at | timestamptz | Not null | Merge time, goes into the hash; truncated to seconds when exporting to git (12.4) |
 
-索引：`(ticket) WHERE ticket IS NOT NULL`、`(agent_session) WHERE agent_session IS NOT NULL`，给「这张单、这个会话改过什么」用。
+Indexes: `(ticket) WHERE ticket IS NOT NULL`, `(agent_session) WHERE agent_session IS NOT NULL`, for "what did this ticket / this session change".
 
-链式哈希的规范编码（第一版，写成文本、逐行，文件按路径字节序排）。空值写 `-`；说明和标签不直接进编码，进它们的 sha256，避免换行、转义带来的歧义：
+Canonical encoding for the chained hash (first version, written as text line by line, files sorted by path bytes). Null values are written as `-`; the message and labels do not go into the encoding directly but via their sha256, to avoid ambiguity from newlines and escaping:
 
 ```
 hum-changeset-v1
@@ -167,419 +167,419 @@ op letters: A add, M modify, D delete, P mode only
 mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 ```
 
-注意 `approvals`、`auto_merged_files` 不进哈希：它们是合入时顺带记的说明，不是「改了什么」。编码有版本号（`hum-changeset-v1`），以后改编码只对新变更集生效，重算时按每行自己的版本走。
+Note that `approvals` and `auto_merged_files` do not go into the hash: they are notes recorded along with the merge, not "what changed". The encoding has a version (`hum-changeset-v1`); a future encoding change applies only to new changesets, and recomputation follows each row's own version.
 
-### changeset_files：每个变更集改了哪些文件
+### changeset_files: which files each changeset changed
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| ref_id, seq, path_id | smallint, bigint, bigint | 联合主键 | 哪个变更集、哪个路径（paths.path_id，只登记文件，不登记目录） |
-| op | smallint | 非空 | 1 新增，2 修改，3 删除，4 只改权限位（接口里叫 `chmod`） |
-| old_blob | bytea | 可空 | 改之前的 sha256（新增时为空） |
-| new_blob | bytea | 可空 | 改之后的 sha256（删除时为空） |
-| old_mode, new_mode | smallint | 可空 | 1 普通（100644），2 可执行（100755），3 软链（120000），4 外部子模块（160000） |
-| merge_kind | smallint | 非空，默认 0 | 这个文件的结果怎么来的：0 直接用草稿的，1 三方合并自动合出，2 只追加方式合出，3 结构化合并合出（以后），4 语法树合并合出（以后） |
-| renamed_from | bigint | 可空 | 派生作业事后识别出的改名来源 path_id（合入时不填；v0.1 一直为空） |
+| ref_id, seq, path_id | smallint, bigint, bigint | Composite primary key | Which changeset, which path (paths.path_id; files only, not directories) |
+| op | smallint | Not null | 1 add, 2 modify, 3 delete, 4 mode bits only (called `chmod` in the API) |
+| old_blob | bytea | Nullable | sha256 before the change (null for add) |
+| new_blob | bytea | Nullable | sha256 after the change (null for delete) |
+| old_mode, new_mode | smallint | Nullable | 1 normal (100644), 2 executable (100755), 3 symlink (120000), 4 external submodule (160000) |
+| merge_kind | smallint | Not null, default 0 | How this file's result came about: 0 taken directly from the draft, 1 auto-merged by three-way merge, 2 merged as append-only, 3 merged by structural merge (later), 4 merged by syntax-tree merge (later) |
+| renamed_from | bigint | Nullable | Rename source path_id detected afterwards by a derivation job (not filled at merge; always null in v0.1) |
 
-索引：`cf_path_hist (path_id, ref_id, seq DESC)`，查一个文件的历史、查「某段版本里谁碰过这些路径」。
+Index: `cf_path_hist (path_id, ref_id, seq DESC)`, to look up a file's history and "who touched these paths in a version range".
 
-## 6.4 文件状态：路径登记和区间表
+## 6.4 File state: path registry and interval table
 
-### paths：路径登记
+### paths: path registry
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| path_id | bigint | 主键，自增（identity） |  |
-| path | text | 非空 | NFC 规范化后的完整路径，如 `/hum/internal/merge/diff3.go`；根目录是 `/` |
-| is_dir | boolean | 非空 | 是目录还是文件 |
-| parent_id | bigint | 可空 | 所在目录的 path_id；顶层目录的父是根 `/`；只有根那一行为空 |
-| name | text | 非空 | 最后一段 |
-| name_fold | text | 非空 | 最后一段折叠大小写后的样子（6.2） |
-| depth | smallint | 非空 | 第几层（根是 0，顶层目录也就是仓是 1） |
+| path_id | bigint | Primary key, auto-increment (identity) |  |
+| path | text | Not null | Full NFC-normalized path, e.g. `/hum/internal/merge/diff3.go`; the root is `/` |
+| is_dir | boolean | Not null | Directory or file |
+| parent_id | bigint | Nullable | path_id of the containing directory; a top-level directory's parent is the root `/`; only the root row is null |
+| name | text | Not null | Last segment |
+| name_fold | text | Not null | Case-folded form of the last segment (6.2) |
+| depth | smallint | Not null | Depth (root is 0; top-level directories, i.e. repos, are 1) |
 
-约束和索引：`UNIQUE (path, is_dir)`（不是只对 path 唯一：同一个名字在历史上可以先当文件、后当目录，各占一行；同一时刻只能有一个在用，由合入时的检查保证）；`(parent_id)`；`(path text_pattern_ops)`，查某个前缀下的所有路径（目录历史、导出用）。根目录 `/` 那一行由迁移文件预先插好。
+Constraints and indexes: `UNIQUE (path, is_dir)` (not unique on path alone: the same name can be a file at one point in history and a directory later, each with its own row; only one can be live at a time, enforced by the checks at merge); `(parent_id)`; `(path text_pattern_ops)`, to find all paths under a prefix (directory history, export). The root `/` row is pre-inserted by the migration file.
 
-路径登记只增不删，和版本无关，所以在合入事务外面先登记（`INSERT … ON CONFLICT DO NOTHING`），事务里只用 path_id。合入失败留下的没用的路径行无害。
+The path registry only grows and is independent of versions, so paths are registered outside the merge transaction first (`INSERT … ON CONFLICT DO NOTHING`), and the transaction uses only path_id. Unused path rows left behind by a failed merge are harmless.
 
-### path_versions：区间表
+### path_versions: interval table
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| ref_id, path_id, from_seq | smallint, bigint, bigint | 联合主键 | 从第几版开始是这个内容 |
-| to_seq | bigint | 可空 | 到第几版（不含）为止；空 = 到现在仍有效 |
-| parent_id | bigint | 非空 | 冗余存一份所在目录，列目录用 |
-| name_fold | text | 非空 | 冗余存一份，做「同一目录不能有只差大小写的两个文件」的唯一索引 |
-| blob | bytea | 非空 | 内容 sha256 |
-| mode | smallint | 非空 | 同 changeset_files |
-| size | bigint | 非空 | 冗余存一份大小，列目录不用再查 blobs |
+| ref_id, path_id, from_seq | smallint, bigint, bigint | Composite primary key | The version from which it has this content |
+| to_seq | bigint | Nullable | Up to which version (exclusive); null = still live |
+| parent_id | bigint | Not null | Redundant copy of the containing directory, for listing directories |
+| name_fold | text | Not null | Redundant copy, for the unique index that forbids "two files in one directory differing only by case" |
+| blob | bytea | Not null | Content sha256 |
+| mode | smallint | Not null | Same as changeset_files |
+| size | bigint | Not null | Redundant copy of the size, so listing a directory need not query blobs |
 
-索引：
+Indexes:
 
-- `pv_head_dir (ref_id, parent_id) WHERE to_seq IS NULL`：列最新版本的目录。
-- `pv_dir_hist (ref_id, parent_id, from_seq)`：列历史版本的目录。
-- `pv_live_name UNIQUE (ref_id, parent_id, name_fold) WHERE to_seq IS NULL`：同一目录下「当前有效」的文件不能折叠后同名。这是最后一道防线，主检查在合入算法里（7.4），因为它还要管「文件和目录同名」，一个索引跨不了两张表。
-- `pv_blob (blob)`：查「这份内容还有没有版本在用」，保留策略回收（6.13 第 4 步，v0.2）和通用垃圾回收（v0.3）要用。v0.1 的查询不用它，但在最大的表上事后补建很慢，所以现在就建，写入代价在压测里看（见 D32）。
+- `pv_head_dir (ref_id, parent_id) WHERE to_seq IS NULL`: list a directory at the latest version.
+- `pv_dir_hist (ref_id, parent_id, from_seq)`: list a directory at a historical version.
+- `pv_live_name UNIQUE (ref_id, parent_id, name_fold) WHERE to_seq IS NULL`: "currently live" files in one directory cannot share a case-folded name. This is the last line of defense; the main check is in the merge algorithm (7.4), because it must also cover "a file and a directory with the same name", and one index cannot span two tables.
+- `pv_blob (blob)`: "is this content still used by any version", needed by the retention prune (6.13 step 4, v0.2) and general garbage collection (v0.3). v0.1 queries do not use it, but adding it later to the largest table is slow, so it is created now; the write cost is checked in the load test (see D32).
 
-文件删除就是把它的区间关掉（填上 `to_seq`），不写新行。只改权限位也是关旧区间、开新区间（内容哈希不变）。同一个变更集里「Foo.ts 改名成 foo.ts」时，**先关旧区间、再写新区间**，否则唯一索引会拦。
+Deleting a file just closes its interval (fills in `to_seq`); no new row is written. Changing only the mode bits also closes the old interval and opens a new one (same content hash). When "Foo.ts is renamed to foo.ts" in the same changeset, **close the old interval first, then write the new one**, or the unique index will block it.
 
-### dir_versions：目录存在的区间
+### dir_versions: intervals in which a directory exists
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| ref_id, dir_id, from_seq | smallint, bigint, bigint | 联合主键 | dir_id 是 paths 里 is_dir = true 的那行 |
-| to_seq | bigint | 可空 | 空 = 现在还存在 |
-| parent_id | bigint | 非空 | 上一级目录 |
-| name_fold | text | 非空 | 同上 |
-| live_children | int | 非空 | 下面直接有几项（文件 + 子目录）；只对仍有效的那一行维护 |
+| ref_id, dir_id, from_seq | smallint, bigint, bigint | Composite primary key | dir_id is the paths row with is_dir = true |
+| to_seq | bigint | Nullable | Null = still exists |
+| parent_id | bigint | Not null | Parent directory |
+| name_fold | text | Not null | Same as above |
+| live_children | int | Not null | Number of direct entries (files + subdirectories); maintained only on the live row |
 
-索引：`dv_head_dir (ref_id, parent_id) WHERE to_seq IS NULL`、`dv_dir_hist (ref_id, parent_id, from_seq)`、`dv_live_name UNIQUE (ref_id, parent_id, name_fold) WHERE to_seq IS NULL`。
+Indexes: `dv_head_dir (ref_id, parent_id) WHERE to_seq IS NULL`, `dv_dir_hist (ref_id, parent_id, from_seq)`, `dv_live_name UNIQUE (ref_id, parent_id, name_fold) WHERE to_seq IS NULL`.
 
-和 git 一样不存空目录：目录下最后一项删掉，目录的区间也关掉；以后再有文件放进来，开一个新区间。根目录 `/` 不登记区间。
+Like git, empty directories are not stored: when the last entry in a directory is deleted, the directory's interval is closed too; if a file is placed there later, a new interval opens. The root `/` has no intervals.
 
-## 6.5 内容：登记和上传暂存区
+## 6.5 Content: registry and upload staging
 
-### blobs：内容对象登记
+### blobs: content object registry
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| sha256, level | bytea, smallint | 联合主键 | 同一份内容在不同保密级别下各存一份，不跨级别去重（防试探，见 8.3） |
-| size | bigint | 非空 | 原始大小 |
-| stored_size | bigint | 非空 | 对象存储里实际大小 |
-| compression | smallint | 非空 | 0 不压缩，1 zstd。建议 100 MB 以上的大文件不压缩（多是已经压过的二进制，挂到路径时不想同步重压 2 GB） |
-| git_sha1 | bytea | 非空 | sha1("blob " ‖ 十进制大小 ‖ "\0" ‖ 内容)，导出 git 时不用重读内容 |
-| is_text | boolean | 非空 | 能不能按文本三方合并、按行读（不能的按行读回 `NOT_TEXT`） |
-| line_count | int | 可空 | 文本行数（按行读时返回总行数用；第一次按行读时算好回填） |
-| scan_state | smallint | 非空，默认 0 | 0 不扫（v0.1），1 未扫，2 干净，3 疑似密钥，4 管理员已放行 |
-| purged_at | timestamptz | 可空 | 彻底删除后只留这一行做记录（以后做，13.9） |
-| reclaim_after | timestamptz | 可空 | 保留策略回收作业删掉引用它的区间行时填：过了这个时间再核一次「还有没有别的引用」，没有就删对象（6.13）。v0.2 用 |
-| reclaimed_at | timestamptz | 可空 | 内容因为保留策略被回收的时间；和 `purged_at`（管理员彻底删除）分开记，两者读到时的错误码也不同（`VERSION_PRUNED` 和 `PURGED`，都是 410）。v0.2 用 |
-| created_at | timestamptz | 非空 |  |
+| sha256, level | bytea, smallint | Composite primary key | The same content is stored once per confidentiality level; no dedup across levels (against probing, see 8.3) |
+| size | bigint | Not null | Original size |
+| stored_size | bigint | Not null | Actual size in the object store |
+| compression | smallint | Not null | 0 none, 1 zstd. Proposal: do not compress files over 100 MB (mostly already-compressed binaries; we do not want to recompress 2 GB synchronously when attaching to a path) |
+| git_sha1 | bytea | Not null | sha1("blob " ‖ decimal size ‖ "\0" ‖ content), so git export need not reread the content |
+| is_text | boolean | Not null | Whether it can be three-way merged as text and read by line (reading non-text by line returns `NOT_TEXT`) |
+| line_count | int | Nullable | Number of text lines (returned as the total when reading by line; computed and backfilled on the first read by line) |
+| scan_state | smallint | Not null, default 0 | 0 not scanned (v0.1), 1 pending scan, 2 clean, 3 suspected secret, 4 released by an admin |
+| purged_at | timestamptz | Nullable | After permanent deletion only this row stays as a record (later, 13.9) |
+| reclaim_after | timestamptz | Nullable | Set when the retention prune job deletes the interval rows referencing it: after this time, check again "is there any other reference"; if not, delete the object (6.13). Used in v0.2 |
+| reclaimed_at | timestamptz | Nullable | When the content was reclaimed by retention; recorded separately from `purged_at` (permanent deletion by an admin), and the two return different error codes when read (`VERSION_PRUNED` and `PURGED`, both 410). Used in v0.2 |
+| created_at | timestamptz | Not null |  |
 
-索引：`blobs_reclaim (reclaim_after) WHERE reclaim_after IS NOT NULL AND reclaimed_at IS NULL`，回收作业找到期的内容（v0.2 用，v0.1 先建，见 D32）。
+Index: `blobs_reclaim (reclaim_after) WHERE reclaim_after IS NOT NULL AND reclaimed_at IS NULL`, for the prune job to find due content (used in v0.2, created in v0.1, see D32).
 
-对象存储里的位置：`blobs/l{level}/{前两位}/{三四位}/{sha256 十六进制}`，压缩的加 `.zst` 后缀。保密级别 `level`：0 公开、1 内部、2 受限（名字和档数在第十三节定，v0.1 全部是 1）。
+Location in the object store: `blobs/l{level}/{first two}/{third and fourth}/{sha256 hex}`, with a `.zst` suffix if compressed. Confidentiality level `level`: 0 public, 1 internal, 2 restricted (names and the number of levels are defined in section 13; everything is 1 in v0.1).
 
-### uploads：上传暂存区
+### uploads: upload staging
 
-一种更直接的做法是：内容先按哈希传进全局的存储。问题是这时还不知道它要挂到哪个目录、属于哪个保密级别，「服务端有没有这份内容」还会被拿去试探别人仓里有没有某个文件。所以改成先进「这个草稿自己的暂存区」，交改动、挂到路径上、定了级别以后再归档（流程见 7.3，接口挂在草稿下面，见 D12）。
+A more direct approach would be to upload content by hash into global storage first. The problem is that at that point we do not yet know which directory it will be attached to or which confidentiality level it belongs to, and "does the server have this content" could be used to probe whether someone else's repo has a certain file. So content goes first into "this draft's own staging area", and is archived only after the change is submitted, attached to a path and its level is set (flow in 7.3; the endpoints hang under the draft, see D12).
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| upload_id | text | 主键 | `u_` + ULID |
-| draft_id | text | 非空 | 传给哪个草稿；别的草稿用不了 |
-| key_id | text | 非空 | 谁传的 |
-| sha256 | bytea | 非空 | 客户端声明的哈希 |
-| size | bigint | 非空 | 客户端声明的大小（算 git sha1 要先知道大小） |
-| state | smallint | 非空 | 1 接收中，2 已收齐待校验，3 已校验，4 已挂到路径，5 作废（哈希对不上、过期） |
-| staging_key | text | 非空 | 对象存储里的暂存位置 `staging/{draft_id}/{upload_id}` |
-| multipart_id | text | 可空 | 分块直传时 S3 的分块上传编号（以后做，给 100 MB 以上的上传用） |
-| git_sha1, is_text, compression, stored_size | — | 可空 | 校验时算出来，归档时抄进 blobs |
-| created_at, expires_at | timestamptz | 非空 | 没挂上路径的，过期后进回收（建议宽限 7 天；v0.1 不做暂存区回收） |
+| upload_id | text | Primary key | `u_` + ULID |
+| draft_id | text | Not null | Which draft it was uploaded to; other drafts cannot use it |
+| key_id | text | Not null | Who uploaded it |
+| sha256 | bytea | Not null | Hash declared by the client |
+| size | bigint | Not null | Size declared by the client (git sha1 needs the size up front) |
+| state | smallint | Not null | 1 receiving, 2 fully received pending verify, 3 verified, 4 attached to a path, 5 void (hash mismatch, expired) |
+| staging_key | text | Not null | Staging location in the object store `staging/{draft_id}/{upload_id}` |
+| multipart_id | text | Nullable | S3 multipart upload ID for direct chunked upload (later, for uploads over 100 MB) |
+| git_sha1, is_text, compression, stored_size | — | Nullable | Computed during verify, copied into blobs on archive |
+| created_at, expires_at | timestamptz | Not null | Uploads never attached to a path are reclaimed after expiry (proposal: 7-day grace period; v0.1 does not reclaim staging) |
 
-索引：`(draft_id, sha256)`，交改动时按哈希找这个草稿自己传过的内容；`(state, expires_at)`，回收作业用。
+Indexes: `(draft_id, sha256)`, to find content this draft uploaded by hash when submitting a change; `(state, expires_at)`, for the reclaim job.
 
-## 6.6 草稿
+## 6.6 Drafts
 
 ### drafts
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| draft_id | text | 主键 | `d_` + ULID |
-| ref_id | smallint | 非空 | 最终要合进哪条线（v0.1 只有 main） |
-| base_seq | bigint | 非空 | 开工时基于这条线的第几版（叠在别的草稿上时，是那个草稿的基线） |
-| base_from | smallint | 非空 | 基线是怎么选的：1 主线最新，2 绿线（v0.1 预留），3 指定版本。只做记录，合入算法不看它 |
-| stacked_on | text | 可空 | 叠在哪个草稿上：这个草稿看到的「底」是那个草稿的当前样子 |
-| stacked_on_rev | int | 可空 | 最近一次跟到了那个草稿的第几个修订 |
-| target_kind | smallint | 非空，默认 1 | 做完合进哪里：1 合进线（ref_id），2 合进父草稿（= stacked_on，这就是「子草稿」，v0.1 预留） |
-| forked_from, forked_from_rev | text, int | 可空 | 从哪个草稿的哪个修订分叉出来的（v0.1 预留） |
-| rev | int | 非空，默认 0 | 当前修订号；每交一次改动加一，比较并交换用（对不上回 412 `REV_MISMATCH`） |
-| state | smallint | 非空 | 1 进行中，2 评审中，3 可合入，4 有冲突，5 已合入，6 已放弃，7 已过期，8 已并入父草稿（状态机见 7.1）。v0.1 用 1、4、5、6、7 |
-| review_requested | boolean | 非空，默认 false | 申请过评审没有；交了新修订后据此自动回到「评审中」。v0.1 一直是 false |
-| title | text | 可空 |  |
-| owner | text | 非空 | 主体名（从钥匙取） |
-| key_id | text | 非空 | 开草稿用的钥匙 |
-| agent_session, agent_runtime, agent_model | text | 可空 | 从钥匙取；冲突事件按这个推回原会话 |
-| ticket | text | 可空 |  |
-| kind | smallint | 非空，默认 1 | 1 普通，2 后台直接提交建的临时草稿（7.8，v0.1 以后） |
-| last_active_at | timestamptz | 非空 | 最近一次交改动、同步、读草稿的时间；活跃改动提示按它判过期 |
-| expires_at | timestamptz | 非空 | 默认最后一次改动后 14 天 |
-| merged_seq | bigint | 可空 | 合成了哪个版本 |
-| merged_unchanged | boolean | 非空，默认 false | true = 每个文件都和主线 `main@merged_seq` 一样，草稿关成「已合入」但没出变更集（7.4 第 7a 步、7.14）。迁移文件比早一版的 6.9 多出的列，见 D29 |
-| closed_at | timestamptz | 可空 | 进终态的时间；放弃、过期后 30 天内可恢复 |
-| created_at, updated_at | timestamptz | 非空 |  |
+| draft_id | text | Primary key | `d_` + ULID |
+| ref_id | smallint | Not null | Which line it finally merges into (v0.1 has only main) |
+| base_seq | bigint | Not null | Which version of the line work started from (when stacked on another draft, that draft's base) |
+| base_from | smallint | Not null | How the base was chosen: 1 latest mainline, 2 green line (reserved in v0.1), 3 explicit version. Recorded only; the merge algorithm ignores it |
+| stacked_on | text | Nullable | Which draft it is stacked on: the "bottom" this draft sees is that draft's current state |
+| stacked_on_rev | int | Nullable | Which revision of that draft it last caught up to |
+| target_kind | smallint | Not null, default 1 | Where it merges when done: 1 into a line (ref_id), 2 into the parent draft (= stacked_on; this is a "child draft", reserved in v0.1) |
+| forked_from, forked_from_rev | text, int | Nullable | Which draft and revision it forked from (reserved in v0.1) |
+| rev | int | Not null, default 0 | Current revision number; incremented per submitted change, used for compare-and-swap (mismatch returns 412 `REV_MISMATCH`) |
+| state | smallint | Not null | 1 in progress, 2 in review, 3 mergeable, 4 conflicted, 5 merged, 6 abandoned, 7 expired, 8 folded into parent draft (state machine in 7.1). v0.1 uses 1, 4, 5, 6, 7 |
+| review_requested | boolean | Not null, default false | Whether review was requested; after a new revision is submitted, it goes back to "in review" based on this. Always false in v0.1 |
+| title | text | Nullable |  |
+| owner | text | Not null | Principal name (from the key) |
+| key_id | text | Not null | Key used to open the draft |
+| agent_session, agent_runtime, agent_model | text | Nullable | From the key; conflict events are pushed back to the original session by this |
+| ticket | text | Nullable |  |
+| kind | smallint | Not null, default 1 | 1 normal, 2 temporary draft created by a direct commit in the background (7.8, after v0.1) |
+| last_active_at | timestamptz | Not null | Last time a change was submitted, synced or the draft was read; active-change hints use it to judge staleness |
+| expires_at | timestamptz | Not null | Default 14 days after the last change |
+| merged_seq | bigint | Nullable | Which version it merged into |
+| merged_unchanged | boolean | Not null, default false | true = every file equals mainline `main@merged_seq`; the draft closed as "merged" without producing a changeset (7.4 step 7a, 7.14). A column the migration file has beyond the earlier 6.9, see D29 |
+| closed_at | timestamptz | Nullable | When it reached a terminal state; abandoned or expired drafts can be restored within 30 days |
+| created_at, updated_at | timestamptz | Not null |  |
 
-索引：`(stacked_on) WHERE stacked_on IS NOT NULL`（底下的草稿变了，找叠在它上面的）；`(state, expires_at)`（过期作业）；`(agent_session)`；`(owner, state)`。
+Indexes: `(stacked_on) WHERE stacked_on IS NOT NULL` (when a lower draft changes, find drafts stacked on it); `(state, expires_at)` (expiry job); `(agent_session)`; `(owner, state)`.
 
-为什么「叠草稿」和「子草稿」用同一列 `stacked_on`：两者看到的「底」都是另一个草稿，跟上那个草稿的做法也一样（7.6）；区别只在做完合进哪里，用 `target_kind` 分。少一套逻辑。
+Why "stacked drafts" and "child drafts" share the column `stacked_on`: both see another draft as their "bottom", and catching up with that draft works the same way (7.6); the only difference is where they merge when done, distinguished by `target_kind`. One less set of logic.
 
-### draft_scopes：开草稿时声明的路径范围
+### draft_scopes: path scope declared when opening a draft
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| draft_id, prefix | text, text | 联合主键 | 以 `/` 结尾的是目录前缀（`/hum/internal/merge/`），否则是单个文件。v0.1 不支持通配符 |
+| draft_id, prefix | text, text | Composite primary key | Ending in `/` means a directory prefix (`/hum/internal/merge/`); otherwise a single file. v0.1 does not support wildcards |
 
-索引：`(prefix text_pattern_ops)`，给「别人声明的范围在不在我要的范围里面」那种前缀查询用（6.10）。
+Index: `(prefix text_pattern_ops)`, for prefix queries like "is someone else's declared scope inside the scope I asked for" (6.10).
 
-规则：范围必须落在钥匙的路径范围里；往草稿里交范围外的改动直接拒（`OUT_OF_DRAFT_SCOPE`，下一步命令是扩大范围）。范围有三个用处：一开工就查权限；活跃改动提示；提前预判冲突。
+Rules: the scope must fall within the key's path scope; changes submitted to a draft outside its scope are rejected outright (`OUT_OF_DRAFT_SCOPE`, with widening the scope as the next command). The scope has three uses: checking permissions right at the start; active-change hints; predicting conflicts early.
 
-### draft_files：草稿现在的样子
+### draft_files: what the draft looks like now
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| draft_id, path_id | text, bigint | 联合主键 |  |
-| base_blob | bytea | 可空 | 草稿第一次碰这个路径时，它在草稿「底」里的内容（空 = 当时不存在）。合入时三方合并的「共同祖先」就是它 |
-| base_mode | smallint | 可空 |  |
-| new_blob | bytea | 可空 | 草稿里的新内容；空 = 删除 |
-| new_mode | smallint | 可空 |  |
-| rev | int | 非空 | 最近一次在第几个修订改的 |
+| draft_id, path_id | text, bigint | Composite primary key |  |
+| base_blob | bytea | Nullable | The path's content in the draft's "bottom" when the draft first touched it (null = did not exist then). It is the "common ancestor" for three-way merge at merge time |
+| base_mode | smallint | Nullable |  |
+| new_blob | bytea | Nullable | New content in the draft; null = delete |
+| new_mode | smallint | Nullable |  |
+| rev | int | Not null | Which revision last changed it |
 
-索引：`df_path (path_id)`，活跃改动提示查「还有哪些草稿改了这个文件」。
+Index: `df_path (path_id)`, for active-change hints to find "which other drafts changed this file".
 
-### draft_revisions 和 draft_file_revs：每个修订
+### draft_revisions and draft_file_revs: each revision
 
-| 表.字段 | 类型 | 约束 / 默认 | 说明 |
+| Table.field | Type | Constraint / default | Description |
 |---|---|---|---|
-| draft_revisions.draft_id, rev | text, int | 联合主键 |  |
-| draft_revisions.kind | smallint | 非空 | 1 交改动，2 同步到新基线（自动合），3 解决冲突，4 子草稿并进来（v0.1 预留），5 跟上底下的草稿，6 分叉建立（v0.1 预留） |
-| draft_revisions.author, key_id, agent_session | text | author 非空 | 谁交的这个修订（子草稿并进来时是子草稿的作者） |
-| draft_revisions.base_seq | bigint | 非空 | 这个修订时草稿的基线版本 |
-| draft_revisions.message | text | 可空 | 这一轮改了什么（给评审看） |
-| draft_revisions.idem_key | text | 可空 |  |
-| draft_revisions.created_at | timestamptz | 非空 |  |
-| draft_file_revs.draft_id, rev, path_id | text, int, bigint | 联合主键 | 这个修订改了这个文件 |
-| draft_file_revs.base_blob, new_blob, base_mode, new_mode | — | 可空 | 这个修订之后这个文件的状态（和 draft_files 同义） |
+| draft_revisions.draft_id, rev | text, int | Composite primary key |  |
+| draft_revisions.kind | smallint | Not null | 1 submit changes, 2 sync to a new base (auto-merge), 3 resolve conflicts, 4 child draft folded in (reserved in v0.1), 5 catch up with the lower draft, 6 fork created (reserved in v0.1) |
+| draft_revisions.author, key_id, agent_session | text | author not null | Who submitted this revision (the child draft's author when a child draft is folded in) |
+| draft_revisions.base_seq | bigint | Not null | The draft's base version at this revision |
+| draft_revisions.message | text | Nullable | What this round changed (for review) |
+| draft_revisions.idem_key | text | Nullable |  |
+| draft_revisions.created_at | timestamptz | Not null |  |
+| draft_file_revs.draft_id, rev, path_id | text, int, bigint | Composite primary key | This revision changed this file |
+| draft_file_revs.base_blob, new_blob, base_mode, new_mode | — | Nullable | This file's state after this revision (same meaning as draft_files) |
 
-为什么不把每个修订改了什么存成 `draft_revisions` 上一列 JSON，而是拆成 `draft_file_revs`：分叉（从第 r 个修订复制）、读草稿的历史修订（`draft/d_…@r3`）、评审「第 2 到第 3 修订改了什么」，都要「第 r 个修订时每个文件是什么」。按文件存，就是「每个路径取 rev ≤ r 的最后一行」，一条查询；存 JSON 得在应用里把修订逐个重放。
+Why not store what each revision changed as one JSON column on `draft_revisions`, but split it into `draft_file_revs`: forking (copying from revision r), reading a historical draft revision (`draft/d_…@r3`), and reviewing "what changed between revisions 2 and 3" all need "what each file was at revision r". Stored per file, that is "for each path, the last row with rev ≤ r", one query; stored as JSON, the application would have to replay revisions one by one.
 
-### draft_conflicts：没解决的冲突
+### draft_conflicts: unresolved conflicts
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| draft_id, path_id | text, bigint | 联合主键 | 一个路径同时只有一条 |
-| rev | int | 非空 | 在第几个修订上发现的 |
-| kind | smallint | 非空 | 冲突种类（7.5 那张表里的编号）：1 两边都改，2 一边改一边删，3 两边都新增，4 二进制，5 权限位，6 要重新生成（预留），7 只差大小写撞名，8 文件和目录撞名，9 底下的草稿没了 |
-| against | text | 非空 | 和谁冲突：`main@1042` 或 `draft/d_…@r5` |
-| base_blob, target_blob, draft_blob | bytea | 可空 | 三方的内容：共同祖先（base）、要合进去的那一边（target）、草稿自己（draft）。三方一律用这三个名字，不用 ours / theirs，见 D9 |
-| detail | jsonb | 可空 | 冲突段落（行号）、撞名的另一个路径、该重新生成的命令等，形状见 7.5 |
-| created_at | timestamptz | 非空 |  |
+| draft_id, path_id | text, bigint | Composite primary key | At most one per path at a time |
+| rev | int | Not null | Which revision it was found on |
+| kind | smallint | Not null | Conflict kind (numbers from the table in 7.5): 1 both modified, 2 modify/delete, 3 both added, 4 binary, 5 mode bits, 6 needs regeneration (reserved), 7 name collision differing only by case, 8 file/directory name collision, 9 lower draft is gone |
+| against | text | Not null | What it conflicts with: `main@1042` or `draft/d_…@r5` |
+| base_blob, target_blob, draft_blob | bytea | Nullable | The three sides' content: common ancestor (base), the side being merged into (target), the draft itself (draft). The three sides always use these three names, never ours / theirs, see D9 |
+| detail | jsonb | Nullable | Conflict hunks (line numbers), the other colliding path, the command to regenerate, etc.; shape in 7.5 |
+| created_at | timestamptz | Not null |  |
 
-只能被「明确的解决」清掉（7.5）：普通交改动碰了这个路径但没说「我在解决冲突」，会被拒（409 `CONFLICT_UNRESOLVED`）。这样 agent 不会不小心用自己的旧内容盖掉对面的改动。
+Can only be cleared by an "explicit resolve" (7.5): an ordinary submit that touches this path without saying "I am resolving the conflict" is rejected (409 `CONFLICT_UNRESOLVED`). This way an agent cannot accidentally overwrite the other side's change with its own stale content.
 
-### approvals：审批（字段在这里定，规则在第十四节）
+### approvals: approvals (fields defined here, rules in section 14)
 
-> v0.1 不建这张表（见 D25）；v0.1 没有评审，没有 `merge` 操作的钥匙合入直接回 403 `MERGE_NOT_ALLOWED`（D11）。
+> v0.1 does not create this table (see D25); v0.1 has no review, and a merge with a key lacking the `merge` op returns 403 `MERGE_NOT_ALLOWED` directly (D11).
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| approval_id | text | 主键 | `ap_` + ULID |
-| draft_id, rev | text, int | 非空 | 批的是哪个修订 |
-| reviewer, key_id | text | 非空 | 谁批的 |
-| reviewer_kind | smallint | 非空 | 1 人，2 agent（「必须人批」的规则只认 1） |
-| decision | smallint | 非空 | 1 批准，2 要求修改 |
-| files | jsonb | 非空 | 批的时候每个文件的内容哈希 `{"/hum/a.go":"sha256:…"}`。之后的修订没碰的文件，这条审批继续算数；碰了的就不算（第十四节） |
-| comment | text | 可空 |  |
-| created_at | timestamptz | 非空 |  |
+| approval_id | text | Primary key | `ap_` + ULID |
+| draft_id, rev | text, int | Not null | Which revision was approved |
+| reviewer, key_id | text | Not null | Who approved |
+| reviewer_kind | smallint | Not null | 1 person, 2 agent (rules that "require a human" accept only 1) |
+| decision | smallint | Not null | 1 approve, 2 request changes |
+| files | jsonb | Not null | Each file's content hash at approval `{"/hum/a.go":"sha256:…"}`. For files later revisions do not touch, this approval still counts; for touched ones it does not (section 14) |
+| comment | text | Nullable |  |
+| created_at | timestamptz | Not null |  |
 
-索引：`(draft_id)`。用文件哈希判断「还算不算数」，交新修订时就不用回头改审批表。
+Index: `(draft_id)`. Using file hashes to decide "does it still count" means submitting a new revision never has to go back and update the approvals table.
 
-### attestations：验证证据
+### attestations: verification evidence
 
-> v0.1 不建这张表（见 D25），字段先在这里定。
+> v0.1 does not create this table (see D25); the fields are defined here first.
 
-「检查通过了」要绑在具体内容上才有意义。证据绑在（草稿、修订号、基线版本）上，或者绑在主线的某个版本上。
+"The checks passed" only means something when bound to specific content. Evidence is bound to (draft, revision, base version), or to a version of mainline.
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| attestation_id | text | 主键 | `at_` + ULID |
-| subject_kind | smallint | 非空 | 1 草稿修订本身（草稿的视图），2 主线的某个版本，3 合并结果（草稿修订合到主线某版之后的样子，需人审和高风险目录用） |
-| draft_id, draft_rev | text, int | 可空 | subject_kind 为 1、3 时填 |
-| ref_id | smallint | 非空 |  |
-| base_seq | bigint | 非空 | 1：草稿这个修订的基线版本；2：被检查的主线版本；3：合并时主线的版本 |
-| check_name | text | 非空 | 检查的名字，如 `go-test`、`lint` |
-| watch_prefixes | text[] | 非空 | 这项检查关心哪些路径（推进绿线时用：这些路径之后没变，结论就还成立） |
-| status | smallint | 非空 | 1 通过，2 失败，3 出错（检查本身没跑成），4 跳过 |
-| view_hash | bytea | 可空 | 被检查内容的指纹：watch_prefixes 下所有（路径, 内容哈希）按路径排序后的 sha256；有它就能核对「确实是在这份内容上跑的」 |
-| reporter, key_id | text | 非空 | 谁报的；钥匙要有 `attest` 操作 |
-| self_reported | boolean | 非空 | true = agent 在本机自己跑的、交改动时顺手附上的；评审规则可以只认 CI 报的 |
-| url, summary | text | 可空 | 结果链接、一句话结论 |
-| created_at | timestamptz | 非空 |  |
+| attestation_id | text | Primary key | `at_` + ULID |
+| subject_kind | smallint | Not null | 1 the draft revision itself (the draft's view), 2 a mainline version, 3 merge result (what the draft revision looks like merged onto a mainline version; for human-review and high-risk directories) |
+| draft_id, draft_rev | text, int | Nullable | Filled when subject_kind is 1 or 3 |
+| ref_id | smallint | Not null |  |
+| base_seq | bigint | Not null | 1: the base version of this draft revision; 2: the mainline version checked; 3: the mainline version at merge |
+| check_name | text | Not null | Check name, e.g. `go-test`, `lint` |
+| watch_prefixes | text[] | Not null | Which paths this check cares about (used when advancing the green line: if these paths have not changed since, the conclusion still holds) |
+| status | smallint | Not null | 1 pass, 2 fail, 3 error (the check itself did not run), 4 skipped |
+| view_hash | bytea | Nullable | Fingerprint of the checked content: sha256 of all (path, content hash) under watch_prefixes sorted by path; with it you can verify "it really ran on this content" |
+| reporter, key_id | text | Not null | Who reported it; the key needs the `attest` op |
+| self_reported | boolean | Not null | true = the agent ran it locally and attached it when submitting; review rules can accept only CI reports |
+| url, summary | text | Nullable | Result link, one-line conclusion |
+| created_at | timestamptz | Not null |  |
 
-索引：`(draft_id, draft_rev)`；`(check_name, ref_id, base_seq) WHERE subject_kind = 2`（推进绿线，7.10）。CI 在主线某版本上的结果不另建一张表，就是 subject_kind = 2 的证据。
+Indexes: `(draft_id, draft_rev)`; `(check_name, ref_id, base_seq) WHERE subject_kind = 2` (advancing the green line, 7.10). CI results on a mainline version do not get a separate table; they are just evidence with subject_kind = 2.
 
-## 6.7 钥匙、幂等、操作记录、事件
+## 6.7 Keys, idempotency, audit records, events
 
-### access_keys：访问钥匙
+### access_keys: access keys
 
-每把钥匙像一张「角色卡」：能读写哪些路径、能做哪些操作、能不能自己合入、什么时候过期。人用的长期钥匙、后台程序用的长期服务钥匙、替某个 agent 会话签的短期会话钥匙、构建用的只读钥匙，都是这张表的行，只是字段取值不同。签发和校验的规矩在第十三节。
+Each key is like a "role card": which paths it can read and write, which ops it can do, whether it can merge on its own, when it expires. Long-lived person keys, long-lived service keys for background programs, short-lived session keys issued for an agent session, and read-only build keys are all rows in this table, just with different field values. The rules for issuing and verifying are in section 13.
 
-钥匙里存「路径列表 + 操作列表」两个数组，不用一列 JSON 加几个布尔列：判权限只要「路径前缀 + 操作」，签子钥匙时算「是不是子集」也最简单（见 D6）。钥匙格式、只存哈希、不缓存见 D4。
+A key stores two arrays, "path list + op list", rather than one JSON column plus some boolean columns: checking permission needs only "path prefix + op", and computing "is it a subset" when issuing a child key is simplest too (see D6). Key format, storing only the hash, and no caching: see D4.
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| key_id | text | 主键 | `k_` + ULID。公开的编号，在操作记录、事件、报错里指代这把钥匙；和钥匙明文没关系，推不出明文 |
-| secret_sha256 | bytea | 非空，唯一 | 整串明文（含 `hum_` 前缀）的 sha256。明文是 `hum_` + 43 个 base64url 字符（32 字节随机数），只在签发时给一次；库里不存原文，每个请求按它查一次 |
-| name | text | 可空 | 给人看的名字 |
-| principal | text | 非空 | 这把钥匙代表谁：`user:alice` / `app:sync-bot` |
-| author_name, author_email | text | 非空 | 写进变更集、导出 git 时用的名字和邮箱（12.4）；子钥匙继承父钥匙的。见 D8 |
-| kind | smallint | 非空 | 1 人的长期钥匙，2 长期服务钥匙，3 短期会话钥匙，4 只读构建钥匙（v0.1 预留） |
-| paths | text[] | 非空 | 能碰哪些路径前缀：`/` 表示全部；以 `/` 结尾的是目录，否则是单个文件。例：`{/hum/docs/}` |
-| ops | text[] | 非空 | 能做哪些操作。v0.1 认 `read`、`write`、`merge`（自己合入）、`admin`、`issue`（替别人签钥匙）；`review`（批别人的草稿）、`attest`（报验证证据）、`act_for`（后台程序代人写，记 on_behalf_of）预留 |
-| max_level | smallint | 非空，默认 1 | 最多能碰哪个保密级别（第十三节；v0.1 不检查） |
-| parent_key_id | text | 可空 | 由哪把钥匙签出来的；子钥匙的路径、操作、过期时间都不能超过父钥匙；撤父钥匙连带撤子钥匙 |
-| issued_by | text | 非空 | 签发人（主体名） |
-| agent_session, agent_runtime, agent_model, ticket | text | 可空 | 短期会话钥匙上必填会话号；写入时来源字段从这里取，不信请求头 |
-| labels | jsonb | 可空 | 签发方加的标签（字符串到字符串），原样记进变更集。例：接入方的对接件写账号类型 |
-| expires_at | timestamptz | 可空 | 短期会话钥匙必填，建议最长 12 小时；长期钥匙可空 |
-| revoked_at, revoked_by, revoked_reason | timestamptz, text, text | 可空 | 什么时候、谁、为什么撤的 |
-| last_used_at | timestamptz | 可空 | 按分钟粗略更新，不每次写 |
-| created_at | timestamptz | 非空 |  |
+| key_id | text | Primary key | `k_` + ULID. A public ID that refers to this key in audit records, events and errors; unrelated to the key plaintext, which cannot be derived from it |
+| secret_sha256 | bytea | Not null, unique | sha256 of the whole plaintext (including the `hum_` prefix). The plaintext is `hum_` + 43 base64url characters (32 random bytes), given only once at issue; the database does not store the original, and each request looks it up once |
+| name | text | Nullable | Human-readable name |
+| principal | text | Not null | Whom this key represents: `user:alice` / `app:sync-bot` |
+| author_name, author_email | text | Not null | Name and email written into changesets and used for git export (12.4); child keys inherit the parent's. See D8 |
+| kind | smallint | Not null | 1 long-lived person key, 2 long-lived service key, 3 short-lived session key, 4 read-only build key (reserved in v0.1) |
+| paths | text[] | Not null | Which path prefixes it can touch: `/` means everything; ending in `/` is a directory, otherwise a single file. Example: `{/hum/docs/}` |
+| ops | text[] | Not null | Which ops it can do. v0.1 accepts `read`, `write`, `merge` (merge on its own), `admin`, `issue` (issue keys for others); `review` (approve others' drafts), `attest` (report verification evidence), `act_for` (background program writes on behalf of a person, recorded as on_behalf_of) are reserved |
+| max_level | smallint | Not null, default 1 | Highest confidentiality level it can touch (section 13; not checked in v0.1) |
+| parent_key_id | text | Nullable | Which key issued it; a child key's paths, ops and expiry cannot exceed the parent's; revoking the parent revokes the children too |
+| issued_by | text | Not null | Issuer (principal name) |
+| agent_session, agent_runtime, agent_model, ticket | text | Nullable | Session ID is required on short-lived session keys; on write, provenance fields are taken from here, request headers are not trusted |
+| labels | jsonb | Nullable | Labels added by the issuer (string to string), recorded into changesets as-is. Example: an adopter's adapter writes the account type |
+| expires_at | timestamptz | Nullable | Required on short-lived session keys, proposal: at most 12 hours; nullable for long-lived keys |
+| revoked_at, revoked_by, revoked_reason | timestamptz, text, text | Nullable | When, by whom and why it was revoked |
+| last_used_at | timestamptz | Nullable | Updated roughly per minute, not on every use |
+| created_at | timestamptz | Not null |  |
 
-索引：`(principal)`；`(parent_key_id)`（撤父钥匙时连带撤子钥匙）；`(agent_session)`；`(expires_at) WHERE revoked_at IS NULL`（清理）。
+Indexes: `(principal)`; `(parent_key_id)` (revoking children along with the parent); `(agent_session)`; `(expires_at) WHERE revoked_at IS NULL` (cleanup).
 
-钥匙在请求头里这样带：`Authorization: Bearer hum_…`。服务端不缓存钥匙，每个请求按 `secret_sha256` 查一次库（唯一索引，很便宜），撤销下一个请求就生效（D4）。量大以后要缓存，再按「最多缓存 30 秒、收到 `key.revoked` 事件就丢」加。第一把管理员钥匙不走接口，在服务器上跑 `humd bootstrap` 打出来（D7）。
+A key is sent in the request header like this: `Authorization: Bearer hum_…`. The server does not cache keys; each request looks up `secret_sha256` once in the database (unique index, very cheap), so revocation takes effect on the next request (D4). If volume later requires caching, add it as "cache at most 30 seconds, drop on a `key.revoked` event". The first admin key does not go through the API; it is printed by running `humd bootstrap` on the server (D7).
 
-### idempotency_keys：幂等记录
+### idempotency_keys: idempotency records
 
-幂等（同一个请求重放多次，只生效一次）。记录按「人 + 方法 + 路径 + 客户端给的 Idempotency-Key」定位，请求体的哈希另存一列，用来判「同一个键配了不同的请求体」这种客户端 bug（回 422 `IDEM_KEY_REUSED`）。
+Idempotency: replaying the same request many times takes effect only once. A record is located by "principal + method + path + client-supplied Idempotency-Key"; the request body hash is stored in a separate column to catch the client bug "same key with a different body" (returns 422 `IDEM_KEY_REUSED`).
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| scope_hash | bytea | 主键 | sha256(主体名 ‖ "\n" ‖ 方法 ‖ "\n" ‖ 路由模板 ‖ "\n" ‖ Idempotency-Key) |
-| principal, method, route, idem_key | text | 非空 | 明文存一份，排查用 |
-| request_sha256 | bytea | 非空 | 请求体规范化后的 sha256 |
-| state | smallint | 非空 | 1 处理中（占位），2 已完成 |
-| locked_until | timestamptz | 可空 | 处理中的占位最多占到什么时候（建议 60 秒）；过了就当上一次处理已经死掉，可以接手 |
-| status_code | smallint | 可空 | 当时返回的 HTTP 状态 |
-| response | bytea | 可空 | 当时返回的响应体，按接口层发出的原样字节存，重放时逐字节相同（0001 写的是 jsonb，会重排键、去空白，0002 改成 bytea，见 D37）。只存成功和确定性的 4xx；`REF_MOVED`、`IDEM_IN_PROGRESS`、`RATE_LIMITED`、5xx 不存 |
-| created_at | timestamptz | 非空 | 所有写入一律保留 14 天（和草稿过期时间一样长），之后由每天的清理作业删（见 D1） |
+| scope_hash | bytea | Primary key | sha256(principal name ‖ "\n" ‖ method ‖ "\n" ‖ route template ‖ "\n" ‖ Idempotency-Key) |
+| principal, method, route, idem_key | text | Not null | Plaintext copy, for troubleshooting |
+| request_sha256 | bytea | Not null | sha256 of the normalized request body |
+| state | smallint | Not null | 1 in progress (placeholder), 2 done |
+| locked_until | timestamptz | Nullable | How long an in-progress placeholder may hold (proposal: 60 seconds); after that the previous attempt is treated as dead and can be taken over |
+| status_code | smallint | Nullable | HTTP status returned at the time |
+| response | bytea | Nullable | Response body returned at the time, stored as the exact bytes the API layer sent, so replays are byte-identical (0001 used jsonb, which reorders keys and strips whitespace; 0002 changed it to bytea, see D37). Only successes and deterministic 4xx are stored; `REF_MOVED`, `IDEM_IN_PROGRESS`, `RATE_LIMITED` and 5xx are not |
+| created_at | timestamptz | Not null | All writes are kept 14 days (same as draft expiry), then deleted by the daily cleanup job (see D1) |
 
-索引：`(created_at)`，清理用。处理流程见 7.7：接口层先占一行，核心层在业务的同一个事务里写最终结果（D21）。
+Index: `(created_at)`, for cleanup. Flow in 7.7: the API layer first claims a row, and the core layer writes the final result in the same transaction as the business write (D21).
 
-### audit_log：操作记录，带哈希链
+### audit_log: audit records with a hash chain
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| id | bigint | 主键 | 链上的序号，从 1 连续往上；从 `audit_chain_head` 锁住后取，不用自增序列 |
-| at | timestamptz | 非空 |  |
-| principal, key_id, on_behalf_of, agent_session | text | principal 非空 | 谁做的 |
-| action | text | 非空 | `draft.create`、`draft.changes`、`draft.scope`、`draft.rebase`、`draft.resolve`、`draft.merge`、`draft.abandon`、`draft.restore`、`key.issue`、`key.revoke`、`repo.create`、`import.start`、`export.start`、`webhook.create`、`ref.freeze`、`policy.change`、`blob.purge`、`retention.prune`… |
-| target | text | 非空 | 对象：`draft/d_…`、`main@1043`、`key/k_…`、`repo/hum`、`webhook/wh_…` |
-| result | smallint | 非空 | 1 成功，2 被拒或失败（被拒的写操作也记，权限试探要能查到），3 无改动（写入被接受，但内容和当前版本一样，没出新版本，7.14、D29） |
-| error_code | text | 可空 | result 为 2 时的错误码 |
-| idem_key | text | 可空 | 请求带的幂等键 |
-| detail | jsonb | 可空 | 关键参数（不含文件内容和钥匙原文） |
-| prev_hash | bytea | 非空 | 前一条的 hash（第一条是 32 个零字节） |
-| hash | bytea | 非空 | sha256(prev_hash ‖ 本条的规范编码)。编码叫 `hum-audit-v1`，写法同变更集：逐行「字段名 值」，空值写 `-`，detail 进它的 sha256；逐行的拼法写在 `internal/core/admin.go` 的注释里 |
+| id | bigint | Primary key | Position on the chain, consecutive from 1; taken after locking `audit_chain_head`, not from an auto-increment sequence |
+| at | timestamptz | Not null |  |
+| principal, key_id, on_behalf_of, agent_session | text | principal not null | Who did it |
+| action | text | Not null | `draft.create`, `draft.changes`, `draft.scope`, `draft.rebase`, `draft.resolve`, `draft.merge`, `draft.abandon`, `draft.restore`, `key.issue`, `key.revoke`, `repo.create`, `import.start`, `export.start`, `webhook.create`, `ref.freeze`, `policy.change`, `blob.purge`, `retention.prune`… |
+| target | text | Not null | Object: `draft/d_…`, `main@1043`, `key/k_…`, `repo/hum`, `webhook/wh_…` |
+| result | smallint | Not null | 1 success, 2 denied or failed (denied writes are recorded too, so permission probing can be found), 3 unchanged (the write was accepted but the content equals the current version, so no new version was produced, 7.14, D29) |
+| error_code | text | Nullable | Error code when result is 2 |
+| idem_key | text | Nullable | Idempotency-Key carried by the request |
+| detail | jsonb | Nullable | Key parameters (no file content, no key plaintext) |
+| prev_hash | bytea | Not null | Hash of the previous record (32 zero bytes for the first) |
+| hash | bytea | Not null | sha256(prev_hash ‖ this record's canonical encoding). The encoding is called `hum-audit-v1` and is written like the changeset one: line by line "field value", null as `-`, detail via its sha256; the exact line layout is in the comments of `internal/core/admin.go` |
 
-`on_behalf_of`、`error_code`、`idem_key` 三列是迁移文件比早一版的 6.9 多出的（D18）。
+The three columns `on_behalf_of`, `error_code`, `idem_key` are ones the migration file has beyond the earlier 6.9 (D18).
 
-`audit_chain_head` 只有一行：`(id bigint, hash bytea)`，记链头。写操作记录时在业务事务的**最后一步**对这一行 `SELECT … FOR UPDATE`，拿到 id 和 hash，插入新记录，更新链头，紧接着提交。所以这一行只在提交前被锁约 1 毫秒。迁移文件预先插好链头（id 0、32 个零字节）。
+`audit_chain_head` has exactly one row: `(id bigint, hash bytea)`, recording the chain head. When writing an audit record, the **last step** of the business transaction does `SELECT … FOR UPDATE` on this row, gets id and hash, inserts the new record, updates the head, and commits right away. So this row is locked for only about 1 ms before commit. The migration file pre-inserts the chain head (id 0, 32 zero bytes).
 
-为什么不用自增 id 加后台补哈希：自增号的分配顺序和事务提交顺序不一样（id 100 可能比 id 99 先提交），后台补链要处理「空洞还会不会被填上」，比一行锁复杂得多。量大了以后再拆成按天、按线的多条链，每天把各链的头哈希写进一条总记录（以后）。`hum audit verify` 从头重算，报出第一条对不上的 id。
+Why not auto-increment ids plus hashing in the background: the order in which auto-increment numbers are assigned differs from commit order (id 100 may commit before id 99), so background chaining would have to deal with "will this gap still be filled", which is far more complex than a single-row lock. When volume grows, split into multiple chains per day and per line, and write each chain's head hash into one summary record every day (later). `hum audit verify` recomputes from the start and reports the first id that does not match.
 
-和变更集链的分工：变更集链证明「代码历史没被改」；操作记录链证明「谁在什么时候做过什么管理动作没被改」（发钥匙、冻结、改策略、被拒的写入）。两条链都要验。
+Division of labor with the changeset chain: the changeset chain proves "code history was not altered"; the audit chain proves "who did which admin action when was not altered" (issuing keys, freezing, changing policy, denied writes). Both chains must be verified.
 
-### outbox、webhooks：待发事件
+### outbox, webhooks: pending events
 
-一种做法是三张表：待发事件、推送地址、每个地址的投递进度（`webhook_deliveries`）。hum 按订阅顺序投、失败就停在原地等重试，只需要记「推到第几条了」，所以投递进度直接放在推送地址那一行上，不单建 `webhook_deliveries`（见 D19）。
+One approach is three tables: pending events, push endpoints, and per-endpoint delivery progress (`webhook_deliveries`). hum delivers in subscription order and stops in place on failure to wait for a retry, so it only needs to record "which event we have pushed up to". The delivery progress therefore lives on the push endpoint row, and no separate `webhook_deliveries` is created (see D19).
 
-| 表.字段 | 类型 | 约束 / 默认 | 说明 |
+| Table.field | Type | Constraint / default | Description |
 |---|---|---|---|
-| outbox.event_id | bigint | 主键，自增 | 事件游标；`GET /events` 和 webhook 都按它走 |
-| outbox.type | text | 非空 | `changeset.merged`、`draft.created`、`draft.revised`、`draft.conflict`、`draft.state_changed`、`draft.needs_review`、`pointer.moved`、`policy.changed`、`key.revoked`、`retention.pruned`…（全表在第十五节；v0.1 发前五种，见 D20） |
-| outbox.schema | smallint | 非空，默认 1 | 载荷格式的版本号 |
-| outbox.ref_id, seq, draft_id | — | 可空 | 按这些过滤 |
-| outbox.prefixes | text[] | 非空，默认空 | 这个事件涉及的顶层到第二层目录，按前缀订阅用 |
-| outbox.paths | text[] | 可空 | 涉及的全部路径，投递时按订阅方钥匙的权限过滤用 |
-| outbox.actor | jsonb | 非空 | 来源，从钥匙上取：主体、钥匙号、会话、运行环境、模型、工单、标签 |
-| outbox.payload | jsonb | 非空 | 事件内容，不带文件内容和密钥（路径清单最多 200 个，超出带 `files_truncated: true`，给链接回查） |
-| outbox.created_at | timestamptz | 非空 | 投递完保留 30 天 |
-| webhooks.hook_id | text | 主键 | `wh_` + ULID |
-| webhooks.key_id | text | 非空 | 注册时用的钥匙；投递时按这把钥匙能读的路径过滤事件，钥匙撤了或过期，推送就暂停 |
-| webhooks.url, types, prefixes | text, text[], text[] | url 非空；types、prefixes 默认空 | 推到哪、订哪些类型和前缀；空 = 全部类型 / 钥匙能读的全部路径 |
-| webhooks.secret_enc | bytea | 非空 | 签名用的密钥，用服务端主密钥 `HUM_MASTER_KEY` 加密后存（签名要用原文，所以不能只存哈希）；原文只在创建时给一次 |
-| webhooks.owner | text | 非空 | 谁建的 |
-| webhooks.state | smallint | 非空，默认 1 | 1 正常，2 重试中，3 暂停 |
-| webhooks.cursor | bigint | 非空 | 已成功推到哪个事件（收到 2xx 才往前挪）；创建时设成当时最新的 event_id，不补推以前的 |
-| webhooks.attempts, next_attempt_at, last_status, last_error | — | — | 当前这一条推了几次、下次什么时候再推（指数退避，最长 10 分钟）、上次的结果 |
-| webhooks.created_at | timestamptz | 非空 |  |
+| outbox.event_id | bigint | Primary key, auto-increment | Event cursor; both `GET /events` and webhooks follow it |
+| outbox.type | text | Not null | `changeset.merged`, `draft.created`, `draft.revised`, `draft.conflict`, `draft.state_changed`, `draft.needs_review`, `pointer.moved`, `policy.changed`, `key.revoked`, `retention.pruned`… (full list in section 15; v0.1 emits the first five, see D20) |
+| outbox.schema | smallint | Not null, default 1 | Payload format version |
+| outbox.ref_id, seq, draft_id | — | Nullable | For filtering |
+| outbox.prefixes | text[] | Not null, default empty | Top-level to second-level directories this event touches, for prefix subscriptions |
+| outbox.paths | text[] | Nullable | All paths touched, used at delivery to filter by the subscriber key's permissions |
+| outbox.actor | jsonb | Not null | Provenance, taken from the key: principal, key ID, session, runtime, model, ticket, labels |
+| outbox.payload | jsonb | Not null | Event content, without file content or secrets (at most 200 paths; beyond that `files_truncated: true` with a link to look them up) |
+| outbox.created_at | timestamptz | Not null | Kept 30 days after delivery |
+| webhooks.hook_id | text | Primary key | `wh_` + ULID |
+| webhooks.key_id | text | Not null | Key used at registration; events are filtered at delivery by the paths this key can read; if the key is revoked or expires, pushing pauses |
+| webhooks.url, types, prefixes | text, text[], text[] | url not null; types, prefixes default empty | Where to push, which types and prefixes to subscribe to; empty = all types / all paths the key can read |
+| webhooks.secret_enc | bytea | Not null | Signing secret, stored encrypted with the server master key `HUM_MASTER_KEY` (signing needs the original, so a hash alone will not do); the original is given only once at creation |
+| webhooks.owner | text | Not null | Who created it |
+| webhooks.state | smallint | Not null, default 1 | 1 active, 2 retrying, 3 paused |
+| webhooks.cursor | bigint | Not null | Which event it has successfully pushed up to (advances only on 2xx); set to the latest event_id at creation, earlier events are not backfilled |
+| webhooks.attempts, next_attempt_at, last_status, last_error | — | — | How many times the current event has been pushed, when to push next (exponential backoff, at most 10 minutes), last result |
+| webhooks.created_at | timestamptz | Not null |  |
 
-`outbox` 和业务写入在同一个事务里写，所以「合入成功但事件没发」不会发生。每个推送地址按事件编号顺序推，推不出去就不往前挪，接收方恢复后从断点补推（验收清单第 16 条）；每个推送地址同一时刻只有一个实例在推（拿租约 `webhook:<hook_id>`）。事务里顺带 `pg_notify('hum_events', event_id)`，各实例收到通知马上推、刷新缓存，不用干等轮询。`event_id` 是自增列，两个事务可能分到 10 和 11、11 先提交，读的一方先看到 11 就会把游标挪过 10、再也推不到它；所以写 outbox 的事务在分编号之前先拿同一把事务级咨询锁（键是 "humoutbx" 的 ASCII），从拿锁起一个一个分号、一个一个提交，看得见的编号以下都已经定了。这把锁放在事务最后拿（草稿行锁、`audit_chain_head` 之后，pgcore 在提交前统一写 outbox），免得拿着它再去等别的行锁而死锁。签名头 `Hum-Signature: t=<时间戳>,v1=<HMAC-SHA256>`，投递细节在第十五节。
+`outbox` is written in the same transaction as the business write, so "merged but event not sent" cannot happen. Each push endpoint is pushed in event ID order; if a push fails the cursor does not advance, and once the receiver recovers, delivery resumes from where it stopped (acceptance checklist item 16). Only one instance pushes to a given endpoint at a time (it holds the lease `webhook:<hook_id>`). The transaction also calls `pg_notify('hum_events', event_id)`, so instances push and refresh caches as soon as they are notified instead of waiting for a poll. `event_id` is an auto-increment column: two transactions might get 10 and 11 with 11 committing first, and a reader that sees 11 first would move its cursor past 10 and never push it. So a transaction that writes the outbox takes the same transaction-level advisory lock before getting an ID (the key is the ASCII of "humoutbx"); from taking the lock on, IDs are assigned one at a time and committed one at a time, so every ID below the visible one is already settled. This lock is taken last in the transaction (after the draft row lock and `audit_chain_head`; pgcore writes the outbox in one place before commit), so we never hold it while waiting for other row locks and deadlock. Signature header `Hum-Signature: t=<timestamp>,v1=<HMAC-SHA256>`; delivery details are in section 15.
 
-## 6.8 规则、仓和派生数据
+## 6.8 Rules, repos and derived data
 
-### merge_rules：按路径的合并方式
+### merge_rules: per-path merge strategy
 
-来源是每个仓顶层的 `.hum/merge.yaml`（跟着版本走、改它要评审，写法见 7.5）。改了这个文件的那次合入，在同一个事务里重新编译这个仓的规则行。同一个文件里的 `retention:` 段编译进 `retention_rules`（6.13），和合并方式各自匹配、互不影响。
+The source is `.hum/merge.yaml` at the top of each repo (versioned, changes need review; syntax in 7.5). The merge that changes this file recompiles the repo's rule rows in the same transaction. The `retention:` section in the same file is compiled into `retention_rules` (6.13); it and the merge strategy match independently and do not affect each other.
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| repo_id, ord | smallint, int | 联合主键 | 在文件里的顺序，靠前的先匹配；都没匹配上按三方合并 |
-| pattern | text | 非空 | 相对仓根的路径模式，支持 `*`、`**` |
-| strategy | smallint | 非空 | 1 按行三方合并（默认），2 只追加，3 重新生成（不自动合，退回去重新生成；v0.1 预留），4 按 JSON 键合并（以后），5 语法树合并（以后），6 不合（两边都改就算冲突，二进制默认） |
-| options | jsonb | 可空 | 如 JSON 数组按哪个字段对齐、重新生成用什么命令 |
-| allow_auto_merge | boolean | 非空，默认 true | false = 这里只要发生自动合并就退回评审（第十四节的需人审、高风险目录会把它设成 false）。v0.1 一直是 true |
-| source_seq | bigint | 非空 | 来自哪个版本的 merge.yaml |
+| repo_id, ord | smallint, int | Composite primary key | Order in the file; earlier entries match first; with no match, three-way merge is used |
+| pattern | text | Not null | Path pattern relative to the repo root, supports `*`, `**` |
+| strategy | smallint | Not null | 1 line-based three-way merge (default), 2 append-only, 3 regenerate (no auto-merge, send back for regeneration; reserved in v0.1), 4 merge by JSON key (later), 5 syntax-tree merge (later), 6 no merge (conflict if both sides change; default for binaries) |
+| options | jsonb | Nullable | E.g. which field to align JSON arrays on, what command regenerates |
+| allow_auto_merge | boolean | Not null, default true | false = any auto-merge here sends it back to review (human-review and high-risk directories in section 14 set it to false). Always true in v0.1 |
+| source_seq | bigint | Not null | Which version of merge.yaml it came from |
 
-### acl_rules：目录权限和保密级别（第十三节）
+### acl_rules: directory permissions and confidentiality levels (section 13)
 
-字段：`rule_id, prefix, level, principal, perms, ai_read, deny, source_seq`，从每个仓的 `.hum/policy.yaml` 编译来，写法在 13.2。v0.1 不建这张表（D25），权限只看钥匙的 `paths` 和 `ops`。规则永远按**当前**版本的策略判，读历史版本也一样（8.3）。
+Fields: `rule_id, prefix, level, principal, perms, ai_read, deny, source_seq`, compiled from each repo's `.hum/policy.yaml`; syntax in 13.2. v0.1 does not create this table (D25); permissions only look at the key's `paths` and `ops`. Rules are always judged by the policy at the **current** version, even when reading historical versions (8.3).
 
-### repos：仓
+### repos: repos
 
-仓就是命名空间里的一个顶层目录 `/<名字>/`，在这张表里登记；所有写入的路径都必须落在某个登记过的仓下面，否则回 `INVALID_PATH`（见 D2）。第五节和第十二节把它叫「挂载点」（mount），指的是同一个东西，不另建表。
+A repo is a top-level directory `/<name>/` in the namespace, registered in this table; every written path must fall under some registered repo, or `INVALID_PATH` is returned (see D2). Sections 5 and 12 call it a "mount"; it is the same thing, with no separate table.
 
-| 字段 | 类型 | 约束 / 默认 | 说明 |
+| Field | Type | Constraint / default | Description |
 |---|---|---|---|
-| repo_id | smallint | 主键 |  |
-| prefix | text | 非空，唯一 | `/hum/`（带结尾斜杠）；v0.1 只允许顶层一级目录 |
-| name | text | 非空，唯一 |  |
-| mode | smallint | 非空 | 1 正常（hum 是源头），2 跟随（迁移期，外部 git 仓是源头，hum 只导入对账；v0.1 预留），3 冻结（v0.1 预留） |
-| remote_url | text | 可空 | 上一次导入的源 git 仓地址（12.2） |
-| default_branch | text | 可空 | 从 remote_url 导入的是哪个分支 |
-| export_remote | text | 可空 | 导出推到哪个 git 远端（比如 GitHub 上的副本）；空 = 只导出不推 |
-| export_rule_version | smallint | 可空 | 第一次导出时冻结的导出规则版本（12.4） |
-| legacy_ref_id | smallint | 可空 | 旧历史在哪条旧历史线（refs.ref_id，名字是 `legacy/<仓名>`） |
-| cutover_seq | bigint | 可空 | 在 main 的哪个版本切成 hum 为源头（导入快照那个变更集，kind 3） |
-| last_exported_seq, last_exported_sha | bigint, bytea | 可空 | 导出到哪了；上一个导出的 git 提交号是下一次导出的父提交 |
-| created_at | timestamptz | 非空 |  |
+| repo_id | smallint | Primary key |  |
+| prefix | text | Not null, unique | `/hum/` (with trailing slash); v0.1 only allows a single top-level directory |
+| name | text | Not null, unique |  |
+| mode | smallint | Not null | 1 normal (hum is the source), 2 follow (during migration, the external git repo is the source and hum only imports and reconciles; reserved in v0.1), 3 frozen (reserved in v0.1) |
+| remote_url | text | Nullable | Address of the source git repo for the last import (12.2) |
+| default_branch | text | Nullable | Which branch was imported from remote_url |
+| export_remote | text | Nullable | Which git remote export pushes to (e.g. a copy on GitHub); null = export without pushing |
+| export_rule_version | smallint | Nullable | Export rule version frozen at the first export (12.4) |
+| legacy_ref_id | smallint | Nullable | Which legacy history line holds the old history (refs.ref_id, named `legacy/<repo name>`) |
+| cutover_seq | bigint | Nullable | At which main version hum became the source (the changeset of the imported snapshot, kind 3) |
+| last_exported_seq, last_exported_sha | bigint, bytea | Nullable | How far export has got; the previous exported git commit ID is the parent of the next export |
+| created_at | timestamptz | Not null |  |
 
-`remote_url`、`default_branch`、`export_rule_version` 三列是迁移文件比早一版的 6.9 多出的。
+The three columns `remote_url`, `default_branch`, `export_rule_version` are ones the migration file has beyond the earlier 6.9.
 
-### git_map、git_commits、export_trees、bridge_jobs：git 桥
+### git_map, git_commits, export_trees, bridge_jobs: git bridge
 
-细节在第十二节，这里只列字段。
+Details are in section 12; only the fields are listed here.
 
-| 表 | 字段 | 说明 |
+| Table | Fields | Description |
 |---|---|---|
-| git_map | 主键 `(repo_id, git_sha)`，`ref_id`、`seq`、`relation`；索引 `(ref_id, seq)` | git 提交号 → 变更集，永久保留，老链接能一直查（12.2，`GET /resolve`）。`relation`：1 一对一，2 被这个合并提交带进来的旁支提交，3 导出生成的，4 草稿预览提交（预留）。导出时被跳过的变更集（只改了配了保留策略、导出跳过的路径，12.11）不记行；要问「main@N 对应哪个 git 提交」，取 `seq <= N` 的最后一条关系 3 的行（D31） |
-| git_commits | 主键 `(repo_id, git_sha)`，`tree_sha`、`parents`（bytea[]）、作者和提交者的名字、邮箱、时间、时区（分钟）、`message`（原始字节）、`extra_headers`（gpgsig、mergetag 等原样） | 导入的旧提交的原始元数据，逐字节保存，任何一个旧提交都能原样重建出同一个提交号（12.2） |
-| export_trees | 主键 `(repo_id, dir_id)`，`tree_sha1`、`entries` | 导出器状态（12.4）：截至 `repos.last_exported_seq` 每个目录的 git 树哈希，只重算改了的路径上的目录；仓的前缀目录就是根树。有它，导出器换个实例也能接着导，不用克隆 |
-| bridge_jobs | 主键 `job_id`（`j_` + ULID），`kind`（1 导入，2 导出）、`repo_id`、`state`（1 排队，2 进行中，3 成功，4 失败）、`params`、`progress`、`result`、`error_code`、`error`、`created_by`、`key_id`、几个时间列；索引 `(state, created_at)` | `POST /imports`、`POST /exports` 背后的后台任务。导入进度要在进程重启、临时盘清空后还能接着跑，所以记在库里（D22）。导入的 `result` 里要有「树哈希对不上的数」，必须是 0 |
+| git_map | Primary key `(repo_id, git_sha)`, `ref_id`, `seq`, `relation`; index `(ref_id, seq)` | git commit ID → changeset, kept forever so old links always resolve (12.2, `GET /resolve`). `relation`: 1 one-to-one, 2 side-branch commit brought in by this merge commit, 3 generated by export, 4 draft preview commit (reserved). Changesets skipped at export (they only changed paths with a retention policy that skips export, 12.11) get no row; to ask "which git commit corresponds to main@N", take the last relation-3 row with `seq <= N` (D31) |
+| git_commits | Primary key `(repo_id, git_sha)`, `tree_sha`, `parents` (bytea[]), author and committer name, email, time, time zone (minutes), `message` (raw bytes), `extra_headers` (gpgsig, mergetag, etc. as-is) | Raw metadata of imported old commits, stored byte for byte, so any old commit can be rebuilt with the same commit ID (12.2) |
+| export_trees | Primary key `(repo_id, dir_id)`, `tree_sha1`, `entries` | Exporter state (12.4): each directory's git tree hash as of `repos.last_exported_seq`; only directories on changed paths are recomputed; the repo's prefix directory is the root tree. With it, the exporter can continue on another instance without cloning |
+| bridge_jobs | Primary key `job_id` (`j_` + ULID), `kind` (1 import, 2 export), `repo_id`, `state` (1 queued, 2 running, 3 succeeded, 4 failed), `params`, `progress`, `result`, `error_code`, `error`, `created_by`, `key_id`, several time columns; index `(state, created_at)` | Background jobs behind `POST /imports` and `POST /exports`. Import progress must survive process restarts and a wiped temp disk, so it is recorded in the database (D22). An import's `result` must include "number of tree hash mismatches", which must be 0 |
 
-### snapshots、leases
+### snapshots, leases
 
-| 表 | 字段 | 说明 |
+| Table | Fields | Description |
 |---|---|---|
-| snapshots | `snapshot_id` 主键、`ref_id`、`seq`、`prefix`、`exclude_hash`（排除了哪些目录的指纹）、`max_level`、`object_key`、`size`、`file_count`、`manifest_sha256`、`created_at`；索引 `(ref_id, prefix, exclude_hash, max_level, seq DESC)` | 快照包登记（8.5）；派生数据，丢了能重做。v0.1 不建（D25） |
-| leases | `name` 主键（任务名，如 `webhook:<hook_id>`、`bridge:<job_id>`、`gc:idempotency`、`retention-prune`、以后的 `green-advance`）、`holder`（实例号）、`until`、`version` | 多个 humd 实例时，后台任务谁拿到租约谁跑；租约到期没续就换人 |
+| snapshots | `snapshot_id` primary key, `ref_id`, `seq`, `prefix`, `exclude_hash` (fingerprint of which directories were excluded), `max_level`, `object_key`, `size`, `file_count`, `manifest_sha256`, `created_at`; index `(ref_id, prefix, exclude_hash, max_level, seq DESC)` | Snapshot bundle registry (8.5); derived data, can be rebuilt if lost. Not created in v0.1 (D25) |
+| leases | `name` primary key (job name, e.g. `webhook:<hook_id>`, `bridge:<job_id>`, `gc:idempotency`, `retention-prune`, later `green-advance`), `holder` (instance ID), `until`, `version` | With several humd instances, whoever holds the lease runs the background job; if a lease expires without renewal, another instance takes over |
 
-## 6.9 建表语句草稿（migrations/0001）
+## 6.9 Draft CREATE TABLE statements (migrations/0001)
 
-下面是终态设计的建表草稿，也是周六上午定表结构的起点；索引和字段的意思见上面各表。注释用英文（代码块里中文对不齐）。
+Below is the end-state draft of the CREATE TABLE statements, which was also the starting point for agreeing on the schema on Saturday morning; the meaning of indexes and fields is in the tables above. Comments are in English (Chinese does not align in code blocks).
 
-**v0.1 实际建表以 `migrations/0001_init.sql` 为准。** 那份文件已经按 `docs/DECISIONS.md` 的建议起草好，每一列都带了 `COMMENT ON` 说明。和下面这份草稿的差别：
+**For v0.1, `migrations/0001_init.sql` is authoritative.** That file has already been drafted following the proposals in `docs/DECISIONS.md`, and every column has a `COMMENT ON`. Differences from the draft below:
 
-| 差别 | 迁移文件里怎么做 | 依据 |
+| Difference | What the migration file does | Basis |
 |---|---|---|
-| v0.1 不建的表 | `pointers`、`approvals`、`attestations`、`acl_rules`、`snapshots`、`read_audit_hourly`（读操作按小时汇总，13.6）不建，以后走新的迁移文件加 | D25 |
-| `webhook_deliveries` | 不建，投递进度并进 `webhooks` | D19 |
-| 多出的表 | `git_map`、`git_commits`、`export_trees`（第十二节）写全了；另加 `bridge_jobs`（导入导出任务） | D22 |
-| 多出的列 | `changesets.author_name/author_email`、`access_keys.author_name/author_email`（D8）；`drafts.merged_unchanged`（D29）；`audit_log.on_behalf_of/error_code/idem_key`（D18）；`outbox.schema/paths/actor`（D19）；`access_keys.revoked_by`；`repos.remote_url/default_branch/export_rule_version`（D22、12.4） | 见各条 |
-| 钥匙 | `secret_hash` 改名 `secret_sha256` 并加唯一索引；`grants`、`can_merge`、`can_act_for` 换成 `paths text[]` + `ops text[]`；钥匙号前缀 `k_` | D4、D6 |
-| 预先插好的行 | 空的 main 线（ref_id 1）、根目录 `/`、操作记录链头（id 0、32 个零字节） | 6.3、6.4、6.7 |
+| Tables not created in v0.1 | `pointers`, `approvals`, `attestations`, `acl_rules`, `snapshots`, `read_audit_hourly` (hourly read summaries, 13.6) are not created; they will be added in new migration files later | D25 |
+| `webhook_deliveries` | Not created; delivery progress folded into `webhooks` | D19 |
+| Extra tables | `git_map`, `git_commits`, `export_trees` (section 12) written in full; `bridge_jobs` (import/export jobs) added | D22 |
+| Extra columns | `changesets.author_name/author_email`, `access_keys.author_name/author_email` (D8); `drafts.merged_unchanged` (D29); `audit_log.on_behalf_of/error_code/idem_key` (D18); `outbox.schema/paths/actor` (D19); `access_keys.revoked_by`; `repos.remote_url/default_branch/export_rule_version` (D22, 12.4) | See each item |
+| Keys | `secret_hash` renamed to `secret_sha256` with a unique index; `grants`, `can_merge`, `can_act_for` replaced by `paths text[]` + `ops text[]`; key ID prefix `k_` | D4, D6 |
+| Pre-inserted rows | Empty main line (ref_id 1), root directory `/`, audit chain head (id 0, 32 zero bytes) | 6.3, 6.4, 6.7 |
 
-下面的草稿已经按迁移文件改过列名和类型；两边再有出入时，以迁移文件为准。为以后留的列（叠草稿合进父草稿、分叉、保密级别、密钥扫描、彻底删除）在迁移文件里照样建了，标「reserved」，v0.1 代码不读。
+The draft below has already been updated to the migration file's column names and types; if the two still differ, the migration file wins. Columns kept for later (stacked drafts merging into the parent, forks, confidentiality levels, secret scanning, permanent deletion) are created in the migration file anyway, marked "reserved", and v0.1 code does not read them.
 
 ```sql
 -- +goose Up
@@ -1047,22 +1047,22 @@ CREATE TABLE leases (
 -- v0.1 note: pruned_ranges and retention_progress stay empty until the prune job ships in v0.2
 ```
 
-## 6.10 常用查询
+## 6.10 Common queries
 
-写成 SQL 是为了说清楚「走哪个索引、查几次」；Go 里用 sqlc 照着生成。`$N` 都是参数。
+They are written as SQL to make clear "which index, how many lookups"; Go code is generated from them with sqlc. `$N` are all parameters.
 
-| 要做的事 | 怎么查 | 走哪个索引、代价 |
+| Task | Query | Index used, cost |
 |---|---|---|
-| 读 main@N 的一个文件 | 见下面 Q1：`from_seq <= N` 倒序取一行，再看 `to_seq` 是不是大于 N | 主键倒序扫，只读一行。早一版只写了「from_seq ≤ N 且 to_seq 为空或大于 N」，没写排序和只取一行，评审时有意见指出会多扫，改成了现在这样 |
-| 一次读一批文件 | Q1 的批量版：`path_id = ANY($ids)` 加 `DISTINCT ON (path_id)` | 一次查询拿一批 |
-| 列 main 最新版的一个目录 | Q2：文件从 `path_versions`、子目录从 `dir_versions`，都用「当前有效」那个部分索引，两组结果合起来按名字排序 | 两次索引查询，和目录大小成正比 |
-| 列 main@N 的一个目录 | Q3：`pv_dir_hist` 取 `from_seq <= N` 的行，再筛 `to_seq` | 要扫这个目录历史上所有行。热门大目录的很老版本会慢，这是 6.11 里接受的代价 |
-| 一个文件最近 50 次改动 | Q4 | `cf_path_hist` |
-| 某版本区间里谁碰过这些路径 | Q5：合入重试、草稿同步都用它 | `cf_path_hist`，按路径逐个点查 |
-| 读草稿视图里的一个文件 | 先查 `draft_files`；没有就看 `stacked_on`，有就递归去那个草稿查；都没有就按 Q1 读 `main@base_seq` | 叠了几层就多几次点查（叠的层数有上限，见 7.6） |
-| 读草稿第 r 个修订 | Q6：每个路径取 `rev <= r` 的最后一行 | `draft_file_revs` 主键 |
-| 某路径上活跃的草稿（活跃改动提示） | Q7：两路，一路查「改过这些文件的」，一路查「声明的范围盖住这些路径、或在我的范围里面的」 | `df_path` 和 `draft_scopes_prefix` |
-| 发布线上读一个文件 | 先在发布线上按 Q1 查（发布线只存分出以后的改动）；没有、也没被删过，再去父线按 Q1 查 `fork_seq` 那一刻 | 两次点查，都走索引。评审时有意见说「叠加查询让索引失效」，说过头了。列目录是两组结果合并（以后做） |
+| Read one file at main@N | Q1 below: take one row with `from_seq <= N` in descending order, then check whether `to_seq` is greater than N | Descending primary key scan, reads only one row. An earlier version only said "from_seq ≤ N and to_seq is null or greater than N", without ordering or a single row; a review comment pointed out it would scan more, so it was changed to this |
+| Read a batch of files | Batch version of Q1: `path_id = ANY($ids)` with `DISTINCT ON (path_id)` | One query for the batch |
+| List a directory at the latest main | Q2: files from `path_versions`, subdirectories from `dir_versions`, both using the "currently live" partial index; the two result sets are combined and sorted by name | Two index queries, proportional to directory size |
+| List a directory at main@N | Q3: take rows with `from_seq <= N` from `pv_dir_hist`, then filter on `to_seq` | Scans every row in this directory's history. Very old versions of hot, large directories are slow; this is the cost accepted in 6.11 |
+| Last 50 changes of a file | Q4 | `cf_path_hist` |
+| Who touched these paths in a version range | Q5: used by merge retries and draft sync | `cf_path_hist`, one point lookup per path |
+| Read one file in a draft's view | Check `draft_files` first; if absent, look at `stacked_on` and recursively check that draft; if still absent, read `main@base_seq` with Q1 | One extra point lookup per stacking level (the number of levels is capped, see 7.6) |
+| Read revision r of a draft | Q6: for each path, the last row with `rev <= r` | `draft_file_revs` primary key |
+| Active drafts on a path (active-change hint) | Q7: two parts, one for "drafts that changed these files", one for "drafts whose declared scope covers these paths or lies inside my scope" | `df_path` and `draft_scopes_prefix` |
+| Read one file on a release line | First look it up on the release line with Q1 (a release line stores only changes after the fork); if absent and not deleted, look it up on the parent line with Q1 at `fork_seq` | Two point lookups, both indexed. A review comment said "layered queries defeat the index"; that overstates it. Listing a directory merges two result sets (later) |
 
 ```
 -- Q1: one file at main@N
@@ -1130,56 +1130,56 @@ SELECT s.prefix, d.draft_id, d.title, d.owner, d.agent_session, d.ticket, d.last
    AND d.last_active_at > now() - $hint_ttl;
 ```
 
-## 6.11 为什么用区间表，不用 git 那种目录树
+## 6.11 Why an interval table instead of git-style trees
 
-### git 的做法
+### The git way
 
-每次提交都要把改动路径上的每一层目录对象重写一遍。目录下平铺的东西越多，每次重写的清单越大。举个例子：一个知识库仓的某个目录下平铺着几千个需求目录，任何一个需求里改一个文件，这份几千项的清单就整份重写一次；提交一多，光是这些目录对象就能在历史里攒到几个 GiB。
+Every commit rewrites every directory object on the changed path. The more entries a directory holds flat, the bigger each rewritten listing. An example: in a knowledge-base repo, one directory holds thousands of requirement directories flat; changing one file in any requirement rewrites that whole listing of thousands of entries. With enough commits, these directory objects alone can pile up to several GiB in history.
 
-### 区间表的做法
+### The interval table way
 
-只记「哪个文件变了」：改一个文件就是关一个旧区间、开一个新区间，写入量只和改了几个文件有关，和目录多大无关。按路径查历史天然快（一个索引）。
+Record only "which file changed": changing a file closes one old interval and opens a new one. Write volume depends only on how many files changed, not on directory size. Querying history by path is naturally fast (one index).
 
-| 代价和取舍 | 说明 |
+| Cost and trade-off | Description |
 |---|---|
-| 代价 1 | 没有现成的「整个版本的哈希」。导出 git 时由导出器按目录算（`export_trees` 记每个目录上次算好的树哈希，只重算改了的那几条路径）。 |
-| 代价 2 | 列很老版本的大目录要扫这个目录历史上的所有区间，比读一个目录对象慢。 |
-| 为什么能接受 | 读老版本的整个目录很少见（回滚、二分查错用快照包）；整版哈希导出时本来就要算。真慢了再加「目录检查点」：每隔一段版本给大目录存一份清单，读老版本从最近的检查点往后补（以后）。 |
-| 目录改名 | 改名一个有 2,000 个文件的目录，是 2,000 个区间关掉、2,000 个新开，共 4,000 行，一个事务的事；git 里也是 2,000 个文件变了。评审时有意见担心「目录改名写放大」，不算问题。 |
+| Cost 1 | There is no ready-made "hash of the whole version". At git export the exporter computes it per directory (`export_trees` keeps each directory's last computed tree hash, and only the few changed paths are recomputed). |
+| Cost 2 | Listing a large directory at a very old version scans every interval in that directory's history, which is slower than reading one directory object. |
+| Why it is acceptable | Reading a whole directory at an old version is rare (revert and bisect use snapshot bundles); the whole-version hash has to be computed at export anyway. If it does get slow, add "directory checkpoints": store a listing of large directories every so many versions, and fill in old reads from the nearest checkpoint (later). |
+| Directory rename | Renaming a directory with 2,000 files closes 2,000 intervals and opens 2,000 new ones, 4,000 rows in total, one transaction's work; in git, 2,000 files change too. A review comment worried about "write amplification on directory rename"; it is not a problem. |
 
-## 6.12 增长和分区
+## 6.12 Growth and partitioning
 
-| 表 | 增长（按写入很密的部署估算） | 什么时候分、怎么分 |
+| Table | Growth (estimated for a write-heavy deployment) | When and how to partition |
 |---|---|---|
-| changeset_files、path_versions | 每年各约「每天合入次数 × 平均每次改的文件数 × 365」行；每天上万次合入、每次改几个文件，一年就是几千万行 | 单表 5 亿行以内不分区。超过后 `path_versions` 按 path_id 哈希分区（查询都带 path_id 或 parent_id，哈希分区后单文件查询只碰一个分区），`changeset_files` 按 seq 范围分区 |
-| 导入的旧历史 | 旧提交数 × 平均每次改的文件数，通常远小于主线一年的增长 | 可以忽略 |
-| audit_log | 和写请求数同量级 | 按月分区（v0.1 先不分）。分区不影响哈希链，链按 id 走 |
-| 读操作的记录 | 读请求通常比写请求多得多，峰值时每条都进 PG，很快就是最大的表 | 不进 PG：明细按小时写成压缩文件放对象存储，PG 只存按小时的汇总（第十三节） |
-| 配了「只保留最近几版」的路径 | 变更集、`changeset_files`、操作记录照常每次写一行，不少；`path_versions` 只剩每个路径最近几版加上 `pruned_ranges` 里一两行 | 变更日志的量和不配策略一样；省的是区间表的历史行和对象存储里的旧内容（6.13）。变更日志本身要不要也压，见 6.13 末尾「没选的做法」。内容没变的写入本来就不出版本（7.14） |
-| outbox、idempotency_keys、uploads | 和写请求数同量级，但有保留期 | 每天删过期的行；量大了按天分区、整个分区删 |
-| refs 那一行 | 每次合入改一次，PG 会留下旧行版本，等回收（vacuum：PG 清理旧行版本的后台动作） | 不是量的问题，是「回收被卡」的问题：同一个库里任何一条长事务都会让这一行的旧版本清不掉，越积越慢。所以 hum 的库建议单独一个实例；和别人共用时，所有账号都要设空闲事务超时（`idle_in_transaction_session_timeout`），并监控回收落后量（7.11、第十六节） |
+| changeset_files, path_versions | Each grows about "merges per day × average files per merge × 365" rows a year; with tens of thousands of merges a day and a few files each, that is tens of millions of rows a year | No partitioning below 500 million rows per table. Beyond that, hash-partition `path_versions` by path_id (all queries carry path_id or parent_id, so a single-file query touches one partition after hash partitioning), and range-partition `changeset_files` by seq |
+| Imported old history | Old commits × average files per commit, usually far less than a year of mainline growth | Negligible |
+| audit_log | Same order as write requests | Partition monthly (not in v0.1). Partitioning does not affect the hash chain, which follows id |
+| Read records | Read requests usually far outnumber writes; if every one went into PG at peak, it would quickly be the largest table | Not in PG: details are written hourly as compressed files to object storage, and PG stores only hourly summaries (section 13) |
+| Paths configured with "keep only the latest few versions" | Changesets, `changeset_files` and audit records still get one row per write, which adds up; `path_versions` keeps only the latest few versions per path plus one or two rows in `pruned_ranges` | Change log volume is the same as without a policy; the savings are historical interval rows and old content in object storage (6.13). Whether to compress the change log itself too: see "Approaches not taken" at the end of 6.13. Writes that do not change content never produce a version anyway (7.14) |
+| outbox, idempotency_keys, uploads | Same order as write requests, but with retention periods | Delete expired rows daily; when large, partition by day and drop whole partitions |
+| The refs row | Updated on every merge; PG leaves old row versions behind waiting for vacuum (vacuum: PG's background cleanup of old row versions) | Not a volume problem but a "vacuum gets stuck" problem: any long transaction in the same database keeps this row's old versions from being cleaned, and things get slower and slower. So a dedicated instance is recommended for hum's database; when sharing, every account must set an idle-in-transaction timeout (`idle_in_transaction_session_timeout`) and vacuum lag must be monitored (7.11, section 16) |
 
-## 6.13 保留策略：只保留最近几版
+## 6.13 Retention: keep only the latest few versions
 
-这是 hum 的一项通用能力：给某些路径配「只保留最近几版」，更早版本的内容由后台作业回收，只留一条「这里有过几次改动」的记录。它适合的是**别处已有原件、随时能重新生成、旧版本没人看、但又必须以文件形式给 agent 读**的副本。这一节写它的配置、数据模型、回收作业和对别处的影响。**都是建议**，周六上午定表结构时一起过。
+This is a general hum capability: configure "keep only the latest few versions" for some paths, and a background job reclaims the content of older versions, leaving only a "K changes happened here" record. It fits copies whose **originals exist elsewhere, can be regenerated at any time, whose old versions nobody looks at, but which agents must still read as files**. This section covers its config, data model, prune job and effects elsewhere. **All of it is a proposal**, to be reviewed together when the schema is agreed on Saturday morning.
 
-起因是多写入方的知识库仓：这类仓里大部分提交是后台程序写的，其中不少是别处已有原件的副本，旧版本留着只花钱。第 15.11 节建议接入方先把后台写的数据分三类：别处有原件的副本（外部文档的快照、从别的系统同步来的负责人和范围、由配置生成的说明文件）放进接入方自己的数据库，只有必须以文件给 agent 读的才放 hum、配「只保留最近 1 版」；讨论摘要、时间线、会议纪要本身就是知识，留在 hum、完整保留历史；登记记录（比如材料登记）放进接入方自己的数据库（建议，待接入方确认，见 docs/DECISIONS.md 的 D34）。照这个分法，保留策略在一个接入方那里只管第一类里必须是文件的那部分；它主要是给所有部署的通用能力。
+It started with multi-writer knowledge-base repos: most commits in these repos come from background programs, and many are copies of originals that exist elsewhere, whose old versions only cost money. Section 15.11 proposes that adopters first sort background-written data into three groups: copies of originals that exist elsewhere (snapshots of external docs, owners and scopes synced from other systems, docs generated from config) go into the adopter's own database, and only those agents must read as files go into hum with "keep only the latest 1 version"; discussion digests, timelines and meeting notes are knowledge in themselves and stay in hum with full history; registration records (such as material registries) go into the adopter's own database (proposal, pending adopter confirmation, see D34 in docs/DECISIONS.md). Under this split, retention at one adopter only covers the part of the first group that must be files; it is mainly a general capability for every deployment.
 
-### 什么内容适合配
+### What fits
 
-别处有原件、能重新生成的文件副本：从文档平台抓下来的快照、从配置表生成的说明文件、同步过来的负责人名单。旧版本留着只花钱，要看历史去原件那边看。
+File copies whose originals exist elsewhere and can be regenerated: snapshots scraped from a docs platform, docs generated from config tables, synced owner lists. Keeping old versions only costs money; to see history, look at the original.
 
-### 什么内容不该配
+### What does not fit
 
-历史本身就是内容的：讨论摘要、时间线、会议纪要、人写的文档、评审签字版，这些完整保留。要按字段查询的登记记录，本质是一张表，放数据库比放文件合适，hum 不替它做查询。
+Content whose history is the content: discussion digests, timelines, meeting notes, docs people write, signed-off review versions; keep these in full. Registration records that need field queries are a table at heart and belong in a database rather than files; hum does not query them on their behalf.
 
-### 为什么不改写历史
+### Why history is not rewritten
 
-git 的做法是改写历史，提交号全变、所有副本重做。hum 不改变更日志：变更集和每个文件的改前改后哈希都留着，哈希链照样能核；回收的只是内容和区间表里的旧行。
+git's way is to rewrite history: every commit ID changes and every copy has to be redone. hum does not change the change log: changesets and each file's before and after hashes stay, and the hash chain can still be verified; only content and old interval rows are reclaimed.
 
-### 配置写在哪：和合并方式放在同一个文件
+### Where the config goes: in the same file as merge strategies
 
-写在每个仓顶层的 `.hum/merge.yaml`，和按路径的合并方式（`rules:`，7.5）并列一段 `retention:`。两段各自从上往下、第一条匹配的生效，互不影响：一个路径可以同时是「只追加」合并、「只保留最近几版」保存。没匹配上的路径一律全部保留（默认）。（建议）
+It goes in `.hum/merge.yaml` at the top of each repo, as a `retention:` section next to the per-path merge strategies (`rules:`, 7.5). Each section is read top to bottom and the first match wins; they do not affect each other: one path can be merged "append-only" and stored "keep only the latest few versions" at the same time. Paths with no match keep everything (default). (Proposal)
 
 ```yaml
 # /kb/.hum/merge.yaml   (example knowledge-base repo; paths are made up)
@@ -1199,69 +1199,69 @@ retention:
   # not listed = keep every version
 ```
 
-| 字段 | 意思 | 说明 |
+| Field | Meaning | Notes |
 |---|---|---|
-| paths | 相对仓根的路径模式，支持 `*`、`**` | 和合并方式同一套写法 |
-| keep_versions | 每个文件保留最近几版（当前那一版算在里面） | 至少 1；不给默认值。和 `keep_days` 至少写一个，只写一个时另一个就是「不按它限」（见 D27） |
-| keep_days | 最近几天里被替换掉的版本都保留 | 至少 1。两个都写时取宽的那个：满足任一条就保留 |
-| export | 导出到 git 时怎么处理 | 现在只有 `skip`（不导出）一种，也是默认，理由见 12.11 和 D28；字段先留着 |
+| paths | Path patterns relative to the repo root, supports `*`, `**` | Same syntax as merge strategies |
+| keep_versions | Keep the latest N versions of each file (the current version counts) | At least 1; no default. At least one of this and `keep_days` must be given; if only one is given, the other means "no limit by it" (see D27) |
+| keep_days | Keep every version replaced in the last N days | At least 1. If both are given, the wider one wins: a version is kept if it meets either |
+| export | How to handle it when exporting to git | Only `skip` (do not export) for now, which is also the default; reasons in 12.11 and D28; the field is kept for later |
 
-- **合入时校验**：写错了（两个都没写、数字小于 1、模式写不对）这次合入直接拒，回 400 `INVALID_ARGUMENT`，`details` 指到哪一行。
-- **改它要人批**：把保留调少、或者给新路径加策略，会让旧内容被回收、回不来，所以 `retention:` 段的改动按 `human_only`（只认人批）处理（第十四节）。v0.1 没有评审：合入时比较草稿里和主线上 `retention:` 段编译后的结果，不一样就要求钥匙有 `admin` 操作，没有回 403 `OP_FORBIDDEN`（`need: admin`）；只改 `rules:` 那一段不受影响（见 D30）。（建议）
-- **什么时候生效**：改了这个文件的那次合入，在同一个事务里把新规则编译进 `retention_rules`，并在 `retention_rule_sets` 记一行「从第几版起用这一套」。旧的规则集不删：导出和回收都要问「第 N 版时是哪套规则」，取 `source_seq <= N` 的最新一套（12.11 和下面的回收第 2 步）。
-- **调宽了不会找回来**：把 `keep_versions` 从 5 改成 50，已经回收的内容回不来，只是之后少回收一些。
+- **Verified at merge**: if it is wrong (neither given, a number less than 1, a malformed pattern), the merge is rejected with 400 `INVALID_ARGUMENT`, and `details` points to the line.
+- **Changes need human approval**: lowering retention or adding a policy to new paths causes old content to be reclaimed irrecoverably, so changes to the `retention:` section are treated as `human_only` (only human approval counts) (section 14). v0.1 has no review: at merge, the compiled `retention:` section in the draft is compared with mainline's; if they differ, the key must have the `admin` op, otherwise 403 `OP_FORBIDDEN` (`need: admin`) is returned; changing only the `rules:` section is unaffected (see D30). (Proposal)
+- **When it takes effect**: the merge that changes this file compiles the new rules into `retention_rules` in the same transaction, and records a row in `retention_rule_sets`: "this set applies from seq N". Old rule sets are not deleted: export and prune both ask "which rule set applied at seq N", and take the latest set with `source_seq <= N` (12.11 and prune step 2 below).
+- **Widening does not bring things back**: changing `keep_versions` from 5 to 50 does not recover already reclaimed content; it only means less is reclaimed from then on.
 
-### 数据模型
+### Data model
 
-| 东西 | 回收以后还在不在 | 为什么 |
+| Thing | Still there after prune? | Why |
 |---|---|---|
-| 变更集 `changesets` | 在，一行不少 | 哈希链要能从头核到尾；「谁在什么时候改过」也是审计要的 |
-| 每个变更集改了哪些文件 `changeset_files` | 在，一行不少 | 里面只有路径号和改前改后的内容哈希，没有内容；变更集的哈希是拿这些行算的（6.3），删了就核不了链 |
-| 区间表 `path_versions` | 被回收的那几版的行**删掉**，换成 `pruned_ranges` 里一行 | 区间行是「读某版某文件」要查的；留着指向一份已经删了的内容没有意义，还会拖慢列老版本目录 |
-| 被回收的区间 `pruned_ranges` | 新增，一个路径通常一两行 | 记「这个文件在 [from_seq, to_seq) 之间一直存在、有过 K 次改动、内容已回收」；下一次回收接着上一段的尾巴，就把这一行的 `to_seq` 往后挪、K 加上去，不另起一行 |
-| 内容 `blobs` 和对象存储 | 没有别的地方再用到的，过一段宽限期后删对象，`blobs` 那一行留着、填 `reclaimed_at` | 同一份内容可能被别的路径、别的草稿用着（按内容去重），所以不能直接删，要先核引用 |
-| 操作记录 `audit_log` | 在。每次写入照常记一条；回收作业每批再记一条 `retention.prune` | 操作记录证明「谁做过什么」，和内容留不留无关；每次写入一行，量取决于配了策略的路径写得多勤 |
+| Changesets `changesets` | Yes, every row | The hash chain must be verifiable from start to end; "who changed it when" is also needed for audit |
+| Which files each changeset changed `changeset_files` | Yes, every row | It holds only path IDs and before/after content hashes, no content; the changeset hash is computed from these rows (6.3), so deleting them would make the chain unverifiable |
+| Interval table `path_versions` | Rows for the pruned versions are **deleted** and replaced by one row in `pruned_ranges` | Interval rows are what "read a file at a version" looks up; keeping them pointing to deleted content is pointless and also slows down listing old directories |
+| Pruned ranges `pruned_ranges` | New, usually one or two rows per path | Records "this file existed throughout [from_seq, to_seq), had K changes, content reclaimed"; when the next prune continues from the end of the previous range, it moves this row's `to_seq` forward and adds to K instead of starting a new row |
+| Content `blobs` and object storage | Content no longer used anywhere else has its object deleted after a grace period; the `blobs` row stays, with `reclaimed_at` filled in | The same content may be used by other paths or other drafts (content is deduplicated), so it cannot be deleted directly; references must be checked first |
+| Audit records `audit_log` | Yes. Every write is recorded as usual; the prune job adds one `retention.prune` record per batch | Audit records prove "who did what", regardless of whether content is kept; one row per write, so volume depends on how often paths with a policy are written |
 
-`pruned_ranges` 只收「文件一直存在」的连续一段：中间被删过再加回来，就分成两段，这样列老版本目录时能说准「那时这里有没有这个文件」。字段见 6.9 的建表语句。
+`pruned_ranges` only holds contiguous spans in which "the file existed throughout": if it was deleted and added back in between, that becomes two spans, so listing an old directory can say exactly "was this file here at that time". Fields are in the CREATE TABLE statements in 6.9.
 
-### 回收作业怎么跑（v0.2）
+### How the prune job runs (v0.2)
 
-后台作业，拿租约 `retention-prune`（6.8 的 `leases`），多实例时只有一个在跑。一步一步：
+A background job holding the lease `retention-prune` (`leases` in 6.8), so only one runs when there are several instances. Step by step:
 
-1. **找候选路径**。两路：① 增量：从 `retention_progress.last_seq` 往后读 `changeset_files`，改过、而且当时匹配某条保留策略的路径进候选（它多了一个旧版本）；② 每天全扫一次：只配了 `keep_days` 的路径，没有新改动、旧版本也会随时间过期，所以按仓前缀扫一遍有结束区间的行。
-2. **按路径定「留哪些」**。读这个路径在主线上的全部区间行（按 `from_seq` 倒序，走主键）。下面任一条满足就留：
-   - 最新的那一行（不管还有没有效）；
-   - 最近 `keep_versions` 行；
-   - 被替换的时间（`to_seq` 那个变更集的合入时间）在最近 `keep_days` 天里；
-   - 被替换不到一个最短保留期（部署配置 `HUM_RETENTION_MIN_AGE`，建议初值 24 小时）：给跟随器、事件订阅方、导出器留时间读到；
-   - 盖住了一个「受保护的版本」：还开着的草稿的基线版本、绿线和标签指的版本、还没过期的快照包的版本；
-   - 它那段版本里有任何一版，这个路径**没有**落在保留策略里（按当时的规则集判）：那几版是按普通文件导出到 git 的，以后重导要用到内容（12.11）；
-   - 它所在的仓还在迁移的回退窗口里（第十二节，窗口多长由部署的人在迁移时定）：回退要把这段时间的完整内容推回原平台。
+1. **Find candidate paths**. Two sources: (1) incremental: read `changeset_files` from `retention_progress.last_seq` onward; paths that changed and matched some retention rule at the time become candidates (they have one more old version); (2) a full sweep once a day: paths configured with only `keep_days` have old versions expire over time even without new changes, so sweep the rows with a closed interval by repo prefix.
+2. **Decide per path "what to keep"**. Read all of this path's interval rows on mainline (descending `from_seq`, via the primary key). A row is kept if any of these holds:
+   - It is the latest row (whether live or not);
+   - It is among the latest `keep_versions` rows;
+   - It was replaced (the merge time of the changeset at `to_seq`) within the latest `keep_days` days;
+   - It was replaced less than a minimum retention age ago (deployment config `HUM_RETENTION_MIN_AGE`, proposed initial value 24 hours): this gives followers, event subscribers and the exporter time to read it;
+   - It covers a "protected version": the base version of a still-open draft, a version pointed to by the green line or a tag, or the version of an unexpired snapshot bundle;
+   - Some version in its span is one where this path was **not** under a retention policy (judged by the rule set at the time): those versions were exported to git as ordinary files, and re-exporting will need the content (12.11);
+   - Its repo is still within the migration rollback window (section 12; how long is set by the deployer at migration): a rollback must push the full content of that period back to the original platform.
 
-   其余的就是要回收的，按「首尾相接」并成一段一段。
-3. **一批一个事务**（建议每批 500 个路径）：删掉这些区间行；在 `pruned_ranges` 新写一行，或者把紧挨着的上一段往后接；被删的行引用的内容哈希，在 `blobs` 里填 `reclaim_after = now() + 宽限期`（建议 7 天，和通用垃圾回收一样）；记一条操作记录 `retention.prune`（哪个仓、用的哪套规则、多少路径、多少行、这批区间清单的 sha256）；写一条待发事件 `retention.pruned`（涉及的前缀、版本范围、数量），各实例收到后丢掉这些路径旧版本的缓存；更新 `retention_progress`。
-4. **删内容**（同一个作业的第二段）：取 `reclaim_after` 已过、还没回收的内容，再核一次引用：`path_versions` 里还有没有行用它（走 `pv_blob` 索引，任何线、任何路径都算）；草稿的 `draft_files`、`draft_file_revs`、`draft_conflicts`、上传暂存区还有没有用它。都没有就删对象存储里对应级别下的对象，填 `reclaimed_at`；还有就清掉 `reclaim_after`，不删。
+   Everything else is to be pruned, merged into spans "end to end".
+3. **One transaction per batch** (proposal: 500 paths per batch): delete these interval rows; write a new row in `pruned_ranges`, or extend the immediately preceding span; for the content hashes referenced by the deleted rows, set `reclaim_after = now() + grace period` in `blobs` (proposal: 7 days, same as general garbage collection); write an audit record `retention.prune` (which repo, which rule set, how many paths, how many rows, sha256 of this batch's range list); write a pending event `retention.pruned` (prefixes involved, version range, counts), on which each instance drops its cache of old versions for these paths; update `retention_progress`.
+4. **Delete content** (second phase of the same job): take content whose `reclaim_after` has passed and that is not yet reclaimed, and check references once more: are there still rows in `path_versions` using it (via the `pv_blob` index; any line, any path counts); do drafts' `draft_files`, `draft_file_revs`, `draft_conflicts` or upload staging still use it. If nothing does, delete the object under the corresponding level in object storage and fill in `reclaimed_at`; otherwise clear `reclaim_after` and do not delete.
 
-几点说明：
+Some notes:
 
-- 中途挂了没关系：每批是一个事务；删对象在事务外、先核引用再删，删到一半挂了下次重跑，已经删了的对象再删一次也没事。
-- 为什么区间行马上删、内容等宽限期：区间行删了，读的人马上拿到明确的 410；内容晚几天删，给「刚好在路上」的读请求和缓存留余地，也给误配规则时留一个抢救窗口（宽限期内管理员可以把内容重新挂回来，具体做法待确认）。
-- 核引用要按内容哈希查区间表，所以 6.9 给 `path_versions` 加了 `pv_blob` 索引；通用垃圾回收（v0.3）也用它。它是最大那张表上多一个索引，成本要在压测里看（验收清单第 19、20 条；压测显示明显变慢的话，可以先删掉这个索引，回收作业上线前再建，见 D32）。没选「在 `blobs` 上记引用计数」：那样每次合入都要多改几行计数，常见内容（比如空文件）会变成人人都要抢的一行。
+- Crashing midway is fine: each batch is one transaction; deleting objects happens outside the transaction, checking references before deleting; if it crashes halfway, the next run redoes it, and deleting an already deleted object again is harmless.
+- Why interval rows are deleted at once but content waits for a grace period: once interval rows are gone, readers immediately get a clear 410; deleting content a few days later leaves room for read requests and caches "already in flight", and gives a rescue window for misconfigured rules (within the grace period an admin can reattach the content; exactly how is to be confirmed).
+- Checking references requires looking up the interval table by content hash, so 6.9 adds the `pv_blob` index to `path_versions`; general garbage collection (v0.3) also uses it. It is one more index on the largest table, so its cost must be checked in the load test (acceptance checklist items 19 and 20; if the load test shows a clear slowdown, the index can be dropped for now and created before the prune job ships, see D32). "Keep a reference count on `blobs`" was not chosen: every merge would have to update several more count rows, and common content (such as the empty file) would become a single row everyone fights over.
 
-### 对别处的影响
+### Effects elsewhere
 
-| 哪里 | 影响 | 详见 |
+| Where | Effect | Details |
 |---|---|---|
-| 合入算法 | **没有影响**。合入要的三样内容：主线头的那一版（最新一版永远留）、草稿记的基线内容（被草稿引用着，回收第 4 步不会删）、草稿里的新内容。合并方式、撞名检查、比较并交换都不变。`.hum/merge.yaml` 改了的那次合入顺带重编译保留规则，和重编译合并规则是同一步 | 7.4、7.13 |
-| 读 | 读被回收的版本回 410 `VERSION_PRUNED`，带这个路径最早还能读的版本；列老版本目录时，这类文件照样列出来，标「内容已回收」；看历史时连续被回收的几次并成一条 | 8.6、9.7 |
-| 「确定版本的结果不变」 | 对这类路径只在保留期内成立：过期以后，同一个 `main@N` 读出来从内容变成 410。别的路径不受影响 | 8.2 |
-| 导出到 git | 这类路径默认不导出；这样导出的提交号和回收没关系，照样每次都一样（D28） | 12.11 |
-| 审计、彻底删除 | 操作记录、哈希链都不受影响；彻底删除照常可用，和回收是两件事（彻底删除读到回 410 `PURGED`） | 13.9、13.11 |
-| 旧历史线 | 导入的旧历史线 `legacy/…` 默认不回收：导入的提交号要能原样导出、和原平台的存档对得上。要不要对旧历史线也开，v0.2 做回收作业时再定（D32） | 12.2 |
-| 备份 | 每天的逻辑备份照常导变更日志；被回收的内容不在任何备份里，这是配置这个策略的本意 | 第十六节 |
+| Merge algorithm | **No effect**. Merge needs three pieces of content: the version at mainline head (the latest version is always kept), the base content recorded by the draft (referenced by the draft, so prune step 4 will not delete it), and the new content in the draft. Merge strategies, name collision checks and compare-and-swap are unchanged. The merge that changes `.hum/merge.yaml` recompiles retention rules along the way, in the same step as recompiling merge rules | 7.4, 7.13 |
+| Reads | Reading a pruned version returns 410 `VERSION_PRUNED`, with the earliest version of this path that can still be read; listing an old directory still lists such files, marked "content reclaimed"; consecutive pruned changes are merged into one entry in history | 8.6, 9.7 |
+| "Results for a fixed version never change" | For such paths this holds only within the retention period: after expiry, the same `main@N` read goes from content to 410. Other paths are unaffected | 8.2 |
+| Export to git | Such paths are not exported by default; so exported commit IDs are independent of prune and stay the same every time (D28) | 12.11 |
+| Audit, permanent deletion | Audit records and the hash chain are unaffected; permanent deletion works as usual and is a separate thing from prune (reading permanently deleted content returns 410 `PURGED`) | 13.9, 13.11 |
+| Legacy history lines | Imported legacy history lines `legacy/…` are not pruned by default: imported commit IDs must export exactly as they were and match the original platform's archive. Whether to enable it for legacy history lines too is decided when the prune job is built in v0.2 (D32) | 12.2 |
+| Backups | Daily logical backups export the change log as usual; pruned content is in no backup, which is the very point of configuring this policy | Section 16 |
 
-### 没选的做法
+### Approaches not taken
 
-- **把 `changeset_files` 也删掉、只留一条汇总**：能再省一些行，但变更集的哈希是拿这些行算的，删了就核不了哈希链；要做就得把规范编码改成「文件清单的哈希」，这件事要在 v0.1 写死编码之前定。这些行只有哈希、每行很小，所以不做，保持 `hum-changeset-v1` 的编码（见 D33）。
-- **只保留最近几版的内容、区间行全留**：读老版本时要先查到区间行、再发现内容没了，判断慢一步，列老版本目录也不会变快。
-- **按版本数定死、不支持按天数**：有的副本一天改几百次，保留 20 版只覆盖几分钟；按天数能保证「昨天的样子还能看」。
+- **Also delete `changeset_files` and keep only one summary**: this would save some more rows, but the changeset hash is computed from these rows, so deleting them makes the hash chain unverifiable. Doing it would require changing the canonical encoding to "a hash of the file list", which would have to be decided before v0.1 fixes the encoding. These rows hold only hashes and are small, so this is not done, and the `hum-changeset-v1` encoding stays (see D33).
+- **Keep only the content of the latest few versions, but keep all interval rows**: reading an old version would first find the interval row and only then discover the content is gone, one step slower, and listing old directories would not get faster either.
+- **Fix it by version count only, with no support for days**: some copies change hundreds of times a day, so keeping 20 versions covers only a few minutes; a day-based limit guarantees "yesterday's state can still be seen".

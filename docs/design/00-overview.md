@@ -1,25 +1,25 @@
-# hum：完整方案
+# hum: the full design
 
-这是 hum 的设计稿，一节一个文件，目录见同目录的 [README.md](README.md)。
+This is the hum design, one section per file. The table of contents is in [README.md](README.md) in the same directory.
 
-**结论**
+**Conclusions**
 
-1. **hum = Hosted Unified Mainline（托管统一主线），是给 agent 用的版本化文件库，代码和文档都能放。** 内容只在服务端放一份、不用克隆，人和很多 agent 同时往里写，每次改动都有版本、能追到是谁改的。服务端 `humd`，命令行 `hum`，`hum mcp` 让 Claude Code 这类 agent 直接挂上（第一节）。
-2. **它是独立项目，谁都能部署。** hum 本体不依赖任何特定组织的东西：登录用访问钥匙（以后加 OIDC），存储用 PG 加兼容 S3 接口的对象存储，对外只推事件。接入方专用的登录换钥匙、会话钥匙、构建钥匙、通知、保密级别对接，都放在接入方自己的对接件里（第 1.6、1.7 节，第十五节）。
-3. **第一个目标是知识库这类多写入方的仓，代码仓放后面。** 理由：这类仓提交量最大、写入方最多、大部分是后台程序写的；几路写入互相看不见对方的锁，冲突会积压，按需克隆也要几个 GiB；它不走构建，不用等"构建能不能从 hum 取代码"；很多同步工具本来就按内容哈希工作，和 hum 的"基线哈希 + 幂等键"对得上；几千项平铺的大目录正是 hum 不存目录树对象要解决的事。风险是它可能要按受限管，目录保密级别要提前做（第 2.7 节、第二十节）。
-4. **后台程序写的东西分三类处理**（建议，待确认）：别处已有原件的副本（外部文档快照、同步来的负责人和范围、生成的 CLAUDE.md、待办回填）放接入方自己的数据库；群聊摘要、时间线、会议纪要本身就是知识，留在 hum、完整保留历史、用"只追加"合并；材料登记这类登记记录进接入方的数据库（第 15.11 节）。hum 另加两样通用能力：按路径**"只保留最近几版"**（给必须以文件给 agent 读的副本用，旧版本内容回收、只留"这里有过 K 次改动"，读到回 410 `VERSION_PRUNED`，默认不导出到 git，合入算法不变；v0.1 只做配置、表和导出跳过，回收作业放 v0.2，第 6.13、7.13、8.6、12.11、13.11 节）；**内容没变的写入不产生新版本**（第 7.14 节）。
-5. **为什么做、和 git 比**：agent 成群写东西时 git 的 14 个具体问题、为什么对 agent 友好，见第二、三节。git 的长处（离线、去中心、生态、大家都会）是 hum 要付的代价，第 3.4 节逐条写了怎么缓解。
-6. **地基（第四到八节）写到了能照着写代码的程度**：终态分层架构、技术选型、词表、完整建表语句草稿（6.9，v0.1 以 `migrations/0001_init.sql` 为准）、保留策略的数据模型（6.13）、草稿状态机、一步一步的合入算法和伪代码（7.4）、结构化冲突对象、叠草稿和子草稿、活跃改动提示、绿线、读和缓存。
-7. **怎么用（第九到十二节）**：全部接口和错误码（以 `api/openapi.yaml`、`docs/errors.md` 为准）、MCP 工具、命令行全部命令、git 命令对照、用户动线和 12 种岔路、git 桥（导入、每次哈希都一样的导出、从别的 git 托管平台搬过来的步骤）。
-8. **治理（第十三到十八节）**：钥匙和权限、三档目录保密级别、防哈希试探、哈希链操作记录、评审规则、验证证据和绿线、事件和对接件、可靠性和运维、测试体系、开源许可证（建议 Apache-2.0）。
-9. **这个周末做 v0.1（第十九节）**：三个人分三块，周六上午先一起定接口、表结构、错误码和核心 Go 接口。"100% 做完"指 20 条验收清单全部打勾，其中包括：几千个平铺目录下读写不变慢；照知识库仓的写入方式连续跑 30 分钟不丢写、不积压冲突。
-10. **之后（第二十节）**：hum 本体按 v0.2 到 v1.0 排，每版写"做什么、怎么算做完"，不写人天。接入方接入分 0～4 期，知识库仓先切；hum 的目录保密级别、跟随器 `hum follow`、保留策略回收作业往前放到 v0.2。风险（第二十一节）、另一个 agent 的分析逐条结论（第二十二节）、待定问题（第二十三节）。
+1. **hum = Hosted Unified Mainline, a versioned file store for agents that holds both code and docs.** Content lives once on the server with no clone. People and many agents write to it at the same time. Every change is versioned and traceable to who made it. The server is `humd`, the CLI is `hum`, and `hum mcp` lets agents such as Claude Code attach directly (section 1).
+2. **It is an independent project that anyone can deploy.** hum itself depends on nothing specific to any organization: login uses access keys (OIDC later), storage is PG plus an S3-compatible object store, and it only pushes events outward. Adopter-specific pieces (exchanging a login for a key, session keys, build keys, notifications, confidentiality level integration) live in the adopter's own adapter (sections 1.6, 1.7, section 15).
+3. **The first target is multi-writer repos such as knowledge bases; code repos come later.** Reasons: these repos have the most commits and the most writers, and most writes come from background programs. The writers cannot see each other's locks, so conflicts pile up, and even an on-demand clone is several GiB. They do not go through builds, so they do not have to wait on "can builds fetch code from hum". Many sync tools already work by content hash, which fits hum's "base hash + Idempotency-Key". Large flat directories with thousands of entries are exactly what hum solves by not storing tree objects. The risk is that they may need to be treated as restricted, so directory confidentiality levels must come early (section 2.7, section 20).
+4. **What background programs write falls into three groups** (proposal, to be confirmed): copies of originals that exist elsewhere (snapshots of external docs, synced owners and scopes, generated CLAUDE.md, backfilled to-dos) go into the adopter's own database. Chat digests, timelines and meeting notes are knowledge in themselves; they stay in hum with full history and use "append-only" merging. Registration records such as material registries go into the adopter's database (section 15.11). hum adds two general capabilities: per-path **"keep only the latest few versions"** (for copies that agents must read as files; old content is reclaimed and only a "K changes happened here" record stays; reading it returns 410 `VERSION_PRUNED`; not exported to git by default; the merge algorithm is unchanged; v0.1 only does the config, tables and export skipping, and the prune job is in v0.2; sections 6.13, 7.13, 8.6, 12.11, 13.11), and **writes that do not change content create no new version** (section 7.14).
+5. **Why build it, and the comparison with git**: the 14 concrete problems git has when agents write in swarms, and why hum is agent-friendly, are in sections 2 and 3. git's strengths (offline, decentralized, ecosystem, everyone knows it) are the price hum pays; section 3.4 lists how each is mitigated.
+6. **The foundation (sections 4 to 8) is detailed enough to write code from**: the end-state layered architecture, technology choices, glossary, a full draft of the CREATE TABLE statements (6.9; for v0.1 `migrations/0001_init.sql` wins), the retention data model (6.13), the draft state machine, the step-by-step merge algorithm with pseudocode (7.4), structured conflict objects, stacked drafts and child drafts, active-change hints, the green line, and reads and caching.
+7. **How to use it (sections 9 to 12)**: the full API and error codes (`api/openapi.yaml` and `docs/errors.md` win), MCP tools, every CLI command, a git command mapping, user flows and 12 edge paths, and the git bridge (import, export with the same hash every time, steps for moving from other git hosting platforms).
+8. **Governance (sections 13 to 18)**: keys and permissions, three directory confidentiality levels, defense against hash probing, the hash-chained audit log, review rules, verification evidence and the green line, events and adapters, reliability and operations, the test system, and the open source license (proposal: Apache-2.0).
+9. **v0.1 this weekend (section 19)**: three people split it into three parts. On Saturday morning they first agree on the API, schema, error codes and core Go interfaces together. "100% done" means all 20 items on the acceptance checklist are ticked, including: reads and writes do not slow down under directories with thousands of flat entries, and 30 minutes of continuous writes in the knowledge-base repo's write pattern lose no writes and pile up no conflicts.
+10. **After that (section 20)**: hum itself is planned from v0.2 to v1.0. Each version says "what it does and how we know it is done", not person-days. Adopter onboarding is in phases 0 to 4, with the knowledge-base repo first. hum's directory confidentiality levels, the follower `hum follow` and the retention prune job move up to v0.2. Risks (section 21), the point-by-point conclusions on another agent's analysis (section 22), open questions (section 23).
 
-**各节之间原来没对齐的几处**（五个人分头写的）已经在起草接口、表结构和错误码时逐条给了建议，见仓里的 `docs/DECISIONS.md`。正文和那份文件冲突的地方，以 `docs/DECISIONS.md` 和契约文件（`api/openapi.yaml`、`migrations/0001_init.sql`、`docs/errors.md`）为准：
+**Places where sections originally disagreed** (five people wrote them separately) each got a proposal while the API, schema and error codes were drafted; see `docs/DECISIONS.md` in the repo. Where the text conflicts with that file, `docs/DECISIONS.md` and the contract files (`api/openapi.yaml`, `migrations/0001_init.sql`, `docs/errors.md`) win:
 
-- **幂等记录保留多久**：统一 14 天（D1）。
-- **"仓"是什么**：顶层目录 `/<名字>/`，在 `repos` 表里登记（D2）。
-- **开草稿时不写基线**：默认用主线最新版；v0.1 不认绿线这类名字，传了回 `INVALID_ARGUMENT`（D3）。
-- **钥匙格式**：明文 `hum_` + 43 个 base64url 字符，钥匙号 `k_` + ULID，库里只存 sha256，不缓存（D4）。
-- **错误码**：全大写下划线，名字以第九节为准（D5，全表见 `docs/errors.md`）。
-- **初值**：各节自定的一些初值（提示有效期 2 小时、叠草稿最多 4 层、分页每页 100 条、自动重试 3 次等），汇总见 D26。
+- **How long idempotency records are kept**: 14 days everywhere (D1).
+- **What a "repo" is**: a top-level directory `/<name>/`, registered in the `repos` table (D2).
+- **No base given when opening a draft**: the latest mainline version is used. v0.1 does not accept names like the green line; passing one returns `INVALID_ARGUMENT` (D3).
+- **Key format**: plaintext `hum_` + 43 base64url characters, key ID `k_` + ULID; the database stores only sha256, no caching (D4).
+- **Error codes**: all caps with underscores; names follow section 9 (D5; full table in `docs/errors.md`).
+- **Initial values**: initial values set by individual sections (hint TTL 2 hours, at most 4 levels of stacked drafts, 100 items per page, 3 automatic retries, and so on) are collected in D26.

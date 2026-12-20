@@ -9,8 +9,8 @@ import (
 )
 
 // Webhook signing secrets are stored in webhooks.secret_enc encrypted with a
-// key derived from HUM_MASTER_KEY (DECISIONS: "签名密钥在库里用部署配置的主密钥
-// HUM_MASTER_KEY 加密存"). Format: version byte 1, 12-byte nonce, AES-256-GCM
+// key derived from HUM_MASTER_KEY (DECISIONS: "signing secrets are stored in the database,
+// encrypted with the deployment's master key HUM_MASTER_KEY"). Format: version byte 1, 12-byte nonce, AES-256-GCM
 // ciphertext with the tag. Whoever creates webhooks must seal with the same
 // function; it lives here until the webhook API lands and can move with it.
 

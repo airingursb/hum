@@ -1,12 +1,12 @@
-# 十四、评审、检查与发布
+# 14. Review, checks and release
 
-**评审规则写在仓里，按目录定谁来批；判定在 hum 服务端做，审批绑在草稿的某一个修订上；检查结果作为「验证证据」挂在修订上；主线之外再维护一条「绿线」（最近一个通过检查的版本）；合入后的检查失败时自动二分找出坏的变更集、按目录配置自动回退。** hum 不借别的代码托管平台的合并请求页面当评审界面：评审由 hum 自己做，v0.1 用命令行，网页评审页放后面。
+**Review rules live in the repo and assign approvers by directory. The hum server makes the decision, and an approval is bound to one revision of a draft. Check results are attached to revisions as "attestations". Besides mainline, hum keeps a "green line" (the latest version that passed checks). When a post-merge check fails, hum bisects to find the bad changeset and reverts it automatically, per directory config.** hum does not borrow another code host's merge request page as its review UI. hum does review itself: v0.1 uses the CLI, and a web review page comes later.
 
-v0.1 做到哪：没有评审规则文件，「评审」就是钥匙不带合入权的草稿，由有合入权的人用命令行看改动、再合入（14.5）。评审规则、审批表、验证证据、绿线、合入后检查、发布线和标签都在 v0.1 之后（第十九节；对应的表 `approvals`、`attestations`、`pointers` v0.1 不建，见 docs/DECISIONS.md 的 D25）。
+Scope for v0.1: there is no review rules file. "Review" means a draft written with a key that lacks merge rights; a person with merge rights reads the change in the CLI and then merges it (14.5). Review rules, the approvals table, attestations, the green line, post-merge checks, release lines and tags all come after v0.1 (section 19; the matching tables `approvals`, `attestations` and `pointers` are not created in v0.1, see D25 in docs/DECISIONS.md).
 
-## 14.1 评审规则文件
+## 14.1 Review rules file
 
-每个顶层目录一份 `.hum/review.yaml`，跟着版本走；改它本身要管理员批（13.3）。
+Each top-level directory has one `.hum/review.yaml`, versioned with the content. Changing the file itself needs admin approval (13.3).
 
 ```yaml
 # /app/.hum/review.yaml (example, group names are placeholders)
@@ -34,52 +34,52 @@ post_merge:                             # what to do when a post-merge check fai
 green_checks: ["ci:unit", "ci:build"]   # main-green advances when these pass
 ```
 
-| 字段 | 意思 | 多条规则命中同一个文件时 |
+| Field | Meaning | When several rules match one file |
 |---|---|---|
-| `paths` | 路径通配，相对这个顶层目录 | — |
-| `owners` | 谁的批准算数：`group:` / `user:` / `app:`（评审 agent 用应用身份） | 每条规则各自要满足 |
-| `min_approvals` | 至少几个有效批准 | 各自满足（等于取最大） |
-| `human_only` | 只认人的批准，agent 的不算 | 任一条为真就为真 |
-| `auto_approve` | `docs_only` / `comments_only`：满足条件可以不等人 | 所有命中的规则都允许自动过、且条件成立才自动过 |
-| `require_attestations` | 这个修订上必须挂着哪些通过的检查（14.6） | 取并集 |
-| `allow_auto_merge` | 合入时如果服务端对这个文件做了自动合并，要不要退回评审（14.4） | 任一条为 false 就为 false；`human_only` 的规则默认就是 false |
-| `pre_merge_checks` | 合入前要跑的检查，在合并后的结果上跑（14.8） | 取并集 |
-| `post_merge` | 合入后检查失败时自动回退还是只通知（14.9） | 有一条要求 `notify` 就只通知 |
-| `green_checks` | 推进绿线要哪些检查通过（14.7） | 按顶层目录各自算 |
+| `paths` | Path globs, relative to this top-level directory | — |
+| `owners` | Whose approvals count: `group:` / `user:` / `app:` (review agents use an app identity) | Each rule must be satisfied on its own |
+| `min_approvals` | Minimum number of valid approvals | Each satisfied on its own (same as taking the max) |
+| `human_only` | Only approvals from people count, not agents | True if any rule is true |
+| `auto_approve` | `docs_only` / `comments_only`: may pass without people if the condition holds | Passes automatically only if every matching rule allows it and the condition holds |
+| `require_attestations` | Which passing checks must be attached to this revision (14.6) | Union |
+| `allow_auto_merge` | Whether to send the draft back to review if the server auto-merged this file at merge time (14.4) | False if any rule is false; defaults to false for `human_only` rules |
+| `pre_merge_checks` | Checks to run before merge, on the merged result (14.8) | Union |
+| `post_merge` | Auto-revert or only notify when a post-merge check fails (14.9) | Only notify if any rule asks for `notify` |
+| `green_checks` | Which checks must pass to advance the green line (14.7) | Computed per top-level directory |
 
-**判定一步一步怎么走**（`GET /drafts/{id}/review-status` 返回的就是这一步的结果）：
+**How the decision works, step by step** (`GET /drafts/{id}/review-status` returns the result of these steps):
 
-1. 取草稿当前修订 r 改到的每个文件 F。
-2. 读**主线最新版本**上的 `review.yaml`，不读草稿里的那份。为什么：草稿要是顺手把评审规则改松了，不能用改松了的规则来审它自己。按当前规则判，和权限的做法一样（13.3）。
-3. 对每个 F 找出命中的规则，按上表合成一条「最严」的要求。
-4. F 算过了，当且仅当：自动过的条件成立（14.2）；或者有效批准够数（14.3）。有效批准指：批准人在 `owners` 里、`human_only` 时只算人、**作者自己的批准不算**（建议）、批准时记下的文件内容和现在一致。
-5. F 要求的验证证据都在，并且是「通过」（14.6）。
-6. 所有文件都过了 → 草稿进「可合入」。否则留在「评审中」，返回还差谁批、哪些文件已经自动过、缺哪些证据。
-7. 合入时把这一刻的判定结果作为「审批快照」写进 `changesets.approvals`（不进变更集哈希），以后追查能看到「这几个文件是规则自动放行的」。
+1. Take every file F changed by the draft's current revision r.
+2. Read `review.yaml` from the **latest mainline version**, not the copy in the draft. Reason: if a draft loosens the review rules on the side, the loosened rules must not be used to review the draft itself. Decide by the current rules, the same way permissions work (13.3).
+3. For each F, find the matching rules and combine them into one "strictest" requirement using the table above.
+4. F passes if and only if: the auto-pass condition holds (14.2), or there are enough valid approvals (14.3). A valid approval means: the approver is in `owners`; only people count under `human_only`; **the author's own approval does not count** (proposal); and the file content recorded at approval time matches the current content.
+5. All attestations F requires are present and "pass" (14.6).
+6. All files pass → the draft becomes "mergeable". Otherwise it stays "in review", and the response lists who still needs to approve, which files passed automatically, and which attestations are missing.
+7. At merge time, the decision at that moment is written into `changesets.approvals` as an "approval snapshot" (not part of the changeset hash), so later audits can see "these files were let through by rules".
 
-## 14.2 只改文档、只改注释怎么认
+## 14.2 Detecting docs-only and comment-only changes
 
-- **只改文档**：改到的文件全都命中规则里 `auto_approve: docs_only` 的路径。
-- **只改注释**：对 TS、Go、Python 等，用 tree-sitter（通用的语法解析库）把改前、改后两个版本解析成语法树，去掉注释节点后比较，一样就算只改注释。**解析失败就当成改了逻辑。**
+- **Docs only**: every changed file matches a path with `auto_approve: docs_only` in the rules.
+- **Comments only**: for TS, Go, Python and so on, use tree-sitter (a general parsing library) to parse the before and after versions into syntax trees, drop comment nodes and compare. If they match, the change is comment-only. **If parsing fails, treat it as a logic change.**
 
-**指令型注释不算「只改注释」**（另一个 agent 指出的第 6 条硬伤，判为真 bug）。下面这些写在注释里，但会改变编译、检查、代码生成的行为，一旦增删改，就当成改了逻辑：
+**Directive comments do not count as "comments only"** (flaw no. 6 raised by another agent, judged a real bug). The items below live in comments but change compile, lint or codegen behavior. Adding, removing or changing them counts as a logic change:
 
-| 语言 / 工具 | 例子 | 会改什么 |
+| Language / tool | Examples | What they change |
 |---|---|---|
-| Go | `//go:build`、`// +build`、`//go:generate`、`//go:embed`、`//go:linkname` | 哪些文件参加编译、生成代码、嵌入文件 |
-| TypeScript | `@ts-ignore`、`@ts-expect-error`、`@ts-nocheck`（所有 `@ts-` 开头的） | 关掉类型检查 |
-| 检查工具 | `eslint-disable…`、`nolint` | 关掉代码检查 |
-| SQL 代码生成 | sqlc 的 `-- name:` | 生成哪个函数 |
-| 各种代码生成标记 | 生成文件头上的「自动生成、不要手改」标记等 | 工具认不认这是生成文件 |
+| Go | `//go:build`, `// +build`, `//go:generate`, `//go:embed`, `//go:linkname` | Which files compile, generated code, embedded files |
+| TypeScript | `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck` (anything starting with `@ts-`) | Turns off type checking |
+| Lint tools | `eslint-disable…`, `nolint` | Turns off lint checks |
+| SQL codegen | sqlc's `-- name:` | Which function is generated |
+| Various codegen markers | "Generated, do not edit" markers at the top of generated files, etc. | Whether tools treat the file as generated |
 
-- 这份清单放在 hum 仓里一个单独的文件，可以按部署追加；判断规则是「注释内容以清单里任何一个前缀开头」。
-- **注释里出现大段自然语言指令也不自动过**：注释能藏给 agent 看的提示词（让读这段代码的 agent 去做别的事）。判断标准先用简单的：新增的注释超过一定长度、或者含有命令式句子，就交给人看。具体阈值待定。
-- **高危目录默认关掉 `comments_only`**：规则里写了 `human_only` 的路径，就算配了 `comments_only` 也不生效。
-- 自动过的判断结果记进审批快照，评审页上能看到「这几个文件是规则自动放行的、按的是哪一条」。
+- This list lives in a separate file in the hum repo and can be extended per deployment. The rule is "the comment text starts with any prefix in the list".
+- **Long natural-language instructions in comments do not auto-pass either**: comments can hide prompts aimed at agents (telling an agent that reads the code to do something else). Start with a simple test: if an added comment is longer than some limit, or contains imperative sentences, hand it to a person. The exact threshold is open.
+- **`comments_only` is off by default for high-risk directories**: for paths whose rule sets `human_only`, `comments_only` has no effect even if configured.
+- The auto-pass result is recorded in the approval snapshot, and the review page shows "these files were let through by rules, and by which rule".
 
-## 14.3 审批绑定修订
+## 14.3 Approvals are bound to revisions
 
-表的字段以第 6.6 节为准（`approvals`，v0.1 不建）：
+Section 6.6 is authoritative for the table fields (`approvals`, not created in v0.1):
 
 ```sql
 CREATE TABLE approvals (
@@ -97,37 +97,37 @@ CREATE TABLE approvals (
 CREATE INDEX approvals_draft ON approvals (draft_id);
 ```
 
-- 批准时记下当时每个文件的内容哈希。
-- 草稿又交了新修订：新修订没碰到的文件，之前的批准继续有效；碰到的文件，这部分批准作废、要重新批。判断方法：拿批准里记的文件哈希和草稿现在的内容比，不一样的就不算。不会出现「批完又偷偷改了」的情况，交新修订时也不用回头改审批表。
-- agent 也可以当评审人（比如专门做代码评审的 agent），用它自己的应用身份批，钥匙要有 `review` 操作；但 `human_only` 的规则只认人。
-- 「要求修改」不会被新修订自动清掉：作者交了新修订后，评审人要再表态一次（批准或继续要求修改），这一条才不再挡合入（建议）。
+- At approval time, record the content hash of every file.
+- When the draft gets a new revision: approvals stay valid for files the new revision did not touch; for files it did touch, those approvals are void and must be given again. How: compare the file hashes recorded in the approval with the draft's current content, and drop any that differ. There is no "approved, then quietly changed" case, and a new revision does not need to go back and update the approvals table.
+- An agent can be a reviewer too (for example, an agent dedicated to code review). It approves with its own app identity, and its key needs the `review` op. But `human_only` rules only count people.
+- "Request changes" is not cleared automatically by a new revision: after the author submits a new revision, the reviewer must state a position again (approve, or keep requesting changes) before it stops blocking the merge (proposal).
 
-## 14.4 合入时自动合并出的内容要再审
+## 14.4 Content auto-merged at merge time needs another review
 
-另一个 agent 指出的第 2 条硬伤（判为真 bug）：草稿批准时看的是「草稿基线上的改动」，合入时如果主线在这期间也改了同一个文件，服务端会做三方合并或只追加合并，合出来的新内容**没人看过、没扫过密钥、没跑过检查**。做法：
+Flaw no. 2 raised by another agent (judged a real bug): when a draft is approved, the reviewer saw "the change on the draft's base". If mainline changed the same file in the meantime, the server does a three-way merge or an append-only merge at merge time. The merged content **has not been seen by anyone, scanned for secrets, or checked**. What to do:
 
-1. 合入时只要对某个文件做了自动合并，合出来的内容一律重扫密钥（13.8）、过一遍语法检查（能解析的语言）。
-2. 这个文件命中的规则 `allow_auto_merge: false`（`human_only` 和高危目录默认如此）：不直接合入，而是把合并结果写成草稿的一个新修订（作者记成 hum 服务端、来源写「合入时自动合并」），草稿退回「评审中」。新修订碰到的文件按 14.3 批准作废，评审人看的就是合并后的样子。
-3. 这个文件配了合入前检查：在合并结果上重跑（14.8）。
-4. 都不涉及的普通文件：照常合入，变更集里 `auto_merged_files` 记下有几个文件是自动合出来的（不进变更集哈希，和 `migrations/0001_init.sql` 一致），审批快照里记是哪几个文件，评审页能看到「这是自动合的」。
+1. Whenever a file is auto-merged at merge time, rescan the merged content for secrets (13.8) and run a syntax check (for languages that can be parsed).
+2. If the rules matching this file have `allow_auto_merge: false` (the default for `human_only` and high-risk directories): do not merge directly. Write the merge result as a new revision of the draft (author recorded as the hum server, source "auto-merged at merge time"), and send the draft back to "in review". Approvals for files the new revision touches are void per 14.3, so reviewers see the merged result.
+3. If this file has pre-merge checks configured: rerun them on the merge result (14.8).
+4. Ordinary files with none of the above: merge as usual. The changeset's `auto_merged_files` records how many files were auto-merged (not part of the changeset hash, consistent with `migrations/0001_init.sql`), the approval snapshot records which files, and the review page shows "this was auto-merged".
 
-## 14.5 评审在哪做
+## 14.5 Where review happens
 
-| 阶段 | 在哪 | 能做什么 |
+| Stage | Where | What it can do |
 |---|---|---|
-| v0.1 | 命令行 | 钥匙上的 `merge` 操作（能不能自己合入）就是唯一的评审开关：`hum key create --paths docs/ --can-merge=false` 发给 agent，它交的草稿合不进去（回 403 `MERGE_NOT_ALLOWED`，草稿状态不变，见 docs/DECISIONS.md 的 D11）；有合入权的人看草稿改动（按修订看 diff）再用同一个接口合入。命令名以第十节为准 |
-| v0.1 之后 | 命令行 + 接口 | `review.yaml` 判定、批准和要求修改（`POST /drafts/{id}/approvals`）、查还差谁（`GET /drafts/{id}/review-status`）、验证证据；没有合入权时提交会把草稿转成「评审中」。评审 agent 直接调接口：读草稿 diff、写批准 |
-| 以后 | 网页评审页 | 按草稿、按修订看 diff（按文件、按行）；「上次批过以后又改了什么」；行级评论；按目录列出该谁批；验证证据和检查结果；合入按钮 |
+| v0.1 | CLI | The `merge` op on a key (whether it can merge by itself) is the only review switch: give an agent `hum key create --paths docs/ --can-merge=false`, and the drafts it submits cannot merge (403 `MERGE_NOT_ALLOWED`, draft state unchanged, see D11 in docs/DECISIONS.md). A person with merge rights reads the draft's changes (diff per revision) and then merges through the same API. Section 10 is authoritative for command names |
+| After v0.1 | CLI + API | `review.yaml` decisions, approve and request changes (`POST /drafts/{id}/approvals`), check who is still needed (`GET /drafts/{id}/review-status`), attestations. Without merge rights, submit moves the draft to "in review". Review agents call the API directly: read the draft diff, write approvals |
+| Later | Web review page | Diff by draft and by revision (per file, per line); "what changed since my last approval"; line comments; list of who should approve, by directory; attestations and check results; a merge button |
 
-行级评论以后另建一张表（草稿、修订、路径、行范围、内容、作者、是否已解决），评论绑在修订上，修订变了评论按行号挪到新位置、挪不了的标「过期」（建议）。
+Line comments will get their own table later (draft, revision, path, line range, content, author, resolved or not). Comments are bound to a revision. When the revision changes, comments move to new positions by line number, and those that cannot move are marked "outdated" (proposal).
 
-接入方的例子：接入方如果已经有自己的 AI 代码评审程序，改成经 hum 接口读草稿 diff、写批准（用一把带 `review` 操作的服务钥匙）；人工评审以后用 hum 的网页评审页。不需要把草稿导出成预览分支、再到别的托管平台上开合并请求。
+Adopter example: if an adopter already has its own AI code review program, switch it to read draft diffs and write approvals through the hum API (with a service key that has the `review` op). Human review later uses hum's web review page. There is no need to export drafts as preview branches and open merge requests on another code host.
 
-## 14.6 验证证据（attestations）
+## 14.6 Attestations
 
-从另一个 agent 的分析里采纳：检查结果要做成一等数据，绑在「哪个草稿、哪个修订、基于哪个基线版本」上，不能只是一个「CI 绿了」的标记。
+Adopted from another agent's analysis: check results must be first-class data, bound to "which draft, which revision, on which base version", not just a "CI is green" flag.
 
-表的字段以第 6.6 节为准（`attestations`，v0.1 不建）：
+Section 6.6 is authoritative for the table fields (`attestations`, not created in v0.1):
 
 ```sql
 CREATE TABLE attestations (
@@ -152,75 +152,75 @@ CREATE INDEX att_draft ON attestations (draft_id, draft_rev);
 CREATE INDEX att_ref   ON attestations (check_name, ref_id, base_seq) WHERE subject_kind = 2;
 ```
 
-- **两种来源**：agent 在本机跑过的检查，交改动时一起附上（`self_reported = true`，用会话钥匙提交）；流水线跑的，用构建钥匙或服务钥匙提交（`self_reported = false`）。规则里 `require_attestations` 默认只认流水线报的，可以写明哪些检查接受自报。
-- **失效**：草稿交了新修订、或者基线挪了（同步到新版本），旧证据不再算数，但留着做记录。
-- **快照哈希**：证据里带检查时那份内容的指纹（`view_hash`：`watch_prefixes` 下所有（路径, 内容哈希）按路径排序后的 sha256），hum 核对它确实等于这个修订（或这个主线版本）的样子，防止「在别的代码上跑绿了来充数」。
-- 合入后检查的结果也记在这张表：主线某个版本上的结果就是 `subject_kind = 2` 的证据（14.9），不另建表。
+- **Two sources**: checks an agent ran on its own machine are attached when it submits the change (`self_reported = true`, submitted with a session key). Checks run by a pipeline are submitted with a build key or service key (`self_reported = false`). By default `require_attestations` only accepts pipeline reports; rules can name the checks that accept self-reports.
+- **Invalidation**: when the draft gets a new revision, or its base moves (synced to a new version), old attestations no longer count but are kept as records.
+- **Snapshot hash**: an attestation carries a fingerprint of the content that was checked (`view_hash`: the sha256 of all (path, content hash) pairs under `watch_prefixes`, sorted by path). hum verifies it really equals this revision (or this mainline version), to stop "went green on other code" from passing.
+- Post-merge check results also go in this table: a result on some mainline version is an attestation with `subject_kind = 2` (14.9). No separate table.
 
-## 14.7 绿线
+## 14.7 Green line
 
-从另一个 agent 的分析里采纳：把「最新合入」和「验证过的版本」分开。
+Adopted from another agent's analysis: separate "latest merged" from "verified version".
 
-- 绿线 `main-green` 不是一条线，自己不存变更集，只是一个指向主线某个版本的指针，存在 `pointers` 表里（`kind = 1`，第 6.3 节），**只往前走**。推进时对那一行比较并交换，防两个后台任务同时挪。
-- 推进规则：主线某个版本 main@N 上，`green_checks` 要求的检查全部通过，且 N 比当前绿线新，就把绿线推到 N。N 之前某个版本失败过不要紧：N 已经包含了之后的修复。具体算法（每项检查的有效区间取交集）见第 7.10 节。
-- agent 开草稿可以基于绿线，不基于主线最新版本：别人把主线打红了，不会连累正在开工的 agent。代价是基线更旧一点，合入时冲突略多。**默认基于绿线还是主线，等做绿线时再定**；v0.1 没有绿线，开草稿不写基线时用主线最新版，传 `main-green` 回 `INVALID_ARGUMENT`（见 docs/DECISIONS.md 的 D3）。高危目录无论哪种都在合并后的结果上跑合入前检查。
-- 绿线推进时发 `ref.green_advanced` 事件（第十五节）。
-- v0.1 不做绿线，`pointers` 表也不建（D25）。
+- The green line `main-green` is not a line. It stores no changesets of its own; it is just a pointer to a mainline version, stored in the `pointers` table (`kind = 1`, section 6.3), and **only moves forward**. Advancing uses compare-and-swap on that row, so two background jobs cannot move it at once.
+- Advance rule: if on mainline version main@N all checks required by `green_checks` pass, and N is newer than the current green line, move the green line to N. It does not matter if some version before N failed: N already includes the later fixes. The exact algorithm (intersect each check's valid ranges) is in section 7.10.
+- An agent can open a draft based on the green line instead of the latest mainline version: if someone turns mainline red, agents already at work are not affected. The cost is a slightly older base and somewhat more conflicts at merge time. **Whether the default base is the green line or mainline is decided when the green line is built.** v0.1 has no green line: opening a draft without a base uses the latest mainline version, and passing `main-green` returns `INVALID_ARGUMENT` (see D3 in docs/DECISIONS.md). High-risk directories run pre-merge checks on the merged result either way.
+- When the green line advances, hum sends a `ref.green_advanced` event (section 15).
+- v0.1 has no green line and does not create the `pointers` table (D25).
 
-## 14.8 合入前检查
+## 14.8 Pre-merge checks
 
-1. 草稿当前修订的批准齐了，命中 `pre_merge_checks` 的，hum 发 `check.requested` 事件。事件里不带钥匙（第 15.2 节）：流水线用自己的服务钥匙换一把只读构建钥匙，范围是「这个草稿这个修订」（13.1）。
-2. 流水线用这把钥匙取快照（第八节的快照包，或者按路径读），跑检查，把结果作为验证证据挂回这个修订（`POST /drafts/{id}/attestations`）。
-3. 合入时如果这些路径发生了自动合并，按 14.4 写成新修订，检查在新修订上重跑（或者在合并结果上跑，记成 `subject_kind = 3` 的证据）。
-4. 检查没过，草稿留在「评审中」，发事件通知作者和原 agent 会话。
+1. Once the draft's current revision has all approvals, and it matches `pre_merge_checks`, hum sends a `check.requested` event. The event carries no key (section 15.2): the pipeline uses its own service key to get a read-only build key scoped to "this draft, this revision" (13.1).
+2. The pipeline uses that key to fetch a snapshot (the snapshot bundle from section 8, or reads by path), runs the check, and attaches the result to this revision as an attestation (`POST /drafts/{id}/attestations`).
+3. If these paths are auto-merged at merge time, write a new revision per 14.4 and rerun the checks on it (or run them on the merge result and record an attestation with `subject_kind = 3`).
+4. If a check fails, the draft stays "in review", and hum sends an event to notify the author and the original agent session.
 
-没配合入前检查的目录，不等任何检查，批准齐了就能合；靠合入后检查和绿线兜住。
+Directories without pre-merge checks wait for no checks: they can merge once approvals are complete, with post-merge checks and the green line as the safety net.
 
-## 14.9 合入后检查、自动二分、自动回退
+## 14.9 Post-merge checks, auto bisect, auto revert
 
-**合入后检查**：合入发 `changeset.merged` 事件 → 订阅的流水线用构建钥匙取 main@N 的快照构建、测试 → 结果写回 hum，记成一条 `subject_kind = 2`、`base_seq = N` 的验证证据（14.6），同时发 `ci.result` 事件。
+**Post-merge checks**: a merge sends a `changeset.merged` event → a subscribed pipeline uses a build key to fetch the snapshot of main@N, builds and tests → the result is written back to hum as an attestation with `subject_kind = 2` and `base_seq = N` (14.6), and a `ci.result` event is sent.
 
-**自动二分**（找出第一个让检查变红的变更集）：
+**Auto bisect** (find the first changeset that turned a check red):
 
-1. 某个检查 P 在 main@N 失败，上一次在 main@M 成功（M < N）。
-2. 候选 = M 和 N 之间、**碰到了 P 关心的路径**的变更集（P 关心哪些路径，来自检查的配置，也就是证据里的 `watch_prefixes`），按版本排好。没碰到这些路径的跳过。
-3. 候选只剩一个 → 就是它。否则取中间那个 k，用构建钥匙对 main@k 跑 P。
-4. 通过 → M = k；失败 → N = k。回到第 3 步。
-5. 找到第一个坏的变更集 X，发 `bisect.found` 事件（带 X 的来源：人、会话、工单）。
+1. Check P fails on main@N and last passed on main@M (M < N).
+2. Candidates = changesets between M and N that **touched paths P cares about** (from the check's config, i.e. `watch_prefixes` in the attestation), sorted by version. Skip changesets that did not touch those paths.
+3. If only one candidate is left → that is it. Otherwise take the middle one, k, and run P on main@k with a build key.
+4. Pass → M = k; fail → N = k. Go back to step 3.
+5. Once the first bad changeset X is found, send a `bisect.found` event (with X's origin: person, session, ticket).
 
 ```mermaid
 flowchart TD
-  S["P 在 main@N 失败，上次在 main@M 通过"] --> C["候选：M 和 N 之间碰了 P 关心路径的变更集"]
-  C --> Q{"候选只剩一个？"}
-  Q -->|是| F["找到 X，发 bisect.found"]
-  Q -->|否| K["取中间的 k，对 main@k 跑 P"]
-  K -->|通过| M2["M = k"]
-  K -->|失败| N2["N = k"]
+  S["P fails on main@N, last passed on main@M"] --> C["Candidates: changesets between M and N that touched P's paths"]
+  C --> Q{"Only one candidate left?"}
+  Q -->|Yes| F["Found X, send bisect.found"]
+  Q -->|No| K["Take the middle k, run P on main@k"]
+  K -->|Pass| M2["M = k"]
+  K -->|Fail| N2["N = k"]
   M2 --> C
   N2 --> C
 ```
 
-两处要注意：检查本身不稳定（时好时坏）会把二分带偏，建议边界上各重跑一次再下结论；「只看碰到 P 路径的变更集」假设别处的改动不影响 P，跨目录依赖会漏，这时退回逐个跑。
+Two things to watch: flaky checks (pass sometimes, fail sometimes) can mislead the bisect, so rerun once at each boundary before concluding. "Only look at changesets that touched P's paths" assumes changes elsewhere do not affect P; cross-directory dependencies get missed, and in that case fall back to running each one.
 
-**自动回退**：按目录配置（`post_merge.on_failure`）：
+**Auto revert**: configured per directory (`post_merge.on_failure`):
 
-- `revert`：hum 调 `POST /revert` 生成回滚草稿（变更集种类「回滚」，内容是 X 的反向改动），按评审规则走合入，发 `revert.created` 事件。默认只对 agent 写的变更集开（`revert_only_agent`），人写的只通知。回滚草稿合不进去（后面又有人改了同一处）就改成通知。
-- `notify`：只通知作者和写它的那个 agent 会话去修。
-- 两种都发事件。接入方的对接件订阅后，可以把消息续给原会话，或在自己的工单系统里建一张修复单（第 15.5 节）。
+- `revert`: hum calls `POST /revert` to create a revert draft (changeset kind "revert", content is the inverse of X), merges it through the review rules, and sends a `revert.created` event. By default this is on only for changesets written by agents (`revert_only_agent`); for changesets written by people it only notifies. If the revert draft cannot merge (someone changed the same spot later), fall back to notify.
+- `notify`: only notify the author and the agent session that wrote it, so they fix it.
+- Both send events. An adopter's adapter can subscribe and forward the message to the original session, or open a fix ticket in its own ticket system (section 15.5).
 
-## 14.10 发布线、标签和发版
+## 14.10 Release lines, tags and releases
 
-**发布线**：要长期维护的版本开一条 `release/<名字>`（`refs.kind = 2`，v0.1 预留），从主线某个版本分出（`refs.fork_ref_id`、`fork_seq`）。发布线只存分出以后的改动，不复制主线的数据。
+**Release lines**: a version that needs long-term maintenance gets a `release/<name>` line (`refs.kind = 2`, reserved in v0.1), forked from some mainline version (`refs.fork_ref_id`, `fork_seq`). A release line stores only the changes after the fork; it does not copy mainline data.
 
-读发布线（另一个 agent 说「发布线会让索引失效」，判为说过头了）：
+Reading a release line (another agent said "release lines will break the index", judged an overstatement):
 
-1. 读一个文件：先在发布线上按区间表点查；查到就用（包括「在发布线上被删了」这种记录，建议用一行空内容的区间表示）；查不到，再查父线在 `fork_seq` 那一刻的这个文件。两次都走索引的点查。
-2. 列目录：发布线上这个目录的结果、和父线在分出时这个目录的结果合并，发布线覆盖父线，被删的去掉。
+1. Read a file: first do a point lookup in the interval table on the release line. If found, use it (including records of "deleted on the release line", proposed as an interval row with empty content). If not found, look up the file on the parent line at `fork_seq`. Both are indexed point lookups.
+2. List a directory: merge the release line's result for the directory with the parent line's result at the fork. The release line overrides the parent line, and deleted entries are removed.
 
-**拣选**（把主线上某个修复带进发布线）：取主线变更集 X 的改动，对发布线现在的头做三方合并（基线 = X 改之前，一边 = 发布线现在，另一边 = X 改之后），生成发布线上的一个新变更集，种类「拣选」，记下来自 main@X。合不上就和普通草稿一样进「有冲突」。
+**Cherry-pick** (bring a mainline fix into a release line): take the change from mainline changeset X and three-way merge it onto the current head of the release line (base = before X, one side = current release line, other side = after X). This creates a new changeset on the release line, kind "cherry-pick", recorded as coming from main@X. If it does not merge cleanly, it goes to "conflicted" like any ordinary draft.
 
-**标签**：标签是 `pointers` 表里 `kind = 2` 的一行（第 6.3 节），名字写成 `tag/<名字>`，唯一、打了不能挪；谁打的记在 `moved_by`，说明写在 `reason` 里。打标签发 `tag.created` 事件；导出到 git 时在对应提交上打同名标签。
+**Tags**: a tag is a row in the `pointers` table with `kind = 2` (section 6.3), named `tag/<name>`. It is unique and cannot be moved once set. Who set it is recorded in `moved_by`, and the description goes in `reason`. Creating a tag sends a `tag.created` event. On export to git, a tag with the same name is set on the matching commit.
 
-**发版**：hum 不管怎么发版，只发事件。订阅 `tag.created` 的程序去构建、发包。
+**Releases**: hum does not manage how releases are done. It only sends events. A program subscribed to `tag.created` builds and publishes.
 
-接入方的例子：原来用多个 git 仓、靠「推进子模块指针」把它们拼在一起发版的团队，搬上 hum 以后这些仓是一棵树里的普通目录，不再需要推进子模块指针，发版流程只打标签；发版脚本里记 git 提交号的地方改成记变更集号（main@N）。
+Adopter example: a team that used several git repos and stitched them together for releases by "bumping submodule pointers" will, after moving to hum, have those repos as ordinary directories in one tree. No more submodule bumps; the release flow only sets a tag. Places in release scripts that record git commit hashes switch to recording changeset numbers (main@N).

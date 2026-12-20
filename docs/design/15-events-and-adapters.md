@@ -1,49 +1,49 @@
-# 十五、事件和对接件
+# 15. Events and adapters
 
-**hum 只往外推事件、只经接口和外面打交道，不内置任何组织的通知、构建、登录。**每次合入、冲突、评审、检查结果等都先和业务写入在同一个事务里写进"待发事件表"，再推给订阅方的 webhook（有变化时 hum 往订阅方的地址发一个 HTTP 请求），推不到就重试，订阅方也能按游标自己拉。
+**hum only pushes events out and only talks to the outside through its API; it has no built-in notifications, builds or login for any organization.** Every merge, conflict, review, check result and so on is first written to the "outbox" table in the same transaction as the business write, then pushed to the subscriber's webhook (on a change, hum sends an HTTP request to the subscriber's URL). Failed pushes are retried, and subscribers can also pull by cursor.
 
-"对接件"是部署 hum 的组织自己写的一个独立程序：把组织的登录换成 hum 的钥匙、订阅 hum 的事件再去发通知和触发构建。15.1～15.5 是 hum 本体的事件机制和写对接件的通用做法；15.6 起拿一个虚构的接入方举例，完整走一遍一个对接件该有什么、现有的写入方怎么改接。
+An "adapter" is a separate program written by the organization that deploys hum: it turns the organization's login into hum keys, and subscribes to hum events to send notifications and trigger builds. 15.1 to 15.5 cover hum's own event mechanism and the general way to write an adapter; from 15.6 on, a fictional adopter is used as an example to walk through everything one adapter needs and how its existing writers move over.
 
-v0.1 做到哪：待发事件表、webhook 推送和重试、按游标拉事件，至少发 `changeset.merged` 和 `draft.conflict` 两类（验收清单第 16 条：接收方先挂掉，恢复后补推到）。签发子钥匙的接口 v0.1 只要求 `hum key create` 能用；接入方的对接件整个不在 v0.1。
+What v0.1 covers: the outbox table, webhook push and retry, pulling events by cursor, and at least the two types `changeset.merged` and `draft.conflict` (acceptance checklist item 16: the receiver goes down first and gets the backlog pushed after it recovers). For the key issuing API, v0.1 only requires `hum key create` to work; the adopter's adapter is entirely out of v0.1.
 
-## 15.1 为什么先写库、再推
+## 15.1 Why write to the database first, then push
 
-- **不丢**：事件和"合入"这件事在同一个事务里提交。合入成功，事件一定在表里；合入回滚，事件也不存在。不会出现"合进去了但没通知"或者"通知了但其实没合进去"。
-- **不拖慢合入**：合入事务只多写一行，推送由后台作业做，订阅方慢、挂了都不影响合入。
-- **补得回来**：订阅方挂一阵子再回来，从自己的游标往后补，表里的事件还在（投递后保留 30 天）。
-- 不依赖任何消息队列做唤醒：webhook 本身就是通知；以后要再快，可以加长轮询（`GET /events?wait=`）。
+- **Nothing is lost**: the event and the merge commit in the same transaction. If the merge succeeds, the event is in the table; if the merge rolls back, the event does not exist. There is never "merged but not notified" or "notified but not actually merged".
+- **Merges are not slowed down**: the merge transaction writes one more row; a background job does the pushing, so a slow or dead subscriber does not affect merges.
+- **Catch-up works**: a subscriber that is down for a while comes back and catches up from its own cursor; the events are still in the table (kept 30 days after delivery).
+- No message queue is needed for wake-up: the webhook itself is the notification; to go faster later, add long polling (`GET /events?wait=`).
 
-## 15.2 事件类型全表
+## 15.2 All event types
 
-标"v0.1"的周末就要有；其余跟着对应功能一起加。事件名一旦发布就不改，加字段可以、删字段要先标作废再删（和接口同一个规矩）。
+Types marked "v0.1" are needed this weekend; the rest come with their features. An event name never changes once published; fields can be added, and removing a field means marking it deprecated first (the same rule as the API).
 
-| 类型 | 什么时候发 | `data` 里主要有什么 | 谁会订阅（举例） | 何时有 |
+| Type | When it is sent | Main contents of `data` | Who subscribes (examples) | When |
 |---|---|---|---|---|
-| `changeset.merged` | 任何线上生成了新变更集：草稿合入、后台直接提交、回滚、拣选、导入 | 线、版本号、变更集哈希、种类、草稿号和修订号、改了哪些文件（路径、操作、改前改后哈希）、涉及的顶层目录、是不是自动合的 | 构建、索引、跟随器、通知 | v0.1 |
-| `draft.conflict` | 合入时有文件合不上 | 草稿号、修订号、和哪个版本冲突、结构化冲突清单（文件、行号、三方内容哈希、下一步命令） | 对接件把冲突送回原 agent 会话 | v0.1 |
-| `draft.created` | 建草稿 | 草稿号、基线、声明的路径范围、活跃改动提示（别的草稿也在改哪些文件） | 看板 | 建议 v0.1 |
-| `draft.revised` | 草稿交了新修订 | 草稿号、新修订号、这次改了哪些路径 | 评审页、评审 agent | 建议 v0.1 |
-| `draft.state_changed` | 草稿状态变了（评审中、可合入、放弃、过期、恢复） | 从什么状态到什么状态、原因 | 看板、提醒 | 以后 |
-| `review.requested` | 草稿进"评审中" | 草稿、修订、还差谁批、哪些文件已自动放行 | 给评审人发提醒 | 以后 |
-| `review.decided` | 有人批准或要求修改 | 评审人、人还是 agent、决定、绑定的修订 | 通知作者和会话 | 以后 |
-| `check.requested` | 草稿要跑合入前检查（14.8） | 草稿、修订、要跑的检查名、要取的前缀。**不带钥匙**，订阅方自己用服务钥匙换构建钥匙 | 流水线 | 以后 |
-| `attestation.added` | 修订或主线版本上挂了一条验证证据 | 检查名、结果、来源（自报 / CI）、链接 | 评审页 | 以后 |
-| `ci.result` | 主线某版本的合入后检查有了结果 | 线、版本、检查名、结果、链接 | 看板 | 以后 |
-| `ref.green_advanced` | 绿线往前推了 | 从哪个版本到哪个版本 | agent 开工、看板 | 以后 |
-| `bisect.found` | 自动二分找到第一个坏的变更集 | 检查名、坏的变更集、它的来源（人、会话、工单） | 通知作者和会话 | 以后 |
-| `revert.created` | 自动生成了回滚草稿 | 回滚哪个变更集、回滚草稿号 | 通知 | 以后 |
-| `ref.created` / `ref.frozen` / `ref.unfrozen` | 开发布线；冻结、解冻一条线 | 线名、从哪分出、原因 | 运维、发版 | 以后 |
-| `tag.created` | 打了标签 | 标签名、线、版本 | 发版程序 | 以后 |
-| `policy.changed` | `.hum/policy.yaml` 等规则文件合入 | 改了哪些规则文件、新规则来自哪个版本 | 各 humd 实例刷新权限（内部也走这条） | 以后 |
-| `blob.secret_suspected` | 密钥扫描命中 | 草稿、路径、命中的规则名（**不带**命中的内容） | 通知提交人和会话 | 以后 |
-| `blob.purged` | 彻底删除了一份内容 | 内容哈希、删除记录编号 | 各实例和客户端作废缓存 | 以后 |
-| `key.revoked` | 钥匙被撤 | 钥匙编号、主体、原因 | 对接件同步状态 | 以后 |
-| `audit.anchor` | 每天一次：各线头哈希和操作记录链头（13.10） | 各线名、版本、哈希；操作记录最新编号、哈希 | 库外留一份锚点 | 以后 |
-| `import.completed` | git 导入一个仓完成 | 仓、导入了多少提交、校验结果 | 运维 | 以后 |
+| `changeset.merged` | A new changeset appears on any line: draft merge, direct background commit, revert, cherry-pick, import | line, seq, changeset hash, kind, draft ID and rev, changed files (path, op, hashes before and after), top-level directories touched, whether it was auto-merged | builds, indexing, followers, notifications | v0.1 |
+| `draft.conflict` | Some files fail to merge | draft ID, rev, which version it conflicts with, structured conflict list (file, line numbers, three-way content hashes, next command) | the adapter sends the conflict back to the original agent session | v0.1 |
+| `draft.created` | A draft is created | draft ID, base, declared path scope, active-change hints (which files other drafts are also changing) | boards | proposed v0.1 |
+| `draft.revised` | A draft gets a new rev | draft ID, new rev, which paths this rev changed | review page, review agents | proposed v0.1 |
+| `draft.state_changed` | A draft's state changes (in review, mergeable, abandoned, expired, restored) | from which state to which, reason | boards, reminders | later |
+| `review.requested` | A draft enters "in review" | draft, rev, who still has to approve, which files were auto-approved | reminders to reviewers | later |
+| `review.decided` | Someone approves or requests changes | reviewer, human or agent, decision, the rev it is bound to | notify the author and session | later |
+| `check.requested` | A draft needs pre-merge checks (14.8) | draft, rev, check names, prefixes to fetch. **No key included**; the subscriber exchanges its own service key for a build key | pipelines | later |
+| `attestation.added` | A verification attestation is attached to a rev or a mainline version | check name, result, source (self-reported / CI), link | review page | later |
+| `ci.result` | A post-merge check on a mainline version has a result | line, version, check name, result, link | boards | later |
+| `ref.green_advanced` | The green line moves forward | from which version to which | agents starting work, boards | later |
+| `bisect.found` | Automatic bisect finds the first bad changeset | check name, the bad changeset, its source (person, session, ticket) | notify the author and session | later |
+| `revert.created` | A revert draft was generated automatically | which changeset is reverted, revert draft ID | notifications | later |
+| `ref.created` / `ref.frozen` / `ref.unfrozen` | A release line is opened; a line is frozen or unfrozen | line name, where it branched from, reason | ops, release | later |
+| `tag.created` | A tag is created | tag name, line, version | release program | later |
+| `policy.changed` | `.hum/policy.yaml` or another rule file is merged | which rule files changed, which version the new rules come from | each humd instance refreshes permissions (internally this path is used too) | later |
+| `blob.secret_suspected` | The secret scan finds a match | draft, path, matched rule name (**not** the matched content) | notify the submitter and session | later |
+| `blob.purged` | A piece of content was purged | content hash, deletion record ID | instances and clients invalidate caches | later |
+| `key.revoked` | A key is revoked | key ID, principal, reason | the adapter syncs state | later |
+| `audit.anchor` | Once a day: each line's head hash and the ops log chain head (13.10) | line names, versions, hashes; latest ops log ID and hash | keep an anchor copy outside the database | later |
+| `import.completed` | A git import of a repo finishes | repo, how many commits were imported, verify result | ops | later |
 
-## 15.3 载荷长什么样
+## 15.3 What payloads look like
 
-所有事件同一个外壳：编号（全局递增，也是游标）、类型、版本、时间、来源（从钥匙里取的，13.1）、`data`。下面的值都是虚构的。
+All events share one envelope: ID (globally increasing, also the cursor), type, schema version, time, source (taken from the key, 13.1) and `data`. All values below are made up.
 
 ```
 {
@@ -100,12 +100,12 @@ v0.1 做到哪：待发事件表、webhook 推送和重试、按游标拉事件�
 }
 ```
 
-- 文件很多时只放前若干个，`files_truncated: true`，订阅方再调 `GET /changesets/{ref}/{seq}` 取全量（只放多少个待定）。
-- **事件里不放文件内容、不放钥匙、不放密钥扫描命中的原文**，只放哈希和路径，要内容就按"路径 + 版本"去读（13.3），读的时候照样判权限。
-- 订阅方没权限读的路径不出现在 `files` 里；一个变更集全是订阅方看不到的路径，这条事件对它只剩线和版本号，说明文字等遮掉（13.4）。
-- 冲突里的 `next` 是能照抄的下一步命令（学 Lit），命令名以第十节为准。
+- With many files, only the first few are included and `files_truncated: true`; the subscriber then calls `GET /changesets/{ref}/{seq}` for the full list (how many to include is open).
+- **Events never carry file content, keys or the raw text of secret scan matches**, only hashes and paths. To get content, read by "path + version" (13.3), with the usual permission checks on read.
+- Paths the subscriber cannot read do not appear in `files`; if a changeset touches only paths the subscriber cannot see, the event shows it only the line and seq, with the message and such redacted (13.4).
+- `next` in a conflict is a next-step command that can be copied as is (borrowed from Lit); command names follow section 10.
 
-## 15.4 待发事件表：不丢、重试、签名
+## 15.4 Outbox table: no loss, retry, signing
 
 ```sql
 CREATE TABLE outbox (
@@ -136,69 +136,69 @@ CREATE TABLE subscriptions (
 );
 ```
 
-**投递一步一步**：
+**Delivery, step by step**:
 
-1. 后台作业按订阅分活：同一个订阅同时只有一个作业实例在推（靠 PG 租约），保证顺序。
-2. 取 `event_id > cursor`、类型和前缀匹配的下一条。只取「比它小的编号都已定」的事件：`event_id` 是自增列，分号顺序和提交顺序不一样，读到 11 时 10 可能还没提交；写 outbox 的事务都在分编号前拿同一把事务级咨询锁、拿到提交为止（6.7），所以看得见的编号以下不会再冒出新的。游标只挪到读到过的编号，不会越过还没提交的那条。
-3. 按订阅绑的那把钥匙**现在**的权限过滤和遮蔽（按当前规则，13.3）。钥匙撤了、过期了，订阅改成"暂停"，不再推。
-4. 签名、发请求。对方回 2xx → 游标前移，`attempts` 清零。
-5. 没回 2xx 或超时 → `attempts + 1`，按指数退避排下一次（建议从几秒起、最长 10 分钟一次），状态"重试中"。**同一个订阅后面的事件也等着**：顺序比快更重要，订阅方处理"先合入 1043、再合入 1042"会出错。
-6. 一直推不到、最老的未送达事件快到保留期：订阅改"暂停"并告警（第十六节）。订阅方恢复后可以把订阅改回"活跃"，从游标接着推；也可以自己拉。
+1. The background job splits work by subscription: only one job instance pushes for a given subscription at a time (via a PG lease), which keeps order.
+2. Take the next event with `event_id > cursor` whose type and prefix match. Only take events where "every lower ID is settled": `event_id` is an identity column, and the order IDs are assigned differs from commit order, so when 11 is read, 10 may not be committed yet. Every transaction that writes the outbox takes the same transaction-level advisory lock before getting an ID and holds it until commit (6.7), so no new event can appear below a visible ID. The cursor only moves to IDs that have been read and never skips past one that is not yet committed.
+3. Filter and redact by the **current** permissions of the key bound to the subscription (by current rules, 13.3). If the key is revoked or expired, the subscription becomes "paused" and pushing stops.
+4. Sign and send the request. The receiver answers 2xx → the cursor moves forward and `attempts` resets to zero.
+5. No 2xx or a timeout → `attempts + 1`, schedule the next try with exponential backoff (proposal: start at a few seconds, at most once every 10 minutes), state "retrying". **Later events for the same subscription wait too**: order matters more than speed, and a subscriber that sees "merge 1043, then merge 1042" will go wrong.
+6. Pushes keep failing and the oldest undelivered event is close to the retention limit: the subscription becomes "paused" and an alert fires (section 16). Once the subscriber recovers, it can set the subscription back to "active" and pushing resumes from the cursor; or it can pull on its own.
 
-**至少送达一次**：网络抖一下，订阅方可能收到同一条两次。订阅方按事件编号去重。不做"恰好一次"：那要订阅方和 hum 一起做两阶段提交，代价远大于去重。
+**At-least-once delivery**: after a network blip, a subscriber may get the same event twice. Subscribers dedupe by event ID. There is no "exactly once": that would need a two-phase commit between the subscriber and hum, which costs far more than dedup.
 
-**自己拉**：`GET /events?after=<游标>&types=&prefix=&wait=30`，按同样的权限过滤；`wait` 是长轮询，没有新事件就最多等这么久再返回。跟随器（15.11）、不方便开公网地址的订阅方都用它。
+**Pulling**: `GET /events?after=<cursor>&types=&prefix=&wait=30`, with the same permission filtering; `wait` is long polling, waiting at most this long before returning if there are no new events. Followers (15.11) and subscribers that cannot expose a public address use it.
 
-**保留**：事件被所有订阅送达以后再留 30 天，之后清掉。
+**Retention**: once an event has been delivered to every subscription, it is kept 30 more days and then cleared.
 
-**签名和校验**：
+**Signing and verification**:
 
-| 请求头 | 内容 |
+| Header | Contents |
 |---|---|
-| `Hum-Event-Id` | 事件编号 |
-| `Hum-Event-Type` | 事件类型 |
-| `Hum-Delivery-Attempt` | 第几次推 |
-| `Hum-Signature` | `t=<发送时的 Unix 秒>,v1=<HMAC-SHA256(密钥, t + "." + 原始请求体) 的十六进制>`；轮换密钥期间带两个 `v1`，新旧各一个 |
+| `Hum-Event-Id` | event ID |
+| `Hum-Event-Type` | event type |
+| `Hum-Delivery-Attempt` | which push attempt this is |
+| `Hum-Signature` | `t=<Unix seconds at send time>,v1=<hex of HMAC-SHA256(secret, t + "." + raw request body)>`; during secret rotation there are two `v1` values, one for the new secret and one for the old |
 
-接收方怎么校验：
+How the receiver verifies:
 
-1. 用自己保存的订阅密钥，对 `t + "." + 收到的原始字节` 算 HMAC-SHA256。**先校验、后解析 JSON**，别对重新序列化过的内容算。
-2. 和任何一个 `v1` 做定长比较（防按耗时猜），一个都对不上 → 拒。
-3. `t` 离现在超过 5 分钟（建议）→ 拒，防重放。
-4. 按 `Hum-Event-Id` 去重，处理完回 2xx。处理慢的先回 2xx 再异步做，别让 hum 等超时。
+1. With its stored subscription secret, compute HMAC-SHA256 over `t + "." + the raw bytes received`. **Verify first, parse JSON after**; never compute it over re-serialized content.
+2. Compare against each `v1` in constant time (against timing attacks); if none matches → reject.
+3. `t` more than 5 minutes from now (proposal) → reject, against replay.
+4. Dedupe by `Hum-Event-Id` and answer 2xx after processing. If processing is slow, answer 2xx first and do the work asynchronously, so hum does not time out.
 
-订阅密钥在注册订阅时生成、只返回一次；库里加密存（因为 hum 要用它算签名，不能只存哈希）。谁能注册订阅：钥匙带"订阅"权才行；webhook 地址默认只许 https，部署的人可以配置禁止内网地址，防止有人借 hum 去探内网。
+The subscription secret is generated when the subscription is registered and returned only once; it is stored encrypted in the database (hum needs it to compute signatures, so storing only a hash is not enough). Who can register a subscription: only keys with the "subscribe" right; webhook URLs are https-only by default, and deployers can configure a ban on internal addresses, so nobody can use hum to probe the internal network.
 
-v0.1 的做法（`internal/events`）比上面再紧一步，默认就禁内网：
+The v0.1 implementation (`internal/events`) goes one step further than the above and bans internal addresses by default:
 
-- **协议**：默认只推 `https://`，每次发送前都查，库里早先存下的 `http://` 地址也推不出去；部署时打开「允许 http」（`Config.AllowHTTP`）才推 `http://`。
-- **地址**：默认的 HTTP 客户端在连接时、按域名解析出来的那个 IP 检查，拒绝回环、链路本地（含云厂商元数据地址 169.254.169.254）、私有网段（10/8、172.16/12、192.168/16、fc00::/7）、共享地址段 100.64.0.0/10（含部分云厂商的元数据地址 100.100.100.200、Tailscale）、192.0.0.0/24、测试网段 198.18.0.0/15、保留段 240.0.0.0/4（含广播 255.255.255.255）、未指定地址（0.0.0.0/8、::）和组播；域名解析到内网、或者换着解析也一样拦。IPv6 里带着 IPv4 的几种写法（IPv4 映射 `::ffff:a.b.c.d`、IPv4 兼容 `::a.b.c.d`、IPv4 转换 `::ffff:0:a.b.c.d`、NAT64 `64:ff9b::/96`、6to4 `2002::/16`）取出里面的 IPv4 按上面同样的规则查；本地 NAT64 `64:ff9b:1::/48` 和 Teredo `2001::/32` 里的 IPv4 位置不固定或被混淆过，整段拒绝。接收方在内网的部署打开「允许内网」（`Config.AllowInternal`）。默认客户端不走代理，代理会替 hum 去连、检查看不到；换成自己的客户端就要自己做这层检查。
-- **前缀**：订阅的 `prefixes` 和 `GET /events?prefix=` 跟钥匙范围（13.3）一个读法：以 `/` 结尾的是目录，管它下面所有路径；不以 `/` 结尾的只认那一个文件。所以 `"/app"` 不会收到 `/app/` 下面文件的事件，要目录就写 `"/app/"`。注册时不拒不带 `/` 的前缀（它本来就能表示单个文件），v0.1 还没有订阅在用，先在这里写明。
-- **报错**：`GET /webhooks` 会把 `last_status`、`last_error` 给订阅的人看，所以 `last_error` 只写「refused by policy」「delivery failed」「receiver answered 5xx」这几种：超时和连不上一样写「delivery failed」，不写「timeout」「connection refused」「no route to host」这类能看出端口开没开的原文（打开「允许内网」后这些区别就能拿来扫端口）；原文只进服务端日志。
+- **Scheme**: by default only `https://` is pushed, checked before every send, so `http://` URLs stored earlier in the database cannot be pushed either; only when the deployment turns on "allow http" (`Config.AllowHTTP`) are `http://` URLs pushed.
+- **Address**: the default HTTP client checks, at connect time, the IP the hostname actually resolved to, and rejects loopback, link-local (including the cloud metadata address 169.254.169.254), private ranges (10/8, 172.16/12, 192.168/16, fc00::/7), the shared address space 100.64.0.0/10 (including some cloud vendors' metadata address 100.100.100.200, and Tailscale), 192.0.0.0/24, the benchmarking range 198.18.0.0/15, the reserved range 240.0.0.0/4 (including broadcast 255.255.255.255), unspecified addresses (0.0.0.0/8, ::) and multicast; hostnames that resolve to internal addresses, or switch what they resolve to, are blocked the same way. IPv6 forms that carry an IPv4 address (IPv4-mapped `::ffff:a.b.c.d`, IPv4-compatible `::a.b.c.d`, IPv4-translated `::ffff:0:a.b.c.d`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) have the IPv4 address extracted and checked by the same rules; local-use NAT64 `64:ff9b:1::/48` and Teredo `2001::/32`, where the IPv4 position is not fixed or is obfuscated, are rejected as whole ranges. Deployments whose receivers are on the internal network turn on "allow internal" (`Config.AllowInternal`). The default client does not use a proxy, because a proxy would connect on hum's behalf and the check could not see it; if you swap in your own client, you have to do this check yourself.
+- **Prefixes**: a subscription's `prefixes` and `GET /events?prefix=` read the same way as key scopes (13.3): a prefix ending in `/` is a directory and covers every path under it; one not ending in `/` matches only that one file. So `"/app"` does not get events for files under `/app/`; for the directory, write `"/app/"`. Registration does not reject prefixes without `/` (they can legitimately mean a single file); v0.1 has no subscriptions in use yet, so this is written down here first.
+- **Errors**: `GET /webhooks` shows `last_status` and `last_error` to the subscriber, so `last_error` is only ever "refused by policy", "delivery failed" or "receiver answered 5xx": a timeout is written as "delivery failed" like a failed connection, never the raw "timeout", "connection refused" or "no route to host", which reveal whether a port is open (with "allow internal" on, those differences could be used to scan ports); the raw text goes only to the server log.
 
-## 15.5 对接件是什么、怎么写
+## 15.5 What an adapter is and how to write one
 
-对接件 = 部署 hum 的组织自己写、自己部署的一个程序，用什么语言都行。它和 hum 之间**只走三样东西**：HTTP 接口、事件（webhook 或拉）、MCP。hum 里不留插件口子，不加载外部代码。为什么：hum 要能独立部署、独立开源，不能因为某个组织的登录系统改了就要改 hum；对接件挂了也不会把 hum 拖垮。
+An adapter = a program the organization deploying hum writes and deploys itself, in any language. It talks to hum through **only three things**: the HTTP API, events (webhook or pull) and MCP. hum has no plugin hooks and loads no external code. Why: hum must be deployable and open-sourceable on its own, and must not change because some organization's login system changed; an adapter going down does not take hum with it.
 
-对接件通常做四件事：
+An adapter usually does four things:
 
-### 换钥匙
+### Key exchange
 
-组织自己的登录（单点登录票、机器钥匙、会话登记）→ hum 的钥匙。对接件拿一把带"签发"权的服务钥匙，替某个人、某个会话签出范围更窄的钥匙。
+The organization's own login (SSO ticket, machine key, session registration) → a hum key. The adapter holds a service key with the "issue" right and issues narrower keys on behalf of a person or a session.
 
-### 订阅事件
+### Event subscription
 
-注册 webhook，收到合入、冲突、评审、检查等事件后，发组织自己的通知、触发组织自己的构建、建工单、续 agent 会话。
+Register a webhook; on merge, conflict, review, check and other events, send the organization's own notifications, trigger its own builds, open tickets and continue agent sessions.
 
-### 对齐规则
+### Rule alignment
 
-把组织的保密级别、组织架构对到 hum 的目录级别和组；改规则文件也是交草稿、走评审。
+Map the organization's confidentiality levels and org structure to hum's directory levels and groups; changes to rule files also go through a draft and review.
 
-### 补来源
+### Source attribution
 
-签钥匙时把会话号、agent 种类、模型、账号类型、工单写进去；hum 之后所有记录都从钥匙里取。
+When issuing a key, write the session ID, agent kind, model, account type and ticket into it; every later hum record takes these from the key.
 
-**换钥匙的通用接口**（字段以 `api/openapi.yaml` 的 `issueKey` 为准，钥匙格式见 docs/DECISIONS.md 的 D4）：
+**The general key exchange API** (fields follow `issueKey` in `api/openapi.yaml`; key format in D4 in docs/DECISIONS.md):
 
 ```
 POST /api/v1/keys
@@ -221,203 +221,203 @@ DELETE /api/v1/keys/{key_id}            revoke (cascades to keys it issued)
 GET    /api/v1/keys?principal=user:alice   list, never returns secrets
 ```
 
-- `ops` 里不带 `merge`，这把钥匙就不能自己合入，只能交草稿等别人合。
-- 签发权本身是有范围的：对接件的服务钥匙上写明能替哪些主体签（比如 `user:*`）、能签到哪些路径、最长多久。签出来的钥匙路径必须被签发者的路径盖住、操作是签发者操作的子集、过期时间不晚于签发者。超出 → 403。
-- **签出来的钥匙权限不会超过那个人自己在规则里的权限**：判定时是"钥匙范围 ∩ 这个人的规则权限"（13.3 第 6 步），对接件签宽了也没用。
-- 签发、撤销都写操作记录，审计里能看到是哪把钥匙替谁签的。
+- If `ops` does not include `merge`, the key cannot merge on its own; it can only submit drafts for someone else to merge.
+- The issue right itself is scoped: the adapter's service key states which principals it may issue for (e.g. `user:*`), which paths and the maximum lifetime. An issued key's paths must be covered by the issuer's paths, its ops must be a subset of the issuer's ops, and it may not expire later than the issuer. Anything beyond → 403.
+- **An issued key never has more rights than that person has under the rules**: the check is "key scope ∩ the person's rule permissions" (13.3 step 6), so an adapter issuing too broadly gains nothing.
+- Issuing and revoking are both written to the ops log; audit shows which key issued for whom.
 
-**写一个对接件的步骤**：
+**Steps to write an adapter**:
 
-1. 管理员给对接件发一把长期服务钥匙，带"签发""订阅"权，签发范围按组织需要定。
-2. 决定组织里的人在 hum 里叫什么（比如 `user:<邮箱前缀>`），组怎么同步进 hum（OIDC 声明，或由对接件写组表，接口待定）。
-3. 做一个换钥匙的入口给组织自己的客户端用：核对组织登录 → 调 `POST /keys` → 把 hum 钥匙交回客户端。
-4. 注册订阅，实现 15.4 的签名校验和按编号去重。
-5. 把组织的保密级别写成各顶层目录的 `.hum/policy.yaml`，用草稿交上去、管理员批。
-6. 在组织自己的客户端里包一层薄壳调 `hum`（比如组织命令行里加一个 `code` 子命令转调 `hum …`，替它填好钥匙）。
+1. An admin gives the adapter a long-lived service key with the "issue" and "subscribe" rights, with an issuing scope set to the organization's needs.
+2. Decide what the organization's people are called in hum (e.g. `user:<email local part>`) and how groups sync into hum (OIDC claims, or the adapter writes the group table; API open).
+3. Build a key exchange endpoint for the organization's own clients: check the organization login → call `POST /keys` → hand the hum key back to the client.
+4. Register subscriptions and implement the signature verification and dedupe by ID from 15.4.
+5. Write the organization's confidentiality levels as `.hum/policy.yaml` in each top-level directory, submit it as a draft and have an admin approve it.
+6. Wrap `hum` in a thin shell inside the organization's own client (e.g. add a `code` subcommand to the organization CLI that forwards to `hum …` and fills in the key).
 
-## 15.6 示例接入方的对接件：放哪、有什么
+## 15.6 The example adopter's adapter: where it lives, what it has
 
-从这里到 15.11，拿一个虚构的接入方把对接件完整走一遍。它是一个让很多 agent 和后台程序一起干活的研发团队（第 2.1 节那种），有一个大知识库仓 `/kb/` 和几个代码仓。它的对接件**放在它自己的仓里、自己维护，不一定开源**；hum 本体不知道它的存在。
+From here through 15.11, a fictional adopter is used to walk through an adapter end to end. It is an R&D team where many agents and background programs work together (the kind in section 2.1), with one large knowledge base repo `/kb/` and a few code repos. Its adapter **lives in its own repo and is maintained by it, not necessarily open source**; hum itself does not know it exists.
 
-接入方原有的使用方：
+The adopter's existing users:
 
-| 使用方 | 现在拿什么身份 |
+| User | Identity used today |
 |---|---|
-| 人 | 组织的单点登录票 |
-| 本机 agent（Claude Code、Codex 等） | 本人登录票 + 组织的会话号（会话开始时上报到组织的会话登记） |
-| 代起会话的机器人、团队设备 | 代起方自己的服务身份 + 提问人 |
-| 云端沙箱 | 沙箱里不放任何钥匙，由平台侧代办 |
-| 后台程序 | 组织的机器钥匙 |
-| 构建发布流水线 | 流水线自己的应用身份 |
+| People | the organization's SSO ticket |
+| Local agents (Claude Code, Codex, etc.) | the person's login ticket + the organization's session ID (reported to the organization's session registry when the session starts) |
+| Bots and team devices that start sessions for others | the starter's own service identity + the person asking |
+| Cloud sandboxes | no keys inside the sandbox; the platform acts on its behalf |
+| Background programs | the organization's machine key |
+| Build and release pipelines | the pipeline's own app identity |
 
 ```mermaid
 flowchart TB
-  subgraph users["接入方原有的使用方"]
+  subgraph users["The adopter's existing users"]
     direction LR
-    U1["人<br>组织的登录票"]
-    U2["本机 agent<br>带会话号"]
-    U3["代起会话的机器人、团队设备"]
-    U4["后台程序<br>机器钥匙"]
-    U5["构建发布流水线"]
+    U1["People<br>organization login ticket"]
+    U2["Local agents<br>with session ID"]
+    U3["Bots and team devices that start sessions"]
+    U4["Background programs<br>machine keys"]
+    U5["Build and release pipelines"]
   end
-  subgraph adapter["接入方对接件（接入方自己的仓）"]
+  subgraph adapter["Adopter adapter (in the adopter's own repo)"]
     direction LR
-    A1["换钥匙<br>登录票 → 人的钥匙；会话号 → 短期会话钥匙；替沙箱、构建签钥匙"]
-    A2["事件接收<br>验签、去重，转成通知、续会话、建单、触发构建、更新索引"]
-    A3["规则同步<br>组织的保密级别 → 目录级别；组成员；账号类型标签"]
-    A4["命令行薄壳<br>组织命令行的子命令转调 hum，替它填钥匙"]
-    A5["迁移工具<br>导入原平台历史、影子对账、回退窗口内回推"]
+    A1["Key exchange<br>login ticket → person key; session ID → short-lived session key; issue keys for sandboxes and builds"]
+    A2["Event receiver<br>verify signature, dedupe, turn into notifications, session continuations, tickets, builds, index updates"]
+    A3["Rule sync<br>organization confidentiality levels → directory levels; group members; account type labels"]
+    A4["Thin CLI shell<br>organization CLI subcommand forwards to hum and fills in the key"]
+    A5["Migration tools<br>import original platform history, shadow reconciliation, push back within the rollback window"]
   end
-  subgraph core["hum 本体（开源）"]
+  subgraph core["hum itself (open source)"]
     direction LR
-    H1["humd<br>钥匙、草稿、合入、权限、事件、审计"]
-    H2["hum 和 hum mcp<br>命令行和本机 MCP 服务"]
+    H1["humd<br>keys, drafts, merge, permissions, events, audit"]
+    H2["hum and hum mcp<br>CLI and local MCP server"]
   end
-  subgraph base["接入方给的底座"]
+  subgraph base["Infrastructure from the adopter"]
     direction LR
     B1["PG"]
-    B2["兼容 S3 接口的对象存储"]
+    B2["S3-compatible object storage"]
   end
-  users -- "登录票、机器钥匙、会话号" --> adapter
-  adapter -- "只走 HTTP 接口、事件、MCP" --> core
-  core -- "SQL、S3 接口" --> base
+  users -- "login tickets, machine keys, session IDs" --> adapter
+  adapter -- "only HTTP API, events, MCP" --> core
+  core -- "SQL, S3 API" --> base
 ```
 
-迁移工具只在从原平台搬过来的那段时间用，搬完就停（第 12.8～12.10 节、第二十节）。
+The migration tools are only used while moving off the original platform, and stop once the move is done (sections 12.8 to 12.10, section 20).
 
-## 15.7 接入方的身份怎么换成 hum 钥匙
+## 15.7 How the adopter's identities become hum keys
 
-两条原则：
+Two principles:
 
-### 会话上报凭据：登录一次，换一把只能写本人会话的凭据
+### Session reporting credential: log in once, get a credential that can only write the person's own sessions
 
-本人登录一次，命令行拿登录票静默换一把凭据存本机；它是一串没有含义的随机串，库里只存 sha256；只能往**本人名下的会话**里写；撤了下一次请求就拒，结论不缓存；这串东西绝不拿去单点登录系统核；同一台设备重换，旧的当场作废；每人每小时限换几次（初值由接入方定）。
+The person logs in once and the CLI silently exchanges the login ticket for a credential stored locally. It is a meaningless random string, and the database stores only its sha256; it can only write to **sessions under the person's own name**; once revoked, the next request is rejected, and the result is not cached; this string is never sent to the SSO system for checking; re-exchanging on the same device invalidates the old one immediately; each person can exchange only a few times per hour (initial value set by the adopter).
 
-### 每轮钥匙：替提问人签一把只活一轮的钥匙
+### Per-round key: issue a key for the person asking that lives for one round only
 
-代起会话的机器人替提问人签一把只活一轮、权限项很窄的钥匙放进子进程，轮次结束吊销；权限继承提问人、永远不是管理员（本人是管理员也不带）；审计里看得到是哪一把、替谁签的；签不出来就不注入，**不退回更宽的凭据**。
+A bot that starts sessions for others issues, on behalf of the person asking, a key that lives for one round with very narrow rights, puts it in the child process, and revokes it when the round ends. Rights are inherited from the person asking and are never admin (not even if that person is an admin); audit shows which key it was and for whom it was issued; if a key cannot be issued, nothing is injected, and it **never falls back to a broader credential**.
 
-| 谁 | 接入方那边拿什么 | 对接件怎么换 | 换到的 hum 钥匙 | 多久失效 |
+| Who | What the adopter side has | How the adapter exchanges it | Resulting hum key | Expires |
 |---|---|---|---|---|
-| 人 | 组织的单点登录票；网页上是会话 cookie | 组织命令行带登录票调对接件；对接件调组织的身份服务核定是谁、在哪些组；签一把人的钥匙 | 人的钥匙（`kind: person`），主体 `user:<邮箱前缀>`，带"签发"权（只能给自己的会话签） | 跟登录票走，过期了命令行用新票静默重换 |
-| agent 会话（本机） | 本人登录票 + 会话号（来自会话登记）+ 当前领的工单 | 对接件去会话登记核对：会话属于这个人、还在跑；取 agent 种类、模型、账号类型（组织准入的账号 / 个人账号）。对不上就**不签**：来源要从钥匙里取，钥匙不该带未核实的来源 | 短期会话钥匙（`kind: session`）：只能建、改这个会话的草稿，上传内容，申请合入；读写范围 = 本人权限 ∩ 账号类型；不能批评审、改规则、彻底删除 | 会话结束就撤（会话结束上报时对接件调撤销）；最长 12 小时 |
-| 机器人、团队设备代起的会话 | 代起方自己的服务身份 + 提问人 | 代起方调对接件"替提问人签"（照每轮钥匙）：对接件核对代起方在允许名单里、提问人不是访客；钥匙主体是提问人，另记"代起方是谁" | 同上，主体是提问人 | 一轮结束吊销 |
-| 云端沙箱 | —（沙箱里不放任何钥匙） | 平台侧拿着这个会话的短期会话钥匙，按会话权限和工作区配置取快照交给沙箱；沙箱改完，平台收回改动和测试结果，以这个会话的名义交草稿，测试结果作为"自报"证据挂上 | 钥匙只在平台侧，沙箱自己不能读写 hum | — |
-| 后台程序 | 组织的机器钥匙（库里只存哈希） | 每个应用一把 hum 长期服务钥匙，管理员签发，放组织的加密配置里；原来表示"代谁写"的请求头对到 hum 的 `on_behalf_of` | 长期服务钥匙（`kind: service`），主体 `app:<应用名>`，只写规则里给它的路径 | 不过期，能撤 |
-| 构建、合入前检查 | 流水线自己的应用身份 | 对接件收到 `changeset.merged` / `check.requested`，替这次构建签一把只读构建钥匙，触发流水线时带过去 | 只读构建钥匙（`kind: build`）：只读指定前缀、指定版本（或草稿修订） | 一次构建 |
-| hum 自己连 PG、对象存储 | PG 账号、对象存储的服务账号 | —（部署配置） | 不是钥匙，只在服务端，放加密配置 | — |
+| People | the organization's SSO ticket; a session cookie on the web | the organization CLI calls the adapter with the login ticket; the adapter asks the organization's identity service who it is and which groups they are in; issues a person key | person key (`kind: person`), principal `user:<email local part>`, with the "issue" right (can only issue for the person's own sessions) | follows the login ticket; when it expires, the CLI silently re-exchanges with a new ticket |
+| Agent sessions (local) | the person's login ticket + session ID (from the session registry) + the ticket currently claimed | the adapter checks the session registry: the session belongs to this person and is still running; reads the agent kind, model and account type (organization-approved account / personal account). If anything does not match, it **does not issue**: source info is taken from the key, and a key should not carry unverified source info | short-lived session key (`kind: session`): can only create and change this session's drafts, upload content and request merges; read/write scope = the person's permissions ∩ account type; cannot approve reviews, change rules or purge | revoked when the session ends (the adapter calls revoke when the session end is reported); at most 12 hours |
+| Sessions started by bots and team devices | the starter's own service identity + the person asking | the starter calls the adapter to "issue for the person asking" (per-round key): the adapter checks that the starter is on the allow list and the person asking is not a guest; the key's principal is the person asking, with "who started it" recorded separately | same as above, principal is the person asking | revoked when the round ends |
+| Cloud sandboxes | — (no keys inside the sandbox) | the platform side holds the session's short-lived session key and fetches a snapshot for the sandbox according to the session's rights and workspace config; when the sandbox is done, the platform collects the changes and test results, submits a draft in the session's name, and attaches the test results as "self-reported" attestations | the key stays on the platform side; the sandbox itself cannot read or write hum | — |
+| Background programs | the organization's machine key (only its hash is stored) | one long-lived hum service key per app, issued by an admin and kept in the organization's encrypted config; the old header meaning "writing on behalf of whom" maps to hum's `on_behalf_of` | long-lived service key (`kind: service`), principal `app:<app name>`, writes only the paths the rules grant it | does not expire, can be revoked |
+| Builds, pre-merge checks | the pipeline's own app identity | on `changeset.merged` / `check.requested`, the adapter issues a read-only build key for this build and passes it along when triggering the pipeline | read-only build key (`kind: build`): reads only the given prefix at the given version (or draft rev) | one build |
+| hum's own connections to PG and object storage | PG account, object storage service account | — (deployment config) | not a key; server side only, kept in encrypted config | — |
 
-要收掉的老做法：后台程序借某个人的个人令牌往 git 仓推；提交邮箱写一个机器人邮箱，但那只是一个邮箱、不是身份。换到 hum 以后每个写入都对得上一把钥匙。
+Old practices to retire: background programs pushing to the git repo with some person's personal token; commit emails set to a bot email, which is just an email and not an identity. After moving to hum, every write maps to a key.
 
-拿不到账号类型时（会话登记里没记 agent 用的是哪种账号），账号类型标"未知"，按"不是准入账号"处理。
+When the account type is unavailable (the session registry does not record which kind of account the agent uses), the account type is labeled "unknown" and treated as "not an approved account".
 
-## 15.8 上传流程
+## 15.8 Upload flow
 
-"上传"分两件事：谁在写（决定能写哪些目录、变更集记成谁）和内容怎么进存储（客户端不能拿到存储凭据，不然就能绕开目录权限）。下面先写 hum 通用的流程，再写接入方要注意的事。
+"Upload" covers two things: who is writing (which decides which directories can be written and whom the changeset is recorded as) and how content gets into storage (clients must never get storage credentials, or they could bypass directory permissions). Below is hum's general flow first, then what the adopter needs to watch for.
 
-| 步骤 | 做什么 |
+| Step | What happens |
 |---|---|
-| ① 问缺哪些 | 客户端算每份内容的 sha256，带上要写的路径调 `POST /drafts/{id}/uploads:check`。服务端按路径定级别，只在同一级别里查；受限级别永远回"请上传"（13.5） |
-| ② 传内容：100 MB 以内 | 经 hum 接口流式上传，先落进这个草稿自己的暂存区；边收边算哈希、压缩、扫密钥，不整份进内存 |
-| ② 传内容：100 MB 以上 | 直传对象存储：hum 签 5 分钟有效的分片上传地址，直传到同一个暂存区；传完后台读回来校验哈希。单文件上限 2 GB |
-| ③ 交改动时挂到路径上 | 这时才知道级别，从暂存区归档到对应级别的前缀；那个级别里已经有同一份内容，就丢掉暂存的这份（服务端内部去重） |
-| ④ 回收 | 没挂上路径的内容、过期草稿的内容，由回收作业标记，过了宽限期（建议 7 天）再删 |
+| ① Ask what is missing | The client computes each content's sha256 and calls `POST /drafts/{id}/uploads:check` with the paths to write. The server determines the level by path and only checks within that level; restricted always answers "please upload" (13.5) |
+| ② Send content: up to 100 MB | Stream upload through the hum API, first into this draft's own staging area; hashing, compression and secret scanning happen while receiving, without holding the whole thing in memory |
+| ② Send content: over 100 MB | Upload directly to object storage: hum signs multipart upload URLs valid for 5 minutes, uploading into the same staging area; after the upload, a background job reads it back to verify the hash. Single file limit 2 GB |
+| ③ Attach to paths when submitting changes | Only now is the level known; archive from staging into that level's prefix; if that level already has the same content, discard the staged copy (server-side dedup) |
+| ④ Reclaim | Content never attached to a path, and content of expired drafts, is marked by the prune job and deleted after the grace period (proposal: 7 days) |
 
-- 小文件（1 MB 以内）可以直接放在交改动的请求里，省一次往返。
-- v0.1 没有保密级别和回收作业，可以先直接写进正式前缀；但接口按"先进暂存区"的样子定，以后不用改调用方（建议）。
-- 为什么先进暂存区：上传那一刻还不知道内容要挂到哪个目录、属于哪个保密级别，要等交改动时才定得下来。
+- Small files (up to 1 MB) can be put directly in the request that submits changes, saving a round trip.
+- v0.1 has no confidentiality levels or prune job, so it can write directly to the final prefix; but the API is shaped as "staging first", so callers do not have to change later (proposal).
+- Why staging first: at upload time it is not yet known which directory the content will attach to or which confidentiality level it belongs to; that is only settled when changes are submitted.
 
-接入方要注意：对象存储要确认它的 S3 兼容接口够用（分片上传、条件写），不够就在这份部署里加一层转换；"内部""受限"两个级别前缀里，"受限"建议用单独的桶、单独的加密钥匙；接入方的客户端（命令行、沙箱）永远拿不到对象存储的凭据。
+What the adopter needs to watch for: confirm that the object storage's S3-compatible API is good enough (multipart upload, conditional writes), and add a translation layer in this deployment if not; of the "internal" and "restricted" level prefixes, "restricted" should preferably use a separate bucket and a separate encryption key; the adopter's clients (CLI, sandboxes) never get object storage credentials.
 
-## 15.9 通知和构建：事件怎么用
+## 15.9 Notifications and builds: using events
 
-| hum 事件 | 示例接入方的对接件做什么 |
+| hum event | What the example adopter's adapter does |
 |---|---|
-| `draft.conflict` | 看草稿钥匙里的会话：会话还在（团队设备、云端沙箱），往原会话续一条消息"草稿 d_… 在这些文件上和 main@N 冲突，按下一步命令处理完重新交"，接着原来的上下文做；会话已经结束，在接入方自己的任务系统里建一张修冲突的单，指给草稿作者（15.11） |
-| `review.requested` | 按"还差谁批"给评审人发提醒：先给能照抄的命令，网页链接放后面 |
-| `review.decided` | 通知作者和原会话 |
-| `changeset.merged` | 按改到的目录触发对应的构建流水线，带一把只读构建钥匙；通知接入方的代码索引、检索服务增量更新 |
-| `check.requested` | 触发合入前检查的流水线，带这个草稿修订的构建钥匙；结果作为验证证据写回 |
-| `bisect.found` / `revert.created` | 通知作者、续原会话；在目录负责人的群里发一条 |
-| `blob.secret_suspected` | 通知提交人，续原会话让 agent 改掉 |
-| `tag.created` | 发版程序只打标签、触发发布（14.10） |
-| `key.revoked` | 同步接入方那边的设备、会话状态 |
+| `draft.conflict` | Look at the session in the draft's key: if the session is still alive (team devices, cloud sandboxes), continue the original session with a message "draft d_… conflicts with main@N on these files; resolve them with the next-step command and submit again", picking up the original context; if the session has ended, open a fix-the-conflict ticket in the adopter's own task system and assign it to the draft author (15.11) |
+| `review.requested` | Remind reviewers based on "who still has to approve": a copyable command first, the web link after |
+| `review.decided` | Notify the author and the original session |
+| `changeset.merged` | Trigger the build pipelines for the directories touched, with a read-only build key; tell the adopter's code index and search services to update incrementally |
+| `check.requested` | Trigger the pre-merge check pipeline with a build key for this draft rev; write the result back as an attestation |
+| `bisect.found` / `revert.created` | Notify the author and continue the original session; post a message in the directory owners' group |
+| `blob.secret_suspected` | Notify the submitter and continue the original session so the agent fixes it |
+| `tag.created` | The release program only tags and triggers the release (14.10) |
+| `key.revoked` | Sync device and session state on the adopter's side |
 
-**构建从 hum 取代码，是代码仓接入最大的未知**：很多构建平台只认某个 git 托管平台。流程设想是"合入 → 对接件触发流水线、带构建钥匙 → 流水线下载 main@N 这个前缀的快照包 → 构建 → 发布 → 结果写回"。构建平台能不能接别的代码来源要先确认；不能就在流水线里加一步"从 hum 取代码"，或者先用导出到 git 远端顶上（第十二节）。知识库仓不走构建，不受这件事影响，可以先切。
+**Builds fetching code from hum is the biggest unknown for adopting code repos**: many build platforms only accept a particular git hosting platform. The intended flow is "merge → the adapter triggers the pipeline with a build key → the pipeline downloads the snapshot archive of this prefix at main@N → build → release → write the result back". Whether the build platform can take another code source must be confirmed first; if not, add a "fetch code from hum" step to the pipeline, or use export to a git remote as a stopgap (section 12). The knowledge base repo has no build, is not affected, and can switch first.
 
-## 15.10 接入方的保密级别怎么对
+## 15.10 Mapping the adopter's confidentiality levels
 
-hum 的目录保密级别是通用的三档：公开、内部、受限（第 13.4 节）。接入方把自己的级别对上去，下面是一种常见的对法：
+hum's directory confidentiality levels are a general three-tier scheme: public, internal, restricted (section 13.4). The adopter maps its own levels onto them; below is one common mapping:
 
-| 接入方的说法 | hum 里写成 | 说明 |
+| What the adopter calls it | Written in hum as | Notes |
 |---|---|---|
-| 内部 | 级别"内部" | 接入方如果规定"个人账号的 AI 不能处理内部资料"，内部级别也写 `agent_read: labels` |
-| 秘密、机密 | 级别"受限" | 默认谁都不能读，规则明确给了才行；不对客户端查重 |
-| "AI 只有用组织准入的账号时才能读" | `agent_read: labels` + `agent_read_labels: { account: compliant }` | 对接件签会话钥匙时，按会话登记里的账号类型写标签 `account`：准入 / 个人 / 未知 |
-| "AI 一律不能读"（比如会议转写目录） | `agent_read: deny` | — |
-| 没有公开资料 | 不用"公开"级别 | — |
+| Internal | level "internal" | if the adopter rules "AI on personal accounts may not process internal material", the internal level also gets `agent_read: labels` |
+| Secret, confidential | level "restricted" | by default nobody can read it unless a rule explicitly grants it; no client dedup checks |
+| "AI may read only when using an organization-approved account" | `agent_read: labels` + `agent_read_labels: { account: compliant }` | when issuing a session key, the adapter writes the label `account` from the account type in the session registry: approved / personal / unknown |
+| "AI may never read" (e.g. the meeting transcript directory) | `agent_read: deny` | — |
+| No public material | do not use the "public" level | — |
 
-- 并进一棵目录树以后，级别标到目录，不再按整仓；原来每个仓的级别作为那个顶层目录的起始值。
-- 知识库仓里有会议转写和群聊摘要时，按"说不清就从高"考虑整体按受限管，或者把这些目录单独标受限。
-- 规则文件由对接件生成草稿、接入方的平台管理员批。
+- Once merged into one directory tree, levels are set per directory, no longer per repo; each original repo's level becomes the starting value for its top-level directory.
+- If the knowledge base repo contains meeting transcripts and chat digests, under "when unclear, go higher" consider handling the whole repo as restricted, or mark those directories restricted separately.
+- The adapter generates rule files as drafts, and the adopter's platform admin approves them.
 
-## 15.11 接入方现有的写入方怎么接
+## 15.11 Moving the adopter's existing writers over
 
-**示例接入方的知识库仓现在是谁在写**（定性描述）：
+**Who writes the example adopter's knowledge base repo today** (qualitative):
 
-| 写入方 | 量 | 怎么写 | 用谁的身份 |
+| Writer | Volume | How it writes | Whose identity |
 |---|---|---|---|
-| 一个机器人主程序和它的定时脚本，直推 | 最多 | 用临时 index 和 merge-tree 拼好提交直接推；等不到锁时默认照写 | 一个人的个人令牌 |
-| 后台写入队列 | 第二多 | 数据库队列加整仓一把文件锁；三方合并；推送被拒就变基，重试几次 | 一个机器人邮箱 + 一把仓库令牌 |
-| 人手提交 | 很少 | — | 本人 |
+| A main bot program and its scheduled scripts, pushing directly | the most | builds commits with a temporary index and merge-tree and pushes directly; when it cannot get the lock, it writes anyway by default | one person's personal token |
+| Background write queue | second most | a database queue plus one file lock for the whole repo; three-way merge; on a rejected push, rebase and retry a few times | a bot email + a repo token |
+| Human commits | very few | — | the person |
 
-直推的那一路里主要是：讨论沉淀、外部文档刷新、待办回填、从任务系统同步负责人和范围。写入队列里主要是：材料登记、需求建档、会话交回。
+The direct-push path mainly does: discussion distillation, external doc refreshes, to-do backfill, and syncing owners and scope from the task system. The write queue mainly does: material registration, requirement filing and session hand-back.
 
-问题在哪：两路写入者互相看不见对方的锁，只靠"推上去被拒了，再合一遍"来协调；队列里合不上的行留在表里等人重放，推送失败无限重试；各处的副本靠定时拉。搬上 hum 后收成一处：所有写入都是交草稿、在主线那一行上做一次比较并交换，副本改成订阅事件。
+The problem: the two kinds of writers cannot see each other's locks and coordinate only by "the push got rejected, merge again"; queue rows that fail to merge sit in the table waiting for someone to replay them, and failed pushes retry forever; copies everywhere are kept fresh by scheduled pulls. On hum this collapses into one place: every write submits a draft and does one compare-and-swap on the mainline row, and copies subscribe to events instead.
 
-现成的接口往往已经很接近：队列里的一行本来就是"整文件 + 基线提交 + 写入号"；会话交回的同步工具本来就按内容哈希工作（git blob sha1 清单、逐文件带"基线是哪个内容"、提交号防重复写）。这和 hum 的"基线内容哈希 + 幂等键"一一对得上，改接主要在接入方服务端，客户端协议基本不用动。hum 给每份内容都记了 git sha1，清单格式可以不变。
+The existing interfaces are often already close: a queue row is already "whole file + base commit + write ID"; the sync tool for session hand-back already works by content hash (a git blob sha1 manifest, a per-file "which content is the base", commit IDs against duplicate writes). These map one to one onto hum's "base content hash + Idempotency-Key", so the move happens mostly on the adopter's server side and the client protocol barely changes. hum records a git sha1 for every piece of content, so the manifest format can stay the same.
 
-**后台写的数据分三类**（建议）：
+**Background-written data falls into three categories** (proposal):
 
-| 类别 | 例子 | 放哪 | 为什么 |
+| Category | Examples | Where it goes | Why |
 |---|---|---|---|
-| 第 1 类：别处已有原件的副本 | 外部文档快照、从任务系统同步来的负责人和范围、按配置生成的说明文件（比如各目录的 CLAUDE.md）、待办回填 | **不进 hum**，放接入方自己的数据库。必须以文件形式给 agent 读的（比如生成的 CLAUDE.md），才放 hum 并配"只保留最近 1 版"（第 6.13 节） | 原件在别处，随时能重新生成，旧版本没用 |
-| 第 2 类：本身就是知识的记录 | 每轮的群聊摘要、讨论时间线、会议纪要 | **留在 hum，完整保留历史**；写入方改用服务钥匙调 `POST /commit`，带幂等键和基线哈希；路径配"只追加"合并方式 | agent 要读，历史就是内容，不算要清理的机器数据 |
-| 第 3 类：登记记录 | 材料登记（"这份材料挂在这个需求上"） | 记录进接入方自己的数据库；材料本身如果是文档，放 hum | 本质是一张要按字段查的表 |
+| Category 1: copies whose original lives elsewhere | external doc snapshots, owners and scope synced from the task system, explainer files generated from config (e.g. each directory's CLAUDE.md), to-do backfill | **not in hum**; in the adopter's own database. Only what agents must read as files (e.g. a generated CLAUDE.md) goes in hum, with "keep only the last 1 version" (section 6.13) | the original lives elsewhere and can be regenerated any time; old versions are useless |
+| Category 2: records that are knowledge themselves | per-round chat digests, discussion timelines, meeting minutes | **stays in hum, with full history**; writers switch to calling `POST /commit` with a service key, an Idempotency-Key and the base hash; the paths use the "append-only" merge strategy | agents read them, the history is the content, not machine data to clean up |
+| Category 3: registration records | material registration ("this material is attached to this requirement") | records go into the adopter's own database; the material itself, if it is a document, goes in hum | it is essentially a table queried by field |
 
-**每个使用方怎么改接**（按"切到 hum 的哪一步"写；排期见第二十节）：
+**How each user moves over** (by "which step of the switch to hum"; schedule in section 20):
 
-| 使用方 | 现在 | 改成 | 什么时候 |
+| User | Today | Changes to | When |
 |---|---|---|---|
-| 第 1 类的写入方 | 直推知识库仓 | 改写接入方自己的数据库；必须是文件的，写 hum 并配只保留最近 1 版 | 切知识库仓之前 |
-| 第 2 类的写入方 | 直推知识库仓 | 改用服务钥匙调 hum 的 `POST /commit` | 切知识库仓时（第一批） |
-| 第 3 类的写入方 | 写入队列 | 记录写接入方自己的数据库；材料文档跟着切知识库仓 | 记录在切知识库仓之前 |
-| 需求建档、技术方案登记、评审回写 | 写入队列 | 后台用服务钥匙调 hum 的后台直接提交 `POST /commit`：队列的写入号当幂等键，基线提交换成对应的 hum 版本，每个文件带基线内容哈希 | 切知识库仓时 |
-| 会话的取文件和交回 | 拉：服务端读本机镜像里的 git 对象。推：逐文件带基线 git blob sha1，提交号防重复写，服务端在锁里比对再入队 | 拉：服务端改从 hum 按版本取清单和内容。推：基线 sha1 对应 hum 的基线哈希，提交号对应幂等键，交草稿再合入 | 切知识库仓时 |
-| 云端沙箱回写 | 在锁里按打包时的基线三方合并，任一冲突整单不写，再入队 | 平台侧以会话名义交草稿（基线 = 打包时的版本），按第七节合入；合不上的回给原会话 | 切知识库仓时 |
-| 沙箱取代码 | 整仓克隆 | 快照包 + 按路径读（第八节） | 切代码仓时 |
-| 各服务的本机副本 | 定时拉 | 能按需读 hum 的直接读；还要读本地文件的用跟随器 `hum follow`（见下） | 切知识库仓时 |
-| 知识沉淀合入 | 锁里直推；或推分支再开合并请求 | 交草稿合入；要人看的走 hum 的评审（第十四节） | 切代码仓时 |
-| 代码索引、检索服务 | 定时拉仓 | 订阅 `changeset.merged` 增量更新 | 切代码仓时 |
-| 发版程序 | 提交"推进子模块"、打标签 | 只打标签（14.10） | 切代码仓时 |
-| AI 代码评审 | 看合并请求和头提交号 | 经 hum 接口读草稿 diff、写批准 | 切代码仓时 |
-| 网页上的变更记录 | 读 git log | 调 hum 的历史接口 | 切代码仓时 |
+| Category 1 writers | push directly to the knowledge base repo | write to the adopter's own database; what must be a file is written to hum with "keep only the last 1 version" | before the knowledge base repo switches |
+| Category 2 writers | push directly to the knowledge base repo | call hum's `POST /commit` with a service key | when the knowledge base repo switches (first batch) |
+| Category 3 writers | write queue | records go to the adopter's own database; material docs move with the knowledge base repo | records before the knowledge base repo switches |
+| Requirement filing, tech design registration, review write-back | write queue | a background job calls hum's direct background commit `POST /commit` with a service key: the queue's write ID becomes the Idempotency-Key, the base commit becomes the matching hum version, and each file carries its base content hash | when the knowledge base repo switches |
+| Session fetch and hand-back | pull: the server reads git objects from a local mirror. Push: each file carries its base git blob sha1, commit IDs prevent duplicate writes, the server compares under the lock and then enqueues | pull: the server fetches the manifest and content from hum by version instead. Push: base sha1 maps to hum's base hash, the commit ID maps to the Idempotency-Key, submit a draft and then merge | when the knowledge base repo switches |
+| Cloud sandbox write-back | three-way merge under the lock against the base from packaging time; any conflict aborts the whole write, then enqueue | the platform submits a draft in the session's name (base = the version at packaging time) and merges per section 7; failures go back to the original session | when the knowledge base repo switches |
+| Sandbox code fetch | full repo clone | snapshot archive + read by path (section 8) | when code repos switch |
+| Each service's local copy | scheduled pulls | services that can read hum on demand read it directly; those that still need local files use the follower `hum follow` (see below) | when the knowledge base repo switches |
+| Knowledge distillation merges | push directly under the lock; or push a branch and open a merge request | submit a draft and merge; anything a human should look at goes through hum review (section 14) | when code repos switch |
+| Code index, search services | scheduled repo pulls | subscribe to `changeset.merged` for incremental updates | when code repos switch |
+| Release program | commits "bump submodule", creates tags | tags only (14.10) | when code repos switch |
+| AI code review | reads the merge request and head commit hash | reads the draft diff and writes approvals through the hum API | when code repos switch |
+| Web change history | reads git log | calls hum's history API | when code repos switch |
 
-**知识库仓的写入方按什么先后改接**（按"量多少、坏了影响多大"排，建议）：
+**Order for moving the knowledge base repo's writers over** (ranked by "volume and blast radius", proposal):
 
-| 先后 | 写入方 / 读取方 | 为什么排这里 | 改完怎么算好 |
+| Order | Writer / reader | Why it is here | What counts as done |
 |---|---|---|---|
-| 1 | 机器人主程序和定时脚本直推 | 量最大，用的是一个人的个人令牌，等不到锁时默认照写，冲突的主要来源 | 第 1 类改写接入方的数据库（接入方自己的迁移，不等 hum）；第 2 类改调 hum 的 `POST /commit`；不再有人持有能直推知识库仓的令牌，每个写入都对得上一把服务钥匙，带幂等键 |
-| 2 | 后台写入队列（材料登记、建档、会话交回） | 第二大；整仓一把文件锁，慢的写入方能占锁很久；冲突会积压 | 材料登记的记录进数据库；建档、会话交回走 hum，写入号原样当幂等键，重复提交不重复写；队列表不再积压 |
-| 3 | 人在本机改文件再交回 | 人用的入口，量小但出错最显眼；客户端协议基本不用改，改的是服务端 | 基线 sha1 对得上 hum 的基线哈希；合不上的照旧回冲突清单 |
-| 4 | 评审签字版写回 | 量小，但它代人写，要带 `on_behalf_of` | 写回的变更集记"应用身份代谁写"；手改过的不覆盖这条规矩不变 |
-| 5 | 读本地副本的服务 | 写入都改完以后，旧副本就成了"可能读到旧的"，要跟上；服务每次换实例都重新克隆，克隆超时会让服务不可用 | 按需读 hum 的直接读；还要本地文件的用 `hum follow`；不再克隆整仓。读第 1、3 类的改读接入方的数据库 |
+| 1 | Main bot program and scheduled scripts pushing directly | the largest volume, uses one person's personal token, writes anyway when it cannot get the lock, the main source of conflicts | category 1 writes to the adopter's database (the adopter's own migration, not waiting on hum); category 2 calls hum's `POST /commit`; nobody holds a token that can push directly to the knowledge base repo anymore, and every write maps to a service key and carries an Idempotency-Key |
+| 2 | Background write queue (material registration, filing, session hand-back) | second largest; one file lock for the whole repo, so slow writers can hold it for a long time; conflicts pile up | material registration records go to the database; filing and session hand-back go through hum, with the write ID used as is for the Idempotency-Key, so duplicate submits do not write twice; the queue table no longer piles up |
+| 3 | People editing files locally and handing them back | the human entry point; low volume but errors are the most visible; the client protocol barely changes, the server side changes | base sha1 matches hum's base hash; merge failures still return the conflict list |
+| 4 | Review sign-off write-back | low volume, but it writes on behalf of people, so it must carry `on_behalf_of` | the written-back changeset records "app identity writing on behalf of whom"; the rule that hand-edited content is not overwritten stays |
+| 5 | Services reading local copies | once all writes have moved, old copies become "may read stale data" and must keep up; each service re-clones on every new instance, and clone timeouts make the service unavailable | services that can read hum on demand read it directly; those that still need local files use `hum follow`; no more full clones. Readers of categories 1 and 3 read the adopter's database instead |
 
-1 和 2 要在影子运行（12.3）期间先"双写对账"：同一个写入既推 git 又交 hum，比两边结果，比到连续一段时间一致再切。3～5 可以跟着切换当天一起换。具体排期见第二十节。
+1 and 2 first go through "dual write and reconcile" during the shadow run (12.3): the same write both pushes to git and submits to hum, and the results are compared until they match for a sustained period before switching. 3 to 5 can switch on the cutover day. The detailed schedule is in section 20.
 
-另外，hum 有一条通用规则（7.14）：写入的内容和当前版本完全一样时，不产生新版本、直接返回当前版本号。后台程序里"没变也写一遍"的那部分提交会因此消失。
+Also, hum has a general rule (7.14): when the written content is exactly the same as the current version, no new version is created and the current seq is returned. The "write it even if nothing changed" commits from background programs disappear because of this.
 
-**知识库仓的 `.hum/merge.yaml` 大概长什么样**（示意，路径是虚构的）：
+**Roughly what the knowledge base repo's `.hum/merge.yaml` looks like** (a sketch; paths are made up):
 
 ```yaml
 # /kb/.hum/merge.yaml  (sketch; paths are made up)
@@ -433,27 +433,27 @@ retention:
   # digests, timelines, meeting notes: not listed = every version kept
 ```
 
-**来源怎么记：每个改动追到人、会话、模型、账号、工单**
+**Recording the source: trace every change to a person, session, model, account and ticket**
 
-- 核对在对接件签短期会话钥匙时做一次（15.7），hum 之后只从钥匙里取，请求头里的不看。
-- 这些写进变更集的来源字段；导出成 git 提交时写成提交说明末尾的尾注（第十二节），"提交说明末尾带任务号"这类规矩照样满足。
-- 后台程序写入：作者记应用身份；代人写（比如评审回写）时带 `on_behalf_of`，记下代谁写的。
-- 原来"大部分提交署一个人的名字、其实是后台程序"的情况，换到 hum 以后不会再有。
+- The check happens once, when the adapter issues the short-lived session key (15.7); after that hum takes these only from the key and ignores request headers.
+- They are written into the changeset's source fields; when exported as git commits they become trailers at the end of the commit message (section 12), so rules like "the commit message ends with the task ID" are still met.
+- Background program writes: the author is recorded as the app identity; when writing on behalf of someone (e.g. review write-back) it carries `on_behalf_of`, recording whom it wrote for.
+- The old situation where "most commits carry one person's name but are really a background program" no longer happens on hum.
 
-**冲突怎么回到 agent**
+**How conflicts get back to the agent**
 
-1. 合入时有文件合不上：草稿进"有冲突"，hum 发 `draft.conflict`，带结构化冲突清单。
-2. 对接件收到后看草稿钥匙里的会话：会话还在，就往原会话里续一条消息，接着原来的上下文做；会话已经结束，就在接入方的任务系统里建一张修冲突的单，指给草稿作者。
-3. agent 跑 `hum sync`（或接入方命令行里转调它的子命令）：把草稿基线挪到最新主线，能自动合的合掉，合不上的文本文件写成冲突标记，二进制两边都留；改完重新交、再合入。冲突不在服务端排队，开工时的活跃改动提示能先避开一部分。
+1. Some files fail to merge: the draft goes to "conflicted", and hum sends `draft.conflict` with a structured conflict list.
+2. The adapter receives it and looks at the session in the draft's key: if the session is still alive, it continues the original session with a message, picking up the original context; if the session has ended, it opens a fix-the-conflict ticket in the adopter's task system and assigns it to the draft author.
+3. The agent runs `hum sync` (or the adopter CLI subcommand that forwards to it): the draft's base moves to the latest mainline, whatever can be auto-merged is merged, text files that cannot are written with conflict markers, and binaries keep both sides; after fixing, submit again and merge. Conflicts do not queue on the server; active-change hints at the start of work avoid some of them up front.
 
-**跟随器：给还要读本地文件的服务**
+**Follower: for services that still read local files**
 
-- 接入方有些代码直接读本地目录，一下子改不完。跟随器 `hum follow <前缀> <目录>`（hum 本体的通用命令）启动时按版本检出，之后按游标拉 `GET /events`，只下载变了的文件；断线重连从上次的游标接着来。
-- 跟随的目录只读，要写就交草稿。
-- 比定时拉 git 快，也不会再有"在旧副本上改完推不上去"。
-- 跟随器用一把只读服务钥匙，只读它要跟的前缀。
+- Some of the adopter's code reads local directories directly and cannot all be changed at once. The follower `hum follow <prefix> <dir>` (a general command in hum itself) checks out by version on start, then pulls `GET /events` by cursor and downloads only the changed files; after a reconnect it resumes from the last cursor.
+- The followed directory is read-only; to write, submit a draft.
+- It is faster than scheduled git pulls, and "edited an old copy and the push got rejected" no longer happens.
+- The follower uses a read-only service key that reads only the prefix it follows.
 
-**搬上 hum 之前接入方就能先做的事**（不依赖 hum）：
+**What the adopter can do before moving to hum** (independent of hum):
 
-1. 知识库仓的写入先统一成一路：收掉直推，后台写入统一走一个写入服务（不克隆、主分支头没变才推进）。冲突马上能少一大块，之后改接 hum 也只用改一处。
-2. 第 1、3 类先挪出 git、进接入方自己的数据库。这两类往往占知识库仓提交的大头。
+1. Unify writes to the knowledge base repo into one path first: retire direct pushes, and route all background writes through one write service (no clones, advance only if the main branch head has not moved). Conflicts drop a lot right away, and moving to hum later means changing only one place.
+2. Move categories 1 and 3 out of git into the adopter's own database first. These two categories often make up the bulk of commits to the knowledge base repo.

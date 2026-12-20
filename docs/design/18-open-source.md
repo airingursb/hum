@@ -1,97 +1,97 @@
-# 十八、开源
+# 18. Open source
 
-> 公开版说明：原 18.5 节只和原来的内部背景有关，公开版没有。
+> Note on the public version: the original section 18.5 related only to the original internal background and is not in the public version.
 
-**hum 打算用 Apache-2.0 开源，仓库是 `github.com/airingursb/hum`（现在私有）；本体从一开始就不依赖任何特定组织内部的东西；各接入方的对接件归接入方自己，开不开源由他们定。** 从 CarterT27/scion 拿来的规格书、合并标准答案、测试仓按 Apache-2.0 保留声明；Lit 是 AGPL-3.0，只借思路，一行代码都不抄。
+**hum plans to be open source under Apache-2.0, in the repo `github.com/airingursb/hum` (currently private). From the start, the core depends on nothing internal to any particular organization. Each adopter's adapter belongs to the adopter, who decides whether to open-source it.** The spec, merge golden answers and test repos taken from CarterT27/scion keep their notices per Apache-2.0. Lit is AGPL-3.0: hum borrows only ideas from it, not a single line of code.
 
-## 18.1 许可证：建议 Apache-2.0
+## 18.1 License: Apache-2.0 proposed
 
-| 选项 | 对 hum 意味着什么 | 结论 |
+| Option | What it means for hum | Conclusion |
 |---|---|---|
-| Apache-2.0 | 和 CarterT27/scion 同一个许可证，复用它的规格书、标准答案、测试仓最省事：保留它的版权声明、在 NOTICE 文件里写明出处、改过的文件注明改了什么就行。自带专利授权条款：贡献者把相关专利授权给所有使用者，起了专利诉讼的人授权自动终止。允许别人在内部写闭源的对接件 | 建议用 |
-| MIT | 更短更宽松，但没有明文的专利授权；复用 Apache-2.0 的资产时仍要照 Apache-2.0 保留声明，两种许可证混在一个仓里，说明起来更麻烦 | 不选 |
-| AGPL-3.0（Lit 用的） | 改了的版本在网络上给人用，就要把源码给用户。会让想自己部署、又要写内部对接件的组织多一道合规顾虑 | 不选 |
+| Apache-2.0 | Same license as CarterT27/scion, so reusing its spec, golden answers and test repos is easiest: keep its copyright notice, credit it in the NOTICE file, and mark what changed in modified files. It includes a patent grant: contributors license related patents to all users, and the license ends automatically for anyone who starts patent litigation. Allows others to write closed-source adapters internally | Proposed |
+| MIT | Shorter and more permissive, but no explicit patent grant. Reusing Apache-2.0 assets still requires keeping notices per Apache-2.0, and two licenses in one repo are harder to explain | Not chosen |
+| AGPL-3.0 (used by Lit) | If a modified version is offered over a network, the source must be given to users. Adds a compliance concern for organizations that want to self-host and write internal adapters | Not chosen |
 
-按 Apache-2.0 要做的：
+What Apache-2.0 requires:
 
-- 仓根放 `LICENSE`（全文）和 `NOTICE`（列出复用了 CarterT27/scion 的哪些东西、它的版权行）。
-- 每个源文件开头一行许可证标记（SPDX 写法：`// SPDX-License-Identifier: Apache-2.0`），CI 检查缺没缺。
-- 从 CarterT27/scion 拿来又改过的文件，文件头写明"改自 CarterT27/scion 的某文件，改了什么"。
+- Put `LICENSE` (full text) and `NOTICE` (what was reused from CarterT27/scion and its copyright line) at the repo root.
+- One license line at the top of every source file (SPDX form: `// SPDX-License-Identifier: Apache-2.0`), with CI checking for missing ones.
+- Files taken from CarterT27/scion and modified carry a header saying "modified from file X of CarterT27/scion, and what changed".
 
-**从别的项目拿了什么、怎么署名**：
+**What was taken from other projects, and how it is credited**:
 
-| 来源 | 许可证 | 拿什么 | 放在 hum 哪里 | 怎么署名 |
+| Source | License | What | Where in hum | Credit |
 |---|---|---|---|---|
-| CarterT27/scion | Apache-2.0 | 规格书 `SPEC.md`（约 1,800 行，不绑语言）：写入顺序和一致性、合入状态机、防探测、彻底删除流程、故障分类 | `docs/spec/`，改成 hum 的数据模型（区间表、不存目录对象） | NOTICE + 文件头注明改自哪里 |
-| CarterT27/scion | Apache-2.0 | 文本三方合并规则 `line-diff3-v1` 和 90 组标准答案 | `testdata/golden/` | 保留原许可证文件和声明 |
-| CarterT27/scion | Apache-2.0 | 导出成 git 提交的规则（`docs/git-gateway.md` 第 G4 节，只有设计） | 导出规则文档 | NOTICE + 文档里注明 |
-| CarterT27/scion | Apache-2.0 | git 边界用例仓 `corpus/git/`（合成仓 + 2 个各带许可证的真实小仓） | `testdata/` | 保留各自的许可证 |
-| CarterT27/scion | Apache-2.0 | 压测脚本 `benchmark-git.py`、`benchmark-scaling.py` | `scripts/bench/`，调用换成 `hum` | 文件头注明改自哪里、改了什么 |
-| openscion | MIT 或 Apache-2.0 | 故障浸泡测试的做法（只借方法）；审计日志按 JSON 行追加的格式可参考 | 第十七节的浸泡测试 | 设计文档里注明思路来源；不抄代码 |
-| Lit（nervosys/Lit） | AGPL-3.0 + 商用许可 | 只借思路：命令行默认 JSON、错误码带下一步命令、结构化冲突、自带 MCP、开草稿先声明范围、按路径配合并方式、操作记录哈希链、钥匙像角色卡 | — | **不看它的源码来写 hum**，只读它的文档；设计文档里写明哪些想法受它启发（礼貌，不是许可证要求） |
+| CarterT27/scion | Apache-2.0 | Spec `SPEC.md` (about 1,800 lines, language-neutral): write ordering and consistency, merge state machine, anti-probing, purge flow, failure classes | `docs/spec/`, adapted to hum's data model (interval tables, no stored directory objects) | NOTICE + file header naming the source |
+| CarterT27/scion | Apache-2.0 | Text three-way merge rules `line-diff3-v1` and 90 golden answers | `testdata/golden/` | Keep the original license file and notice |
+| CarterT27/scion | Apache-2.0 | Rules for exporting to git commits (`docs/git-gateway.md` section G4, design only) | Export rules doc | NOTICE + note in the doc |
+| CarterT27/scion | Apache-2.0 | git edge-case repo `corpus/git/` (synthetic repo + 2 small real repos, each with its license) | `testdata/` | Keep each license |
+| CarterT27/scion | Apache-2.0 | Load test scripts `benchmark-git.py`, `benchmark-scaling.py` | `scripts/bench/`, calls switched to `hum` | File header naming the source and what changed |
+| openscion | MIT or Apache-2.0 | Failure soak test approach (method only); its append-only JSON-lines audit log format is a useful reference | Soak test in section 17 | Credit the idea in the design doc; no code copied |
+| Lit (nervosys/Lit) | AGPL-3.0 + commercial license | Ideas only: CLI defaults to JSON, error codes with next-step commands, structured conflicts, built-in MCP, declaring scope when opening a draft, merge mode per path, ops log hash chain, keys like role cards | — | **Do not read its source to write hum**, only its docs; the design doc states which ideas it inspired (courtesy, not a license requirement) |
 
-## 18.2 仓库结构和日常开发
+## 18.2 Repo layout and daily development
 
-仓库目录按人分（第 19.3 节有完整的表）：`api/openapi.yaml`（接口定义）、`cmd/humd/`、`cmd/hum/`、`internal/{core,merge,api,auth,events,store,gitbridge,audit}/`、`migrations/`、`deploy/`（docker compose）、`testdata/golden/`、`tests/e2e/`。开源前再加 `docs/`、`scripts/bench/` 和 18.3 那些文件。
+The repo directories are split by owner (section 19.3 has the full table): `api/openapi.yaml` (API definition), `cmd/humd/`, `cmd/hum/`, `internal/{core,merge,api,auth,events,store,gitbridge,audit}/`, `migrations/`, `deploy/` (docker compose), `testdata/golden/`, `tests/e2e/`. Before going public, add `docs/`, `scripts/bench/` and the files in 18.3.
 
-| 什么 | 做法 |
+| What | How |
 |---|---|
-| 时间 | 三个人都只在周末，用自己的时间 |
-| 电脑和账号 | 各用自己的电脑、个人 GitHub 账号；提交作者用个人邮箱 |
-| 参考材料 | 只用公开的：CarterT27/scion、openscion、Lit 的文档、Anthropic 的公开文章 |
-| CI | GitHub 仓自带的 CI：构建、`go vet`、单测、格式检查、许可证头检查、依赖许可证检查（第十七节的测试分层） |
-| "不准出现内部名字"的检查 | hum 仓里不该出现任何部署方的内部包名、内部域名（第 1.5 节）。具体名单本身可能就是某个部署方的内部信息，不放进公开仓；放在各人本机的提交前检查里跑（建议）。公开仓里的守卫测试只查通用的边界：hum 本体的包不能被对接件反向依赖、不能 import 仓外的私有模块 |
-| 外部贡献 | 开源以后要求每个提交带 `Signed-off-by`（DCO：贡献者声明自己有权提交这段代码），比签贡献者许可协议轻（建议） |
-| 安全漏洞 | 仓根放 `SECURITY.md`，用 GitHub 的私下报告功能收漏洞，修好再公开 |
-| 发版 | 版本号 0.x 起，按语义化版本（大版本号变 = 有不兼容改动）；接口路径带 `v1`，v1 之内只加不改；每个版本出 `humd`、`hum` 二进制和容器镜像，附发版说明 |
-| 接入方对接件 | 放接入方自己的仓；它依赖 hum 发出来的版本（Go 模块或镜像），不在 hum 仓里出现 |
+| Time | All three people work only on weekends, on their own time |
+| Machines and accounts | Each uses their own machine and personal GitHub account; commit author uses a personal email |
+| Reference material | Public only: CarterT27/scion, openscion, Lit's docs, Anthropic's public articles |
+| CI | The GitHub repo's built-in CI: build, `go vet`, unit tests, format check, license header check, dependency license check (the test layers in section 17) |
+| "No internal names" check | The hum repo must not contain any deployer's internal package names or internal domains (section 1.5). The list itself may be a deployer's internal information, so it does not go in the public repo; it runs in each person's local pre-commit check (proposal). Guard tests in the public repo only check generic boundaries: hum core packages must not be reverse-depended on by adapters, and must not import private modules outside the repo |
+| External contributions | After going public, every commit must carry `Signed-off-by` (DCO: the contributor declares they have the right to submit the code), lighter than signing a contributor license agreement (proposal) |
+| Security vulnerabilities | Put `SECURITY.md` at the repo root, collect vulnerabilities through GitHub's private reporting, and disclose after the fix |
+| Releases | Version numbers start at 0.x, following semantic versioning (major version change = incompatible changes); API paths carry `v1`, and within v1 changes are add-only; each release ships `humd` and `hum` binaries and container images, with release notes |
+| Adopter adapters | Live in the adopter's own repo; they depend on released hum versions (Go module or image) and do not appear in the hum repo |
 
-## 18.3 公开要写的文档
+## 18.3 Public docs to write
 
-| 文档 | 写什么 | 对应本设计稿的哪部分 |
+| Doc | Content | Matching part of this design |
 |---|---|---|
-| README | 是什么、和 git 什么关系、什么时候不该用它（Anthropic 原文也说这类系统"绝不是一般场景下 git 的合适替代品"）、`docker compose` 快速跑起来；用虚构场景 | 第一、三节 |
-| 设计文档 | 数据模型、写入和合入、读取、git 桥、权限和审计、评审、事件 | 本目录，第四～九、十二～十五节为主 |
-| 规格书 | 以 CarterT27/scion 的 SPEC.md 为底，改成 hum 的数据模型，注明出处 | 第六、七节 |
-| 接口文档 | `api/openapi.yaml` 生成；错误码表和每个码的下一步命令 | 第九节、`docs/errors.md` |
-| 部署和运维手册 | 怎么配 PG、对象存储、备份、恢复演练、监控 | 第十六节 |
-| 写对接件指南 | 怎么换钥匙、订阅事件、验签；附一个虚构的最小对接件例子 | 15.4～15.7 |
-| 贡献指南、行为准则、`SECURITY.md` | 怎么提 PR、DCO、代码规范、评审怎么做 | — |
-| `LICENSE`、`NOTICE`、源文件许可证头 | 见 18.1 | — |
+| README | What it is, how it relates to git, when not to use it (Anthropic's original article also says such systems are "by no means a suitable replacement for git in general"), a `docker compose` quick start; use made-up scenarios | Sections 1, 3 |
+| Design docs | Data model, writes and merges, reads, git bridge, permissions and audit, review, events | This directory, mainly sections 4-9 and 12-15 |
+| Spec | Based on CarterT27/scion's SPEC.md, adapted to hum's data model, with credit | Sections 6, 7 |
+| API docs | Generated from `api/openapi.yaml`; error code table and next-step commands for each code | Section 9, `docs/errors.md` |
+| Deployment and operations manual | How to configure PG, object storage, backups, restore drills, monitoring | Section 16 |
+| Adapter guide | How to exchange keys, subscribe to events, verify signatures; with a made-up minimal adapter example | 15.4-15.7 |
+| Contributing guide, code of conduct, `SECURITY.md` | How to open PRs, DCO, code style, how review works | — |
+| `LICENSE`, `NOTICE`, source file license headers | See 18.1 | — |
 
-**公开文档里不放任何部署方的真实数据**：仓名、统计数字、内部系统细节、人名、工单号、内部链接、令牌这类安全弱点，一律不写，例子都用虚构的。README 客观写，不夸大，不贬低别的开源项目。
+**Public docs contain no real data from any deployer**: repo names, statistics, internal system details, people's names, ticket numbers, internal links, and security weaknesses like tokens are never written; examples are all made up. The README is factual, does not exaggerate, and does not put down other open-source projects.
 
-## 18.4 hum 本体用什么，接入方那边各自补什么
+## 18.4 What hum core uses, and what each adopter adds
 
-hum 从第一行代码起就不依赖任何特定组织的内部设施。一个组织把 hum 接进自己的环境时，常见的内部设施和 hum 的对应关系如下：
+From the first line of code, hum does not depend on any particular organization's internal infrastructure. When an organization plugs hum into its environment, common internal infrastructure maps to hum like this:
 
-| 组织内部常见的 | hum 本体 | 只在接入方的对接件或部署里有 |
+| Common inside an organization | hum core | Only in the adopter's adapter or deployment |
 |---|---|---|
-| 统一登录（身份服务核定是谁、在哪些组） | hum 自己发的访问钥匙；以后加 OIDC | 对接件用组织登录票换 hum 钥匙（15.7） |
-| 会话写入票、机器钥匙 | 短期会话钥匙、长期服务钥匙 | 对接件按组织的会话登记签发；机器钥匙对到服务钥匙 |
-| 某家云的对象存储客户端 | S3 接口；开发用本机目录或 MinIO | 部署时配自己对象存储的地址 |
-| 内部的后台作业框架（咨询锁 + 租约） | 自带一个小的租约实现，放 PG | — |
-| 内部的事务封装 | 直接用 pgx 写 | — |
-| 共用业务库里的一个 schema | 自带建表（goose 迁移），部署的人给一个 PG 库 | 放共用库还是独立实例，部署方自己定 |
-| 原 git 托管平台的应用凭据 | 导出到任意 git 远端：普通 git push，推之前核对远端分支头 | 只在迁移期用：导入旧历史、影子对账、切换后回退窗口内回推（第十二、二十节） |
-| 消息队列做"库里有变化"的唤醒 | 待发事件表 + webhook + 按游标拉 | 对接件订阅事件 |
-| 借托管平台的合并请求当评审界面 | hum 自己做评审（v0.1 命令行，以后网页） | 接入方的 AI 评审程序改调 hum 接口 |
-| 内部的指标和告警平台 | OpenTelemetry 指标、结构化日志 | 部署方转成自己的指标格式，告警照旧走自己的平台 |
-| 加密配置中心 | 环境变量、配置文件 | 部署方把钥匙和连接串放自己的配置中心 |
-| 内部的提交门禁 | hum 仓自己的 CI（18.2） | 对接件的仓照跑部署方自己的门禁 |
-| 内部的接口登记中心 | 接口定义的源头是 hum 仓的 `api/openapi.yaml` | 要不要在自己的登记中心登记一份引用，部署方自己定 |
-| 内部的 Web 框架、代码生成、服务创建平台 | Go 标准库 `net/http` | 部署方用自己的构建、发布平台部署 hum |
-| 即时消息通知、构建、会话登记、任务系统 | 只发事件 | 对接件订阅后发通知、触发构建、续会话、建单（15.9） |
-| 组织自己的保密级别 | 通用的目录保密级别（公开 / 内部 / 受限） | 对接件把自己的级别对上去（15.10） |
+| Single sign-on (an identity service confirms who someone is and which groups they belong to) | Access keys issued by hum itself; OIDC later | The adapter exchanges an organization login ticket for a hum key (15.7) |
+| Session write tickets, machine keys | Short-lived session keys, long-lived service keys | The adapter issues keys based on the organization's session registry; machine keys map to service keys |
+| A particular cloud's object storage client | S3 API; a local directory or MinIO for development | Configure your own object storage address at deployment |
+| Internal background job framework (advisory locks + leases) | A small built-in lease implementation, in PG | — |
+| Internal transaction wrapper | Written directly with pgx | — |
+| A schema in a shared business database | Built-in table creation (goose migrations); the deployer provides a PG database | The deployer decides between a shared database and a dedicated instance |
+| App credentials for the original git host | Export to any git remote: plain git push, checking the remote branch head before pushing | Only during migration: import old history, shadow reconciliation, push back within the rollback window after cutover (sections 12, 20) |
+| Message queue for "something changed in the database" wakeups | Outbox event table + webhooks + pull by cursor | The adapter subscribes to events |
+| Borrowing the code host's merge requests as review UI | hum does review itself (CLI in v0.1, web later) | The adopter's AI review program switches to calling the hum API |
+| Internal metrics and alerting platform | OpenTelemetry metrics, structured logs | The deployer converts to its own metrics format; alerts still go through its own platform |
+| Encrypted config center | Environment variables, config files | The deployer keeps keys and connection strings in its own config center |
+| Internal commit gates | The hum repo's own CI (18.2) | The adapter repo runs the deployer's own gates as usual |
+| Internal API registry | The source of the API definition is `api/openapi.yaml` in the hum repo | The deployer decides whether to register a reference in its own registry |
+| Internal web framework, codegen, service creation platform | Go standard library `net/http` | The deployer deploys hum with its own build and release platform |
+| Instant message notifications, builds, session registry, task system | Only sends events | The adapter subscribes and sends notifications, triggers builds, resumes sessions, creates tickets (15.9) |
+| The organization's own confidentiality levels | Generic directory confidentiality levels (public / internal / restricted) | The adapter maps its own levels onto them (15.10) |
 
-## 18.6 改成公开之前的检查清单
+## 18.6 Checklist before going public
 
-| # | 检查什么 |
+| # | What to check |
 |---|---|
-| 1 | 提交历史干净：没有任何部署方的内部名字、内部链接、令牌、数据。不干净就压成一个首次提交再公开 |
-| 2 | `LICENSE`、`NOTICE`、每个源文件的许可证头齐全；CarterT27/scion 的资产声明都在 |
-| 3 | 依赖的第三方库许可证都和 Apache-2.0 兼容（CI 里查）；没有一行来自 Lit 的代码 |
-| 4 | 18.3 的文档齐了，README 能让外人照着跑起来 |
-| 5 | 名字：查域名（比如 hum.dev、gethum.dev）、各地商标库里软件类有没有登记过 hum；npm 上已有一个小命令行 hum-cli、NuGet 和 Rust 包仓库里也有同名小项目，命令名会不会撞（附录 A.3） |
-| 6 | 本机的"不准出现内部名字"检查跑过一遍，零命中 |
-| 7 | `SECURITY.md` 和私下报告漏洞的入口开好 |
+| 1 | Clean commit history: no deployer's internal names, internal links, tokens or data. If not clean, squash into a single initial commit before going public |
+| 2 | `LICENSE`, `NOTICE` and license headers on every source file are complete; CarterT27/scion asset notices are all present |
+| 3 | All third-party dependency licenses are compatible with Apache-2.0 (checked in CI); not one line of code from Lit |
+| 4 | The docs in 18.3 are complete, and an outsider can follow the README to get it running |
+| 5 | Name: check domains (e.g. hum.dev, gethum.dev) and whether hum is registered as a software trademark in various regions; npm already has a small CLI hum-cli, and NuGet and the Rust package registry have small projects with the same name; check whether the command name collides (appendix A.3) |
+| 6 | The local "no internal names" check has run once with zero hits |
+| 7 | `SECURITY.md` and the private vulnerability reporting entry are set up |

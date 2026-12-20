@@ -123,7 +123,7 @@ type followResult struct {
 }
 
 // followStack brings stacked draft id up to date with the draft below it
-// (7.6 "跟上底下的草稿", steps 2-4), in its own transaction. Rows whose
+// (7.6 "catch up with the draft below", steps 2-4), in its own transaction. Rows whose
 // base still matches the view below are left alone; a conflict whose target
 // is still what the draft below has is not recomputed. A follow_stack
 // revision is written only when a row changed. An explicit rebase passes

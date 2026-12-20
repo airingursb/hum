@@ -1,30 +1,30 @@
-# 十三、身份、权限、保密级别与审计
+# 13. Identity, permissions, confidentiality levels and audit
 
-**这一节回答四件事：谁在请求（身份）、他能对哪些路径做什么（权限）、哪些目录要额外保护（保密级别）、事后怎么查清楚谁做了什么、有没有人偷偷改过（审计和防篡改）。** hum 本体不依赖任何组织自己的登录系统：v0.1 只有 hum 自己发的**访问钥匙**，以后加 OIDC（通用的单点登录协议）。接入方自己的登录票、机器钥匙、会话登记这类凭证，都由接入方的对接件换成 hum 的钥匙（对接件是接入方自己写、自己部署的一个程序，第 15.5 节；换钥匙的做法见第 15.7 节）。
+**This section answers four questions: who is making the request (identity), what they may do on which paths (permissions), which directories need extra protection (confidentiality levels), and how to find out afterwards who did what and whether anyone tampered with it (audit and tamper evidence).** hum itself does not depend on any organization's own login system: v0.1 has only **access keys** issued by hum, and OIDC (the common single sign-on protocol) comes later. An adopter's own login tickets, machine keys, session registry and similar credentials are exchanged for hum keys by the adopter's adapter (a program the adopter writes and deploys, section 15.5; how keys are exchanged is in section 15.7).
 
-v0.1 做的只有：访问钥匙（带路径范围、能做的操作、能不能自己合入、过期时间）、按钥匙路径范围判权限、操作记录哈希链和 `hum audit verify`。目录保密级别和遮蔽、密钥扫描、彻底删除、按组的权限规则文件都在 v0.1 之后（范围见第十九节）。下面写的是终态设计，每小节标了 v0.1 做到哪。
+v0.1 does only: access keys (with path scope, allowed ops, whether they can merge on their own, expiry), permission checks by key path scope, the audit log hash chain, and `hum audit verify`. Directory confidentiality levels and masking, secret scanning, purge, and per-group permission rule files all come after v0.1 (scope in design section 19). What follows is the final design; each subsection marks how far v0.1 goes.
 
-## 13.1 身份：四种钥匙
+## 13.1 Identity: four kinds of key
 
-hum 里每个请求都必须带一把钥匙。钥匙像一张「角色卡」（学 Lit 的做法）：卡上写明能读写哪些路径、能做哪些操作、能不能自己合入、什么时候过期、来源是谁。**请求的来源（人、会话、模型、账号类型、工单）一律从钥匙里取，不信请求头。**「客户端在请求头里带会话号，服务端再去核对」这种做法不用：核对在签发钥匙时做一次，之后每个请求只认钥匙。
+Every request in hum must carry a key. A key is like a "role card" (borrowed from Lit): it states which paths it can read and write, which ops it can do, whether it can merge on its own, when it expires, and who it comes from. **Request provenance (person, session, model, account type, ticket) always comes from the key; request headers are never trusted.** We do not use "the client sends a session ID in a header and the server verifies it": verification happens once, when the key is issued, and after that every request trusts only the key.
 
-| 种类 | 给谁 | 怎么拿到 | 能做什么 | 不能做什么 | 多久失效 |
+| Kind | For whom | How to get one | Can do | Cannot do | Lifetime |
 |---|---|---|---|---|---|
-| 人的钥匙 | 人：终端、IDE、以后的网页 | v0.1：管理员 `hum key create` 发给本人。以后：`hum login` 走 OIDC，登录成功换一把 | 按本人权限读写；批评审；给自己的 agent 会话签短期会话钥匙 | 超出本人权限的事 | 人定；OIDC 换来的建议跟登录态走 |
-| 长期服务钥匙 | 后台程序（建档、回写这类自动写入） | 管理员签发，绑一个应用名 `app:<名字>` | 只写规则里给这个应用的路径；能「代人写」时记下代谁写 | 批评审、改规则、彻底删除 | 不自动过期，能随时撤 |
-| 短期会话钥匙 | 一个 agent 会话 | 由有「签发」权的钥匙（人自己，或接入方对接件的服务钥匙）替这个会话签。签的时候把人、会话号、agent 种类、模型、账号类型、工单写进钥匙 | 建草稿、往**自己会话的草稿**里交改动、上传内容、申请合入（钥匙带合入权时才能自己合） | 批评审、改规则、彻底删除、签别的钥匙 | 跟会话走，会话结束就撤；建议最长 12 小时 |
-| 只读构建钥匙 | 一次构建或一次合入前检查 | 流水线用自己的服务钥匙换（事件里不带钥匙，第 15.2 节） | 只读**指定前缀、指定版本**（或某个草稿的某个修订）的快照 | 任何写操作；读别的版本、别的前缀 | 一次构建 |
+| Person key | People: terminal, IDE, a future web UI | v0.1: an admin issues one to the person with `hum key create`. Later: `hum login` via OIDC; a successful login gets a key | Read and write within the person's permissions; approve reviews; issue short-lived session keys for their own agent sessions | Anything beyond the person's permissions | Set by the person; keys from OIDC should follow the login session |
+| Long-lived service key | Background programs (automated writes such as indexing or write-back) | Issued by an admin, bound to an app name `app:<name>` | Write only the paths the rules give this app; when it may "write on behalf of", record on whose behalf | Approve reviews, change rules, purge | Never expires on its own; can be revoked any time |
+| Short-lived session key | One agent session | Issued for the session by a key with the issue op (the person, or the service key of the adopter's adapter). At issue time the person, session ID, agent kind, model, account type and ticket are written into the key | Create drafts, submit changes to **drafts of its own session**, upload content, request merge (merge on its own only if the key has merge) | Approve reviews, change rules, purge, issue other keys | Follows the session and is revoked when it ends; at most 12 hours suggested |
+| Read-only build key | One build or one pre-merge check | The pipeline exchanges its own service key for one (events carry no keys, section 15.2) | Read only a snapshot of a **given prefix at a given version** (or a given revision of a draft) | Any write; reading other versions or prefixes | One build |
 
-**钥匙长什么样、怎么存**（见 docs/DECISIONS.md 的 D4）：
+**What a key looks like and how it is stored** (see D4 in docs/DECISIONS.md):
 
-- 明文 = `hum_` + 43 个 base64url 字符（32 字节随机数）。随机串没有含义，从里面看不出是谁的；`hum_` 前缀让密钥扫描工具能认出来。明文只在签发那一次返回，之后谁也看不到。
-- 钥匙号 = `k_` + ULID（一种按时间排序的 26 位 ID），和明文没有关系，日志、审计、报错里都用钥匙号指代钥匙，打出来不会泄露明文的任何部分。
-- 库里只存整串明文（含 `hum_` 前缀）的 sha256（`access_keys.secret_sha256`，唯一索引）。认钥匙 = 算哈希、按哈希查一行。32 字节随机数不需要加盐的慢哈希。
-- 撤销立刻生效：认钥匙的结果**不缓存**，每个请求查一次库，撤了之后下一个请求就拒（401）。为什么不缓存：缓存一分钟就意味着被泄露的钥匙还能用一分钟；按哈希查一行很便宜，量级上用不着缓存。
-- 请求里这样带：`Authorization: Bearer hum_…`。
-- 签发子钥匙时，新钥匙的范围只能比签发它的那把窄（路径是子集、操作是子集、过期时间不晚于父钥匙）。父钥匙撤了，它签的子钥匙一起失效。
+- Plaintext = `hum_` + 43 base64url characters (32 random bytes). The random string carries no meaning and does not reveal whose key it is; the `hum_` prefix lets secret scanners recognize it. The plaintext is returned only once, at issue, and no one can see it afterwards.
+- Key ID = `k_` + ULID (a time-sortable 26-character ID). It is unrelated to the plaintext. Logs, audit and errors refer to keys by key ID, so printing it leaks no part of the plaintext.
+- The database stores only the sha256 of the whole plaintext (including the `hum_` prefix) (`access_keys.secret_sha256`, unique index). Authenticating a key = hash it, look up one row by hash. 32 random bytes need no salted slow hash.
+- Revocation takes effect immediately: key lookups are **not cached**; every request hits the database, so the next request after revocation is rejected (401). Why no cache: a one-minute cache means a leaked key works for one more minute. Looking up one row by hash is cheap; at our scale a cache is not needed.
+- Send it in requests as `Authorization: Bearer hum_…`.
+- When issuing a child key, its scope can only be narrower than the issuing key's (paths a subset, ops a subset, expiry no later than the parent's). When the parent key is revoked, the child keys it issued become invalid with it.
 
-钥匙表（和 `migrations/0001_init.sql` 一致；路径和操作用两个列表，见 docs/DECISIONS.md 的 D6）：
+Key table (matches `migrations/0001_init.sql`; paths and ops are two lists, see D6 in docs/DECISIONS.md):
 
 ```sql
 CREATE TABLE access_keys (
@@ -58,19 +58,19 @@ CREATE INDEX keys_session   ON access_keys (agent_session);
 CREATE INDEX keys_expiry    ON access_keys (expires_at) WHERE revoked_at IS NULL;
 ```
 
-- `merge` 这个操作就是「能不能自己合入」；命令行 `hum key create --paths docs/ --can-merge=false` 是简写，等价于 `--ops read,write`（D6）。
-- `author_name`、`author_email` 是导出 git 时写进提交的作者名和邮箱，合入时抄进 `changesets`，子钥匙继承（D8）。
-- 第一把管理员钥匙不走接口：在服务器上跑 `humd bootstrap --principal user:<名字> --author-name … --author-email …`，表里已有任何钥匙时拒绝再跑（D7）。
+- The `merge` op is exactly "can it merge on its own". The CLI form `hum key create --paths docs/ --can-merge=false` is shorthand for `--ops read,write` (D6).
+- `author_name` and `author_email` are the author name and email written into commits on git export. They are copied into `changesets` at merge and inherited by child keys (D8).
+- The first admin key does not go through the API: run `humd bootstrap --principal user:<name> --author-name … --author-email …` on the server. It refuses to run if the table already has any key (D7).
 
-**「代人写」**：后台程序替某个人写（比如评审结论回写）时，请求里带 `on_behalf_of`。只有钥匙带 `act_for` 这个操作时才认（v0.1 先预留），否则 403；认了就在变更集里同时记「哪个程序」和「代谁写」（`changesets.on_behalf_of`），操作记录里也记一列 `on_behalf_of`。为什么要这个字段：很多团队的后台程序都用同一个机器人邮箱提交，一个邮箱不是身份，审计时查不到是哪个程序、代谁写的。
+**"Write on behalf of"**: when a background program writes for a person (e.g. writing back a review verdict), the request carries `on_behalf_of`. It is honored only if the key has the `act_for` op (reserved in v0.1), otherwise 403. When honored, the changeset records both "which program" and "on whose behalf" (`changesets.on_behalf_of`), and the audit log has an `on_behalf_of` column too. Why this field: many teams' background programs all commit with the same bot email, and an email is not an identity; audit cannot tell which program wrote, or for whom.
 
-**以后的 OIDC**：hum 只接标准 OIDC，人用 `hum login` 在浏览器里登录一次，换一把人的钥匙存本机。组成员关系（决定按组的目录权限）从 OIDC 的声明里取，或由部署的人配一份组表，待定。hum 不去调接入方自己的身份服务核定身份；接入方要用自己的登录体系，就在对接件里把自己的凭证换成 hum 的钥匙（第 15.7 节）。
+**OIDC later**: hum accepts only standard OIDC. A person runs `hum login`, signs in once in the browser, and gets a person key stored locally. Group membership (which drives per-group directory permissions) comes from OIDC claims, or from a group table the deployer configures; open. hum does not call an adopter's own identity service to verify identity; an adopter who wants its own login system exchanges its credentials for hum keys in the adapter (section 15.7).
 
-> hum 自己连外部系统的凭据（PG 账号、对象存储账号）是部署配置：只在服务端，走环境变量或配置文件，不进客户端。客户端**永远拿不到对象存储的凭据**，不然就能绕开目录权限直接读内容。
+> hum's own credentials for external systems (PG account, object storage account) are deployment config: server-side only, via environment variables or a config file, never in the client. The client **never gets object storage credentials**; otherwise it could bypass directory permissions and read content directly.
 
-## 13.2 权限规则怎么写
+## 13.2 Writing permission rules
 
-v0.1 的权限只有一层：钥匙上的路径范围和操作。以后加第二层：**每个顶层目录一份 `.hum/policy.yaml`**，按组、按人、按应用给权限。规则文件跟着版本走，改它本身要管理员批（第十四节的评审规则里，这个文件固定要求管理员批准）。合入时在同一个事务里把它编译进 `acl_rules` 表（v0.1 不建，见 docs/DECISIONS.md 的 D25）。
+In v0.1 permissions have one layer: the path scope and ops on the key. A second layer comes later: **one `.hum/policy.yaml` per top-level directory**, granting permissions per group, person or app. The rule file is versioned, and changing it requires admin approval (in the review rules of design section 14, this file always requires admin approval). At merge, in the same transaction, it is compiled into the `acl_rules` table (not created in v0.1, see D25 in docs/DECISIONS.md).
 
 ```yaml
 # /team-notes/.hum/policy.yaml (example, group names are placeholders)
@@ -100,100 +100,100 @@ CREATE TABLE acl_rules (
 );
 ```
 
-## 13.3 判定一步一步怎么走
+## 13.3 The decision, step by step
 
-| 步骤 | 做什么 | 不过时 |
+| Step | What it does | On failure |
 |---|---|---|
-| ① 认钥匙 | 按 sha256 查一行 | 没有、撤了、过期了 → 401（`UNAUTHENTICATED` / `KEY_EXPIRED`，见 docs/errors.md），不重试 |
-| ② 定来源 | 人、会话、agent 种类、模型、账号类型、工单全从钥匙取；请求头里自报的一概不用 | — |
-| ③ 钥匙范围 | 路径在钥匙的路径前缀里、操作在钥匙的操作列表里 | 路径不在 → 403 `PATH_FORBIDDEN`；操作不在 → 403 `OP_FORBIDDEN`；有 write 没有 merge 却去合入 → 403 `MERGE_NOT_ALLOWED`。响应里写缺哪一条 |
-| ④ 目录规则（v0.1 之后） | 按**当前**规则做最长前缀匹配，明确拒绝优先；受限级别默认谁都不能读，除非规则明确给了 | 403 |
-| ⑤ agent 读的额外条件 | 钥匙是会话钥匙时，再看命中规则的 `agent_read`：允许 / 只许带指定标签 / 不许 | 403 |
-| ⑥ 放行 | 最终权限 = 钥匙范围 ∩ 这个人（或应用）在规则里的权限 ∩ agent 条件 | — |
+| ① Authenticate key | Look up one row by sha256 | Missing, revoked or expired → 401 (`UNAUTHENTICATED` / `KEY_EXPIRED`, see docs/errors.md), no retry |
+| ② Set provenance | Person, session, agent kind, model, account type and ticket all come from the key; anything self-reported in headers is ignored | — |
+| ③ Key scope | Path is within the key's path prefixes, op is in the key's ops list | Path outside → 403 `PATH_FORBIDDEN`; op missing → 403 `OP_FORBIDDEN`; has write but not merge and tries to merge → 403 `MERGE_NOT_ALLOWED`. The response says which one is missing |
+| ④ Directory rules (after v0.1) | Longest-prefix match against the **current** rules, explicit deny wins; restricted level is unreadable by default unless a rule grants it | 403 |
+| ⑤ Extra conditions for agent reads | If the key is a session key, check the matched rule's `agent_read`: allow / only with given labels / deny | 403 |
+| ⑥ Allow | Effective permission = key scope ∩ this person's (or app's) permission in the rules ∩ agent conditions | — |
 
 ```mermaid
 flowchart TD
-  A["① 认钥匙：按 sha256 查一行"] -->|没有 / 撤了 / 过期| X1["401"]
-  A --> B["② 定来源：全从钥匙取"]
-  B --> C["③ 钥匙范围：路径前缀、操作"]
-  C -->|不在范围| X2["403 PATH_FORBIDDEN / OP_FORBIDDEN"]
-  C --> D["④ 目录规则（v0.1 之后）：当前规则、最长前缀、明确拒绝优先"]
-  D -->|规则不给| X3["403"]
-  D --> E["⑤ agent 读的额外条件：agent_read"]
-  E -->|不许 / 标签不符| X4["403"]
-  E --> F["⑥ 放行：钥匙范围 ∩ 规则权限 ∩ agent 条件"]
+  A["① Authenticate key: look up one row by sha256"] -->|missing / revoked / expired| X1["401"]
+  A --> B["② Set provenance: all from the key"]
+  B --> C["③ Key scope: path prefix, ops"]
+  C -->|out of scope| X2["403 PATH_FORBIDDEN / OP_FORBIDDEN"]
+  C --> D["④ Directory rules (after v0.1): current rules, longest prefix, explicit deny wins"]
+  D -->|rules do not grant| X3["403"]
+  D --> E["⑤ Extra conditions for agent reads: agent_read"]
+  E -->|denied / labels do not match| X4["403"]
+  E --> F["⑥ Allow: key scope ∩ rule permission ∩ agent conditions"]
 ```
 
-几条细则：
+Some details:
 
-- **一律按当前规则判，不按历史规则。**读一个很老的版本，也用现在的规则判能不能读。为什么：要是按「那个版本当时的规则」判，被收回权限的人还能读老版本；目录保密级别调高以后，老版本也就漏了。代价是：某人当年能看的内容现在看不了，这是对的。
-- **列目录时，没权限的子目录直接不出现**，不是报 403。报错就等于告诉对方「这里有个目录」。
-- **内容先授权、再给**：内容按哈希存，要是谁都能按哈希取，就等于绕过了目录权限。所以内容只能通过「路径 + 版本」拿：服务端先确认你能读这个路径、这个路径在这个版本确实是这个哈希，再返回内容或签一个 5 分钟有效的下载地址。客户端缓存里已经有的内容，拿到目录清单里的哈希就能直接用。
-- **写入时每个路径都判一遍**：草稿开的时候声明了路径范围（学 Lit 的「先声明范围」），交改动时超出声明范围（`OUT_OF_DRAFT_SCOPE`）或钥匙范围（`PATH_FORBIDDEN`）的路径整次请求拒掉，不做「部分成功」。
-- **规则怎么刷新**：每个 humd 实例在内存里把规则编译成前缀树；规则文件合入后发 `policy.changed` 事件（第十五节），各实例收到就重编译。实例刚启动、或者漏了事件时，按 `acl_rules` 里最大的 `source_seq` 对一下，落后就重载。
-- **谁能改规则**：`.hum/policy.yaml`、`.hum/review.yaml`、`.hum/merge.yaml` 这几个文件固定要管理员批，agent 的钥匙再宽也不能自己合这类改动。v0.1 还没有评审，只管住 `merge.yaml` 的 `retention:` 段：草稿改了这一段，合入的钥匙必须带 `admin`，否则 403 `OP_FORBIDDEN`（见 docs/DECISIONS.md 的 D30）。
+- **Always decide by the current rules, never historical ones.** Reading a very old version is still judged by today's rules. Why: if we judged by "the rules at that version", a person whose access was revoked could still read old versions, and raising a directory's confidentiality level would leave old versions exposed. The cost: content someone could see back then they now cannot, which is correct.
+- **When listing a directory, subdirectories without permission simply do not appear**; no 403. An error would tell the caller "there is a directory here".
+- **Authorize before serving content**: content is stored by hash, and if anyone could fetch by hash, directory permissions would be bypassed. So content is available only via "path + version": the server first confirms you can read the path and that the path has this hash at this version, then returns the content or signs a download URL valid for 5 minutes. Content already in the client cache can be used directly once the hash appears in a directory listing.
+- **Every path is checked on write**: a draft declares its path scope when opened (borrowed from Lit's "declare scope first"). When submitting changes, any path outside the declared scope (`OUT_OF_DRAFT_SCOPE`) or the key scope (`PATH_FORBIDDEN`) rejects the whole request; no partial success.
+- **How rules refresh**: each humd instance compiles the rules into an in-memory prefix tree. After a rule file merges, a `policy.changed` event fires (design section 15), and each instance recompiles on receipt. On startup, or after missing an event, an instance compares against the max `source_seq` in `acl_rules` and reloads if behind.
+- **Who can change rules**: `.hum/policy.yaml`, `.hum/review.yaml` and `.hum/merge.yaml` always require admin approval; however broad an agent's key, it cannot merge such changes itself. v0.1 has no review yet and guards only the `retention:` section of `merge.yaml`: if a draft changes that section, the merging key must have `admin`, otherwise 403 `OP_FORBIDDEN` (see D30 in docs/DECISIONS.md).
 
-## 13.4 目录保密级别
+## 13.4 Directory confidentiality levels
 
-hum 用一组通用的级别，默认三档，部署的人可以改名、加档。级别编号存在 `blobs.level`、`acl_rules.classification`、`access_keys.max_level` 里；v0.1 不按级别判，所有内容都按「1 内部」存。
+hum uses a generic set of levels, three by default; deployers can rename them and add more. Level numbers are stored in `blobs.level`, `acl_rules.classification` and `access_keys.max_level`. v0.1 does not check levels; all content is stored as "1 internal".
 
-| 编号 | 级别 | 意思 | 内容存哪（对象存储前缀） | 客户端查重（上传前问「这个哈希你有没有」） |
+| Number | Level | Meaning | Where content is stored (object storage prefix) | Client dedup (asking "do you have this hash" before upload) |
 |---|---|---|---|---|
-| 0 | 公开 | 谁都能读，包括没登录的（要部署的人打开） | `blobs/l0/…` | 回答真话 |
-| 1 | 内部 | 有权限的人和应用能读 | `blobs/l1/…` | 在同一级别里回答真话 |
-| 2 | 受限 | 默认谁都不能读，规则明确给了才行 | `blobs/l2/…`（建议单独的桶、单独的加密钥匙） | **永远回答「请上传」**，服务端内部照样去重 |
+| 0 | Public | Anyone can read, including anonymous users (the deployer must turn it on) | `blobs/l0/…` | Answers truthfully |
+| 1 | Internal | Readable by people and apps with permission | `blobs/l1/…` | Answers truthfully within the same level |
+| 2 | Restricted | Unreadable by default, only if a rule explicitly grants it | `blobs/l2/…` (a separate bucket and separate encryption key suggested) | **Always answers "please upload"**; the server still dedups internally |
 
-接入方自己的保密分级怎么对到这三档，由接入方的对接件负责（第 15.10 节）。像「只有用合规账号跑的 agent 才能读」这类要求，写成 `agent_read: labels` 加标签 `account: compliant`（13.2 的例子）。
+Mapping an adopter's own classification scheme onto these three levels is the job of the adopter's adapter (section 15.10). A requirement like "only agents run with a compliant account may read" is written as `agent_read: labels` plus the label `account: compliant` (the example in 13.2).
 
-规则：
+Rules:
 
-- 每个路径的级别由策略文件决定（`classification`），没写就继承最近的上级。
-- 同一份内容在不同级别各存一份，**不跨级别去重**（`blobs` 的主键是（sha256, level））；上传前查重也只在同一级别里查。
-- 文件从内部目录挪到受限目录，或者目录级别调高：内容在新级别的前缀下再存一份；后台作业把这个目录历史上所有版本的内容都补存到新级别，补完之前读老版本也按新级别判权限。
-- 快照包、本机缓存、派生数据（blame、改名识别）都带级别，按请求方权限过滤。快照包按权限分开打，包名里带级别。
-- 级别只能由规则文件定，客户端上传时声明的级别不算数（见 13.5 上传顺序）。
+- Each path's level is set by the policy file (`classification`); if unset, it inherits from the nearest parent.
+- The same content is stored once per level; **no cross-level dedup** (`blobs` has primary key (sha256, level)). Pre-upload dedup also checks only within the same level.
+- When a file moves from an internal directory to a restricted one, or a directory's level is raised: the content is stored again under the new level's prefix. A background job copies the content of every historical version of that directory to the new level; until it finishes, reads of old versions are also judged by the new level.
+- Snapshot bundles, local caches and derived data (blame, rename detection) all carry a level and are filtered by the requester's permissions. Snapshot bundles are built separately per permission, with the level in the bundle name.
+- Only the rule file sets the level; a level declared by the client on upload does not count (see the upload order in 13.5).
 
-**遮蔽**（CarterT27/scion 写明自己没做的两处，正好是受限目录的漏洞）：
+**Masking** (two places CarterT27/scion states it did not cover, which are exactly the holes for restricted directories):
 
-- 受限目录的名字不能出现在没权限的人看到的上级目录列表里（13.3 已写）。
-- 只改了受限目录的变更集：没权限的人看历史时，说明文字、作者、文件列表都遮掉，只留「main@N：有一次你看不到的改动」。改了多个目录的变更集，只遮掉看不到的那部分文件。
-- 事件（第十五节）按同样的规则过滤：订阅者看不到的路径不出现在载荷里。
-- 服务端自己的运行日志不记受限目录的原始路径，只记路径的哈希（照 CarterT27/scion 运维文档的做法），目录名不会从日志漏出去；审计库（13.6）记原始路径，但审计库只有管理员能读。
+- A restricted directory's name must not appear in parent directory listings seen by people without permission (already covered in 13.3).
+- Changesets that touch only restricted directories: when someone without permission views history, the message, author and file list are masked, leaving only "main@N: a change you cannot see". For changesets touching several directories, only the files they cannot see are masked.
+- Events (design section 15) are filtered by the same rules: paths a subscriber cannot see do not appear in the payload.
+- The server's own runtime logs never record raw paths of restricted directories, only path hashes (following CarterT27/scion's ops docs), so directory names do not leak through logs. The audit database (13.6) records raw paths, but only admins can read it.
 
-## 13.5 受限目录防哈希试探
+## 13.5 Hash probing on restricted directories
 
-问题（另一个 agent 指出的第 5 条硬伤，判为真 bug）：两个人都有「受限」级别的权限，但分属不同的组、看不到对方的目录。如果上传前的查重接口回答真话，A 就能拿一段内容的哈希去问「这个哈希有没有」，从而知道 B 那边有没有这段内容（比如某份合同、某段密钥）。要是只按级别判，同一级别但不同组的人就能这样互相试探；而且如果「上传时还不知道要挂到哪个目录」，上传那一刻根本不知道该按哪个级别查。
+The problem (the 5th critical flaw pointed out by another agent, judged a real bug): two people both have "restricted" level permission but belong to different groups and cannot see each other's directories. If the pre-upload dedup endpoint answers truthfully, A can ask "do you have this hash" with the hash of some content and learn whether B's side has it (e.g. a contract, or a secret). Judging by level alone, people at the same level but in different groups can probe each other this way. And if "at upload time we do not yet know which directory the content will go under", there is no way to know which level to check at upload time.
 
-做法：
+Approach:
 
-1. **受限级别不对客户端查重**：`POST /drafts/{id}/uploads:check` 对受限路径永远回「请上传」。服务端收下以后内部照样去重（同一份内容只存一份），只是不告诉客户端。代价：受限目录里的大文件会被重复上传，流量多一点。
-2. **上传先进草稿自己的暂存区**（`uploads` 表），不进任何级别的正式前缀。每个草稿一个暂存区，草稿之间互相看不到；「这个内容服务端有没有」不跨草稿回答（见 docs/DECISIONS.md 的 D12）。
-3. **交改动时才把内容挂到路径上**，这时才知道级别，再从暂存区归档到对应级别的前缀。这样上传顺序的问题就没有了。
-4. **内容只能经「路径 + 版本」读**（13.3），按哈希直接取内容的接口不存在。
-5. 报错不泄露：上传一份别处已经有的内容，和上传全新内容，返回完全一样。响应耗时会不会因为服务端内部去重而不同、能不能被拿来试探，待确认（可以在受限级别里固定走完整的写入路径来消掉差别）。
+1. **No client-visible dedup for the restricted level**: `POST /drafts/{id}/uploads:check` always answers "please upload" for restricted paths. The server still dedups internally after receiving (identical content stored once), it just does not tell the client. Cost: large files in restricted directories get uploaded repeatedly; a bit more traffic.
+2. **Uploads go into the draft's own staging area first** (the `uploads` table), not into any level's real prefix. Each draft has its own staging area, invisible to other drafts; "does the server have this content" is never answered across drafts (see D12 in docs/DECISIONS.md).
+3. **Content is attached to a path only when changes are submitted**; only then is the level known, and the content is archived from staging into that level's prefix. This removes the upload ordering problem.
+4. **Content can be read only via "path + version"** (13.3); there is no endpoint that fetches content by hash.
+5. Errors leak nothing: uploading content that already exists elsewhere returns exactly the same as uploading new content. Whether response time differs because of internal dedup, and whether that can be used to probe, is to be confirmed (the restricted level could always take the full write path to remove the difference).
 
-v0.1 只有一个级别，`uploads:check` 照实回答。
+v0.1 has only one level, so `uploads:check` answers truthfully.
 
-## 13.6 审计：记什么、存哪
+## 13.6 Audit: what to record and where
 
-| 什么 | 记哪些字段 | 存哪 | 保留 |
+| What | Fields | Where | Retention |
 |---|---|---|---|
-| 写和管理操作 | 时间、钥匙编号、主体、代谁写、会话号、agent 种类、模型、账号类型、工单、动作（建草稿、交改动、合入、批评审、改规则、签发和撤销钥匙、彻底删除、冻结线…）、目标（线、草稿、修订、路径列表）、幂等键、结果码、前一条哈希、本条哈希 | PG `audit_log`（13.7） | 长期 |
-| 读操作明细 | 谁、哪把钥匙、哪个会话、哪个版本、哪些路径、多少字节 | 每小时一个 JSONL 压缩文件写进对象存储 | 180 天（可调） |
-| 读操作汇总 | `read_audit_hourly(hour, principal, agent_session, prefix, classification, files, bytes)` | PG（v0.1 不建，D25） | 2 年 |
+| Write and admin ops | Time, key ID, principal, on behalf of, session ID, agent kind, model, account type, ticket, action (create draft, submit changes, merge, approve review, change rules, issue and revoke keys, purge, freeze a line…), target (line, draft, revision, path list), Idempotency-Key, result code, previous hash, this entry's hash | PG `audit_log` (13.7) | Long term |
+| Read op details | Who, which key, which session, which version, which paths, how many bytes | One compressed JSONL file per hour in object storage | 180 days (adjustable) |
+| Read op rollup | `read_audit_hourly(hour, principal, agent_session, prefix, classification, files, bytes)` | PG (not created in v0.1, D25) | 2 years |
 
-- **读明细不进 PG**：按设计目标，峰值每秒几百次读（第 17.1 节第⑫层压测的量），全进 PG 一天就是几千万行。
-- **告警**：同一身份一小时读的受限文件数超过它过去 14 天同时段的 3 倍；或者读了它从没碰过的受限顶层目录。
-- **能导出**：管理员按时间、主体、前缀导出给安全审查。部署的人如果有统一的审计平台，明细再转一份过去。
-- **被拒的写入也记**（`result = 2`，带 `error_code`），这样有人在试探权限能看出来（D18）。
-- **v0.1**：只做写和管理操作的记录和哈希链，读审计、告警在后面。
-- **配了「只保留最近几版」的路径照样每次写都记**（6.13）：操作记录证明「谁做过什么」，和内容留不留无关。每个变更集一条，量取决于这类路径写得多勤；内容没变的写入不出版本，但操作记录照记一条，`result = 3`「无改动」（7.14）。回收作业每批再记一条 `retention.prune`（13.11）。不改成只记汇总（见 docs/DECISIONS.md 的 D33）。
+- **Read details do not go into PG**: per the design targets, peaks of several hundred reads per second (the load-test volume of layer ⑫ in section 17.1); putting them all in PG would mean tens of millions of rows a day.
+- **Alerts**: one identity reads more restricted files in an hour than 3× its count for the same hour over the past 14 days; or it reads a restricted top-level directory it has never touched.
+- **Exportable**: admins export by time, principal and prefix for security review. If the deployer has a central audit platform, details are forwarded there too.
+- **Rejected writes are recorded too** (`result = 2`, with `error_code`), so permission probing is visible (D18).
+- **v0.1**: only the write and admin op records and the hash chain; read audit and alerts come later.
+- **Paths set to "keep only the last few versions" are still recorded on every write** (6.13): the audit log proves "who did what", unrelated to whether content is kept. One entry per changeset; volume depends on how often such paths are written. A write with unchanged content creates no version, but the audit log still records one entry with `result = 3` "unchanged" (7.14). The prune job also records one `retention.prune` per batch (13.11). We do not switch to recording only rollups (see D33 in docs/DECISIONS.md).
 
-## 13.7 操作记录哈希链和 hum audit verify
+## 13.7 Audit log hash chain and hum audit verify
 
-学 Lit：每条操作记录带上前一条的哈希，串成一条链，事后有人改了中间某条能查出来。
+Borrowed from Lit: each audit entry carries the previous entry's hash, forming a chain, so tampering with an entry in the middle is detectable afterwards.
 
-表和 `migrations/0001_init.sql` 一致（v0.1 不分区，见 docs/DECISIONS.md 的 D18）：
+The table matches `migrations/0001_init.sql` (no partitioning in v0.1, see D18 in docs/DECISIONS.md):
 
 ```sql
 CREATE TABLE audit_log (
@@ -219,83 +219,83 @@ CREATE TABLE audit_chain_head (
 );
 ```
 
-会话之外的来源字段（agent 种类、模型、账号类型、工单）不在操作记录里重复存：按 `key_id` 查钥匙表就有，合入的那几样也抄在变更集上。
+Provenance fields other than the session (agent kind, model, account type, ticket) are not duplicated in the audit log: they are in the key table via `key_id`, and the ones relevant to merges are also copied onto the changeset.
 
-怎么写一条：
+Writing one entry:
 
-1. 和业务写入在同一个事务里：`SELECT … FROM audit_chain_head FOR UPDATE` 拿到上一条的编号和哈希。编号不用数据库序列，序列会跳号。
-2. 本条 `id` = 上一条 + 1；`hash` = sha256(上一条哈希 ‖ 本条按固定格式写成的文本)。固定格式叫 `hum-audit-v1`，写在 `internal/core/admin.go` 的注释里：一行一个字段、按固定顺序（id、时间、主体、钥匙、代谁、会话、动作、目标、结果、错误码、幂等键），时间统一成 UTC 微秒，空值写 `-`，`detail` 只取它规范 JSON（键按字节排序、不带多余空白）的 sha256。第一条的「上一条哈希」是 32 个零字节。
-3. 写本条，更新 `audit_chain_head`，和业务写入一起提交。业务失败、记录也不留；记录失败、业务也回滚。
+1. In the same transaction as the business write: `SELECT … FROM audit_chain_head FOR UPDATE` to get the previous entry's ID and hash. IDs do not use a database sequence, because sequences skip numbers.
+2. This entry's `id` = previous + 1; `hash` = sha256(previous hash ‖ this entry as text in a fixed format). The fixed format is called `hum-audit-v1` and is documented in a comment in `internal/core/admin.go`: one field per line in a fixed order (id, time, principal, key, on behalf of, session, action, target, result, error code, Idempotency-Key), times normalized to UTC microseconds, empty values written as `-`, and for `detail` only the sha256 of its canonical JSON (keys sorted by bytes, no extra whitespace). The first entry's "previous hash" is 32 zero bytes.
+3. Write the entry, update `audit_chain_head`, and commit together with the business write. If the business write fails, no entry remains; if the entry fails, the business write rolls back.
 
-代价：所有写操作都要抢 `audit_chain_head` 这一行（锁住大约 1 毫秒）。按设计目标的量（每秒最多十来次合入，第 16.8 节），抢一行不是问题，和「合入只对主线那一行做比较并交换」是同一个判断。真成了瓶颈，再按月份分区，或者按顶层目录分成几条链（建议，现在不做）。
+Cost: every write op contends for the `audit_chain_head` row (locked about 1 ms). At the design target volume (at most a dozen or so merges per second, section 16.8), contending for one row is not a problem; it is the same judgment as "merge does only one compare-and-swap on the mainline row". If it really becomes a bottleneck, partition by month, or split into several chains by top-level directory (proposal, not done now).
 
-`hum audit verify` 怎么查：
+How `hum audit verify` checks:
 
-1. 从第一条（或者从最近一个已核对过的锚点，见 13.10）开始，按 `id` 顺序读。
-2. 每条重算 `hash`，和库里存的比；再看本条 `prev_hash` 是不是等于上一条的 `hash`；再看编号有没有跳；最后看 `audit_chain_head` 和最后一条对不对得上。
-3. 第一处对不上就停，输出 JSON：哪一条（编号、时间、动作）、哪一项对不上（`content_changed` 本条内容被改 / `chain_broken` 链断了 / `gap` 中间少了几条 / `head_mismatch` 链头对不上）。这就是第十九节验收清单第 17 条：「手动改库里一条操作记录，`hum audit verify` 报出是哪条」。
-4. 同一条命令顺带核各条线的变更集哈希链（13.10），加 `--audit-only` 只查操作记录。
+1. Read in `id` order from the first entry (or from the latest verified anchor, see 13.10).
+2. For each entry, recompute `hash` and compare with the stored one; check that this entry's `prev_hash` equals the previous entry's `hash`; check that IDs do not skip; finally check that `audit_chain_head` matches the last entry.
+3. Stop at the first mismatch and output JSON: which entry (ID, time, action), and which check failed (`content_changed` the entry's content was changed / `chain_broken` the chain is broken / `gap` entries are missing / `head_mismatch` the chain head does not match). This is item 17 of the acceptance checklist in design section 19: "manually edit an audit entry in the database; `hum audit verify` reports which one".
+4. The same command also verifies each line's changeset hash chain (13.10); add `--audit-only` to check only the audit log.
 
-> 单纯的哈希链只防「改了一条没改后面的」。能直接改库的人可以把某条之后的整段链全部重算一遍，`verify` 就查不出来。所以还要 13.10 的两件事：每天把链头写到库外面；以后可以改成带密钥的哈希（Lit 用的是 HMAC-SHA256），密钥不放库里。
+> A plain hash chain only catches "changed one entry without changing the rest". Someone with direct database access can recompute the whole chain after some entry, and `verify` will not catch it. Hence the two measures in 13.10: write the chain head outside the database daily; later, optionally switch to a keyed hash (Lit uses HMAC-SHA256) with the key kept out of the database.
 
-## 13.8 密钥扫描
+## 13.8 Secret scanning
 
-v0.1 不做。之后：
+Not in v0.1. Later:
 
-| 什么时候扫 | 扫到了怎么办 |
+| When to scan | What happens on a hit |
 |---|---|
-| 文本内容上传时，同步扫 | 内容标成「疑似密钥」：可以存进草稿（agent 能接着改掉它），但合不进任何线（`SECRET_BLOCKED`）；管理员确认是误报才放行（标成「已放行」）。同时发事件通知提交人和它的 agent 会话 |
-| 合入时自动合并出的新内容 | 三方合并、只追加合并生成的内容是服务端新造的，没人看过，**一律重扫**（另一个 agent 指出的第 2 条硬伤）。扫到就整个草稿退回「有冲突」状态，不合入 |
-| 导入 git 旧历史时 | 扫一遍，出报告，不拦（旧内容早就在原来的 git 里了，hum 只负责提示） |
-| 规则更新后 | 可选：对主线最新版本全量重扫一遍，出报告 |
+| Synchronously, when text content is uploaded | The content is marked "suspected secret": it can be stored in a draft (the agent can keep editing to remove it), but cannot merge into any line (`SECRET_BLOCKED`); it is released only after an admin confirms a false positive (marked "released"). An event also notifies the submitter and their agent session |
+| New content produced by auto-merge at merge time | Content produced by three-way or append-only merge is newly created by the server and unseen by anyone, so it is **always rescanned** (the 2nd critical flaw pointed out by another agent). On a hit the whole draft goes back to "conflicted" and is not merged |
+| When importing old git history | Scan once and produce a report, do not block (old content already lives in the original git; hum only warns) |
+| After rules are updated | Optional: rescan the latest mainline version in full and produce a report |
 
-扫什么：常见令牌格式（各家云服务的访问钥匙、常见平台的 token、私钥文件开头那一行）+ 高熵字符串（一串看起来很随机的字符）+ 部署的人自己加的规则。`blobs.scan_state` 的取值：0 未扫（v0.1 一直是它）/ 1 排队待扫 / 2 干净 / 3 疑似密钥 / 4 已放行。合入前检查要求草稿里每份新内容都是「干净」或「已放行」。
+What is scanned: common token formats (cloud providers' access keys, common platform tokens, the first line of private key files) + high-entropy strings (strings that look random) + rules the deployer adds. Values of `blobs.scan_state`: 0 not scanned (always this in v0.1) / 1 queued / 2 clean / 3 suspected secret / 4 released. The pre-merge check requires every new content in the draft to be "clean" or "released".
 
-## 13.9 彻底删除
+## 13.9 Purge
 
-v0.1 不做。git 里一旦提交了密钥或个人信息，很难真删掉；hum 要做到「内容可以被彻底抹掉、留下删除记录、历史的哈希链不断」。
+Not in v0.1. Once a secret or personal data is committed to git, it is hard to truly delete. hum aims for "content can be wiped completely, a deletion record is kept, and the history hash chain stays intact".
 
-| 步骤 | 做什么 |
+| Step | What it does |
 |---|---|
-| ① 管理员发起 | `POST /admin/purge`，写明原因；带幂等键；记一条审计 |
-| ② 找出所有引用 | 哪些变更集、草稿修订、快照包、派生数据、冷备 git bundle 用到这份内容（按 sha256 查 `changeset_files`、`draft_files`、`path_versions`） |
-| ③ 删对象存储里的内容 | 所有级别前缀下的这份都删；开了版本保留的桶要连历史版本一起删 |
-| ④ 留记录 | `blobs.purged_at` 打标记，只留这一行（大小、git sha1、谁删的、为什么） |
-| ⑤ 作废缓存 | 发 `blob.purged` 事件；各实例内存缓存、客户端本机缓存收到后删掉这份；相关快照包、派生数据重做 |
-| ⑥ 之后再读 | 读到这个路径这个版本时返回 410 `PURGED`（「已彻底删除」的占位），带删除时间和记录编号 |
+| ① Admin starts it | `POST /admin/purge` with a reason; with an Idempotency-Key; records one audit entry |
+| ② Find all references | Which changesets, draft revisions, snapshot bundles, derived data and cold-backup git bundles use this content (look up by sha256 in `changeset_files`, `draft_files`, `path_versions`) |
+| ③ Delete content from object storage | Delete the copy under every level prefix; for buckets with versioning, delete the old versions too |
+| ④ Keep a record | Mark `blobs.purged_at`, keeping only this row (size, git sha1, who deleted, why) |
+| ⑤ Invalidate caches | Emit a `blob.purged` event; instance memory caches and client local caches drop the content on receipt; affected snapshot bundles and derived data are rebuilt |
+| ⑥ Later reads | Reading this path at this version returns 410 `PURGED` (a "purged" placeholder), with the deletion time and record ID |
 
-- **变更日志本身不改**：变更集记的是内容的哈希，不是内容，所以删内容不影响哈希链，历史照样能核对。
-- **对导出历史的影响**：
-  - hum 自己能继续算出原来的 git 提交号：git 的目录树哈希只需要每个文件的 git sha1，而 `blobs` 那一行留着它。所以 `git_map`、旧链接、「同样的历史每次导出哈希都一样」都不受影响。
-  - 但已经推到外部 git 远端（比如 GitHub）、或者打进冷备 git bundle 的那份内容，hum 删不掉：那是一份完整的 git 历史，要删就得改写历史、提交号全变。hum 给出操作步骤（受影响的提交列表、用 `git filter-repo` 一类工具怎么改写），由人单独走流程。
-  - 删除以后再做完整导出，这个对象拿不出来了。是导出一个「缺对象」的 git 仓，还是换成占位内容（从那个提交往后提交号全变），待定；倾向前者加一份说明文件，保住提交号。
-  - 冷备 git bundle：删除后重打受影响的那几份。
-- 接入方如果是从某个 git 托管平台（比如 GitLab、GitHub）迁过来的，迁移期还留着原平台上的旧仓或存档，那里的同一份内容 hum 也删不掉，由接入方按原平台的办法处理（改写历史或删存档）。
+- **The change log itself is not altered**: changesets record content hashes, not content, so deleting content does not affect the hash chain; history can still be verified.
+- **Effect on exported history**:
+  - hum can still compute the original git commit hashes: git tree hashes need only each file's git sha1, and the `blobs` row keeps it. So `git_map`, old links and "the same history always exports the same hashes" are unaffected.
+  - But content already pushed to an external git remote (e.g. GitHub) or packed into a cold-backup git bundle cannot be deleted by hum: that is a complete git history, and deleting means rewriting history and changing all commit hashes. hum provides the steps (the list of affected commits, how to rewrite with a tool like `git filter-repo`), and a person runs that process separately.
+  - After a purge, a full export can no longer produce this object. Whether to export a git repo with a "missing object", or substitute placeholder content (changing all commit hashes from that commit on), is open; leaning toward the former plus an explanatory file, to keep commit hashes.
+  - Cold-backup git bundles: rebuild the affected ones after a purge.
+- If an adopter migrated from a git hosting platform (e.g. GitLab, GitHub) and still has the old repo or archive there during migration, hum cannot delete the same content there either; the adopter handles it the original platform's way (rewrite history or delete the archive).
 
-## 13.10 防篡改
+## 13.10 Tamper evidence
 
-- **变更集哈希链**：每条线上每个变更集的哈希 = sha256(父变更集哈希 ‖ 这个变更集的元数据 ‖ 按路径排好序的文件列表（路径、操作、改前哈希、改后哈希、权限位）)，编码叫 `hum-changeset-v1`，存在 `changesets.hash`，线头存在 `refs.head_hash`。改了历史上任何一个变更集，后面所有的哈希都对不上。
-- **保留策略回收不破坏链**：回收只删区间行和内容，变更集和每个变更集的文件清单（只有哈希）一行不删，所以变更集哈希链和 `hum audit verify` 照样从头核到尾（13.11、docs/DECISIONS.md 的 D33）。
-- **每天写一次锚点**：每天把各条线的头哈希、操作记录链的最新编号和哈希，写成一条审计记录，同时写到库外面一份（建议：对象存储里开了版本保留的一个文件，或者推给一个订阅了 `audit.anchor` 事件的外部接收方）。事后能核对历史有没有被人直接改库：库里的链就算被整段重算，也对不上库外的锚点。部署方有统一的审计平台的，同步一份过去。
-- **以后可选：带密钥的哈希**。把 sha256 换成 HMAC-SHA256，密钥只在 humd 的配置里、不进库。能改库但拿不到配置的人就算不出新的链。代价：密钥丢了就核不了旧链，要轮换策略。v0.1 用普通 sha256，够验收第 17 条。
-- **导出时核对**：每次导出 git 提交，用区间表重算的目录树哈希必须等于导出的目录树哈希（第十六节的校验作业）。
+- **Changeset hash chain**: the hash of each changeset on each line = sha256(parent changeset hash ‖ this changeset's metadata ‖ its file list sorted by path (path, op, hash before, hash after, mode bits)). The encoding is called `hum-changeset-v1`, stored in `changesets.hash`, with the line head in `refs.head_hash`. Change any changeset in history and every later hash breaks.
+- **Retention pruning does not break the chain**: pruning deletes only interval rows and content; changesets and each changeset's file list (hashes only) are never deleted, so the changeset hash chain and `hum audit verify` still verify from start to end (13.11, D33 in docs/DECISIONS.md).
+- **A daily anchor**: every day, write each line's head hash and the audit chain's latest ID and hash as an audit entry, and also write a copy outside the database (proposal: a file in versioned object storage, or push to an external receiver subscribed to the `audit.anchor` event). This lets you check afterwards whether history was edited directly in the database: even if the chain in the database is recomputed wholesale, it will not match the anchor outside. Deployers with a central audit platform send a copy there.
+- **Optional later: a keyed hash**. Replace sha256 with HMAC-SHA256, with the key only in humd's config and never in the database. Someone who can edit the database but cannot get the config cannot compute a new chain. Cost: lose the key and you cannot verify the old chain, so a rotation policy is needed. v0.1 uses plain sha256, which is enough for acceptance item 17.
+- **Verify on export**: for every exported git commit, the tree hash recomputed from the interval tables must equal the exported tree hash (the verification job in design section 16).
 
-## 13.11 保留策略和审计、彻底删除
+## 13.11 Retention, audit and purge
 
-「只保留最近几版」（6.13）也会让内容消失，所以要说清它和审计、彻底删除的关系。
+"Keep only the last few versions" (6.13) also makes content disappear, so its relation to audit and purge needs spelling out.
 
-| 对比项 | 彻底删除（13.9） | 保留策略回收（6.13） |
+| Aspect | Purge (13.9) | Retention pruning (6.13) |
 |---|---|---|
-| 谁发起 | 管理员手动发起，写明原因 | 仓里 `.hum/merge.yaml` 的 `retention:` 段，后台作业自动按规则做；规则本身的改动要人批（v0.1 要带 `admin` 的钥匙才能合，D30） |
-| 删什么 | 某一份内容，不管在哪个路径、哪个版本，**包括当前版本** | 只删配了策略的路径上、超出保留范围的旧版本；当前版本、开着的草稿的基线版本、绿线和标签指的版本不删 |
-| 为什么 | 内容本身不该存在（密钥、个人信息） | 内容没问题，只是旧版本没人看，不值得一直存 |
-| 之后读到 | 410 `PURGED`，带删除记录编号 | 410 `VERSION_PRUNED`，带最早还在的版本 |
-| 区间表 | 不动，只是内容那一行打 `purged_at` | 删掉旧区间行，换成 `pruned_ranges` 一行 |
-| 客户端缓存、外部副本 | 发事件让各处删掉，外部 git 远端要人单独改写历史 | 不追着删：本机已有的旧内容照样能用；这类路径默认不导出到 git，外部本来就没有（12.11） |
-| 变更日志和哈希链 | 不改 | 不改 |
-| 操作记录 | 一条 `purge`，带原因 | 每批一条 `retention.prune`：仓、用的哪套规则、多少路径、多少行、多少字节、这批区间清单的 sha256；具体哪些区间被回收，查 `pruned_ranges` |
+| Who starts it | An admin, manually, with a reason | The `retention:` section of the repo's `.hum/merge.yaml`; a background job applies it automatically. Changes to the rules themselves need human approval (in v0.1 only a key with `admin` can merge them, D30) |
+| What is deleted | One piece of content, at any path and any version, **including the current version** | Only old versions beyond the retention window on paths with a policy; the current version, the base versions of open drafts, and versions pointed to by the green line and tags are kept |
+| Why | The content should not exist at all (secrets, personal data) | The content is fine; old versions just are not read and not worth keeping forever |
+| Later reads | 410 `PURGED`, with the deletion record ID | 410 `VERSION_PRUNED`, with the earliest remaining version |
+| Interval tables | Untouched; only the content row gets `purged_at` | Old interval rows are deleted and replaced by one `pruned_ranges` row |
+| Client caches, external copies | An event tells every place to delete; external git remotes need a separate manual history rewrite | Not chased: old content already local stays usable; these paths are not exported to git by default, so there are no external copies (12.11) |
+| Change log and hash chain | Unchanged | Unchanged |
+| Audit log | One `purge` entry, with the reason | One `retention.prune` per batch: repo, which rule set, how many paths, rows and bytes, and the sha256 of this batch's interval list; which intervals were pruned is in `pruned_ranges` |
 
-- **两者可以叠加**：一份内容同时被回收和被彻底删除，读到时按彻底删除报（`PURGED` 优先），因为那是更强的结论。
-- **审计员要核「某个旧版本当时是什么内容」**：配了策略的路径过了保留期就核不了内容，只能核「谁在什么时候改过、改前改后的哈希」。这是配策略时就接受的代价；需要长期留内容的路径别配（比如评审签字过的文档）。哪些路径能配，由各部署自己定。
-- **保密级别升级**：目录从内部升到受限时要把这个目录的内容复制到新级别下（13.4）。已经回收的旧版本不用搬，回收反而让升级要搬的量变少。
-- **受限目录**：`retention.prune` 操作记录里不写受限目录的原始路径，只写数量和清单哈希；`GET /retention` 对没权限读这个路径的人回 404，和读文件一样（13.5）。
+- **They can stack**: if a piece of content is both pruned and purged, reads report the purge (`PURGED` wins), since that is the stronger conclusion.
+- **An auditor who needs "what was the content of an old version"**: on paths with a policy, past the retention window the content cannot be verified, only "who changed it when, and the hashes before and after". That cost is accepted when the policy is set; paths whose content must be kept long term (e.g. documents signed off in review) should not have one. Each deployment decides which paths may have one.
+- **Raising the confidentiality level**: when a directory goes from internal to restricted, its content must be copied under the new level (13.4). Old versions already pruned need not move; pruning actually reduces what an upgrade has to move.
+- **Restricted directories**: the `retention.prune` audit entry does not record raw paths of restricted directories, only counts and the list hash. `GET /retention` returns 404 to anyone without read permission on the path, same as reading a file (13.5).

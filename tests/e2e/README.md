@@ -1,16 +1,16 @@
-# tests/e2e：v0.1 验收清单第 1～17 条
+# tests/e2e: v0.1 acceptance items 1-17
 
-设计稿 19.7 的第 1～17 条，一条一个 Go 测试（`TestRow01Deploy` … `TestRow17AuditTamper`），一条命令跑完，每条输出打勾、失败原因或跳过原因。每条用到的接口和表见 [docs/acceptance.md](../../docs/acceptance.md)。第 18 条（自举）靠人看；第 19、20 条（压测）另有命令（issue #32）。
+Items 1-17 from design section 19.7, one Go test per item (`TestRow01Deploy` … `TestRow17AuditTamper`), run with one command. Each item prints a check mark, the failure reason, or the skip reason. See [docs/acceptance.md](../../docs/acceptance.md) for the APIs and tables each item uses. Item 18 (self-hosting) is checked by people; items 19 and 20 (load tests) have their own commands (issue #32).
 
-## 怎么跑
+## How to run
 
 ```sh
-tests/e2e/run.sh                    # 在 55441 端口起一个临时 PG，进程内起 humd，跑完停掉 PG
-tests/e2e/run.sh -run 'Row0[5-7]'   # 后面的参数原样交给 go test
-tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
+tests/e2e/run.sh                    # start a temporary PG on port 55441, start humd in-process, stop PG when done
+tests/e2e/run.sh -run 'Row0[5-7]'   # extra arguments are passed to go test as is
+tests/e2e/run.sh -race              # enable the race detector for the in-process server
 ```
 
-输出长这样（每条一行，下面一行是原因或核过的内容，`note:` 是不影响结论的发现）：
+Output looks like this (one line per item; the line below is the reason or what was verified; `note:` is a finding that does not affect the verdict):
 
 ```
  5  ✓     write and merge: draft, write, submit, main +1
@@ -19,35 +19,35 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
           partial: two exports ... give the same 3 commit ids; missing: ... RecordExport is a stub ...
 ```
 
-最后一段 `worked around in setup` 列出为了让各条能跑、在进程内绕过去的缺口（比如还没有 `POST /repos`）。完整日志的位置打印在最后一行。有一条失败时退出码非零。
+The final `worked around in setup` section lists gaps that were bypassed in-process so the items could run (e.g. there is no `POST /repos` yet). The location of the full log is printed on the last line. The exit code is non-zero if any item fails.
 
-## 对着哪个服务端
+## Which server it runs against
 
-| 设了什么 | 服务端 |
+| What is set | Server |
 |---|---|
-| `HUM_E2E_URL` + `HUM_E2E_ADMIN_KEY` | 已经在跑的 humd（真部署）。第 17 条要改库，再设 `HUM_E2E_PG_DSN`（那个 humd 用的库） |
-| `HUM_TEST_PG_DSN` | 在这个 PG 上建一个新库 `hum_e2e_<随机>`，进程内起 humd（`internal/testserver`），跑完删库 |
-| 都没设 | `run.sh` 用 `scripts/dev-pg.sh` 起临时 PG：端口 `HUM_DEV_PG_PORT`（默认 55441），目录 `HUM_DEV_PG_DIR`（默认 `/tmp/hum-e2e-pg`），跑完停掉；设 `HUM_E2E_KEEP_PG=1` 不停 |
+| `HUM_E2E_URL` + `HUM_E2E_ADMIN_KEY` | An already running humd (a real deployment). Item 17 modifies the database, so also set `HUM_E2E_PG_DSN` (the database that humd uses) |
+| `HUM_TEST_PG_DSN` | Creates a new database `hum_e2e_<random>` on this PG, starts humd in-process (`internal/testserver`), drops the database when done |
+| Neither | `run.sh` starts a temporary PG with `scripts/dev-pg.sh`: port `HUM_DEV_PG_PORT` (default 55441), directory `HUM_DEV_PG_DIR` (default `/tmp/hum-e2e-pg`), stopped when done; set `HUM_E2E_KEEP_PG=1` to keep it running |
 
-其它变量：`HUM_BIN` 用现成的 `hum` 二进制（默认现编 `./cmd/hum`）；`HUM_E2E_IMPORT_REPO` 给第 3 条换一个本地 git 仓当导入源（要完整历史，比如 hum 自己的克隆；默认在临时目录造一个小仓）；`HUM_E2E_IMPORT_BRANCH` 指定第 3 条导入源的哪个分支（不设就导源仓的默认分支；源仓 HEAD 是游离的，比如 CI 里的检出，没有默认分支，要设这个）；`HUM_E2E_SERVER_LOG=1` 把进程内服务端的日志打到 stderr；`HUM_E2E_REPORT` 是结果表写到哪个文件（`run.sh` 自己设）。
+Other variables: `HUM_BIN` uses an existing `hum` binary (by default `./cmd/hum` is built fresh); `HUM_E2E_IMPORT_REPO` gives item 3 a different local git repo as the import source (needs full history, e.g. a clone of hum itself; by default a small repo is created in a temp directory); `HUM_E2E_IMPORT_BRANCH` picks which branch of the item 3 import source to import (if unset, the source repo's default branch; a source repo with a detached HEAD, such as a CI checkout, has no default branch and needs this set); `HUM_E2E_SERVER_LOG=1` prints the in-process server's logs to stderr; `HUM_E2E_REPORT` is the file the results table is written to (`run.sh` sets it itself).
 
-直接 `go test ./tests/e2e/` 也行：不设上面任何一个变量，所有条都跳过，不连库、不编 `hum`。
+Running `go test ./tests/e2e/` directly also works: with none of the variables above set, every item is skipped, with no database connection and no `hum` build.
 
-## 三种结果怎么读
+## How to read the three results
 
-- **✓**：按 19.7「怎么验」那一列验过了，用的是用户会用的入口（`hum` 命令、`hum mcp`、HTTP 接口）。
-- **✗**：哪里不对，原因写在下一行。
-- **skip**：缺东西没法验完。以 `partial:` 开头的，是行为已经验过（列在 `missing:` 前面），只是用户入口还没做（列在 `missing:` 后面，写明是哪个 PR 或 issue）；这时测试会在进程内直接调核心层或存储层把行为验掉，所以核心层坏了照样报 ✗。等入口做好，测试会发现路由已经在了，提示把这一条改成走路由。
+- **✓**: verified per the "how to verify" column of 19.7, using the entry points users use (`hum` commands, `hum mcp`, HTTP API).
+- **✗**: something is wrong; the reason is on the next line.
+- **skip**: something is missing, so the item cannot be fully verified. Lines starting with `partial:` mean the behavior was verified (listed before `missing:`), but the user entry point does not exist yet (listed after `missing:`, naming the PR or issue). In that case the test calls the core or storage layer in-process to verify the behavior, so a broken core layer still reports ✗. Once the entry point exists, the test notices the route is there and prompts you to switch the item to go through the route.
 
-## 进程内的服务端
+## The in-process server
 
-`internal/testserver` 把现有的包按 humd 的样子接起来：`store.Open` + `store.Migrate`（新库）→ `store.FSStore`（临时目录，`/_objects/` 下发签名下载）→ `store.ULIDs` → `merge.Merger` → `events.Dispatcher`（核心层提交后叫醒它，`store.Listener` 听 `hum_events` 也叫醒它；推送前按订阅钥匙的路径过滤，`store.KeyAccess`）→ `store.EventsAPI`（`GET /events`、`/webhooks`）→ `gitbridge.Runner` 加 `store.JobStore`（`/imports`、`/exports`，任务存 `bridge_jobs`）→ `pgcore.Service` → `api.Server` 挂在 `httptest.Server` 上，第一把管理员钥匙用 `Bootstrap` 发。它不是 `cmd/humd`（issue #23）。三处只适合测试：webhook 签名密钥明文存（`store.PlainSecrets`，humd 用 `HUM_MASTER_KEY` 的密钥盒）；webhook 地址允许 http；每次一个新库，关的时候删掉。
+`internal/testserver` wires the existing packages together the way humd does: `store.Open` + `store.Migrate` (new database) → `store.FSStore` (temp directory, serves signed downloads under `/_objects/`) → `store.ULIDs` → `merge.Merger` → `events.Dispatcher` (woken by the core layer after commit, and by `store.Listener` listening on `hum_events`; filters by the subscribing key's paths before pushing, `store.KeyAccess`) → `store.EventsAPI` (`GET /events`, `/webhooks`) → `gitbridge.Runner` plus `store.JobStore` (`/imports`, `/exports`, jobs stored in `bridge_jobs`) → `pgcore.Service` → `api.Server` mounted on an `httptest.Server`, with the first admin key issued by `Bootstrap`. It is not `cmd/humd` (issue #23). Three things are only fit for tests: webhook signing secrets are stored in plain text (`store.PlainSecrets`; humd uses a secret box keyed by `HUM_MASTER_KEY`); webhook URLs may be http; each run uses a new database, dropped on close.
 
-第 3、13 条的导入导出在服务端跑（`POST /imports`、`POST /exports`），源仓和导出用的裸仓都在本机临时目录，所以对着外部 humd 跑时，那个 humd 要能读写这台机器的这些目录。第 3、13、16 条没有对应的 `hum` 命令时会记一条 `note:`，直接调接口。
+Import and export for items 3 and 13 run on the server (`POST /imports`, `POST /exports`), and the source repo and the bare repo used for export are both in local temp directories. So when running against an external humd, that humd must be able to read and write those directories on this machine. When items 3, 13 and 16 have no matching `hum` command, they record a `note:` and call the API directly.
 
-## 注意
+## Caveats
 
-- 第 17 条会手改一条操作记录，而且不改回去（原值已经没了）。对着外部 humd 跑完以后，那个库的 `hum audit verify` 会一直报这条，所以只对测试用的库跑。
-- 第 14 条是纯函数测试，跑的是这份代码里 `internal/merge` 的 90 组标准答案，和对着哪个服务端无关。
-- 第 15 条没有 Claude Code，用 MCP 官方 Go SDK 的客户端经 stdio 跟 `hum mcp` 说话，和 Claude Code 挂上 `hum mcp` 走的是同一条路。
-- 第 13 条推到的是本地的裸仓，没推 GitHub（推 GitHub 要部署时配的凭据，D22）。
+- Item 17 edits one ops log entry by hand and does not change it back (the original value is gone). After running against an external humd, `hum audit verify` on that database will keep reporting this entry, so only run it against a test database.
+- Item 14 is a pure function test, running the 90 golden answers in `internal/merge` from this code, independent of the server.
+- Item 15 has no Claude Code; it uses the official MCP Go SDK client to talk to `hum mcp` over stdio, the same path Claude Code takes when it mounts `hum mcp`.
+- Item 13 pushes to a local bare repo, not GitHub (pushing to GitHub needs credentials configured at deployment, D22).
