@@ -12,7 +12,6 @@ import (
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
-	"github.com/airingursb/hum/internal/core/policy"
 )
 
 // Content is stored by the level of its path (13.4, #118/#130 K-2).
@@ -54,22 +53,34 @@ func levelTestConfig() core.LevelConfig {
 	return lc
 }
 
-// withLevels sets the level config and compiles the policy for repo kb:
-// /kb/vault/ at 3, /kb/secret/ at 2 (restricted), the rest at 1. It
-// stands in for the policy reader until policy_rules are read (4.6).
+// withLevels sets the level config and writes the policy for repo kb:
+// /kb/vault/ at 3, /kb/secret/ at 2 (restricted), the rest at 1, as the
+// next policy set (setPolicy), so the policy reader (readpolicy.go) sees it.
 func (e *env) withLevels() *countingStore {
 	e.t.Helper()
-	lc := levelTestConfig()
 	three, two := core.Level(3), core.Level(2)
-	snap, err := policy.Compile(lc, 1, []core.HumPolicy{{Repo: "kb", Rules: []core.PolicyRule{
-		{Prefix: "/kb/vault/", Level: &three},
-		{Prefix: "/kb/secret/", Level: &two},
-	}}})
-	must(e.t, err)
-	e.svc.levels, e.svc.policy = lc, snap
+	e.svc.levels = levelTestConfig()
+	e.setPolicy("kb", e.nextPolicySeq(), true, nil,
+		core.PolicyRule{Prefix: "/kb/vault/", Level: &three},
+		core.PolicyRule{Prefix: "/kb/secret/", Level: &two})
 	st := &countingStore{memStore: e.obj, writes: map[string]int{}}
 	e.svc.objects = st
 	return st
+}
+
+// nextPolicySeq is one past policy_head.version.
+func (e *env) nextPolicySeq() int64 {
+	e.t.Helper()
+	var v int64
+	must(e.t, e.pool.QueryRow(e.ctx, `SELECT version FROM policy_head WHERE one`).Scan(&v))
+	return v + 1
+}
+
+// topAgent is a /kb/ agent key with max_level 3, so K-3's read masking
+// leaves every level of levelTestConfig visible to it.
+func (e *env) topAgent() core.Caller {
+	e.t.Helper()
+	return e.leveled(3, core.IssueKeyRequest{Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge}})
 }
 
 // blobLevels lists the levels at which content is registered in blobs.
@@ -127,7 +138,7 @@ func TestContentStoredAtPathLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	st := e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent()
 	if got := e.levelsUsed(); !slices.Equal(got, nil) {
 		t.Fatalf("levels_used %v before any blob", got)
 	}
@@ -186,7 +197,7 @@ func TestMergeResultsStoredAtPathLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a, b := e.agent("/kb/"), e.agent("/kb/")
+	a, b := e.topAgent(), e.topAgent()
 
 	base := "a\nb\n"
 	e.commit(a, put("/kb/vault/log.md", base))
@@ -224,7 +235,8 @@ func TestStagingLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	snap := e.svc.policy
+	snap, err := e.svc.Policy(e.ctx)
+	must(t, err)
 	for _, c := range []struct {
 		scope []string
 		want  core.Level
@@ -275,7 +287,7 @@ func TestConstantTimeArchive(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	st := e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent()
 
 	x := "restricted note\n"
 	d := e.open(a, "secret", "/kb/secret/")
@@ -364,7 +376,7 @@ func TestUploadCheckDoesNotProbeOtherLevels(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent()
 	secret, vault, internal := "the restricted contract\n", "the vault note\n", "an internal note\n"
 	e.commit(a, put("/kb/secret/contract.md", secret))
 	e.commit(a, put("/kb/vault/note.md", vault))
@@ -397,7 +409,7 @@ func TestNewBlobOnlyFromOwnUploads(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent()
 	secret, vault, internal := "the restricted contract\n", "the vault note\n", "an internal note\n"
 	e.commit(a, put("/kb/secret/contract.md", secret))
 	e.commit(a, put("/kb/vault/note.md", vault))
@@ -506,7 +518,7 @@ func TestReadUsesPathLevelCopy(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent()
 	x := "kept at two levels\n"
 	e.commit(a, put("/kb/pub.md", x), put("/kb/vault/a.md", x))
 	e.wantStored(h(x), x, 1, 3)
@@ -525,7 +537,7 @@ func TestCopyFromArchivesAtDestLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent()
 	x := "vault only\n"
 	e.commit(a, put("/kb/vault/a.md", x))
 	d := e.open(a, "copy")
@@ -582,7 +594,7 @@ func TestCopyFromToConstantTimeLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	st := e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent()
 	x := "internal, then restricted\n"
 	e.commit(a, put("/kb/docs/a.md", x))
 	e.commit(a, core.Change{Path: "/kb/secret/a.md", Op: core.OpAdd, CopyFrom: &core.CopySource{Path: "/kb/docs/a.md", Version: "main"}})
@@ -606,18 +618,14 @@ func TestMergeArchivesAtLevelCurrentAtMerge(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent()
 	x := "written at 1, merged at 3\n"
 	d := e.open(a, "late")
 	w := e.write(a, d.Draft.ID, 0, put("/kb/docs/a.md", x))
 	e.wantStored(h(x), x, 1)
 	three := core.Level(3)
-	snap, err := policy.Compile(e.svc.levels, 1, []core.HumPolicy{{Repo: "kb", Rules: []core.PolicyRule{
-		{Prefix: "/kb/docs/", Level: &three},
-	}}})
-	must(t, err)
-	e.svc.policy = snap
-	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+	e.setPolicy("kb", e.nextPolicySeq(), true, nil, core.PolicyRule{Prefix: "/kb/docs/", Level: &three})
+	_, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
 	must(t, err)
 	e.wantStored(h(x), x, 1, 3)
 }

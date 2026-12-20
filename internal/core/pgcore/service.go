@@ -78,13 +78,14 @@ type Service struct {
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
 
-	// levels is the deployment level config; policy is the snapshot that
-	// Policy returns (levels_stub.go).
+	// levels is the deployment level config (Config.Levels).
 	levels core.LevelConfig
-	policy core.PolicySnapshot
 	// levelsUsed caches levels known to be in levels_used (core.Level ->
 	// true), so each level is inserted once per process (blobs.go).
 	levelsUsed sync.Map
+	// policy caches the compiled policy keyed by policy_head.version
+	// (readpolicy.go, 13.3).
+	policy policyCache
 }
 
 var _ core.Service = (*Service)(nil)
@@ -117,11 +118,10 @@ func New(cfg Config) (*Service, error) {
 	if cfg.Levels != nil {
 		s.levels = *cfg.Levels
 	}
-	snap, err := policy.Compile(s.levels, 0, nil)
-	if err != nil {
+	// Reject a bad level config at start, not on the first request.
+	if _, err := policy.Compile(s.levels, 0, nil); err != nil {
 		return nil, fmt.Errorf("pgcore: level config: %w", err)
 	}
-	s.policy = snap
 	return s, nil
 }
 

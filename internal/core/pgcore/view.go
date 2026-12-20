@@ -167,8 +167,35 @@ func (s *Service) ownsDraft(ctx context.Context, tx q, c core.Caller, d draftRow
 }
 
 // canSeeDraft: the owner (ownsDraft), or a key with merge on every path of
-// the draft (declared scope and changed files), or an admin.
+// the draft (declared scope and changed files), or an admin; and in every
+// case the caller may read every one of those paths by level and agent
+// condition under the current policy (D43, 4.5 of #118). A draft that fails
+// the level check is "not found" like any other draft the caller cannot
+// see: its title and scope would tell where restricted work goes on. Admin
+// does not raise the level (Q4).
 func (s *Service) canSeeDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
+	ok, err := s.canSeeDraftPaths(ctx, tx, c, d)
+	if err != nil || !ok {
+		return false, err
+	}
+	ra, err := s.readAuthOn(ctx, tx, c)
+	if err != nil {
+		return false, err
+	}
+	files, err := s.draftPaths(ctx, tx, d.id)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range append(slices.Clone(d.scope), files...) {
+		if !ra.levelOnly(p) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// canSeeDraftPaths is canSeeDraft before levels: ops and key paths only.
+func (s *Service) canSeeDraftPaths(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
 	if hasOp(c, core.OpAdmin) {
 		return true, nil
 	}
