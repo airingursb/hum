@@ -37,6 +37,7 @@ type bundleEnv struct {
 	objects *store.LevelRouter
 	dirs    levelDirs // main: levels 0 and 1; l2: level 2, under "restricted/"
 	bridge  *gb.Bridge
+	db      *pgtest.DB
 }
 
 func newBundleEnv(t *testing.T) *bundleEnv {
@@ -61,7 +62,7 @@ func newBundleEnv(t *testing.T) *bundleEnv {
 		t.Fatal(err)
 	}
 	b := gb.New(svc, gb.Config{WorkDir: t.TempDir(), Committer: gb.Identity{Name: "hum", Email: "hum@noreply.example.com"}})
-	return &bundleEnv{svc: svc, admin: admin, objects: objects, dirs: dirs, bridge: b}
+	return &bundleEnv{svc: svc, admin: admin, objects: objects, dirs: dirs, bridge: b, db: db}
 }
 
 // git runs git in dir with a fixed, host-independent environment.
@@ -429,8 +430,9 @@ func TestBundleHumOnlyRepo(t *testing.T) {
 	}
 }
 
-// An imported repo whose remote does not have the imported history is
-// refused, not bundled without it.
+// An imported repo with no export_remote falls back to the remote_url the
+// import recorded (12.4); with neither it is refused; and a remote that does
+// not have the imported history is refused, not bundled without it.
 func TestBundleRemoteWithoutHistory(t *testing.T) {
 	e := newBundleEnv(t)
 	ctx := context.Background()
@@ -442,12 +444,23 @@ func TestBundleRemoteWithoutHistory(t *testing.T) {
 	if _, err := e.bridge.Import(ctx, e.admin, gb.ImportRequest{Repo: name, RemoteURL: src.dir}); err != nil {
 		t.Fatalf("import: %v", err)
 	}
+	res, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1), Key: "backup/bundles/l1/edge/default.bundle"})
+	if err != nil {
+		t.Fatalf("bundle from the recorded remote_url: %v", err)
+	}
+	if want := gb.NormalizeRemote(src.dir); res.Remote != want {
+		t.Fatalf("bundle remote %q, want the recorded remote_url %q", res.Remote, want)
+	}
+
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE repos SET remote_url = NULL, export_remote = NULL WHERE name = $1`, name); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1)}); err == nil {
 		t.Fatal("bundle of an imported repo with no remote succeeded")
 	}
 	empty := filepath.Join(t.TempDir(), "empty.git")
 	bgit(t, filepath.Dir(empty), "", "init", "-q", "--bare", empty)
-	_, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1), Remote: empty, Key: "backup/bundles/l1/edge/x.bundle"})
+	_, err = e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Level: lv(1), Remote: empty, Key: "backup/bundles/l1/edge/x.bundle"})
 	if err == nil || !strings.Contains(err.Error(), "imported head") {
 		t.Fatalf("bundle from a remote without the history: %v", err)
 	}
