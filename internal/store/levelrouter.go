@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"sort"
@@ -48,6 +49,8 @@ type LevelRouter struct {
 	// fs maps the URL segment of each FS backend's signed URLs ("" for the
 	// main one) to its handler.
 	fs map[string]*FSStore
+	// warnings: see Warnings.
+	warnings []string
 }
 
 // LevelRoute is where one level's keys go: Store (nil = the main backend)
@@ -64,9 +67,15 @@ type route struct {
 
 func (r route) key(k string) string { return r.prefix + k }
 
-// NewLevelRouter routes the levels of lc: those in routes to their route,
-// the others to main. A route for a level not in lc is an error.
-func NewLevelRouter(lc core.LevelConfig, main core.ObjectStore, routes map[core.Level]LevelRoute) (*LevelRouter, error) {
+// newLevelRouter routes the levels of lc: those in routes to their route,
+// the others to main. A route for a level not in lc is an error, and so are
+// two different FSStores whose directories are the same or nested
+// (checkDisjointDirs, the check OpenLevelRouter runs before making them).
+//
+// Not exported: OpenLevelRouter is the one way in for callers outside the
+// package. It also registers the signed URL handlers of extra FS
+// directories, which this function does not.
+func newLevelRouter(lc core.LevelConfig, main core.ObjectStore, routes map[core.Level]LevelRoute) (*LevelRouter, error) {
 	if main == nil {
 		return nil, errors.New("store: level router needs a main backend")
 	}
@@ -101,6 +110,19 @@ func NewLevelRouter(lc core.LevelConfig, main core.ObjectStore, routes map[core.
 		r.levels[id] = rt
 		r.addStore(rt.store)
 	}
+	var dirs []namedDir
+	for _, s := range r.stores {
+		if fs, ok := s.(*FSStore); ok {
+			what := "level " + r.levelList(s) + " dir"
+			if s == main {
+				what = "the main directory"
+			}
+			dirs = append(dirs, namedDir{what, fs.root})
+		}
+	}
+	if err := checkDisjointDirs(dirs); err != nil {
+		return nil, err
+	}
 	return r, nil
 }
 
@@ -122,6 +144,9 @@ type MainBackend struct {
 	// Levels in other directories get their own URL segment and a secret
 	// derived from Secret; serve them all with LevelRouter.Handler.
 	FSSign *SignConfig
+	// Logger gets the warnings about the level storage layout
+	// (LevelRouter.Warnings), one Warn line each. nil: slog.Default().
+	Logger *slog.Logger
 }
 
 // OpenLevelRouter builds the backends lv.Storage asks for and routes the
@@ -136,6 +161,9 @@ type MainBackend struct {
 //     directory and from each other and must not be nested in one another
 //     (checkFSDirs).
 //   - prefix applies on top of either.
+//
+// Layouts that work but keep levels apart less than they look are logged
+// as warnings (see LevelRouter.Warnings): humd still starts.
 //
 // Levels with the same bucket and encryption share one store, so Copy
 // between them stays inside the backend. All S3 stores share one HTTP
@@ -237,14 +265,102 @@ func OpenLevelRouter(lv Levels, mb MainBackend) (*LevelRouter, error) {
 		}
 		routes[id] = lr
 	}
-	r, err := NewLevelRouter(lv.Config, main, routes)
+	r, err := newLevelRouter(lv.Config, main, routes)
 	if err != nil {
 		return nil, err
 	}
 	for fs, seg := range fsSeg {
 		r.fs[seg] = fs
 	}
+	r.warnings = layoutWarnings(lv, mb)
+	log := mb.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+	for _, w := range r.warnings {
+		log.Warn(w)
+	}
 	return r, nil
+}
+
+// Warnings are the startup warnings of OpenLevelRouter, already logged:
+//
+//   - a level that has a storage: block shares its bucket (S3) or
+//     directory (FS) with another level, so only the key prefix keeps
+//     them apart and whoever can read that bucket or directory reads both;
+//   - a level has no storage: block, so its new objects go to the main
+//     backend. Not warned for DefaultLevels (no HUM_LEVELS_FILE), the v0.1
+//     layout where every level is on the main backend by design.
+func (r *LevelRouter) Warnings() []string { return r.warnings }
+
+func layoutWarnings(lv Levels, mb MainBackend) []string {
+	mainLoc := "main directory " + mb.FSDir
+	if mb.S3 != nil {
+		mainLoc = "main bucket " + mb.S3.Bucket
+	}
+	at := map[string][]core.Level{}
+	var locs []string
+	var bare []core.Level
+	for _, ld := range lv.Config.Levels {
+		st, ok := lv.Storage[ld.ID]
+		loc := mainLoc
+		switch {
+		case !ok || st.empty():
+			bare = append(bare, ld.ID)
+		case st.Bucket != "" && (mb.S3 == nil || st.Bucket != mb.S3.Bucket):
+			loc = "bucket " + st.Bucket
+		case st.Dir != "":
+			loc = "directory " + st.Dir
+		}
+		if _, seen := at[loc]; !seen {
+			locs = append(locs, loc)
+		}
+		at[loc] = append(at[loc], ld.ID)
+	}
+	var out []string
+	for _, loc := range locs {
+		ids := at[loc]
+		own := false
+		for _, id := range ids {
+			if st, ok := lv.Storage[id]; ok && !st.empty() {
+				own = true
+			}
+		}
+		if len(ids) > 1 && own {
+			out = append(out, fmt.Sprintf("levels %s share %s: only the key prefix keeps them apart, and whoever can read it reads all of them; give a restricted level its own bucket or dir",
+				joinLevels(ids), loc))
+		}
+	}
+	isDefault := len(lv.Storage) == 0 && levelConfigEqual(lv.Config, core.DefaultLevelConfig())
+	if len(bare) > 0 && !isDefault {
+		subj := "level " + joinLevels(bare) + " has"
+		if len(bare) > 1 {
+			subj = "levels " + joinLevels(bare) + " have"
+		}
+		out = append(out, fmt.Sprintf("%s no storage: block in %s: new objects of these levels go to the %s",
+			subj, LevelsFileEnv, mainLoc))
+	}
+	return out
+}
+
+func levelConfigEqual(a, b core.LevelConfig) bool {
+	if a.Default != b.Default || a.KeyDefault != b.KeyDefault || len(a.Levels) != len(b.Levels) {
+		return false
+	}
+	for i := range a.Levels {
+		if a.Levels[i] != b.Levels[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func joinLevels(ids []core.Level) string {
+	s := make([]string, len(ids))
+	for i, id := range ids {
+		s[i] = strconv.Itoa(int(id))
+	}
+	return strings.Join(s, ", ")
 }
 
 // deriveSignSecret gives each extra FS directory its own URL-signing key,
@@ -271,25 +387,31 @@ func deriveSignSecret(secret []byte, seg string) []byte {
 // the directory or one of its ancestors exists, after EvalSymlinks too, so
 // a symlink cannot hide the nesting.
 func checkFSDirs(mainDir string, storage map[core.Level]LevelStorage, ids []core.Level) error {
+	dirs := []namedDir{{"the main directory (HUM_FS_DIR)", mainDir}}
+	for _, id := range ids {
+		if d := storage[id].Dir; d != "" {
+			dirs = append(dirs, namedDir{fmt.Sprintf("level %d dir", id), d})
+		}
+	}
+	return checkDisjointDirs(dirs)
+}
+
+type namedDir struct{ what, dir string }
+
+// checkDisjointDirs refuses two of dirs that are the same directory or
+// nested in one another (see checkFSDirs for why and how paths compare).
+func checkDisjointDirs(nd []namedDir) error {
 	type dir struct {
 		what  string
 		paths []string
 	}
-	mainPaths, err := dirAliases(mainDir)
-	if err != nil {
-		return fmt.Errorf("store: main directory: %w", err)
-	}
-	dirs := []dir{{"the main directory (HUM_FS_DIR)", mainPaths}}
-	for _, id := range ids {
-		d := storage[id].Dir
-		if d == "" {
-			continue
-		}
-		ps, err := dirAliases(d)
+	var dirs []dir
+	for _, d := range nd {
+		ps, err := dirAliases(d.dir)
 		if err != nil {
-			return fmt.Errorf("store: level %d: dir: %w", id, err)
+			return fmt.Errorf("store: %s: %w", d.what, err)
 		}
-		dirs = append(dirs, dir{fmt.Sprintf("level %d dir", id), ps})
+		dirs = append(dirs, dir{d.what, ps})
 	}
 	for i := 1; i < len(dirs); i++ {
 		for j := 0; j < i; j++ {
@@ -551,29 +673,32 @@ func (r *LevelRouter) describe(s core.ObjectStore) string {
 	case *FSStore:
 		parts = append(parts, "dir "+b.root)
 	}
-	var lv []string
-	for id, rt := range r.levels {
-		if rt.store == s {
-			lv = append(lv, strconv.Itoa(int(id)))
-		}
-	}
-	sort.Slice(lv, func(i, j int) bool {
-		a, _ := strconv.Atoi(lv[i])
-		b, _ := strconv.Atoi(lv[j])
-		return a < b
-	})
-	switch len(lv) {
+	switch lv := r.levelsOf(s); len(lv) {
 	case 0:
 	case 1:
-		parts = append(parts, "(level "+lv[0]+")")
+		parts = append(parts, "(level "+joinLevels(lv)+")")
 	default:
-		parts = append(parts, "(levels "+strings.Join(lv, ", ")+")")
+		parts = append(parts, "(levels "+joinLevels(lv)+")")
 	}
 	if len(parts) == 0 {
 		return "backend"
 	}
 	return strings.Join(parts, " ")
 }
+
+// levelsOf lists, in order, the levels routed to s.
+func (r *LevelRouter) levelsOf(s core.ObjectStore) []core.Level {
+	var lv []core.Level
+	for id, rt := range r.levels {
+		if rt.store == s {
+			lv = append(lv, id)
+		}
+	}
+	sort.Slice(lv, func(i, j int) bool { return lv[i] < lv[j] })
+	return lv
+}
+
+func (r *LevelRouter) levelList(s core.ObjectStore) string { return joinLevels(r.levelsOf(s)) }
 
 // EnsureBuckets creates every S3 bucket the router writes to that is
 // missing (HUM_S3_CREATE_BUCKET, development and compose).

@@ -42,19 +42,19 @@ CREATE TABLE policy_rules (
   ord          int      NOT NULL,
   prefix       text     NOT NULL,
   level        smallint,
-  agent_read   smallint NOT NULL DEFAULT 1,
+  agent_read   smallint NOT NULL DEFAULT 0,
   agent_labels jsonb,
   PRIMARY KEY (repo_id, source_seq, ord),
   CHECK (prefix LIKE '/%/'),
   CHECK (level >= 0),
-  CHECK (agent_read IN (1, 2, 3)),
+  CHECK (agent_read IN (0, 1, 2, 3)),
   CHECK (agent_read <> 2 OR agent_labels IS NOT NULL)
 );
 COMMENT ON TABLE  policy_rules IS 'Compiled rules of one policy set (13.2). The longest matching prefix decides a path''s level and agent condition; a child prefix may not have a lower level than its parent.';
 COMMENT ON COLUMN policy_rules.source_seq IS 'policy_sets.source_seq of the set this rule belongs to.';
 COMMENT ON COLUMN policy_rules.prefix IS 'Absolute directory prefix ending with /, e.g. /kb/meetings/. No wildcards in v0.2.';
 COMMENT ON COLUMN policy_rules.level IS 'Level id from the deployment level config. NULL = inherit from the next shorter prefix, then the repo default, then the deployment default.';
-COMMENT ON COLUMN policy_rules.agent_read IS 'Session keys only (13.3): 1 allow, 2 only keys whose labels contain agent_labels, 3 deny.';
+COMMENT ON COLUMN policy_rules.agent_read IS 'Session keys only (13.3): 0 inherit (agent_read not written: take the next shorter prefix''s condition, allow when none has one), 1 allow, 2 only keys whose labels contain agent_labels, 3 deny. 0 must stay distinct from 1, or a child rule that only sets a level would lift its parent''s deny when rules are reloaded.';
 COMMENT ON COLUMN policy_rules.agent_labels IS 'String-to-string labels a session key must carry when agent_read = 2.';
 
 CREATE TABLE policy_head (
@@ -87,6 +87,7 @@ CREATE TABLE reclassify_jobs (
   state       smallint    NOT NULL,
   phase       smallint    NOT NULL DEFAULT 1,
   cursor_path bigint      NOT NULL DEFAULT 0,
+  cursor_text text,
   copied      bigint      NOT NULL DEFAULT 0,
   skipped     bigint      NOT NULL DEFAULT 0,
   last_error  text,
@@ -103,7 +104,8 @@ COMMENT ON COLUMN reclassify_jobs.prefix IS 'Absolute directory prefix whose eff
 COMMENT ON COLUMN reclassify_jobs.source_seq IS 'main seq of the policy change that created the job.';
 COMMENT ON COLUMN reclassify_jobs.state IS '1 pending, 2 running, 3 done, 4 superseded by a newer job on the same prefix, 5 failed.';
 COMMENT ON COLUMN reclassify_jobs.phase IS '1 path_versions on every line, 2 drafts and uploads.';
-COMMENT ON COLUMN reclassify_jobs.cursor_path IS 'Resume point of the current phase. Phase 1: last paths.path_id finished; the job resumes after it. Phase 2 (drafts and uploads) uses upload_id/draft_id, see #130 K-5; those ids are text and do not fit this column, so K-5 has to add its own cursor.';
+COMMENT ON COLUMN reclassify_jobs.cursor_path IS 'Resume point of phase 1 (path_versions): last paths.path_id finished; the job resumes after it. Phase 2 uses cursor_text.';
+COMMENT ON COLUMN reclassify_jobs.cursor_text IS 'Resume point of phase 2 (drafts and uploads, #130 K-5): the last draft_id/upload_id finished. Those ids are text and do not fit the bigint cursor_path. NULL = phase 2 not started.';
 COMMENT ON COLUMN reclassify_jobs.skipped IS 'Blobs not copied: already at to_level, reclaimed or purged (13.11: reclaimed versions are not moved).';
 CREATE INDEX reclassify_open ON reclassify_jobs (state, created_at) WHERE state IN (1, 2);
 CREATE INDEX reclassify_prefix ON reclassify_jobs (prefix, source_seq);

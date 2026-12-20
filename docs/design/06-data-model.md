@@ -530,10 +530,10 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | 表 | 字段 | 说明 |
 |---|---|---|
 | policy_sets | 主键 `(repo_id, source_seq)`，`default_level`、`rule_count`、`file_sha256`、`created_at` | 每次合入改了编译结果就记一行；判定只用每个仓 `source_seq` 最大的那一行；旧的留着查审计、算哪些前缀变了级别 |
-| policy_rules | 主键 `(repo_id, source_seq, ord)`，`prefix`（绝对路径，以 `/` 结尾）、`level`（空 = 继承）、`agent_read`（1 允许 2 要标签 3 不许）、`agent_labels` | 最长前缀匹配 |
+| policy_rules | 主键 `(repo_id, source_seq, ord)`，`prefix`（绝对路径，以 `/` 结尾）、`level`（空 = 继承）、`agent_read`（0 继承上级，默认值；1 允许 2 要标签 3 不许）、`agent_labels` | 最长前缀匹配 |
 | policy_head | 单行，`version`、`updated_at` | 改了规则的合入在同一个事务里推进；每个请求比一次，不一样就重载（13.3） |
 | levels_used | 主键 `level`，`first_used` | 写进过 `blobs` 的级别编号；级别配置里缺了其中一个，humd 拒绝启动（另外几处启动时核对的级别列见 13.4） |
-| reclassify_jobs | 主键 `job_id`（`j_` + ULID），`prefix`、`from_level`、`to_level`、`source_seq`、`state`（1 待做 2 在做 3 做完 4 被取代 5 失败）、`phase`、`cursor_path`、`copied`、`skipped`、`last_error`、时间列 | 级别变更后把前缀下历史和草稿里的内容补存到新级别（13.4），断点续做。阶段 1（各条线的历史）按 `paths.path_id` 分批，`cursor_path` 记做到哪；阶段 2（草稿和上传）用 `upload_id`/`draft_id` 当游标，是文本，放不进 `cursor_path`，见 K-5 |
+| reclassify_jobs | 主键 `job_id`（`j_` + ULID），`prefix`、`from_level`、`to_level`、`source_seq`、`state`（1 待做 2 在做 3 做完 4 被取代 5 失败）、`phase`、`cursor_path`、`cursor_text`、`copied`、`skipped`、`last_error`、时间列 | 级别变更后把前缀下历史和草稿里的内容补存到新级别（13.4），断点续做。阶段 1（各条线的历史）按 `paths.path_id` 分批，`cursor_path` 记做到哪；阶段 2（草稿和上传）用 `upload_id`/`draft_id` 当游标，是文本，放不进 `cursor_path`，记在 `cursor_text`（K-5 用） |
 
 `access_keys.max_level`、`blobs.level` 在 0001 就有，v0.2 起才按它们判；`repos.export_max_level` 是 0004 加的。
 
