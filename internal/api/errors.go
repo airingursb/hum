@@ -282,11 +282,13 @@ type wireConflict struct {
 }
 
 type wireConflictDet struct {
-	DraftID   string         `json:"draft_id"`
-	Rev       int            `json:"rev"`
-	BaseSeq   int64          `json:"base_seq"`
-	Against   string         `json:"against"`
-	Conflicts []wireConflict `json:"conflicts"`
+	DraftID string `json:"draft_id"`
+	Rev     int    `json:"rev"`
+	BaseSeq int64  `json:"base_seq"`
+	Against string `json:"against"`
+	// DraftState is set only by POST /commit (D45).
+	DraftState string         `json:"draft_state,omitempty"`
+	Conflicts  []wireConflict `json:"conflicts"`
 }
 
 func toPrunedRange(p core.PrunedRange) wirePrunedRange {
@@ -303,6 +305,9 @@ func toVersionPruned(d core.VersionPrunedDetails) wireVersionPrunedDet {
 
 func toConflictDetails(d core.ConflictDetails) wireConflictDet {
 	w := wireConflictDet{DraftID: d.DraftID, Rev: d.Rev, BaseSeq: d.BaseSeq, Against: d.Against, Conflicts: make([]wireConflict, 0, len(d.Conflicts))}
+	if d.DraftState != 0 {
+		w.DraftState = draftStateStr(d.DraftState)
+	}
 	for _, c := range d.Conflicts {
 		wc := wireConflict{
 			Path:          c.Path,
