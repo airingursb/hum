@@ -74,6 +74,14 @@ func (s *Service) preparePolicy(ctx context.Context, c core.Caller, in *mergeInp
 		if r == nil || o.path != r.prefix+core.HumPolicyFile {
 			continue
 		}
+		if sameContent(o.baseState(), o.state()) {
+			// The draft's copy is its base (Resolve take=target, say):
+			// the draft does not change the file, and the merge lands
+			// main's copy, whose policy is already the current one
+			// (mergePolicy.lands). Compiling the draft's copy would write an
+			// older policy back.
+			continue
+		}
 		var np *core.HumPolicy
 		if o.newBlob != nil {
 			b, _, err := s.contentOf(ctx, s.pool, *o.newBlob)
@@ -205,6 +213,40 @@ func sameLevel(a, b *core.Level) bool {
 		return a == nil && b == nil
 	}
 	return *a == *b
+}
+
+// lands is the check, on every attempt of the merge loop, that the
+// policy file each repo ends up with is the one preparePolicy decided on.
+// A repo whose policy the merge changes must land exactly the file that
+// was compiled (writePolicy writes that compile); any other repo must land
+// the draft's copy (which compiled to the current policy) or main's
+// (whose policy is the current one). The file's strategy is none
+// (pathStrategy) and preparePolicy skips a copy equal to its base, so this
+// holds; were it not to, the tables would be written from, or left behind,
+// a file other than main's, so the merge is refused with REF_MOVED and its
+// retry decides again.
+func (mp *mergePolicy) lands(repos []repoRow, ds []decision, attempt int, h int64) error {
+	for _, x := range ds {
+		r := repoOf(repos, x.path)
+		if r == nil || x.path != r.prefix+core.HumPolicyFile || x.conflict != nil {
+			continue
+		}
+		ok := sameContent(x.out, x.mine) || sameContent(x.out, x.cur)
+		for _, ch := range mp.changes {
+			if ch.repo.id == r.id {
+				var want fileState
+				if ch.fileSum != nil {
+					want = fileState{exists: true, blob: *ch.fileSum}
+				}
+				ok = sameContent(x.out, want)
+			}
+		}
+		if !ok {
+			return withDetails(cerrf(apierr.RefMoved, "%s on main changed during the merge; merge again with the same idempotency key", x.path),
+				&core.RefMovedDetails{Ref: "main", Attempts: attempt, HeadSeq: h})
+		}
+	}
+	return nil
 }
 
 // policyMoved is step 6 of 4.2: inside the merge transaction, after the
