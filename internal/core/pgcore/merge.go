@@ -28,6 +28,9 @@ type decision struct {
 	kind     core.MergeKind
 	strategy core.Strategy
 	conflict *core.Conflict
+	// snap, when set, is the policy a three-way result is archived under
+	// (a merge's policy after it commits); else the current one.
+	snap core.PolicySnapshot
 }
 
 // rulesFor returns the compiled merge rules of every repo (merge_rules).
@@ -135,11 +138,17 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 			}
 			return conflict(core.ConflictBothModified, hunks, allTakes())
 		}
-		lv, err := s.pathLevels(ctx, []string{d.path})
-		if err != nil {
-			return d, err
+		var lv core.Level
+		if d.snap != nil {
+			lv = d.snap.LevelOf(d.path)
+		} else {
+			lvs, err := s.pathLevels(ctx, []string{d.path})
+			if err != nil {
+				return d, err
+			}
+			lv = lvs[0]
 		}
-		h, _, err := s.putBlob(ctx, s.pool, merged, lv[0])
+		h, _, err := s.putBlob(ctx, s.pool, merged, lv)
 		if err != nil {
 			return d, err
 		}
@@ -272,6 +281,7 @@ type mergeInput struct {
 	repos    []repoRow
 	rules    map[int16][]core.MergeRule
 	configs  map[int16]*core.HumConfig // repos whose .hum/merge.yaml the draft changes (nil = deleted)
+	policy   *mergePolicy              // policy before and after the merge (mergepolicy.go)
 	message  string
 	frozenOK bool
 }
@@ -348,17 +358,25 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	if err := s.prepareConfigs(ctx, c, &in, head.HeadSeq); err != nil {
 		return res, err
 	}
+	// .hum/policy.yaml (4.2 steps 1, 2, 5 of #118): the policy after this
+	// merge, under which its paths are checked and archived.
+	if in.policy, err = s.preparePolicy(ctx, c, &in); err != nil {
+		return res, err
+	}
 	// The draft's content is archived at the level of its path now (4.2
 	// step 4 of #130): copy_from referenced the source's copy, and a level
 	// may have changed since the write. Outside the transaction, like
 	// inline content in a write; a blobs row before its reference is
 	// harmless. Three-way results are archived where they are made (decide).
-	if err := s.archiveOverlay(ctx, ov); err != nil {
+	if err := s.archiveOverlay(ctx, in.policy.after, ov); err != nil {
 		return res, err
 	}
 	// 2 register paths and directories outside the transaction
 	if in.entries, err = s.ensurePaths(ctx, paths); err != nil {
 		return res, err
+	}
+	if s.afterMergePrecheck != nil {
+		s.afterMergePrecheck()
 	}
 	in.message = normMessage(d.title)
 	if in.message == "" {
@@ -412,7 +430,7 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 					continue
 				}
 				x, err := s.decide(ctx, pathStrategy(in.repos, in.rules, o.path),
-					decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: cur[o.pathID], mine: o.state()})
+					decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: cur[o.pathID], mine: o.state(), snap: in.policy.after})
 				if err != nil {
 					return res, err
 				}
@@ -484,25 +502,14 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 }
 
 // archiveOverlay archives each new content of a draft's overlay at the
-// level of its path under the current policy (archiveRefs).
-func (s *Service) archiveOverlay(ctx context.Context, ov []overlayRow) error {
-	var paths []string
-	var hs []core.Hash
+// level of its path under snap, the policy once the merge commits
+// (archiveRefs).
+func (s *Service) archiveOverlay(ctx context.Context, snap core.PolicySnapshot, ov []overlayRow) error {
+	var ats []blobAt
 	for _, o := range ov {
 		if o.newBlob != nil {
-			paths, hs = append(paths, o.path), append(hs, *o.newBlob)
+			ats = append(ats, blobAt{*o.newBlob, snap.LevelOf(o.path)})
 		}
-	}
-	if len(paths) == 0 {
-		return nil
-	}
-	levels, err := s.pathLevels(ctx, paths)
-	if err != nil {
-		return err
-	}
-	ats := make([]blobAt, len(paths))
-	for i := range paths {
-		ats[i] = blobAt{hs[i], levels[i]}
 	}
 	return s.archiveRefs(ctx, s.pool, ats)
 }
@@ -688,6 +695,14 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 			lost = true
 			return errCASLost
 		}
+		// 4.2 step 6 of #118: the policy the precheck archived and checked
+		// under must still be current.
+		if moved, err := policyMoved(ctx, tx, in.policy.pv); err != nil {
+			return err
+		} else if moved {
+			return withDetails(cerrf(apierr.RefMoved, "the policy changed during the merge; merge again with the same idempotency key"),
+				&core.RefMovedDetails{Ref: "main", Attempts: res.Attempts, HeadSeq: h})
+		}
 		var labels *string
 		if len(c.Labels) > 0 {
 			b, _ := canonicalJSON(c.Labels)
@@ -719,6 +734,9 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 			return err
 		}
 		if err := s.recompileConfigs(ctx, tx, in, seq, now); err != nil {
+			return err
+		}
+		if err := s.writePolicy(ctx, tx, st, c, in.policy, seq, now); err != nil {
 			return err
 		}
 		res.Seq, res.ChangesetHash, res.AutoMerged = seq, cs.Hash, auto

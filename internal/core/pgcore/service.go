@@ -86,6 +86,9 @@ type Service struct {
 	// policy caches the compiled policy keyed by policy_head.version
 	// (readpolicy.go, 13.3).
 	policy policyCache
+	// afterMergePrecheck, when set (tests only), runs once a merge's
+	// precheck is done, before its CAS loop.
+	afterMergePrecheck func()
 }
 
 var _ core.Service = (*Service)(nil)
