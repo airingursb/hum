@@ -113,6 +113,14 @@ const (
 	DraftFolded     DraftState = 8 // "folded" (reserved: child drafts)
 )
 
+// DraftKind mirrors drafts.kind; API names in comments.
+type DraftKind int16
+
+const (
+	DraftNormal DraftKind = 1 // "draft"
+	DraftCommit DraftKind = 2 // "commit": temporary draft of POST /commit (7.8)
+)
+
 // BaseFrom mirrors drafts.base_from.
 type BaseFrom int16
 
@@ -150,6 +158,7 @@ type OpenDraftResult struct {
 
 type Draft struct {
 	ID           string
+	Kind         DraftKind
 	Ref          string
 	State        DraftState
 	Rev          int
@@ -189,6 +198,11 @@ type DraftFile struct {
 type ListDraftsRequest struct {
 	Owner  string       // principal; "" = caller's own drafts
 	States []DraftState // empty = non-terminal states
+	// Kinds filters on drafts.kind. Empty = normal drafts in any state plus
+	// temporary drafts of POST /commit (DraftCommit) only while they are not
+	// terminal: a background program's merged or abandoned commits would
+	// otherwise fill every list by state (#84).
+	Kinds  []DraftKind
 	Prefix string
 	Page   Page
 }

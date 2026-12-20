@@ -70,7 +70,7 @@ info:
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
     GET /snapshots, POST /blobs/{sha256}:uploadUrl (multipart > 100 MB),
     POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
-    POST /drafts/{id}/attestations, POST /commit, POST /revert,
+    POST /drafts/{id}/attestations, POST /revert,
     POST /drafts/{id}/approvals, GET /drafts/{id}/review-status, GET /mounts,
     POST /refs/{name}:freeze and :unfreeze, POST /admin/purge, OIDC login,
     server-side MCP (/mcp), POST /admin/retention:restore (v0.3, D42), and
@@ -569,6 +569,18 @@ paths:
           schema:
             type: array
             items: { $ref: '#/components/schemas/DraftState' }
+        - name: kind
+          in: query
+          style: form
+          explode: false
+          description: |
+            Draft kinds to list. Default: normal drafts in any of the
+            requested states, plus temporary drafts of POST /commit only
+            while not terminal (a kept conflicted one is listed; merged or
+            abandoned ones are not unless `kind` names `commit`).
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/DraftKind' }
         - name: prefix
           in: query
           schema: { $ref: '#/components/schemas/PathOrPrefix' }
@@ -1037,6 +1049,78 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/commit:
+    post:
+      tags: [drafts]
+      operationId: commit
+      summary: Write and merge in one request (background programs)
+      description: |
+        Direct commit (7.8, v0.2, D44): the server opens a temporary draft
+        (`kind: commit`, title = `message`, declared paths = the paths of
+        `changes`, base = `base`), writes `changes` as one revision and
+        merges it, all under one Idempotency-Key. A retry with the same key
+        after a crash resumes the same temporary draft; main moves at most
+        once.
+
+        The key needs `write` and `merge` (403 MERGE_NOT_ALLOWED without
+        `merge`, nothing is created) and write on every path. v0.2 has no
+        review rules (14.1); they will decide "may skip review" from v0.5.
+        Changing the `retention:` section of `.hum/merge.yaml` or the
+        compiled `.hum/policy.yaml` needs `admin`, as for POST
+        /drafts/{id}/merge.
+
+        Content is `content_b64` (<= 1 MB decoded) or `copy_from` only.
+        `new_blob` is 400 INVALID_ARGUMENT: nothing can be uploaded to a
+        draft that does not exist yet (D41); larger files take the three
+        steps (open a draft, upload, write, merge). `resolve` is 400 too.
+        `on_behalf_of` (7.8) needs the reserved `act_for` operation and is
+        not accepted in v0.2 (400 INVALID_ARGUMENT).
+
+        Someone changed a file after `base`: merged three-way like any
+        merge (`auto_merged`); when that conflicts, 409 MERGE_CONFLICT whose
+        details carry `draft_id` and `draft_state`: `conflicted` with
+        `on_conflict: keep_draft` (default; continue with `hum sync`, `hum
+        resolve`, `hum submit`, it expires after 14 days like any draft) or
+        `abandoned` with `on_conflict: abandon`. A change that does not
+        apply to `base` (BASE_MISMATCH and the other 4xx) abandons the
+        temporary draft. Content equal to main: 200 with `unchanged: true`
+        and the current `seq` (7.14).
+
+        Events: success sends only `changeset.merged` (its `draft.id` is the
+        temporary draft); unchanged content only `draft.state_changed`; a
+        conflict only `draft.conflict`. The temporary draft sends no
+        `draft.created` or `draft.revised`. One audit entry, action
+        `commit`.
+      x-hum-ops: [write, merge]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CASE_COLLISION, FILE_DIR_CONFLICT, REF_MOVED, DRAFT_CLOSED, IDEM_IN_PROGRESS, VERSION_PRUNED, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CommitRequest' }
+      responses:
+        '200':
+          description: Merged. The line advanced by exactly one version, or by none when `unchanged` is true.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CommitResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MergeConflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -2113,6 +2197,10 @@ components:
     FileOp:
       type: string
       enum: [add, modify, delete, chmod]
+    DraftKind:
+      type: string
+      description: '`draft` = opened with POST /drafts; `commit` = temporary draft of POST /commit (7.8).'
+      enum: [draft, commit]
     DraftState:
       type: string
       enum: [open, in_review, mergeable, conflicted, merged, abandoned, expired, folded]
@@ -2726,6 +2814,9 @@ components:
       required: [draft_id, ref, state, rev, base, title, owner, paths, conflicts, expires_at, created_at, updated_at]
       properties:
         draft_id: { $ref: '#/components/schemas/DraftId' }
+        kind:
+          allOf: [{ $ref: '#/components/schemas/DraftKind' }]
+          description: 'v0.2. `commit`: opened by POST /commit; its title is the commit message.'
         ref: { type: string }
         state: { $ref: '#/components/schemas/DraftState' }
         rev: { type: integer }
@@ -2919,6 +3010,51 @@ components:
           description: Paths removed from the change because both sides already had the same content.
           items: { $ref: '#/components/schemas/Path' }
         attempts: { type: integer, minimum: 1, maximum: 5 }
+    CommitRequest:
+      type: object
+      description: POST /commit (7.8). Provenance comes from the key; `on_behalf_of` is not accepted in v0.2.
+      required: [message, changes]
+      properties:
+        ref: { type: string, enum: [main], default: main, description: 'Line to commit to; v0.2 has main only.' }
+        base:
+          type: string
+          description: |
+            The version the caller read (`main` or `main@N`, default the main
+            head). The temporary draft is based on it; `base_blob` is checked
+            against it, and later changes on main are merged three-way.
+          examples: [main, 'main@1030']
+        message: { type: string, minLength: 1, maxLength: 10000, description: 'Changeset message; also the temporary draft''s title.' }
+        ticket: { type: string, description: 'Used only when the key carries no ticket.' }
+        on_conflict:
+          type: string
+          enum: [keep_draft, abandon]
+          default: keep_draft
+          description: What to do with the temporary draft when the merge conflicts.
+        changes:
+          type: array
+          minItems: 1
+          maxItems: 1000
+          description: Same as POST /drafts/{id}/changes, except that `new_blob` and `resolve` are not accepted.
+          items: { $ref: '#/components/schemas/Change' }
+      example:
+        ref: main
+        base: main@1030
+        message: 'kb: register design doc for HUM-12'
+        ticket: HUM-12
+        on_conflict: keep_draft
+        changes:
+          - path: /kb/topics/foo/owners.json
+            op: modify
+            base_blob: sha256:1a2b000000000000000000000000000000000000000000000000000000000000
+            content_b64: e30K
+    CommitResponse:
+      description: MergeResponse plus the temporary draft's id.
+      allOf:
+        - $ref: '#/components/schemas/MergeResponse'
+        - type: object
+          required: [draft_id]
+          properties:
+            draft_id: { $ref: '#/components/schemas/DraftId' }
     Hunk:
       type: object
       required: [base_lines, target_lines, draft_lines]
@@ -2967,6 +3103,11 @@ components:
         base_seq: { type: integer, format: int64 }
         against: { type: string, examples: ['main@1042', 'draft/d_01JFQ8AAAAAAAAAAAAAAAAAAAA@r5'] }
         conflicts: { type: array, items: { $ref: '#/components/schemas/Conflict' } }
+        draft_state:
+          allOf: [{ $ref: '#/components/schemas/DraftState' }]
+          description: |
+            POST /commit only (v0.2): what happened to the temporary draft,
+            `conflicted` (kept, `on_conflict: keep_draft`) or `abandoned`.
     ReasonRequest:
       type: object
       properties:

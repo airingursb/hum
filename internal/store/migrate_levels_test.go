@@ -47,8 +47,8 @@ func TestMigrate0004UpDownUp(t *testing.T) {
 		          VALUES ($1::text::bytea, 1, 3, 3, 0, '\x00'::bytea, true, now())`, h)
 	}
 
-	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 4 {
-		t.Fatalf("up = %d, %v; want 4", v, err)
+	if err := store.MigrateUpTo(ctx, db.Pool, 4); err != nil {
+		t.Fatalf("up: %v", err)
 	}
 	up := schemaShape(t, db)
 	for _, want := range []string{
@@ -210,8 +210,8 @@ func TestMigrate0004UpDownUp(t *testing.T) {
 		t.Fatalf("blobs after down = %d, %v", blobs, err)
 	}
 
-	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 4 {
-		t.Fatalf("up again = %d, %v", v, err)
+	if err := store.MigrateUpTo(ctx, db.Pool, 4); err != nil {
+		t.Fatalf("up again: %v", err)
 	}
 	sameShape(t, "after up again", up, schemaShape(t, db))
 	var n int
@@ -236,8 +236,8 @@ func TestMigrate0004DownRefusedWhenLevelsUsed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := pgtest.NewEmpty(t)
-			if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 4 {
-				t.Fatalf("up = %d, %v; want 4", v, err)
+			if err := store.MigrateUpTo(ctx, db.Pool, 4); err != nil {
+				t.Fatalf("up: %v", err)
 			}
 			if _, err := db.Pool.Exec(ctx, tc.sql); err != nil {
 				t.Fatal(err)
@@ -248,8 +248,8 @@ func TestMigrate0004DownRefusedWhenLevelsUsed(t *testing.T) {
 				t.Fatalf("down = %v; want refused", err)
 			}
 			sameShape(t, "after refused down", up, schemaShape(t, db))
-			if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 4 {
-				t.Fatalf("version after refused down = %d, %v; want 4", v, err)
+			if err := store.MigrateUpTo(ctx, db.Pool, 4); err != nil {
+				t.Fatalf("version after refused down: %v", err)
 			}
 		})
 	}

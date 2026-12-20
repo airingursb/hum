@@ -227,6 +227,10 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
 		{method: "POST", path: "/drafts/{draft_id}/restore", ops: W, write: (*reqCtx).restoreDraft},
 
+		// Direct commit (#84): placeholder that answers 503 until the
+		// access layer implements it.
+		{method: "POST", path: "/commit", ops: []core.Op{core.OpWrite, core.OpMerge}, write: (*reqCtx).commitOff},
+
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
 

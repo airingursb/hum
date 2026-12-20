@@ -123,6 +123,10 @@ type ConflictDetails struct {
 	BaseSeq   int64
 	Against   string // "main@1042" or "draft/d_x@r5"
 	Conflicts []Conflict
+	// DraftState is set only by POST /commit (Committer): DraftConflicted
+	// when the temporary draft was kept, DraftAbandoned when on_conflict was
+	// abandon. Zero elsewhere (omitted on the wire).
+	DraftState DraftState
 }
 
 // Conflict is structured, never conflict markers (7.5). base = common
