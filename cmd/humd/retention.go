@@ -29,7 +29,10 @@ import (
 //
 // with retentionPause between batches. Every job call renews the lease in
 // its own transaction (pgcore); ErrRetentionLeaseLost ends the round at
-// once. Other errors are logged and end the step, never humd. On exit the
+// once. Other errors are logged and end the step, never humd: a
+// RetentionRepos or PruneBatch error still lets step 4 run. The exception
+// is step 2: an EnqueueRetention error ends the round, since the queue the
+// later steps read is not known to be current. On exit the
 // lease is released so another instance can take over without waiting for
 // it to expire; Release only deletes the row while this instance is the
 // holder, so it is called whether or not the lease was ever taken.
@@ -168,7 +171,8 @@ func (l *retentionLoop) round(ctx context.Context) {
 	l.reclaim(ctx)
 }
 
-// prune is step 3; true when the round must stop (lease lost).
+// prune is step 3; true when the round must stop (lease lost or ctx
+// ended). Any other error ends only this step.
 //
 // All repos share one budget. When it runs out, the next round starts at
 // the repo after the one being pruned (at that repo if it got no batch
@@ -179,7 +183,9 @@ func (l *retentionLoop) round(ctx context.Context) {
 func (l *retentionLoop) prune(ctx context.Context) bool {
 	repos, err := l.jobs.RetentionRepos(ctx, l.run())
 	if l.stop(ctx, "repos", err) {
-		return true
+		// Only the prune step ends: reclaim does not depend on the repo
+		// list, so it still runs unless the lease was lost.
+		return errors.Is(err, core.ErrRetentionLeaseLost)
 	}
 	// RetentionRepos sorts by the database collation, which need not agree
 	// with Go's byte order for names with '.', '_' or '-'. The start search

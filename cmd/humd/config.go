@@ -70,7 +70,7 @@ import (
 //	HUM_RETENTION_MIN_AGE never prune a version replaced less than this ago,
 //	                     a Go duration; default 24h (D26)
 //	HUM_RETENTION_GRACE  interval rows deleted -> object deleted, a Go
-//	                     duration; default 168h (7 days, D26)
+//	                     duration of at least 1m; default 168h (7 days, D26)
 //	HUM_RETENTION_SWEEP_PATHS paths one rule change sweep call reads;
 //	                     default 10000 (D26)
 //	HUM_RETENTION_MAX_HOLD the longest hold POST /admin/retention:hold may
@@ -129,6 +129,12 @@ type RetentionEnv struct {
 	SweepPaths int
 	MaxHold    time.Duration
 }
+
+// minRetentionGrace is the smallest HUM_RETENTION_GRACE humd starts with.
+// The grace period is what lets a writer that read a hash before its
+// interval rows were pruned still find the content; a value like 1ns would
+// make the reclaim step delete content in the same round that queued it.
+const minRetentionGrace = time.Minute
 
 // LoadConfig reads Config from getenv. Every problem is reported at once.
 func LoadConfig(getenv func(string) string) (Config, error) {
@@ -250,6 +256,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			}
 			*d.to = x
 		}
+	}
+	if g := c.Retention.Grace; g > 0 && g < minRetentionGrace {
+		bad("HUM_RETENTION_GRACE", "must be at least "+minRetentionGrace.String())
 	}
 	if v := getenv("HUM_RETENTION_SWEEP_PATHS"); v != "" {
 		n, err := strconv.Atoi(v)

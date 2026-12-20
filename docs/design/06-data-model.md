@@ -1226,7 +1226,7 @@ retention:
 
 ### 回收作业怎么跑（v0.2）
 
-humd 里的后台循环，拿租约 `retention-prune`（6.8 的 `leases`），多实例时只有一个在跑。**默认关**：部署配置 `HUM_RETENTION=on` 才跑（D42）。v0.1 已经能配规则，升级到 v0.2 不会在没人决定的情况下开始回收；部署方先看 `GET /admin/retention` 的待删量再打开。`HUM_RETENTION_MIN_AGE`、`HUM_RETENTION_GRACE` 覆盖最短保留期和宽限期的初值。
+humd 里的后台循环，拿租约 `retention-prune`（6.8 的 `leases`），多实例时只有一个在跑。**默认关**：部署配置 `HUM_RETENTION=on` 才跑（D42）。v0.1 已经能配规则，升级到 v0.2 不会在没人决定的情况下开始回收；部署方先看 `GET /admin/retention` 的待删量再打开。`HUM_RETENTION_MIN_AGE`、`HUM_RETENTION_GRACE` 覆盖最短保留期和宽限期的初值。宽限期不能短于 1 分钟，配得更短 humd 报错不启动：宽限期太短，刚删完区间行的内容可能在同一轮就被删掉，在路上的写入和读请求来不及。
 
 每个事务的第一条语句续租并核对：`UPDATE leases SET until = 当前时间 + 租约时长, version = version + 1 WHERE name = 'retention-prune' AND holder = 本实例`，改到的不是 1 行就回滚、这一轮结束。作业里和当前时间比较的地方都用作业传进来的时间，不用数据库的 `now()`。一步一步：
 
@@ -1249,6 +1249,7 @@ humd 里的后台循环，拿租约 `retention-prune`（6.8 的 `leases`），�
 几点说明：
 
 - 中途挂了没关系：每批是一个事务。删对象在事务里、拿着 `blobs` 的行锁做：核完引用到删之间没有空档。写入方要复用一份 `reclaim_after` 或 `reclaimed_at` 不为空的内容时，按哈希顺序加行锁、重新写对象、清空这两列，不直接复用（否则会指向已删的对象）。删完了但事务没提交，下一轮再核、再删一次（删不存在的对象没事）。
+- 出错只结束出错的那一步：列仓（`RetentionRepos`）或某个仓的一批（`PruneBatch`）出错，记日志后照样做第 4 步删内容；排队（第 1 步）出错和租约丢了（`ErrRetentionLeaseLost`）才结束整轮。下一轮从头再来。
 - 为什么区间行马上删、内容等宽限期：区间行删了，读的人马上拿到明确的 410；内容晚几天删，给「刚好在路上」的读请求和缓存留余地，也给误配规则时留一个抢救窗口。
 - **规则配错了怎么恢复**：合入错规则后最短保留期（24 小时）内，再合一次改回来就行。已经开始回收、还在宽限期内：先 `POST /admin/retention:hold`（`hum retention hold`）暂停这个仓，返回时这个仓没有在途批次、之后不再删任何对象；改回规则；按部署手册（#134，`deploy/retention.md`）用 SQL 从 `changeset_files` 重建区间行、删掉对应的 `pruned_ranges`、清掉 `reclaim_after`；再 `release`。宽限期过了，还能在对象存储旧版本的保留期内取回对象（第十六节）。两者都过了就回不来，只剩变更记录和哈希。恢复接口（`POST /admin/retention:restore`）放到 v0.3。
 - **对象存储开了版本保留时**（16.3）：删对象只加删除标记，旧版本还占空间。要给旧版本对象配生命周期规则（建议保留 30 天后清除），回收才真正省空间。怎么配见部署手册（#134，`deploy/retention.md`）。

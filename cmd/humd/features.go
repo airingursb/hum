@@ -15,6 +15,7 @@ import (
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/events"
 	"github.com/airingursb/hum/internal/gitbridge"
+	"github.com/airingursb/hum/internal/merge"
 	"github.com/airingursb/hum/internal/store"
 )
 
@@ -88,14 +89,24 @@ func (f *features) addGit(cfg Config, pool *pgxpool.Pool, svc core.Service, ids 
 			return fmt.Errorf("HUM_GIT_WORKDIR: %w", err)
 		}
 	}
-	bridge := gitbridge.New(svc, gitbridge.Config{
-		WorkDir:     cfg.Git.WorkDir,
-		Committer:   gitbridge.Identity{Name: cfg.Git.CommitterName, Email: cfg.Git.CommitterEmail},
-		Credentials: gitCredentials(cfg.Git),
-	})
+	bridge := gitbridge.New(svc, gitBridgeConfig(cfg))
 	f.runner = gitbridge.NewRunner(bridge, store.NewJobStore(pool, 0), ids, store.NewKeyCaller(pool).JobCaller(), nil)
 	f.jobsAPI = gitbridge.APIJobs{Runner: f.runner}
 	return nil
+}
+
+// gitBridgeConfig is the git bridge's config. Matcher is set explicitly:
+// the bridge's own default is gitbridge.GlobMatcher, which does not agree
+// with merge.RetentionMatcher on every path (it matches "docs/**" against a
+// file named docs; #131 says it must not). Export must skip exactly the
+// paths the prune job and GET /retention treat as under a rule (D42).
+func gitBridgeConfig(cfg Config) gitbridge.Config {
+	return gitbridge.Config{
+		WorkDir:     cfg.Git.WorkDir,
+		Committer:   gitbridge.Identity{Name: cfg.Git.CommitterName, Email: cfg.Git.CommitterEmail},
+		Credentials: gitCredentials(cfg.Git),
+		Matcher:     merge.RetentionMatcher{},
+	}
 }
 
 // addRetention builds the prune loop when HUM_RETENTION=on. Off, nothing

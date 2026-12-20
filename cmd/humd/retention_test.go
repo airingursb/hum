@@ -88,6 +88,8 @@ func TestLoadConfigRetentionInvalid(t *testing.T) {
 		{"HUM_RETENTION_GRACE", "week"},
 		{"HUM_RETENTION_GRACE", "0s"},
 		{"HUM_RETENTION_GRACE", "-5m"},
+		{"HUM_RETENTION_GRACE", "1ns"},
+		{"HUM_RETENTION_GRACE", "59s"},
 		{"HUM_RETENTION_SWEEP_PATHS", "0"},
 		{"HUM_RETENTION_SWEEP_PATHS", "-3"},
 		{"HUM_RETENTION_SWEEP_PATHS", "many"},
@@ -337,6 +339,45 @@ func TestRetentionOtherErrorsLogged(t *testing.T) {
 	testLoop(jobs, &fakeLeases{}, "h1").round(context.Background())
 	if got := jobs.callList(); got != "enqueue" {
 		t.Fatalf("calls after enqueue error: %s", got)
+	}
+}
+
+// The grace period has a floor of one minute; exactly the floor is fine.
+func TestLoadConfigRetentionGraceFloor(t *testing.T) {
+	c, err := LoadConfig(env(map[string]string{"HUM_PG_DSN": "x", "HUM_FS_DIR": "/tmp/o", "HUM_RETENTION_GRACE": "1m"}))
+	if err != nil || c.Retention.Grace != time.Minute {
+		t.Fatalf("1m: grace %v, err %v", c.Retention.Grace, err)
+	}
+	_, err = LoadConfig(env(map[string]string{"HUM_PG_DSN": "x", "HUM_FS_DIR": "/tmp/o", "HUM_RETENTION_GRACE": "1ns"}))
+	if err == nil || !strings.Contains(err.Error(), "at least") {
+		t.Fatalf("1ns: want an error naming the floor, got %v", err)
+	}
+	// A value that is not a duration is reported once, not also as too small.
+	_, err = LoadConfig(env(map[string]string{"HUM_PG_DSN": "x", "HUM_FS_DIR": "/tmp/o", "HUM_RETENTION_GRACE": "-1s"}))
+	if err == nil || strings.Count(err.Error(), "HUM_RETENTION_GRACE") != 1 {
+		t.Fatalf("-1s: want one error, got %v", err)
+	}
+}
+
+// A RetentionRepos error ends only the prune step: reclaim still runs. A
+// lost lease there still ends the whole round.
+func TestRetentionReposErrorEndsOnlyPrune(t *testing.T) {
+	jobs := &fakeJobs{repos: []string{"a"}, errs: map[string]error{"repos": errors.New("db hiccup")}}
+	var logs bytes.Buffer
+	l := testLoop(jobs, &fakeLeases{}, "h1")
+	l.log = slog.New(slog.NewTextHandler(&logs, nil))
+	l.round(context.Background())
+	if got, want := jobs.callList(), "enqueue repos reclaim"; got != want {
+		t.Fatalf("calls %s, want %s", got, want)
+	}
+	if !strings.Contains(logs.String(), "db hiccup") {
+		t.Fatalf("error not logged: %s", logs.String())
+	}
+
+	jobs = &fakeJobs{repos: []string{"a"}, errs: map[string]error{"repos": fmt.Errorf("renew: %w", core.ErrRetentionLeaseLost)}}
+	testLoop(jobs, &fakeLeases{}, "h1").round(context.Background())
+	if got, want := jobs.callList(), "enqueue repos"; got != want {
+		t.Fatalf("lease lost: calls %s, want %s", got, want)
 	}
 }
 
