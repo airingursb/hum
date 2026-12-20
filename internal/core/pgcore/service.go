@@ -99,6 +99,9 @@ type Service struct {
 	// afterReclassifyCopy, when set (tests only), runs once a reclassify
 	// batch has copied its objects, before its transaction.
 	afterReclassifyCopy func()
+	// afterReclassifyLock, when set (tests only), runs inside a reclassify
+	// batch transaction once it holds its source rows, before it inserts.
+	afterReclassifyLock func()
 }
 
 var _ core.Service = (*Service)(nil)

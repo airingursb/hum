@@ -521,3 +521,70 @@ func TestReclassifyLeaseRenewedAtTransaction(t *testing.T) {
 		t.Fatalf("lease renewed until base+%v, want at least TTL+%v", got, copyTook)
 	}
 }
+
+// A source that retention reclaims or a purge removes after the batch
+// copied it is not registered: its pairs are skipped. The batch locks its
+// sources FOR SHARE in the batch transaction, so it waits for a reclaim
+// that holds a source row and then reads it as the reclaim left it, and a
+// reclaim that comes while the batch holds a source skips it (R5 locks FOR
+// UPDATE SKIP LOCKED).
+func TestReclassifySourceGoneBeforeRegister(t *testing.T) {
+	p := newPolicyEnv(t)
+	p.commit(p.a3, put("/kb/vault/b1.md", "b1\n"), put("/kb/vault/b2.md", "b2\n"), put("/kb/vault/b3.md", "b3\n"))
+	_, err := p.mergePolicyFile(p.a3, vaultAt3)
+	must(t, err)
+	p.stepUntil("/kb/.hum/", 0, func(j jobState) bool { return j.state == core.ReclassifyDone })
+
+	committed := make(chan error, 1)
+	p.svc.afterReclassifyCopy = func() {
+		p.svc.afterReclassifyCopy = nil
+		_, err := p.pool.Exec(p.ctx, `UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1 AND level = 1`, hashArg("b1\n"))
+		must(t, err)
+		_, err = p.pool.Exec(p.ctx, `UPDATE blobs SET purged_at = now() WHERE sha256 = $1 AND level = 1`, hashArg("b2\n"))
+		must(t, err)
+		// a reclaim of v holds its row while the batch transaction starts
+		tx, err := p.pool.Begin(p.ctx)
+		must(t, err)
+		_, err = tx.Exec(p.ctx, `SELECT 1 FROM blobs WHERE sha256 = $1 AND level = 1 FOR UPDATE`, hashArg("v\n"))
+		must(t, err)
+		_, err = tx.Exec(p.ctx, `UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1 AND level = 1`, hashArg("v\n"))
+		must(t, err)
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			committed <- tx.Commit(p.ctx)
+		}()
+	}
+	var skippedByReclaim atomic.Int64
+	skippedByReclaim.Store(-1)
+	p.svc.afterReclassifyLock = func() {
+		// what R5's reclaim does: the source the batch holds is skipped
+		var n int64
+		err := p.pool.QueryRow(p.ctx, `SELECT count(*) FROM (SELECT 1 FROM blobs b WHERE b.sha256 = $1 AND b.level = 1
+		  ORDER BY b.sha256, b.level FOR UPDATE OF b SKIP LOCKED) x`, hashArg("b3\n")).Scan(&n)
+		must(t, err)
+		skippedByReclaim.Store(n)
+	}
+	done, err := p.step(0)
+	p.svc.afterReclassifyLock = nil
+	must(t, <-committed)
+	if err != nil || done {
+		t.Fatalf("batch: done %v err %v", done, err)
+	}
+	if n := skippedByReclaim.Load(); n != 0 {
+		t.Fatalf("a reclaim locked the source the batch held (%d rows)", n)
+	}
+	j := p.job("/kb/vault/")
+	if j.copied != 1 || j.skipped != 3 || j.cursorPath == 0 {
+		t.Fatalf("after the batch %+v", j)
+	}
+	for _, c := range []string{"v\n", "b1\n", "b2\n"} {
+		if got := p.blobLevels(h(c)); !slices.Equal(got, []core.Level{1}) {
+			t.Fatalf("%q registered at %v after its source went", c, got)
+		}
+	}
+	p.wantStored(h("b3\n"), "b3\n", 1, 3)
+	p.runJobs(0)
+	if j := p.job("/kb/vault/"); j.state != core.ReclassifyDone || j.copied != 1 || j.copied+j.skipped != p.refs("/kb/vault/") {
+		t.Fatalf("done %+v", j)
+	}
+}

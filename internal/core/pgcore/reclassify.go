@@ -55,10 +55,29 @@ import (
 // transaction (storeObjects). The batch transaction then renews the
 // reclassify lease and checks it is still ours, checks the job is still
 // running at the cursor this batch started from and that the policy did
-// not change since the batch read it, inserts the blobs rows (ON CONFLICT
-// DO NOTHING) and moves the cursor. Any failure leaves the cursor where
-// it was, writes last_error, and the next step redoes the batch: copies
-// are content addressed and rows are inserted idempotently.
+// not change since the batch read it, locks the source rows and inserts
+// the blobs rows (ON CONFLICT DO NOTHING) and moves the cursor. Any
+// failure leaves the cursor where it was, writes last_error, and the next
+// step redoes the batch: copies are content addressed and rows are
+// inserted idempotently. A redone batch copies its objects again (at most
+// once more per pair and failure); it never adds a row twice.
+//
+// Lock order with the retention jobs (#119). The batch transaction locks,
+// in this order: the leases row, the reclassify_jobs row, then the blobs
+// rows it copied from, FOR SHARE, in one statement in (sha256, level)
+// order, the order reviveBlobs (R4) locks blobs rows in, and only then
+// inserts levels_used and blobs rows. Under the lock it reads each source
+// again: a source that the reclaim job (R5) reclaimed, or that was purged,
+// after the copy is not registered, and its pairs count as skipped. The
+// object copied from it stays at the target key without a row; nothing
+// reads an object without a row, and a later archive of the pair writes it
+// again. Registering it would bring back content that retention or a purge
+// took away. R5 takes its blobs row locks FOR UPDATE SKIP LOCKED, so it
+// skips a source this transaction holds and never waits on it; this
+// transaction may wait for R5 or a writer to commit, and they wait on
+// nothing it holds, so there is no cycle. Writers keep that true as long
+// as they lock blobs rows before they insert any blobs row in the same
+// transaction.
 //
 // Uploads that are not attached to a path yet are not moved (4.7 step 4):
 // an upload is archived at its path's level under the current policy when
@@ -275,6 +294,11 @@ func (s *Service) reclassifyBatch(ctx context.Context, clock func() time.Time, j
 	if err != nil {
 		return err
 	}
+	// storeObjects sets meta.level to the target; keep the source level.
+	src := make(map[blobAt]int16, len(items))
+	for _, it := range items {
+		src[it.at] = it.meta.level
+	}
 	_, register, err := s.storeObjects(ctx, s.pool, items)
 	if err != nil {
 		return err
@@ -299,12 +323,20 @@ func (s *Service) reclassifyBatch(ctx context.Context, clock func() time.Time, j
 		} else if moved {
 			return errBatchStale // targets were judged on an older policy
 		}
+		register, err = lockLiveSources(ctx, tx, register, src)
+		if err != nil {
+			return err
+		}
+		if s.afterReclassifyLock != nil {
+			s.afterReclassifyLock()
+		}
 		n, err := s.registerBlobs(ctx, tx, register)
 		if err != nil {
 			return err
 		}
-		// Every other reference is skipped: pairs the plan left out and
-		// rows a concurrent archive inserted first (see Counts above).
+		// Every other reference is skipped: pairs the plan left out, those
+		// whose source went before the lock, and rows a concurrent archive
+		// inserted first (see Counts above).
 		copied, skip := n, b.refs-n
 		switch {
 		case !b.end && j.phase == 1:
@@ -588,4 +620,58 @@ func (s *Service) reclassifyPlan(ctx context.Context, pairs []blobAt) ([]archive
 		items = append(items, archiveItem{at: at, src: blobKey(at.h, src.level, src.compression), meta: *src})
 	}
 	return items, nil
+}
+
+// lockLiveSources locks the blobs rows the batch copied from (src: the
+// source level of each pair) FOR SHARE, in one statement in (sha256, level)
+// order, and returns the items whose source row is still live under the
+// lock (see Lock order above). A source the reclaim job holds is waited
+// for; once it commits, READ COMMITTED reads the row as it left it.
+func lockLiveSources(ctx context.Context, tx q, register []archiveItem, src map[blobAt]int16) ([]archiveItem, error) {
+	if len(register) == 0 {
+		return register, nil
+	}
+	type rowKey struct {
+		h     core.Hash
+		level int16
+	}
+	seen := map[rowKey]bool{}
+	var raw [][]byte
+	var lvs []int16
+	for _, it := range register {
+		k := rowKey{it.at.h, src[it.at]}
+		if !seen[k] {
+			seen[k] = true
+			raw, lvs = append(raw, append([]byte(nil), k.h[:]...)), append(lvs, k.level)
+		}
+	}
+	// ORDER BY is applied before FOR SHARE, so rows are locked in this order.
+	rows, err := tx.Query(ctx, `SELECT b.sha256, b.level FROM blobs b
+	  JOIN unnest($1::bytea[], $2::int2[]) AS x(h, l) ON b.sha256 = x.h AND b.level = x.l
+	  WHERE b.reclaimed_at IS NULL AND b.purged_at IS NULL
+	  ORDER BY b.sha256, b.level FOR SHARE OF b`, raw, lvs)
+	if err != nil {
+		return nil, internal(err, "lock reclassify sources")
+	}
+	live := map[rowKey]bool{}
+	for rows.Next() {
+		var h []byte
+		var l int16
+		if err := rows.Scan(&h, &l); err != nil {
+			rows.Close()
+			return nil, internal(err, "scan blob")
+		}
+		live[rowKey{mustHash(h), l}] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, internal(err, "lock reclassify sources")
+	}
+	out := register[:0:0]
+	for _, it := range register {
+		if live[rowKey{it.at.h, src[it.at]}] {
+			out = append(out, it)
+		}
+	}
+	return out, nil
 }
