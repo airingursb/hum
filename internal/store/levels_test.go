@@ -124,6 +124,19 @@ func TestParseLevelsRejects(t *testing.T) {
 		{"bad prefix", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {prefix: ../x}}]", "clean relative path"},
 		{"bad sse", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {sse: aes}}]", "sse"},
 		{"kms without kms sse", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {sse: AES256, kms_key_id: k}}]", "kms_key_id needs"},
+		// A prefix inside the main backend's own layout: level 1 with
+		// blobs/l0 would write blobs/l0/blobs/l1/..., in level 0's keys.
+		{"prefix blobs/l0", two + "  - { id: 1, name: b, storage: {prefix: blobs/l0} }\n", "must not start with blobs/"},
+		{"prefix blobs", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {prefix: blobs}}]", "must not start with blobs/"},
+		{"prefix blobs/", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {prefix: blobs/}}]", "must not start with blobs/"},
+		{"prefix Blobs case", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {prefix: Blobs/x}}]", "must not start with blobs/"},
+		{"prefix staging", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {prefix: staging/l2}}]", "must not start with staging/"},
+		{"prefix readyz", "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {prefix: readyz}}]", "must not start with readyz/"},
+		// Only the first document was read before; the rest must not be
+		// silently dropped.
+		{"second document", "default: a\nkey_default: a\nlevels: [{id: 0, name: a}]\n---\nlevels: [{id: 0, name: a, storage: {dir: /x}}]\n", "more than one YAML document"},
+		{"empty second document", "default: a\nkey_default: a\nlevels: [{id: 0, name: a}]\n---\n", "more than one YAML document"},
+		{"broken second document", "default: a\nkey_default: a\nlevels: [{id: 0, name: a}]\n---\nlevels: [\n", "after the first YAML document"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -146,6 +159,18 @@ func TestParseLevelsAccepts(t *testing.T) {
 		if _, err := ParseLevels([]byte(y)); err != nil {
 			t.Errorf("name %q: %v", name, err)
 		}
+	}
+	// Prefixes that only contain a reserved name, or start with a longer
+	// segment, are fine.
+	for _, p := range []string{"restricted", "restricted/blobs", "blobsx", "stagingarea/l2", "r/readyz"} {
+		y := "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {prefix: \"" + p + "\"}}]"
+		if lv, err := ParseLevels([]byte(y)); err != nil || lv.Storage[0].Prefix != p {
+			t.Errorf("prefix %q: %v", p, err)
+		}
+	}
+	// A leading "---" before the one document is not a second document.
+	if _, err := ParseLevels([]byte("---\ndefault: a\nkey_default: a\nlevels: [{id: 0, name: a}]\n")); err != nil {
+		t.Errorf("leading ---: %v", err)
 	}
 	for _, b := range []string{"abc", strings.Repeat("b", 63), "hum-restricted", "hum.restricted.2", "123", "1.2.3", "1.2.3.4.5", "1.2.3.a", "a-.b"} {
 		y := "default: a\nkey_default: a\nlevels: [{id: 0, name: a, storage: {bucket: \"" + b + "\"}}]"

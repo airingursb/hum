@@ -78,17 +78,18 @@ v0.2 不做按组、按人、按应用的读写名单（`read:`、`write:`、`gr
 # /team-notes/.hum/policy.yaml (example)
 classification: internal          # repo default; omitted = deployment default
 rules:
-  - prefix: /meetings/            # relative to the repo root, a directory
+  - prefix: /team-notes/meetings/ # absolute, a directory under this repo
     classification: restricted
     agent_read: labels            # agents may read only with a matching key label
     agent_read_labels: { account: compliant }
-  - prefix: /meetings/public-notes/
+  - prefix: /team-notes/meetings/public-notes/
     agent_read: allow             # level inherited (restricted)
-  - prefix: /drafts/
+  - prefix: /team-notes/drafts/
     agent_read: deny              # no agent may read these
 ```
 
-- 一个路径的级别取前缀最长、写了 `classification` 的那条规则；都没写就是仓的 `classification`；再没有就是部署配置里的默认级别。agent 条件也取前缀最长的那条。
+- 规则的 `prefix` 和表里一样写绝对路径（`/<仓>/meetings/`），以 `/` 结尾，必须在这个仓下面；同一份文件里前缀不能重复。
+- 一个路径的级别取前缀最长、写了 `classification` 的那条规则；都没写就是仓的 `classification`；再没有就是部署配置里的默认级别。agent 条件同理：取前缀最长、写了 `agent_read` 的那条，都没写就是允许；没写的规则在表里存 0（继承），不存成允许，否则只改级别的子目录会放开上级的 `deny`（D43）。
 - 子目录的级别不能比上级低，否则解析报错（400 `INVALID_ARGUMENT`，`ConfigInvalidDetails`）：子路径里带着上级目录的名字，低级别的子路径会把受限目录的名字带出去。
 - 级别名必须是部署配置里有的；`agent_read: labels` 必须带 `agent_read_labels`。
 - v0.2 只支持目录前缀，不支持 `*`。
@@ -106,7 +107,7 @@ CREATE TABLE policy_rules (
   ord          int      NOT NULL,
   prefix       text     NOT NULL,        -- absolute, ends with '/', e.g. '/team-notes/meetings/'
   level        smallint,                 -- NULL = inherit
-  agent_read   smallint NOT NULL DEFAULT 1, -- 1 allow 2 only-with-labels 3 deny
+  agent_read   smallint NOT NULL DEFAULT 0, -- 0 inherit 1 allow 2 only-with-labels 3 deny
   agent_labels jsonb,                    -- required key labels when agent_read = 2
   PRIMARY KEY (repo_id, source_seq, ord)
 );

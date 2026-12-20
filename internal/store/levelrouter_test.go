@@ -206,7 +206,7 @@ func TestLevelRouterUnknownLevel(t *testing.T) {
 		}
 	}
 	// A route for a level the config does not have is refused.
-	if _, err := NewLevelRouter(core.DefaultLevelConfig(), r.main.store, map[core.Level]LevelRoute{5: {Prefix: "x"}}); !errors.Is(err, ErrUnknownLevel) {
+	if _, err := newLevelRouter(core.DefaultLevelConfig(), r.main.store, map[core.Level]LevelRoute{5: {Prefix: "x"}}); !errors.Is(err, ErrUnknownLevel) {
 		t.Fatalf("route for level 5: %v", err)
 	}
 	if _, err := OpenLevelRouter(threeLevels(map[core.Level]LevelStorage{4: {Prefix: "x"}}), MainBackend{FSDir: dir}); !errors.Is(err, ErrUnknownLevel) {
@@ -349,7 +349,7 @@ func TestLevelRouterCopyChecksLength(t *testing.T) {
 		body string
 		size int64
 	}{{"short", 10}, {"much too long", 4}} {
-		r, err := NewLevelRouter(core.DefaultLevelConfig(), lyingStore{ObjectStore: mainFS, body: c.body, size: c.size},
+		r, err := newLevelRouter(core.DefaultLevelConfig(), lyingStore{ObjectStore: mainFS, body: c.body, size: c.size},
 			map[core.Level]LevelRoute{2: {Store: other}})
 		if err != nil {
 			t.Fatal(err)
@@ -363,7 +363,7 @@ func TestLevelRouterCopyChecksLength(t *testing.T) {
 		}
 	}
 	// A source that cannot report sizes is refused instead of buffered.
-	r, err := NewLevelRouter(core.DefaultLevelConfig(), plainStore{mainFS}, map[core.Level]LevelRoute{2: {Store: other}})
+	r, err := newLevelRouter(core.DefaultLevelConfig(), plainStore{mainFS}, map[core.Level]LevelRoute{2: {Store: other}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -600,7 +600,7 @@ func TestLevelRouterCopyS3FS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := NewLevelRouter(core.DefaultLevelConfig(), fs, map[core.Level]LevelRoute{2: {Store: s3}})
+	r, err := newLevelRouter(core.DefaultLevelConfig(), fs, map[core.Level]LevelRoute{2: {Store: s3}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -774,13 +774,32 @@ func TestLevelRouterFSSignedURLBypass(t *testing.T) {
 		}
 		b, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		switch resp.StatusCode {
-		case http.StatusForbidden, http.StatusNotFound:
-		case http.StatusMovedPermanently:
-			// The mux's own redirect to the cleaned path: no content, and
-			// the cleaned target is a request of its own.
-			if loc := resp.Header.Get("Location"); strings.Contains(loc, "..") || strings.Contains(loc, "//@") {
+		switch {
+		case resp.StatusCode == http.StatusForbidden, resp.StatusCode == http.StatusNotFound:
+		case resp.StatusCode >= 300 && resp.StatusCode < 400:
+			// The mux's own redirect to the cleaned path (301 on older Go,
+			// 307 on newer): no content, and the cleaned target is a
+			// request of its own. Following it must not give the
+			// restricted content either, unless the request already
+			// carried the level 2 signature (then the target is just the
+			// legit URL).
+			loc := resp.Header.Get("Location")
+			if strings.Contains(loc, "..") || strings.Contains(loc, "//@") {
 				t.Errorf("server %s redirects to %s", p, loc)
+			}
+			target, err := resp.Request.URL.Parse(loc)
+			if err != nil {
+				t.Errorf("server %s redirects to unparsable %q: %v", p, loc, err)
+				break
+			}
+			tr, err := noRedirect.Get(target.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			tb, _ := io.ReadAll(tr.Body)
+			tr.Body.Close()
+			if strings.Contains(string(tb), secret) && !strings.HasSuffix(p, l2q) {
+				t.Errorf("server %s redirects to %s, which returns the restricted content", p, loc)
 			}
 		default:
 			t.Errorf("server %s = %d", p, resp.StatusCode)
@@ -826,7 +845,7 @@ func TestLevelRouterPingConcurrentAndNamed(t *testing.T) {
 	mainS := &pingStore{fs, wait(nil)}
 	l0 := &pingStore{fs, wait(nil)}
 	l2 := &pingStore{fs, wait(errors.New("disk gone"))}
-	r, err := NewLevelRouter(core.DefaultLevelConfig(), mainS, map[core.Level]LevelRoute{0: {Store: l0}, 2: {Store: l2}})
+	r, err := newLevelRouter(core.DefaultLevelConfig(), mainS, map[core.Level]LevelRoute{0: {Store: l0}, 2: {Store: l2}})
 	if err != nil {
 		t.Fatal(err)
 	}
