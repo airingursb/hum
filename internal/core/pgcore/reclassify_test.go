@@ -474,3 +474,28 @@ func deref(s *string) string {
 	}
 	return *s
 }
+
+// The batch transaction renews the lease from when it runs, not from when
+// the step began: a long copy does not leave the lease short.
+func TestReclassifyLeaseRenewedAtTransaction(t *testing.T) {
+	p := newPolicyEnv(t)
+	_, err := p.mergePolicyFile(p.a3, vaultAt3)
+	must(t, err)
+	p.stepUntil("/kb/.hum/", 0, func(j jobState) bool { return j.state == core.ReclassifyDone })
+	const copyTook = 300 * time.Millisecond
+	p.svc.afterReclassifyCopy = func() { time.Sleep(copyTook) }
+	base := time.Now().UTC().Truncate(time.Microsecond)
+	done, err := p.svc.ReclassifyStep(p.ctx, base, 0)
+	p.svc.afterReclassifyCopy = nil
+	if err != nil || done {
+		t.Fatalf("step: done %v err %v", done, err)
+	}
+	if j := p.job("/kb/vault/"); j.copied != 1 {
+		t.Fatalf("batch did not commit: %+v", j)
+	}
+	var until time.Time
+	must(t, p.pool.QueryRow(p.ctx, `SELECT until FROM leases WHERE name = 'reclassify'`).Scan(&until))
+	if got := until.Sub(base); got < ReclassifyLeaseTTL+copyTook {
+		t.Fatalf("lease renewed until base+%v, want at least TTL+%v", got, copyTook)
+	}
+}

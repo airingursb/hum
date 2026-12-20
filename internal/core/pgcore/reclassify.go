@@ -105,6 +105,11 @@ func defaultHolder(r io.Reader) string {
 // (content, level) pairs one batch looks at; a single path or draft with
 // more is still done in one batch. budget <= 0 means ReclassifyBatch.
 func (s *Service) ReclassifyStep(ctx context.Context, now time.Time, budget int) (bool, error) {
+	// clock is the step's now moved on by the time the step has taken
+	// (monotonic), so a batch transaction that runs after a long copy
+	// renews the lease from when it runs, not from when the step began.
+	start := time.Now()
+	clock := func() time.Time { return now.Add(time.Since(start)).UTC().Truncate(time.Microsecond) }
 	now = now.UTC().Truncate(time.Microsecond)
 	if budget <= 0 {
 		budget = ReclassifyBatch
@@ -123,7 +128,7 @@ func (s *Service) ReclassifyStep(ctx context.Context, now time.Time, budget int)
 		_, err := s.pool.Exec(ctx, `DELETE FROM leases WHERE name = $1 AND holder = $2`, reclassifyLease, s.holder)
 		return true, internal(err, "release reclassify lease")
 	}
-	err = s.reclassifyBatch(ctx, now, j, budget)
+	err = s.reclassifyBatch(ctx, clock, j, budget)
 	switch {
 	case errors.Is(err, errLeaseLost):
 		return true, nil
@@ -238,7 +243,8 @@ func reclassifyReason(err error) string {
 }
 
 // reclassifyBatch is one batch of job j (phase 1, phase 2, or finishing).
-func (s *Service) reclassifyBatch(ctx context.Context, now time.Time, j reclassifyJob, budget int) error {
+// clock gives the time the batch transaction renews the lease from.
+func (s *Service) reclassifyBatch(ctx context.Context, clock func() time.Time, j reclassifyJob, budget int) error {
 	snap, err := s.Policy(ctx)
 	if err != nil {
 		return err
@@ -263,6 +269,7 @@ func (s *Service) reclassifyBatch(ctx context.Context, now time.Time, j reclassi
 	if s.afterReclassifyCopy != nil {
 		s.afterReclassifyCopy()
 	}
+	now := clock()
 	return s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
 		if err := s.renewReclassifyLease(ctx, tx, now); err != nil {
 			return err
