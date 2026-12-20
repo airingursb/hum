@@ -62,7 +62,9 @@ func pathStrategy(repos []repoRow, rules map[int16][]core.MergeRule, p string) c
 	// merge compiles the policy tables from the draft's copy (preparePolicy),
 	// so what lands on main must be that copy. Both sides changed is a
 	// conflict the draft resolves; the merge then compiles the resolved text.
-	if p == r.prefix+core.HumPolicyFile {
+	// .hum/merge.yaml likewise: prepareConfigs compiles merge_rules and the
+	// retention rule set from the draft's copy, so it must be what lands.
+	if p == r.prefix+core.HumPolicyFile || p == r.prefix+core.HumConfigFile {
 		return core.StrategyNone
 	}
 	return strategyFor(rules[r.id], strings.TrimPrefix(p, r.prefix))
@@ -559,6 +561,12 @@ func (s *Service) prepareConfigs(ctx context.Context, c core.Caller, in *mergeIn
 	for _, o := range in.overlay {
 		r := repoOf(in.repos, o.path)
 		if r == nil || o.path != r.prefix+core.HumConfigFile {
+			continue
+		}
+		if sameContent(o.baseState(), o.state()) {
+			// The draft's copy is its base: the merge lands main's copy,
+			// whose rules are already current; compiling the draft's copy
+			// would write older rules back.
 			continue
 		}
 		var cfg *core.HumConfig
