@@ -10,7 +10,15 @@ import (
 // storage (peer 2). Keys:
 //
 //	blobs/l{level}/{hex[0:2]}/{hex[2:4]}/{hex}[.zst]   archived content (6.5)
-//	staging/{draft_id}/{upload_id}                       per-draft uploads (7.3)
+//	staging/l{level}/{draft_id}/{upload_id}              per-draft uploads (7.3)
+//
+// level is a Level id (13.4). Staging uses the highest level in the draft's
+// scope (the highest configured level when the draft declares no scope or
+// its scope has a concealed level), so restricted uploads never land under
+// a lower level. Keys written before levels were enforced have no l{level}
+// segment under staging/. internal/store routes blobs/l{level}/ and
+// staging/l{level}/ to that level's backend; core does not know how many
+// buckets there are.
 //
 // Clients never receive storage credentials; only short-lived signed GET URLs
 // for paths they were authorised to read (8.3).

@@ -80,7 +80,9 @@ func (f *fakeCore) put(data []byte) core.Hash {
 	return h
 }
 
-func (f *fakeCore) PutBlob(_ context.Context, size int64, body io.Reader) (core.BlobInfo, error) {
+func (f *fakeCore) LevelOf(context.Context, string) (core.Level, error) { return 1, nil }
+
+func (f *fakeCore) PutBlob(_ context.Context, _ core.Level, size int64, body io.Reader) (core.BlobInfo, error) {
 	data, err := io.ReadAll(io.LimitReader(body, size+1))
 	if err != nil {
 		return core.BlobInfo{}, err

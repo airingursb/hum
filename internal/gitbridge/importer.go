@@ -453,13 +453,18 @@ func (im *importer) files(changes []change) ([]core.ImportedFile, error) {
 	return append(dels, rest...), nil
 }
 
+// importLevel is the level imports store content at until the importer
+// asks core.Bridge.LevelOf for each path (#130 S-4). 1 is what every import
+// wrote before levels existed.
+const importLevel core.Level = 1
+
 // storeContent stores a blob (streamed from cat-file) or, for a gitlink, the
 // submodule commit id as 40 hex characters.
 func (im *importer) storeContent(e FileEntry) (core.Hash, error) {
 	ctx := im.ctx
 	if e.Mode == ModeGitlink {
 		s := Hex(e.ID)
-		info, err := im.b.core.PutBlob(ctx, int64(len(s)), strings.NewReader(s))
+		info, err := im.b.core.PutBlob(ctx, importLevel, int64(len(s)), strings.NewReader(s))
 		return info.SHA256, err
 	}
 	if h, ok := im.blobs[e.ID]; ok {
@@ -472,7 +477,7 @@ func (im *importer) storeContent(e FileEntry) (core.Hash, error) {
 	if typ != "blob" {
 		return core.Hash{}, fmt.Errorf("object %s is a %s, want blob", Hex(e.ID), typ)
 	}
-	info, err := im.b.core.PutBlob(ctx, size, r)
+	info, err := im.b.core.PutBlob(ctx, importLevel, size, r)
 	if ferr := im.cat.finish(); err == nil {
 		err = ferr
 	}

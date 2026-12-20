@@ -16,7 +16,7 @@ func (a *app) events(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
 	after := fs.Int64("after", 0, "start after this event id")
 	var types stringList
-	fs.Var(&types, "types", "event types, comma separated (changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, retention.pruned)")
+	fs.Var(&types, "types", "event types, comma separated (changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned)")
 	prefix := fs.String("prefix", "", "only events about this path or prefix")
 	limit := fs.Int("limit", 0, "events per page (server default 100)")
 	follow := fs.Bool("follow", false, "keep waiting for new events, one per line")
