@@ -3,6 +3,7 @@ package pgcore
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -535,4 +536,36 @@ func TestCopyFromDownRefused(t *testing.T) {
 	p.wantStored(h("w\n"), "w\n", 3) // nothing archived at 1
 	_, err = p.svc.Merge(p.ctx, a, core.MergeRequest{DraftID: dv.Draft.ID, Rev: wv.Rev})
 	must(t, err)
+}
+
+// On a concealed level a session key refused by the agent condition gets
+// the same message as any other concealed denial; on a level that is not
+// concealed the message names the agent condition.
+func TestWriteDenyAgentConcealed(t *testing.T) {
+	p := newPolicyEnv(t)
+	_, err := p.mergePolicyFile(p.a3, `rules:
+  - prefix: /kb/secret/
+    classification: restricted
+    agent_read: deny
+  - prefix: /kb/agent/
+    agent_read: deny
+`)
+	must(t, err)
+	s2 := p.leveled(2, core.IssueKeyRequest{Kind: core.KeySession, AgentSession: "s_2", ExpiresIn: time.Hour,
+		Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead, core.OpWrite}})
+	d := p.open(s2, "agent")
+	try := func(path string) error {
+		_, err := p.svc.WriteChanges(p.ctx, s2, core.WriteChangesRequest{DraftID: d.Draft.ID, Changes: []core.Change{put(path, "n\n")}})
+		return err
+	}
+	err = try("/kb/secret/n.md")
+	wantWriteForbidden(t, err, "/kb/secret/n.md", nil, nil)
+	if msg := err.(*core.Error).Message; msg != "key "+s2.KeyID+" cannot write /kb/secret/n.md" {
+		t.Fatalf("concealed agent denial says %q", msg)
+	}
+	err = try("/kb/agent/n.md")
+	wantWriteForbidden(t, err, "/kb/agent/n.md", nil, nil)
+	if msg := err.(*core.Error).Message; !strings.Contains(msg, "agent_read") {
+		t.Fatalf("agent denial says %q", msg)
+	}
 }
