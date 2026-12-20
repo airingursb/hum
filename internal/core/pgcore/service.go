@@ -77,9 +77,10 @@ type Service struct {
 	// retentionHook runs inside PruneBatch ("prune:locked") and ReclaimBlobs
 	// ("reclaim:locked") after their locking reads (tests).
 	retentionHook func(stage string)
-	// policy gives each path's current confidentiality level (levels.go);
-	// uniformLevel(blobLevel) until directory levels exist.
-	policy LevelPolicy
+	// levelPolicy gives each path's current confidentiality level
+	// (levels.go); uniformLevel(blobLevel) until directory levels exist.
+	// Not named policy: K-3's policyCache field (readpolicy.go) is.
+	levelPolicy LevelPolicy
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
@@ -93,15 +94,15 @@ func New(cfg Config) (*Service, error) {
 		return nil, errors.New("pgcore: Config.Pool is required")
 	}
 	s := &Service{
-		pool:    cfg.Pool,
-		objects: cfg.Objects,
-		ids:     cfg.IDs,
-		merger:  cfg.Merger,
-		parser:  cfg.ConfigParser,
-		notify:  cfg.Notifier,
-		clock:   cfg.Clock,
-		rand:    cfg.Rand,
-		policy:  uniformLevel(blobLevel),
+		pool:        cfg.Pool,
+		objects:     cfg.Objects,
+		ids:         cfg.IDs,
+		merger:      cfg.Merger,
+		parser:      cfg.ConfigParser,
+		notify:      cfg.Notifier,
+		clock:       cfg.Clock,
+		rand:        cfg.Rand,
+		levelPolicy: uniformLevel(blobLevel),
 	}
 	if s.rand == nil {
 		s.rand = rand.Reader

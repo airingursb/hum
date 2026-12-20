@@ -169,7 +169,7 @@ func TestRetentionReclaimPerLevel(t *testing.T) {
 	e.upsert("/kb/plain.txt", plain)
 	d := e.open(e.admin, "level 2 draft")
 	e.write(e.admin, d.Draft.ID, 0, put("/kb/secret/d.txt", drafted))
-	e.svc.policy = mapLevels{def: 1, paths: map[string]int16{"/kb/secret/a.txt": 2, "/kb/secret/b.txt": 2, "/kb/secret/d.txt": 2}}
+	e.svc.levelPolicy = mapLevels{def: 1, paths: map[string]int16{"/kb/secret/a.txt": 2, "/kb/secret/b.txt": 2, "/kb/secret/d.txt": 2}}
 
 	e.addLevel(moved, 2)
 	e.addLevel(drafted, 2)
@@ -229,8 +229,8 @@ func TestRetentionReclaimPerLevel(t *testing.T) {
 // 1 copy is kept; content with no reference goes at every level.
 func TestRetentionReclaimPerLevelUniform(t *testing.T) {
 	e := newRetEnv(t)
-	if _, ok := e.svc.policy.(uniformLevel); !ok {
-		t.Fatalf("default policy %T", e.svc.policy)
+	if _, ok := e.svc.levelPolicy.(uniformLevel); !ok {
+		t.Fatalf("default policy %T", e.svc.levelPolicy)
 	}
 	const used, gone = "used at level 1\n", "no reference left\n"
 	e.upsert("/kb/used.txt", used)

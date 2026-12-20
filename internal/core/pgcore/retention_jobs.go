@@ -1061,7 +1061,7 @@ type blobRefs struct {
 
 // reclaimRefs re-checks the references of hs (the locked batch's hashes)
 // and returns, for each hash still referenced, the levels it is referenced
-// at: the current level (s.policy) of each path whose path_versions rows or
+// at: the current level (s.levelPolicy) of each path whose path_versions rows or
 // live drafts' blob columns hold it. A hash absent from the map has no
 // reference left.
 //
@@ -1071,8 +1071,8 @@ type blobRefs struct {
 //
 // Levels are read from the policy here, in the job transaction after the
 // blobs rows are locked. This branch has no policy_head (levels are not
-// stored yet); when they are, its check goes before this read so the
-// levels used are the ones the check pinned.
+// stored yet); once K-3 lands they come from s.policyOn(ctx, tx) with
+// policy_head pinned until commit (levels.go).
 func (s *Service) reclaimRefs(ctx context.Context, tx q, hs [][]byte, run core.RetentionRun) (map[string]*blobRefs, error) {
 	out := map[string]*blobRefs{}
 	at := func(sha []byte) *blobRefs {
@@ -1083,7 +1083,7 @@ func (s *Service) reclaimRefs(ctx context.Context, tx q, hs [][]byte, run core.R
 		}
 		return r
 	}
-	if u, ok := s.policy.(uniformLevel); ok {
+	if u, ok := s.levelPolicy.(uniformLevel); ok {
 		rows, err := tx.Query(ctx, reclaimRefCheckSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
 		if err != nil {
 			return nil, internal(err, "check blob references")
@@ -1118,19 +1118,35 @@ func (s *Service) reclaimRefs(ctx context.Context, tx q, hs [][]byte, run core.R
 			r.every = true
 			continue
 		}
-		r.levels[s.policy.LevelOf(*path)] = true
+		r.levels[s.levelPolicy.LevelOf(*path)] = true
 	}
 	return out, internal(rows.Err(), "check blob references")
 }
 
 // aliveLevels reads the levels at which each hash of hs still has a copy
 // (a blobs row not reclaimed and not purged), the batch's own rows included.
+//
+// The rows are read FOR SHARE SKIP LOCKED. FOR SHARE: keepCopy deletes a
+// copy on the strength of another level's copy being alive, so that copy
+// must stay alive until this transaction commits. Nothing excludes purge
+// (13.9) from this job otherwise: purge is not written yet (purged_at is
+// always NULL in v0.1, 0001_init.sql) and its design (13.9) shares no lock
+// with this job: not the retention lease, not the repos rows. Whatever else
+// it takes, it marks a copy purged with an UPDATE of the blobs row, which
+// waits for this lock, so it cannot take away the copy the decision relied
+// on before the deletes are committed. SKIP LOCKED: the job never
+// waits for a blobs row (PruneBatch and R4's writers lock every level of a
+// hash in (sha256, level) order and may hold (h, L') while waiting for a
+// row of the batch). A skipped row is left out of the result, which only
+// keeps more copies: a level with no copy read here makes keepCopy keep.
+// The batch's own rows are locked by this transaction and never skipped.
 func aliveLevels(ctx context.Context, tx q, hs [][]byte) (map[string]map[int16]bool, error) {
 	out := map[string]map[int16]bool{}
 	if len(hs) == 0 {
 		return out, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT sha256, level FROM blobs WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL`, hs)
+	rows, err := tx.Query(ctx, `SELECT sha256, level FROM blobs WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL
+	  FOR SHARE SKIP LOCKED`, hs)
 	if err != nil {
 		return nil, internal(err, "read blob copies")
 	}
