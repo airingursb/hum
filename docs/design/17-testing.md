@@ -1,68 +1,68 @@
-# 十七、测试与验收
+# 17. Testing and acceptance
 
-**hum 要当代码和文档的唯一真源，git 用了 20 年踩过的边界情况，hum 要靠测试自己踩一遍。**测试分 12 层，从单元测试到 12 小时故障浸泡、压测。最重要的三样：合并标准答案（CarterT27/scion 的 90 组）、回放测试（把一个仓的全部历史导进来再导出，逐个提交比哈希）、故障浸泡（持续合入时随机杀进程，回过成功的合入一条不丢）。这个周末 v0.1 的验收是第十九节 19.7 的 20 条清单；这一节是整体的测试体系，20 条清单是它在 v0.1 上的一个子集。
+**hum aims to be the single source of truth for code and docs. The edge cases git ran into over 20 years, hum has to run into again through its tests.** Testing has 12 layers, from unit tests to 12-hour failure soaks and load tests. The three most important: merge golden answers (CarterT27/scion's 90 cases), replay tests (import a repo's full history, export it again, and compare hashes commit by commit), and failure soaks (randomly kill processes during continuous merges; not one merge that returned success may be lost). This weekend's v0.1 acceptance is the 20-item list in section 19.7. This section is the overall test system; the 20-item list is its subset for v0.1.
 
-## 17.1 分层和通过标准
+## 17.1 Layers and pass criteria
 
-| 层 | 测什么 | 怎么测 | 通过标准 | 什么时候跑 | v0.1 |
+| Layer | What it tests | How | Pass criteria | When it runs | v0.1 |
 |---|---|---|---|---|---|
-| ① 单元测试 | 纯函数和小模块：路径规范化（Unicode NFC、折叠大小写、不许 `..`、长度上限）、幂等键怎么算（钥匙主体 + 方法 + 路由 + 键）、钥匙范围求交、权限规则最长前缀匹配、操作记录哈希、错误码和下一步命令 | Go 自带测试，开竞争检测（`go test -race`） | 全绿，竞争检测零报告 | 每次提交，CI | 做 |
-| ② 合并标准答案 | 文本三方合并的规则，连 diff 算法遇到平局怎么选都写死 | CarterT27/scion 的 `docs/contracts/line-diff3-v1.md` 和 `testdata/golden/diff/` 下 90 组输入和期望输出，直接当用例；「只追加」方式另写一组（两边都在末尾加行、一边加一边改、文件末尾有没有换行） | 90 组逐字节一致；只追加用例全过 | 每次提交 | 做（清单第 14、11 条） |
-| ③ 合并的属性测试 | 随机生成基线、主线现在、草稿三个版本，验证合并的性质 | 性质：两边各自不冲突的改动都在结果里；冲突时绝不静默选一边；两边改成一样 = 那个结果；一边没改 = 用另一边。固定种子每次跑一批，夜里换种子跑大批 | 零违例；违例时打印能复现的种子 | 每次提交 + 每晚 | 建议做最简单的一版 |
-| ④ 确定性导出（金样测试） | 同样的历史每次导出的 git 提交号都一样 | 同一个变更集导两次、换实例导、重启后导，比提交号；几组固定的期望提交号写进 `testdata`，改导出代码导致提交号变了，测试直接红 | 提交号完全一样 | 每次提交 | 做（清单第 13 条） |
-| ⑤ 回放测试（最重要） | 导入再导出无损 | 把一个仓的全部历史导入，再逐个提交导出，比每个提交的树哈希；同时记导入速度和内存。用的仓：hum 自己的仓、CarterT27/scion 的合成边界用例仓（15 种边界：各种权限位、软链、空提交、4 个父提交的合并、可执行位来回改、子模块指针、多个根提交、合并不相关的历史）和它带的 2 个真实小仓 | 每个提交树哈希 100% 一致 | 改了导入导出代码就跑；每晚 | 做 hum 自己的仓（清单第 3 条）；边界用例仓随后 |
-| ⑥ 并发测试 | 多个合入同时打同一条线 | N 个进程同时交互不冲突的改动；再混一部分故意冲突的；事后核：版本号连续、不丢、不重复，冲突的一个都没被静默合进去。照 CarterT27/scion 的做法加一个线性一致性检查（所有成功的操作能排成一个和结果一致的先后顺序） | 全部满足 | 每次提交（小规模） | 做（清单第 8 条：20 个进程；第 20 条：照知识库仓的写法连续写 30 分钟） |
-| ⑦ 故障注入 | 出错时不写坏、不丢 | 在合入事务中途杀进程；PG 切主；对象存储返回 5xx；按名字在代码里埋故障点，测试时打开（照 CarterT27/scion）；强制事务提交失败；webhook 接收方挂掉 | 回过成功的写入都在；没回成功的要么完整在、要么完全没有；同一个幂等键重试只生效一次 | 每次提交（快的）+ 每晚 | 做 webhook 挂掉再恢复（清单第 16 条）；其余随后 |
-| ⑧ 故障浸泡 | 长时间跑、反复崩，不丢 | 照 openscion 的做法：持续合入 12 小时，中途随机杀进程十来次；事后核「回过成功的合入一条不丢、版本号连续」，同时看读延迟。openscion 自己的结果是 12 小时里杀 11 次进程、81,244 次合入一次不丢 | 零丢失、版本号连续；读延迟在服务目标内（16.1） | 给第一个真实接入方用之前；之后每次改合入或存储层 | 不做 |
-| ⑨ 访问次数门禁 | 防止某个操作退化成和仓大小成正比 | 给存储层计数（照 CarterT27/scion）：断言一次合入、一次按路径读、一次列目录，最多访问 PG、对象存储几次；在小仓和大仓上各跑一次，次数不能跟着仓变大 | 每类操作不超过测试里定的上限 | 每次提交 | 建议从一开始就加；清单第 19 条（几千个平铺目录不变慢）是它按耗时量的一版 |
-| ⑩ 端到端 | 用户真实会走的路 | `tests/e2e/` 下的脚本：`docker compose up` 起整套，再用 `hum` 命令和 `hum mcp` 走一遍 | 脚本全绿 | 合入主线前；发版前 | 做（清单第 1～17 条） |
-| ⑪ 安全测试 | 绕过权限的各种办法 | 猜哈希取内容；用 `..`、NFD 和 NFC、只差大小写的路径绕权限；带「个人账号」标签的会话钥匙读受限目录；受限目录里用查重接口试探别组内容（13.5）；超出范围的钥匙签发；同一个幂等键换请求体（应回 422 `IDEM_KEY_REUSED`）；伪造和重放 webhook 签名；密钥扫描绕过（拆行、编码）；列目录是否漏出没权限的目录名；事件和历史里有没有漏出受限路径 | 每一项都被挡住，返回的错误不泄露额外信息 | 每次改权限、上传、事件相关代码 | 只做第 10 条那类（路径范围外写入被拒） |
-| ⑫ 压测 | 按设计目标的量跑 | 模拟 1,000 个 agent 会话：每秒 10 次合入、500 次读文件，跑 1 小时（数字是 hum 的设计目标）。脚本用 CarterT27/scion 的 `scripts/benchmark-git.py`、`scripts/benchmark-scaling.py` 改：它们通过命令行驱动，把调用换成 `hum`，和 git 同场对比，记 CPU、内存和读写次数，还有多个 CI 任务并发的场景 | 达到 16.1 的服务目标（读 p99 小于 300 毫秒、合入 p99 小于 3 秒），没有 5xx | 给第一个真实接入方用之前；大改存储层后 | 不做 |
+| ① Unit tests | Pure functions and small modules: path normalization (Unicode NFC, case folding, no `..`, length limit), how the Idempotency-Key is computed (key principal + method + route + key), key scope intersection, longest-prefix matching of permission rules, ops log hashing, error codes and next-step commands | Go's built-in tests with the race detector (`go test -race`) | All green, zero race reports | Every commit, CI | Yes |
+| ② Merge golden answers | Rules of text three-way merge, down to how the diff algorithm breaks ties | CarterT27/scion's `docs/contracts/line-diff3-v1.md` and the 90 input and expected-output cases under `testdata/golden/diff/`, used directly as test cases; a separate set for the "append-only" mode (both sides append lines at the end, one side appends and one edits, with and without a trailing newline) | All 90 match byte for byte; all append-only cases pass | Every commit | Yes (list items 14, 11) |
+| ③ Merge property tests | Randomly generate base, current mainline and draft versions, and verify merge properties | Properties: non-conflicting changes from both sides are all in the result; on conflict never silently pick one side; both sides change to the same thing = that result; one side unchanged = use the other side. Run a batch with a fixed seed every time, and a large batch with new seeds nightly | Zero violations; on violation print a reproducible seed | Every commit + nightly | Proposal: do the simplest version |
+| ④ Deterministic export (golden tests) | The same history exports to the same git commit IDs every time | Export the same changeset twice, on different instances, and after restart, and compare commit IDs; a few fixed expected commit IDs live in `testdata`, so if export code changes a commit ID the test goes red | Commit IDs identical | Every commit | Yes (list item 13) |
+| ⑤ Replay tests (most important) | Import then export is lossless | Import a repo's full history, export it commit by commit, and compare each commit's tree hash; also record import speed and memory. Repos used: hum's own repo, CarterT27/scion's synthetic edge-case repo (15 edge cases: various permission bits, symlinks, empty commits, a merge with 4 parents, executable bit toggled back and forth, submodule pointers, multiple root commits, merging unrelated histories) and the 2 small real repos it ships with | 100% tree hash match on every commit | Whenever import or export code changes; nightly | hum's own repo (list item 3); the edge-case repo later |
+| ⑥ Concurrency tests | Many merges hitting the same line at once | N processes submit non-conflicting changes at once, then mix in some deliberately conflicting ones. Afterwards check: seq is contiguous, nothing lost, nothing duplicated, and none of the conflicting ones were silently merged. Following CarterT27/scion, add a linearizability check (all successful ops can be ordered in a sequence consistent with the result) | All satisfied | Every commit (small scale) | Yes (list item 8: 20 processes; item 20: write for 30 minutes in the style of a knowledge-base repo) |
+| ⑦ Fault injection | No corruption or loss on errors | Kill the process mid-merge transaction; PG failover; object storage returns 5xx; named fault points in the code, enabled during tests (following CarterT27/scion); forced transaction commit failures; webhook receiver down | Writes that returned success are all there; writes that did not return success are either fully there or fully absent; retries with the same Idempotency-Key take effect only once | Every commit (fast ones) + nightly | Webhook down and recovered (list item 16); the rest later |
+| ⑧ Failure soak | Long runs with repeated crashes, no loss | Following openscion: continuous merges for 12 hours, randomly killing the process a dozen or so times. Afterwards check "not one merge that returned success is lost, seq is contiguous", and watch read latency. openscion's own result: 11 process kills and 81,244 merges in 12 hours with zero loss | Zero loss, contiguous seq; read latency within service targets (16.1) | Before the first real adopter uses it; then every time the merge or storage layer changes | No |
+| ⑨ Access count gates | Stop any op from degrading to cost proportional to repo size | Count storage layer calls (following CarterT27/scion): assert the maximum number of PG and object storage accesses for one merge, one read by path, and one directory listing; run on a small repo and a large repo, and the counts must not grow with the repo | Each op type stays within the limit set in the test | Every commit | Proposal: add from the start; list item 19 (thousands of flat directories without slowdown) is a version measured by time |
+| ⑩ End to end | Real user paths | Scripts under `tests/e2e/`: `docker compose up` the whole stack, then walk through with `hum` commands and `hum mcp` | Scripts all green | Before merging to mainline; before release | Yes (list items 1-17) |
+| ⑪ Security tests | Ways to bypass permissions | Guess hashes to fetch content; bypass permissions with `..`, NFD vs NFC, and paths that differ only in case; read a restricted directory with a session key tagged "personal account"; probe other groups' content with the dedup API inside a restricted directory (13.5); issue keys beyond scope; same Idempotency-Key with a different request body (should return 422 `IDEM_KEY_REUSED`); forge and replay webhook signatures; bypass secret scanning (split lines, encoding); check whether directory listings leak names of directories without permission; check whether events and history leak restricted paths | Every item is blocked, and errors leak no extra information | Every change to permission, upload or event code | Only the item 10 kind (writes outside path scope are rejected) |
+| ⑫ Load tests | Run at the design-goal load | Simulate 1,000 agent sessions: 10 merges and 500 file reads per second for 1 hour (the numbers are hum's design goals). Scripts adapted from CarterT27/scion's `scripts/benchmark-git.py` and `scripts/benchmark-scaling.py`: they drive the CLI, so swap the calls for `hum`, compare side by side with git, record CPU, memory and read/write counts, plus a scenario with several concurrent CI jobs | Meet the service targets in 16.1 (read p99 under 300 ms, merge p99 under 3 s), no 5xx | Before the first real adopter uses it; after large storage layer changes | No |
 
-另外两样不是「测试代码」、但按测试来要求：**恢复演练**（每月，16.3）和**线上校验作业**（16.4）。校验作业和测试里的不变量检查是同一份代码。
+Two more things are not "test code" but are held to test standards: **restore drills** (monthly, 16.3) and **production verify jobs** (16.4). The verify jobs and the invariant checks in tests are the same code.
 
-## 17.2 和第十九节 20 条验收清单的关系
+## 17.2 Relation to the 20-item acceptance list in section 19
 
-20 条清单是 v0.1 这个周末「100% 做完」的定义，写在第十九节 19.7。它和上面各层的对应：
+The 20-item list defines "100% done" for v0.1 this weekend, in section 19.7. How it maps to the layers above:
 
-| 清单 | 验什么 | 属于哪一层 |
+| Item | What it verifies | Layer |
 |---|---|---|
-| 1 | 能自己部署 | ⑩ 端到端 |
-| 2 | 能发钥匙、能建仓 | ⑩ |
-| 3 | 导入 git 历史 | ⑤ 回放测试的最小版（hum 自己的仓） |
-| 4 | 读（列目录、按行区间读、看历史、按版本读） | ⑩ |
-| 5 | 写和合入 | ⑩ |
-| 6 | 不冲突的自动合 | ② + ⑩ |
-| 7 | 冲突给结构化结果 | ② + ⑩ |
-| 8 | 并发不丢（20 个进程） | ⑥ 并发测试 |
-| 9 | 重放只生效一次 | ① 幂等键 + ⑩ |
-| 10 | 路径范围管得住 | ⑪ 安全测试的一项 |
-| 11 | 只追加方式 | ② |
-| 12 | 活跃改动提示 | ⑩ |
-| 13 | 确定性导出（含配了「只保留最近几版」的路径不导出） | ④ 金样测试 |
-| 14 | 合并标准答案 90 组 | ② |
-| 15 | agent 用 MCP 读写 | ⑩ |
-| 16 | 事件推送，接收方挂了恢复后补推到 | ⑦ 故障注入的一项 |
-| 17 | 操作记录防篡改 | ⑪（改库后 `hum audit verify` 报出哪条） |
-| 18 | 自举：hum 托管它自己的代码 | 不是脚本，周日下午起人看着验 |
-| 19 | 几千个平铺目录下写入、列目录不变慢 | ⑨ 的耗时版，造数脚本造数据 |
-| 20 | 照知识库仓的写法连续写 30 分钟，不丢、不积压、版本连续 | ⑥ 的长时间版，造数脚本模拟多个写入方 |
+| 1 | Can self-host | ⑩ End to end |
+| 2 | Can issue keys and create repos | ⑩ |
+| 3 | Import git history | Minimal version of ⑤ replay tests (hum's own repo) |
+| 4 | Read (list directories, read by line range, view history, read by version) | ⑩ |
+| 5 | Write and merge | ⑩ |
+| 6 | Non-conflicting changes merge automatically | ② + ⑩ |
+| 7 | Conflicts return structured results | ② + ⑩ |
+| 8 | No loss under concurrency (20 processes) | ⑥ Concurrency tests |
+| 9 | A replay takes effect only once | ① Idempotency-Key + ⑩ |
+| 10 | Path scope is enforced | One item of ⑪ security tests |
+| 11 | Append-only mode | ② |
+| 12 | Active-change hints | ⑩ |
+| 13 | Deterministic export (including not exporting paths configured to "keep only the last few versions") | ④ Golden tests |
+| 14 | 90 merge golden answers | ② |
+| 15 | Agents read and write through MCP | ⑩ |
+| 16 | Event push; after a receiver goes down and recovers, missed events are delivered | One item of ⑦ fault injection |
+| 17 | Ops log is tamper-evident | ⑪ (after changing the database, `hum audit verify` reports which entry) |
+| 18 | Self-hosting: hum hosts its own code | Not a script; verified by people from Sunday afternoon |
+| 19 | Writes and directory listings do not slow down under thousands of flat directories | Time-based version of ⑨, data from the generator script |
+| 20 | Write for 30 minutes in the style of a knowledge-base repo: no loss, no backlog, contiguous versions | Long-running version of ⑥, generator script simulates several writers |
 
-v0.1 之后，测试按功能跟着加：发布线、彻底删除、保密级别、密钥扫描、绿线、评审规则、保留策略的回收作业都各自带一组①和⑪的用例。
+After v0.1, tests grow with features: release lines, purge, confidentiality levels, secret scanning, the green line, review rules, and the retention prune job each bring their own set of ① and ⑪ cases.
 
-## 17.3 什么阶段要过什么
+## 17.3 What each stage must pass
 
-| 阶段 | 要过的 |
+| Stage | Must pass |
 |---|---|
-| v0.1（这个周末） | 20 条清单全绿（第十九节） |
-| hum 自己长期托管在 hum 上 | ①～⑦、⑨～⑪ 进 CI；回放测试覆盖 CarterT27/scion 的边界用例仓 |
-| 给第一个真实接入方用之前 | 故障浸泡零丢失；压测达到服务目标；安全测试全过；恢复演练通过一次。接入方那边通常另有自己的要求，比如用自己各仓的历史跑回放测试、影子运行（hum 跟着原来的托管平台一起跑、只对账不接写入）连续一段时间零差异，见第 20.3 节 |
+| v0.1 (this weekend) | All 20 list items green (section 19) |
+| hum hosts itself on hum long term | ①-⑦ and ⑨-⑪ in CI; replay tests cover CarterT27/scion's edge-case repo |
+| Before the first real adopter uses it | Zero loss in the failure soak; load tests meet service targets; all security tests pass; one restore drill passes. Adopters usually have their own requirements too, such as replay tests on the history of their own repos, and a shadow run (hum runs alongside the original code host, reconciling only, not taking writes) with zero differences for a sustained period, see section 20.3 |
 
-## 17.4 测试数据和在哪跑
+## 17.4 Test data and where tests run
 
-- **测试在 CI 里跑，不在多人共用的开发机上跑。**hum 仓的 CI 用代码托管平台（比如 GitHub）自带的；12 小时浸泡、1 小时压测这种重的，在自己的机器或自己的云账号上跑。
-- **hum 仓里的测试只用合成数据和公开仓**（hum 自己、CarterT27/scion 的边界用例仓，各带许可证），示例里的人名、路径、工单号都是虚构的。
-- **造数脚本 `tools/genrepo/`**（给第 19、20 条用）：造「像知识库仓」的合成数据：一个目录下几千个平铺子目录、大量小文件写入、只往末尾加行的文件、多个写入方同时写、一部分路径配「只保留最近几版」、一部分写入的内容和当前版本完全一样（7.14）。目录数、文件数、写入速率、写入方个数都是参数，仓里只放默认的小规模；要按某个接入方的真实规模跑时，数字在跑的时候作为参数传进去，不提交进仓。测试数据一律是用造数脚本造的合成数据，不拿任何接入方的真实内容。
-- 用接入方自己各仓的历史跑回放测试和压测，在接入方自己的 CI 里跑，数字和内容都不往外发，也不放进 hum 仓。
-- 从 CarterT27/scion 拿来的用例保留它的 Apache-2.0 声明，放在 `testdata/golden/`，在 NOTICE 文件里写明出处（第十八节）。
-- 测试方法照 CarterT27/scion 的 `SPEC.md` 第 19 节和 `docs/testing.md`：另写一个简化的参考实现来对答案；不变量检查；按名字注入故障；强制事务失败；线性一致性检查；给存储层计数。
+- **Tests run in CI, not on shared dev machines.** The hum repo's CI uses what the code host (e.g. GitHub) provides. Heavy runs like the 12-hour soak and 1-hour load test run on your own machines or your own cloud account.
+- **Tests in the hum repo use only synthetic data and public repos** (hum itself and CarterT27/scion's edge-case repo, each with its license). Names, paths and ticket numbers in examples are all made up.
+- **Generator script `tools/genrepo/`** (for items 19 and 20): generates synthetic data "like a knowledge-base repo": thousands of flat subdirectories in one directory, many small file writes, files that only append lines at the end, several writers at once, some paths configured to "keep only the last few versions", and some writes whose content is identical to the current version (7.14). Directory count, file count, write rate and writer count are all parameters. The repo keeps only small defaults; to run at a specific adopter's real scale, pass the numbers as parameters at run time and do not commit them. Test data is always synthetic data from the generator script, never any adopter's real content.
+- Replay tests and load tests on an adopter's own repo history run in the adopter's own CI. Neither the numbers nor the content leave it, and none of it goes into the hum repo.
+- Cases taken from CarterT27/scion keep their Apache-2.0 notice, live in `testdata/golden/`, and are credited in the NOTICE file (section 18).
+- Test methods follow section 19 of CarterT27/scion's `SPEC.md` and `docs/testing.md`: write a separate simplified reference implementation to check answers against; invariant checks; named fault injection; forced transaction failures; linearizability checks; counting storage layer calls.

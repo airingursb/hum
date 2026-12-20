@@ -1,344 +1,344 @@
-# 周六上午要定的事（hum v0.1）
+# Decisions for Saturday morning (hum v0.1)
 
-这份是起草 `migrations/0001_init.sql`、`api/openapi.yaml`、`docs/errors.md`、`internal/apierr`、`internal/core` 时遇到的、方案各节没对齐或者没写到的地方。每条写了现在稿子里是怎么做的（「建议」），以及为什么。周六上午三个人过一遍：同意就照稿子写，不同意就改稿子，改完这几份文件要一起改。
+These are the places where design sections did not line up, or said nothing, found while drafting `migrations/0001_init.sql`, `api/openapi.yaml`, `docs/errors.md`, `internal/apierr` and `internal/core`. Each entry says what the drafts do now ("Proposal") and why. The three of us go through them Saturday morning: if we agree, the drafts stand; if not, we change the drafts, and these files change together.
 
-几个词先说清楚：
+A few terms first:
 
-- **草稿**（draft）：一次改动的工作区，合入前只有自己看得到（第 7 节）。
-- **基线**（base）：草稿开始时对着的那个主线版本。
-- **幂等键**（Idempotency-Key）：写请求头里带的一个字符串，同一个键重发只生效一次（第 7.7 节）。
-- **线**（ref / line）：一串按版本号排好的变更，`main` 是主线，`legacy/<仓>` 是导入的老历史。
-- **钥匙**（access key）：调接口用的凭证，自带路径范围和能做的操作（第 13.1 节）。
-- **CAS**（compare-and-swap，比较后交换）：更新时带上「我以为现在是几」，对不上就不改，用来防两个人同时改。
+- **Draft**: the workspace for one change; only its owner can see it before it is merged (section 7).
+- **Base**: the mainline version the draft started from.
+- **Idempotency-Key**: a string in the write request header; resending with the same key takes effect only once (section 7.7).
+- **Line** (ref / line): a sequence of changes ordered by seq; `main` is mainline, `legacy/<repo>` is imported old history.
+- **Key** (access key): the credential for calling the API, carrying its own path scope and allowed ops (section 13.1).
+- **CAS** (compare-and-swap): an update carries "what I think the current value is" and does nothing if it does not match; used to stop two people changing the same thing at once.
 
-前五条是方案页开头列出的「各节还没对齐的几处」，第二部分是起草时自己发现的，第三部分（D27 起）是 12-18 方案改版后新加的：hum 改成「给 agent 用的版本化文件库，代码和文档都能放」，第一个使用方是一个大知识库仓，加了「只保留最近几版」和「内容没变不出新版本」两样通用能力。
+The first five entries are the "places where sections do not line up yet" listed at the top of the design. Part two was found while drafting. Part three (from D27 on) was added after the 12-18 design revision: hum became "a versioned file store for agents that holds both code and docs", its first user is a large knowledge base repo, and two general capabilities were added, "keep only the last few versions" and "unchanged content creates no new version".
 
-12-18 新加的两个词：
+Two terms added on 12-18:
 
-- **保留策略**（retention）：在仓的 `.hum/merge.yaml` 里给某些路径配「只保留最近几版」，更早版本的内容由后台作业回收，只留一条「这里有过几次改动」的记录（方案第 6.13 节）。v0.1 只做配置、建表、导出时跳过这些路径，回收作业在 v0.2。
-- **回收**（prune）：后台作业把超出保留范围的旧版本从区间表里删掉、过一段宽限期再删内容。读到被回收的版本回 410 `VERSION_PRUNED`。
-
----
-
-## 一、方案页开头列的五处
-
-### D1. 幂等记录保留多久
-
-- 分歧：第 6、7 节写统一 14 天；第 9 节写「挂在草稿上的写入保留到草稿可恢复期结束（最长 14 + 30 天），不挂草稿的保留 7 天」。
-- **建议：统一 14 天。** 表 `idempotency_keys.expires_at = 创建时间 + 14 天`，代码常量 `core.IdempotencyTTL`。
-- 理由：
-  1. 一个数好记、好测，清理任务只按一个时间删。
-  2. 过期以后重发也不会多生效：草稿的写入带 `expected_rev`（草稿版本号的 CAS）和 `base_blob`，合入带 `rev`；14 天后草稿要么已合入（重发得到 `DRAFT_CLOSED`，里面有 `merged_seq`），要么已过期。真正的第二道保险是这些状态检查，不是幂等记录。
-  3. 第 9 节按草稿算保留期，要在幂等表里多存一个草稿号并跟着草稿状态改过期时间，多一份同步逻辑，换来的只是 30 天恢复期里的重放能拿回原响应，用处不大。
-- 要一起定：命令行自己重试的次数（初值 3 次）和间隔。
-
-### D2. 「仓」是什么
-
-- 分歧：第 6 节用 `repos` 表，把仓定义成「命名空间里的顶层前缀」；第五节的词表和第九节的 `hum repo create` 还没按这个写。
-- **建议：仓 = 顶层目录 `/<名字>/`，在 `repos` 表里登记。** 所有写入的路径都必须落在某个登记过的仓下面，否则 `INVALID_PATH`（`reason: outside_repo`）。v0.1 只允许一层（`/hum/`，不允许 `/team/hum/`）。
-- 理由：
-  1. git 导入导出按仓做（`legacy/<仓>` 线、`git_map` 按仓分），和「一个 git 仓 = 一个顶层目录」一一对应最简单。
-  2. `.hum/merge.yaml`（合并策略）按仓放在 `/<仓>/.hum/` 下，仓的边界清楚了它才有归属。
-  3. 第 6 节的 `mounts` 其实就是这张表，不另建。
-- 接口：`POST /repos`（建仓，要 admin）、`GET /repos`。建仓不建目录，第一次合入文件时才出现。
-- 要一起定：第五节词表里「仓」那一行改成这个定义；以后要不要允许多层（`/team/hum/`）放到 v0.2 再说。
-
-### D3. 开草稿不写基线时用什么
-
-- 分歧：第 7 节写「绿线做出来前先用主线最新版」；第 9、13 节标了待定。还有一处小冲突：没定义的版本名，第 7 节写「退回主线」，第 8 节写「报错」，第 9 节把 `main-green` 当别名列了出来。
-- **建议：默认用主线最新版。v0.1 不认 `main-green`、`tag/*`、`release/*`，传了就回 `INVALID_ARGUMENT`。**
-- 理由：
-  1. 绿线（`main-green`，指「最近一次检查全过的主线版本」）要靠检查结果，v0.1 不做检查结果，也就没有绿线；`pointers` 表这次不建。
-  2. 传了不认的名字就报错，比悄悄退回主线安全：agent 以为自己对着绿线写，其实对着最新主线，出了问题查不出来。
-  3. v0.2 加绿线时，默认值要不要改成绿线，到时再定；接口里 `base` 字段已经是字符串，加取值不破坏老客户端。
-- 开草稿的响应里 `base.requested` 记着客户端要的是什么（没传就是 `main`），`base.seq` 是实际用的版本号。
-
-### D4. 钥匙格式
-
-- 分歧：第 6 节写钥匙号 `hk_`、明文 `hum_<钥匙号>_<随机>`；第 13 节写 `humk_`；第 9 节没写，引用第 13 节。第 6 节说服务端缓存钥匙 30 秒，第 13 节说不缓存。
-- **建议：**
-  - 明文 = `hum_` + 43 个 base64url 字符（32 字节随机数）。
-  - 库里只存整串明文的 sha256（`access_keys.secret_sha256`，唯一索引），不存明文。
-  - 钥匙号 = `k_` + ULID（一种按时间排序的 26 位 ID），和明文没关系，用来在日志、审计里指代钥匙。
-  - 不缓存，每个请求查一次库（主键查询，很便宜）；吊销下一个请求就生效。
-- 理由：
-  1. 明文里不放钥匙号，日志里打出钥匙号不会泄露明文的任何部分；`hum_` 前缀够密钥扫描工具认出来。
-  2. 只存哈希：库被拖走也拿不到能用的钥匙。32 字节随机数不需要加盐慢哈希。
-  3. 不缓存：v0.1 请求量小，换来吊销立刻生效，验收第 10 条也好测。
-- 钥匙怎么带：`Authorization: Bearer hum_…`。
-
-### D5. 错误码写法和名字
-
-- 分歧：第 7.12 节和第 9.7 节的名字有七处不一样（`PATH_INVALID` / `INVALID_PATH` 等），HTTP 状态也有几处不同。
-- **建议：全大写下划线（UPPER_SNAKE）；名字按第 9 节；第 7 节独有的 `CONFLICT_UNRESOLVED` 保留；`IDEM_IN_PROGRESS` 用第 7 节的做法（立刻回 409 带 `Retry-After`），不用第 9 节的「挂 30 秒再回 503」。** 全表和对照表见 `docs/errors.md`。
-- 理由：第 9 节是对外接口那一节，名字以它为准，改动面最小；挂住连接 30 秒没有好处，占连接还让客户端分不清是不是真的服务不可用。
-- 另加了一个码 `ALREADY_EXISTS`（409），建仓重名、重复导入时用，两节都没写到。
-- 错误体：`{"error":{"code","message","next","details"}}` 四个必有；另加 `request_id`、`retryable` 两个可选字段。第 9 节示例里的 `http` 字段去掉了（和 HTTP 状态重复）。
+- **Retention**: in a repo's `.hum/merge.yaml`, configure "keep only the last few versions" for some paths; content of older versions is reclaimed by a background job, leaving only a record "there were N changes here" (design section 6.13). v0.1 only does the config, the tables, and skipping these paths on export; the prune job is in v0.2.
+- **Prune**: a background job removes old versions outside retention from the interval table, then deletes the content after a grace period. Reading a pruned version returns 410 `VERSION_PRUNED`.
 
 ---
 
-## 二、起草时发现的其它地方
+## 1. The five items listed at the top of the design
 
-### D6. 钥匙里存什么：路径列表 + 操作列表
+### D1. How long idempotency records are kept
 
-- 分歧：第 6 节的 `access_keys` 用一个 `grants` JSON 加 `can_merge`、`can_act_for` 几个布尔列；第 13、15 节用 `paths` 和 `ops` 两个列表。
-- **建议：`paths text[]` + `ops text[]`。** 操作取值 v0.1 认 `read`、`write`、`merge`、`admin`、`issue`；`review`、`attest`、`act_for` 先预留。`merge` 这个操作代替 `can_merge` 列。
-- 理由：验收第 2、10 条（`--paths docs/`、写 `src/` 被拒）只要「路径前缀 + 操作」就够；两个数组判起来最简单，发子钥匙时「子集」也好算。
-- 命令行：`hum key create --paths docs/ --can-merge=false`（验收第 2 条的写法）留作简写，等价于 `--ops read,write`。
+- Disagreement: sections 6 and 7 say a flat 14 days; section 9 says "writes tied to a draft are kept until the draft's restore window ends (at most 14 + 30 days); writes not tied to a draft are kept 7 days".
+- **Proposal: a flat 14 days.** Table `idempotency_keys.expires_at = created time + 14 days`, code constant `core.IdempotencyTTL`.
+- Reasons:
+  1. One number is easy to remember and test, and the cleanup job deletes by one time only.
+  2. A resend after expiry still does not take effect twice: draft writes carry `expected_rev` (CAS on the draft rev) and `base_blob`, and merges carry `rev`; after 14 days the draft is either merged (a resend gets `DRAFT_CLOSED`, which has `merged_seq`) or expired. The real second safeguard is these state checks, not the idempotency record.
+  3. Section 9's per-draft retention means storing a draft id in the idempotency table and changing the expiry as the draft state changes. That is extra sync logic, and all it buys is getting the original response back on a replay during the 30-day restore window, which is of little use.
+- To decide together: how many times the CLI retries on its own (initial value 3) and the interval.
 
-### D7. 第一把管理员钥匙怎么来
+### D2. What a "repo" is
 
-- 方案没写。
-- **建议：服务器上跑 `humd bootstrap --principal user:<名字> --author-name … --author-email …`**，打出一把 `paths=["/"]`、五种操作都有的钥匙，只打这一次。表里已有任何钥匙时拒绝再跑。接口里没有对应的端点。
-- 理由：不走网络，不用在配置文件里放明文密钥。
+- Disagreement: section 6 uses a `repos` table and defines a repo as "a top-level prefix in the namespace"; the glossary in section 5 and `hum repo create` in section 9 do not follow this yet.
+- **Proposal: repo = top-level directory `/<name>/`, registered in the `repos` table.** Every written path must fall under a registered repo, otherwise `INVALID_PATH` (`reason: outside_repo`). v0.1 allows only one level (`/hum/`, not `/team/hum/`).
+- Reasons:
+  1. git import and export work per repo (the `legacy/<repo>` line, `git_map` split by repo); a one-to-one mapping "one git repo = one top-level directory" is simplest.
+  2. `.hum/merge.yaml` (merge rules) lives per repo under `/<repo>/.hum/`; it only has an owner once repo boundaries are clear.
+  3. The `mounts` in section 6 is really this table; no separate table.
+- API: `POST /repos` (create a repo, needs admin), `GET /repos`. Creating a repo does not create the directory; it appears on the first merge of a file.
+- To decide together: change the "repo" row in the section 5 glossary to this definition; whether to allow multiple levels later (`/team/hum/`) is left for v0.2.
 
-### D8. 导出 git 时的作者名和邮箱存哪
+### D3. What base to use when opening a draft without one
 
-- 方案第 12.4 节要求导出确定（同样的历史导两次提交哈希一样），但 `changesets` 只有 `author`（`user:alice` 这种），没有 git 要的名字和邮箱。
-- **建议：钥匙上存 `author_name`、`author_email`；合入时抄到 `changesets.author_name`、`author_email`。** 导出只读变更表，不回头查钥匙（钥匙会被改或删）。
-- 导入的老历史，名字邮箱直接用 git 提交里的。
+- Disagreement: section 7 says "use the latest mainline until the green line exists"; sections 9 and 13 mark it open. There is also a small conflict: for an undefined version name, section 7 says "fall back to mainline", section 8 says "error", and section 9 lists `main-green` as an alias.
+- **Proposal: default to the latest mainline. v0.1 does not accept `main-green`, `tag/*` or `release/*`; passing one returns `INVALID_ARGUMENT`.**
+- Reasons:
+  1. The green line (`main-green`, "the latest mainline version where all checks passed") depends on check results. v0.1 has no check results, so no green line; the `pointers` table is not created this time.
+  2. Erroring on an unknown name is safer than silently falling back to mainline: the agent would think it is writing against the green line when it is really against the latest mainline, and problems would be impossible to trace.
+  3. When v0.2 adds the green line, whether the default changes to the green line is decided then; the `base` field in the API is already a string, so adding values does not break old clients.
+- The open-draft response records what the client asked for in `base.requested` (`main` if nothing was passed), and the seq actually used in `base.seq`.
 
-### D9. 冲突三方叫什么
+### D4. Key format
 
-- 分歧：第 7 节叫 `base`、`target`、`draft`；第 9、15 节的例子用了 `ours`、`theirs`。
-- **建议：一律 `base`（共同祖先）、`target`（要合进去的那一边，通常是主线）、`draft`（草稿自己）。** 解决冲突时 `take` 取 `draft`、`target`、`content`（命令行里叫 `file`）。
-- 理由：ours / theirs 在 git 里 rebase 和 merge 时意思是反的，agent 和人都常搞错；hum 里永远是草稿往线上合，三个名字不会有歧义。
+- Disagreement: section 6 says key id `hk_`, plaintext `hum_<key id>_<random>`; section 13 says `humk_`; section 9 says nothing and refers to section 13. Section 6 says the server caches keys for 30 seconds; section 13 says no caching.
+- **Proposal:**
+  - Plaintext = `hum_` + 43 base64url characters (32 random bytes).
+  - The database stores only the sha256 of the whole plaintext (`access_keys.secret_sha256`, unique index), never the plaintext.
+  - Key id = `k_` + ULID (a time-sorted 26-character ID), unrelated to the plaintext, used to refer to the key in logs and audit.
+  - No caching; each request looks it up in the database once (a primary key lookup, cheap); a revocation takes effect on the next request.
+- Reasons:
+  1. With no key id in the plaintext, printing the key id in logs leaks no part of the plaintext; the `hum_` prefix is enough for secret scanners to recognize.
+  2. Hash only: a stolen database yields no usable keys. 32 random bytes need no salted slow hash.
+  3. No caching: v0.1 request volume is small, and in exchange revocation is immediate, and acceptance item 10 is easier to test.
+- How a key is sent: `Authorization: Bearer hum_…`.
 
-### D10. 基线太旧（`BASE_TOO_OLD`）
+### D5. Error code style and names
 
-- 第 7 节提了「基线落后太多就拒」，门槛没写。
-- **建议：码先定义，v0.1 默认关（门槛 = 不限）。** 配置项留着，跑起来看实际落后多少再定。
+- Disagreement: sections 7.12 and 9.7 differ on seven names (`PATH_INVALID` / `INVALID_PATH` and so on), and on a few HTTP statuses.
+- **Proposal: UPPER_SNAKE; names follow section 9; keep `CONFLICT_UNRESOLVED`, which only section 7 has; `IDEM_IN_PROGRESS` follows section 7 (return 409 at once with `Retry-After`), not section 9 ("hold for 30 seconds, then return 503").** The full table and the mapping are in `docs/errors.md`.
+- Reasons: section 9 is the external API section, so its names win and the change is smallest; holding a connection for 30 seconds has no benefit, ties up the connection, and leaves the client unable to tell whether the service is really unavailable.
+- One more code was added, `ALREADY_EXISTS` (409), for a duplicate repo name or a repeat import; neither section mentions it.
+- Error body: `{"error":{"code","message","next","details"}}`, all four required; plus two optional fields `request_id` and `retryable`. The `http` field in the section 9 example is dropped (it duplicates the HTTP status).
 
-### D11. 没有合入权限时草稿怎么办
+---
 
-- 第 7.1 节写「钥匙没有合入权限时，提交会把草稿转成待评审」。v0.1 不做评审。
-- **建议：v0.1 直接回 403 `MERGE_NOT_ALLOWED`，草稿状态不变；有 `merge` 的人用同一个接口合。** 「转待评审」等 v0.2 做评审时再加。
+## 2. Other items found while drafting
 
-### D12. 上传内容挂在草稿下面
+### D6. What a key stores: a path list + an ops list
 
-- 分歧：第 7 节是 `POST /drafts/{id}/uploads:check` 和 `PUT /drafts/{id}/uploads/{sha256}`；第 9 节是 `/blobs/...`。
-- **建议：按第 7 节，挂在草稿下面。** 上传的内容先放在这个草稿的暂存区（`uploads` 表），合入时才变成全局内容。
-- 理由：「这个内容服务端有没有」不跨草稿回答，防止拿哈希去探别人仓里有没有某个文件（第 13.5 节）；草稿放弃时暂存区一起清掉。v0.1 只有一个保密级别，所以 `check` 照实回答。
-- 单次上传上限 100 MB（初值），不做分片上传，分片放到 v0.2。
+- Disagreement: section 6's `access_keys` uses a `grants` JSON plus boolean columns like `can_merge` and `can_act_for`; sections 13 and 15 use two lists, `paths` and `ops`.
+- **Proposal: `paths text[]` + `ops text[]`.** v0.1 accepts the ops `read`, `write`, `merge`, `admin`, `issue`; `review`, `attest` and `act_for` are reserved. The `merge` op replaces the `can_merge` column.
+- Reasons: acceptance items 2 and 10 (`--paths docs/`, a write to `src/` rejected) only need "path prefix + op"; two arrays are the simplest to check, and "subset" is easy to compute when issuing child keys.
+- CLI: `hum key create --paths docs/ --can-merge=false` (the form in acceptance item 2) stays as a shorthand, equivalent to `--ops read,write`.
 
-### D13. 写入一条改动的字段
+### D7. Where the first admin key comes from
 
-- **建议：按第 9 节的字段：`path`、`op`（`add` / `modify` / `delete` / `chmod`）、`base_blob`、`mode`（`file` / `exec` / `symlink` / `gitlink`），新内容三选一：`content_b64`（不超 1 MB）、`new_blob`（已上传）、`copy_from`（从某个版本的某个文件拷）。另加 `resolve: true`，表示这次写入顺便解决这个文件上的冲突。**
-- `base_blob` 是关键：改和删都要带，等于说「我改的是我看过的那份」，对不上就 `BASE_MISMATCH`，保证 agent 不会盖掉自己没看过的内容。
-- 改名 = 删旧的 + 用 `copy_from` 加新的，v0.1 不单独做改名操作。
+- The design does not say.
+- **Proposal: run `humd bootstrap --principal user:<name> --author-name … --author-email …` on the server**, which prints one key with `paths=["/"]` and all five ops, printed only this once. It refuses to run again if the table already has any key. The API has no matching endpoint.
+- Reasons: nothing goes over the network, and no plaintext secret goes in a config file.
 
-### D14. 活跃改动提示
+### D8. Where git author name and email for export are stored
 
-- 第 7.9 节：别人的草稿也在改同一路径时，在读文件、开草稿的返回里提示一下，不拦。
-- **建议：字段名 `active_changes`；每条带 `how`：`modified`（对方已经改了这个文件）或 `declared`（对方只是声明了包含它的路径）；有效期 2 小时（初值，第 9 节例子里写了 24 小时，以第 7 节为准）。** 单独的查询接口 `GET /active-changes`。验收第 12 条用的就是它。
+- Design section 12.4 requires deterministic export (the same history exported twice gives the same commit hashes), but `changesets` has only `author` (like `user:alice`), not the name and email git needs.
+- **Proposal: store `author_name` and `author_email` on the key; copy them to `changesets.author_name` and `author_email` on merge.** Export reads only the change table and never goes back to the key (keys may be changed or deleted).
+- For imported old history, name and email come straight from the git commit.
 
-### D15. 方案表里没列、但稿子里加了的接口
+### D9. What the three sides of a conflict are called
 
-| 接口 | 为什么加 |
+- Disagreement: section 7 calls them `base`, `target`, `draft`; the examples in sections 9 and 15 use `ours`, `theirs`.
+- **Proposal: always `base` (common ancestor), `target` (the side being merged into, usually mainline), `draft` (the draft itself).** When resolving, `take` is `draft`, `target` or `content` (called `file` in the CLI).
+- Reasons: in git, ours / theirs mean opposite things in rebase and merge, and agents and people often get them wrong; in hum a draft always merges into a line, so the three names are never ambiguous.
+
+### D10. Base too old (`BASE_TOO_OLD`)
+
+- Section 7 mentions "reject when the base is too far behind", with no threshold.
+- **Proposal: define the code now, off by default in v0.1 (threshold = unlimited).** Keep the setting, and decide once we see how far behind bases actually get.
+
+### D11. What happens to a draft without merge permission
+
+- Section 7.1 says "when the key has no merge permission, submit turns the draft into pending review". v0.1 has no review.
+- **Proposal: v0.1 returns 403 `MERGE_NOT_ALLOWED` directly, and the draft state is unchanged; someone with `merge` merges it through the same endpoint.** "Turn into pending review" is added in v0.2 along with review.
+
+### D12. Uploaded content hangs under the draft
+
+- Disagreement: section 7 has `POST /drafts/{id}/uploads:check` and `PUT /drafts/{id}/uploads/{sha256}`; section 9 has `/blobs/...`.
+- **Proposal: follow section 7, under the draft.** Uploaded content goes into this draft's staging area (the `uploads` table) first, and becomes global content only on merge.
+- Reasons: "does the server already have this content" is never answered across drafts, which stops anyone probing with a hash for whether a file exists in someone else's repo (section 13.5); when a draft is abandoned, its staging area is cleared with it. v0.1 has only one confidentiality level, so `check` answers truthfully.
+- Single upload limit 100 MB (initial value), no chunked upload; chunking goes to v0.2.
+
+### D13. Fields of one write change
+
+- **Proposal: the section 9 fields: `path`, `op` (`add` / `modify` / `delete` / `chmod`), `base_blob`, `mode` (`file` / `exec` / `symlink` / `gitlink`), and new content as one of three: `content_b64` (up to 1 MB), `new_blob` (already uploaded), `copy_from` (copy from a file at some version). Plus `resolve: true`, meaning this write also resolves the conflict on this file.**
+- `base_blob` is the key part: required for modify and delete, it says "I am changing the copy I looked at"; on mismatch it is `BASE_MISMATCH`, which guarantees an agent never overwrites content it has not seen.
+- Rename = delete the old one + add the new one with `copy_from`; v0.1 has no separate rename op.
+
+### D14. Active-change hints
+
+- Section 7.9: when someone else's draft is also changing the same path, mention it in the responses for reading a file and opening a draft, without blocking.
+- **Proposal: field name `active_changes`; each entry has `how`: `modified` (the other draft has already changed this file) or `declared` (the other draft only declared a path that includes it); valid for 2 hours (initial value; the section 9 example says 24 hours, section 7 wins).** A separate query endpoint `GET /active-changes`. Acceptance item 12 uses it.
+
+### D15. Endpoints not in the design table but added in the drafts
+
+| Endpoint | Why it was added |
 |---|---|
-| `GET /drafts/{id}/conflicts` | 冲突除了在报错里返回一次，要能随时再查；命令行 `hum conflicts` 用 |
-| `POST /drafts/{id}/scope` | 命令行 `hum draft scope --add` 要用（`OUT_OF_DRAFT_SCOPE` 的下一步命令就是它） |
-| `POST /drafts/{id}/restore` | 第 7.1 节写了「30 天内可恢复」，没接口 |
-| `GET /keys/{id}`、`GET /whoami` | `hum key show`（`PATH_FORBIDDEN` 的下一步命令）要用 |
-| `GET /imports/{id}`、`GET /exports/{id}` | 导入导出是后台任务，要能查进度和校验结果 |
-| `GET /healthz`、`GET /readyz` | 验收第 1 条「健康检查通过」 |
+| `GET /drafts/{id}/conflicts` | Conflicts are returned once in the error, but must be queryable again at any time; used by `hum conflicts` |
+| `POST /drafts/{id}/scope` | Needed by `hum draft scope --add` (it is the next command for `OUT_OF_DRAFT_SCOPE`) |
+| `POST /drafts/{id}/restore` | Section 7.1 says "restorable within 30 days" but had no endpoint |
+| `GET /keys/{id}`, `GET /whoami` | Needed by `hum key show` (the next command for `PATH_FORBIDDEN`) |
+| `GET /imports/{id}`, `GET /exports/{id}` | Import and export are background jobs; progress and verify results must be queryable |
+| `GET /healthz`, `GET /readyz` | Acceptance item 1, "the health check passes" |
 
-### D16. 按版本号读单条变更
+### D16. Reading one change by seq
 
-- **建议：`GET /changesets/{seq}?ref=main`**（`ref` 默认 `main`），不用 `/refs/{ref}/changesets/{seq}`。
-- 理由：线的名字里有斜杠（`legacy/hum`），放进路径要转义，容易出错。
+- **Proposal: `GET /changesets/{seq}?ref=main`** (`ref` defaults to `main`), not `/refs/{ref}/changesets/{seq}`.
+- Reasons: line names contain slashes (`legacy/hum`); putting them in the path needs escaping and is error-prone.
 
-### D17. 按行读
+### D17. Reading by line
 
-- **建议：`GET /files?lines=10-40,80-` 和批量读 `POST /files:batchGet` 都支持多段，返回 `ranges[]`，每段带实际的起止行。`blob` 永远是整个文件的哈希。** 二进制文件按行读回 `NOT_TEXT`。超 1 MB 的文件整读时给 5 分钟有效的下载链接。
+- **Proposal: both `GET /files?lines=10-40,80-` and the batch read `POST /files:batchGet` support multiple ranges and return `ranges[]`, each with its actual start and end lines. `blob` is always the hash of the whole file.** A line read of a binary file returns `NOT_TEXT`. A full read of a file over 1 MB returns a download link valid for 5 minutes.
 
-### D18. 操作记录（审计）的表和算法
+### D18. Audit table and algorithm
 
-- 分歧：第 6 节是 `audit_log` + `audit_chain_head`（单行，存最新一条的号和哈希）；第 13 节写的是按月分区的 `audit_writes`。
-- **建议：按第 6 节，不分区。** 每条记录的哈希 = sha256(上一条哈希 + 本条内容按固定顺序拼成的文本)，具体拼法写在 `internal/core/admin.go` 的注释里。另加三列 `on_behalf_of`、`error_code`、`idem_key`，被拒的写入也记（`result = denied`）。
-- 理由：v0.1 数据量小，分区是以后的事；单行链头加行锁，并发写入时链不会分叉。验收第 17 条「手动改一条，`hum audit verify` 报出是哪条」靠重算这条链。
+- Disagreement: section 6 has `audit_log` + `audit_chain_head` (a single row storing the latest entry's id and hash); section 13 has `audit_writes` partitioned by month.
+- **Proposal: follow section 6, no partitioning.** Each entry's hash = sha256(previous hash + this entry's content joined in a fixed order); the exact format is in the comments of `internal/core/admin.go`. Three more columns, `on_behalf_of`, `error_code`, `idem_key`; rejected writes are recorded too (`result = denied`).
+- Reasons: v0.1 data is small, and partitioning can come later; a single-row chain head with a row lock keeps the chain from forking under concurrent writes. Acceptance item 17, "edit one row by hand and `hum audit verify` reports which", relies on recomputing this chain.
 
-### D19. 事件推送的表
+### D19. Event push tables
 
-- 分歧：第 6 节有 `outbox` + `webhooks` + `webhook_deliveries` 三张表；第 15 节是一张 `subscriptions` 带投递状态。
-- **建议：`outbox`（待推送的事件，两节字段取并集）+ `webhooks`（一张表，订阅信息和投递进度放一起，每个订阅一个游标）。不建 `webhook_deliveries`。**
-- 理由：按订阅顺序投、失败就停在原地等重试（第 15 节的语义），只需要记「推到第几条了」，不用每次投递一行。验收第 16 条「接收方挂了，恢复后补推」靠这个游标。
-- 签名：`Hum-Signature: t=<时间戳>,v1=<HMAC-SHA256>`；签名密钥在库里用部署配置的主密钥 `HUM_MASTER_KEY` 加密存（第 15 节）。
-- 退避上限 10 分钟（初值）。
+- Disagreement: section 6 has three tables, `outbox` + `webhooks` + `webhook_deliveries`; section 15 has one `subscriptions` table with delivery state.
+- **Proposal: `outbox` (events waiting to be pushed, with the union of both sections' fields) + `webhooks` (one table holding both subscription info and delivery progress, one cursor per subscription). No `webhook_deliveries`.**
+- Reasons: delivering in order per subscription and stopping in place to retry on failure (the section 15 semantics) only needs "how far we have pushed", not one row per delivery. Acceptance item 16, "the receiver is down, and events are pushed again after it recovers", relies on this cursor.
+- Signature: `Hum-Signature: t=<timestamp>,v1=<HMAC-SHA256>`; the signing secret is stored in the database encrypted with the deployment's master key `HUM_MASTER_KEY` (section 15).
+- Backoff cap 10 minutes (initial value).
 
-### D20. v0.1 推哪些事件
+### D20. Which events v0.1 pushes
 
-- **建议：五种：`changeset.merged`、`draft.conflict`（这两种是必须的）、`draft.created`、`draft.revised`、`draft.state_changed`（顺手做，给接入方看进度；`draft.state_changed` 是 12-18 加的，「内容没变」那种合入靠它通知，见 D29）。`retention.pruned` 预留给 v0.2 的回收作业。** 事件里不带文件内容，文件超过 200 个只带前 200 个加 `files_truncated: true`。拉取接口 `GET /events?after=…&wait=…`（长轮询，最长 60 秒）和推送用同一个格式。
+- **Proposal: five: `changeset.merged`, `draft.conflict` (these two are required), `draft.created`, `draft.revised`, `draft.state_changed` (done along the way so adopters can see progress; `draft.state_changed` was added on 12-18, and "unchanged content" merges are announced through it, see D29). `retention.pruned` is reserved for the v0.2 prune job.** Events carry no file content; with more than 200 files, only the first 200 are included plus `files_truncated: true`. The pull endpoint `GET /events?after=…&wait=…` (long polling, at most 60 seconds) uses the same format as push.
 
-### D21. 幂等记录谁来写
+### D21. Who writes the idempotency record
 
-- **建议：接口层收到请求先占一行（状态「处理中」，租约 60 秒）；核心层在业务的同一个数据库事务里写最终结果。** 写法：接口层把一个 `Idempotency` 结构传给核心层的写方法，里面带一个把结果编码成响应的函数，核心层在提交事务前调用它。
-- 理由：结果和业务数据同一事务落库，进程在两者之间崩掉也不会出现「改了但没记」或「记了但没改」。
-- 幂等范围 = sha256(钥匙主体 + 方法 + 路由 + 键)，不同的人用同一个键互不影响。
-- 不经过核心层的写（12-18 补）：`POST /imports`、`POST /exports` 插 `bridge_jobs`，`POST /webhooks`、`DELETE /webhooks/{hook_id}` 改 `webhooks`，由 `internal/store` 在同一个事务里调 `Idempotency.Encode` 写结果（`gitbridge.IdemJobStore`、`store.EventsAPI`），和核心层一样；接口层事后的 `Complete` 就成了空操作。
-- 例外：`POST /keys` 和 `POST /webhooks` 存的结果不带明文，重放回 409 `SECRET_NOT_REPLAYABLE`，见 D40。
+- **Proposal: the API layer claims a row first when a request arrives (state "in progress", 60-second lease); the core layer writes the final result in the same database transaction as the business data.** How: the API layer passes an `Idempotency` struct to the core layer's write method, carrying a function that encodes the result into the response; the core layer calls it before committing the transaction.
+- Reasons: the result and the business data land in the same transaction, so a process crash between them can never leave "changed but not recorded" or "recorded but not changed".
+- Idempotency scope = sha256(key principal + method + route + key), so different people using the same key do not affect each other.
+- Writes that do not go through the core layer (added 12-18): `POST /imports` and `POST /exports` insert into `bridge_jobs`, and `POST /webhooks` and `DELETE /webhooks/{hook_id}` change `webhooks`; `internal/store` calls `Idempotency.Encode` in the same transaction to write the result (`gitbridge.IdemJobStore`, `store.EventsAPI`), just like the core layer; the API layer's later `Complete` then becomes a no-op.
+- Exception: the results stored for `POST /keys` and `POST /webhooks` carry no plaintext, and a replay returns 409 `SECRET_NOT_REPLAYABLE`; see D40.
 
-### D22. git 导入导出
+### D22. git import and export
 
-- **导入**：`POST /imports` 只收服务端能访问到的地址（https 或服务器上的路径），服务端自己去拉。命令行「从本地目录导入」v0.1 不做。拉取用的凭据放部署配置，不从接口传。
-- **导出**：`POST /exports`，推送凭据同样放部署配置。
-- 两者都是后台任务，加了一张 `bridge_jobs` 表记进度和结果（方案没有这张表）。
-- 导入只取第一父链（first-parent）进 `legacy/<仓>`，旁支提交记在 `git_map` 里指到合并它的那一条；导完把最后的树作为一条「导入快照」变更写到 `main`，每条提交的树哈希都要和原仓对上（验收第 3 条）。
+- **Import**: `POST /imports` only accepts addresses the server can reach (https or a path on the server), and the server fetches them itself. CLI "import from a local directory" is not in v0.1. Fetch credentials go in the deployment config, not through the API.
+- **Export**: `POST /exports`; push credentials also go in the deployment config.
+- Both are background jobs, with a `bridge_jobs` table added to record progress and results (the design has no such table).
+- Import takes only the first-parent chain into `legacy/<repo>`; side-branch commits are recorded in `git_map` pointing to the commit that merged them. After import, the final tree is written to `main` as one "import snapshot" change, and every commit's tree hash must match the original repo (acceptance item 3).
 
-### D23. 接口里的路径一律写绝对路径
+### D23. Paths in the API are always absolute
 
-- **建议：接口里路径都是 `/hum/docs/a.md` 这种以 `/` 开头的绝对路径，目录前缀以 `/` 结尾。命令行可以接受相对写法（`docs/`），自己补成 `/<当前仓>/docs/`。** 服务端统一转成 NFC（Unicode 的一种标准写法，避免同一个字两种编码），返回的是转换后的路径。
-- 验收第 2、10 条里写的 `docs/`、`src/` 是命令行的写法。
+- **Proposal: every path in the API is absolute and starts with `/`, like `/hum/docs/a.md`; directory prefixes end with `/`. The CLI may accept relative forms (`docs/`) and expands them to `/<current repo>/docs/`.** The server normalizes everything to NFC (a standard Unicode form, so the same character never has two encodings) and returns the normalized path.
+- The `docs/` and `src/` in acceptance items 2 and 10 are the CLI form.
 
-### D24. 20 个进程同时合入（验收第 8 条）
+### D24. 20 processes merging at once (acceptance item 8)
 
-- 稿子里的做法：合入先在事务外把每个文件合好，再对主线头做一次 CAS；抢输了只重新判断这期间被别人改过的文件，服务端最多重试 5 次（初值）；还不行回 `REF_MOVED`（退出码 6），命令行带同一个幂等键再重试 3 次。
-- 要一起定：20 个并发时 5 + 3 次够不够。建议周六晚上联调时先跑一遍验收第 8 条看实际重试了几次，不够再调初值，不改结构。
+- What the drafts do: a merge first merges each file outside the transaction, then does one CAS on the mainline head; on losing, it re-checks only the files others changed in the meantime, and the server retries at most 5 times (initial value); if that still fails, it returns `REF_MOVED` (exit code 6), and the CLI retries 3 more times with the same Idempotency-Key.
+- To decide together: whether 5 + 3 attempts are enough at 20 concurrent. Proposal: run acceptance item 8 during Saturday night's integration to see how many retries actually happen; if not enough, tune the initial values, not the structure.
 
-### D25. 推迟到 v0.1 以后的表
+### D25. Tables deferred past v0.1
 
-`pointers`（绿线和标签）、`approvals`（评审）、`attestations`（检查结果）、`acl_rules`（按目录的权限）、`snapshots`（打包快照）、`read_audit_hourly`（读操作统计）这次不建，迁移文件开头写了。保留策略的四张表 v0.1 建，见 D32。第 6.9 节里为以后留的列（比如 fork、保密级别）保留了，标「reserved」，v0.1 代码不读。
+`pointers` (green line and tags), `approvals` (review), `attestations` (check results), `acl_rules` (per-directory permissions), `snapshots` (snapshot bundles), `read_audit_hourly` (read stats) are not created this time; the top of the migration file says so. The four retention tables are created in v0.1; see D32. Columns in section 6.9 kept for later (such as fork and confidentiality level) are kept and marked "reserved"; v0.1 code does not read them.
 
-**建议：照这样。** 以后加表走新的迁移文件，不改 0001。
+**Proposal: as above.** Later tables go in new migration files; 0001 is not changed.
 
-### D26. 其它初值汇总
+### D26. Other initial values
 
-都标了「初值」，跑起来再调，改的时候只改常量：
+All are marked "initial value", to be tuned once running; changing one means changing only the constant:
 
-| 什么 | 初值 | 在哪 |
+| What | Initial value | Where |
 |---|---|---|
-| 草稿不活动多久过期 | 14 天 | `core.DraftTTL` |
-| 放弃 / 过期后多久内能恢复 | 30 天 | `core.DraftRestoreWindow` |
-| 活跃改动提示有效期 | 2 小时 | `core.ActiveHintTTL` |
-| 幂等记录保留 | 14 天 | `core.IdempotencyTTL` |
-| 幂等「处理中」租约 | 60 秒 | `core.IdempotencyLease` |
-| 草稿最多叠几层 | 4 | `core.MaxStackDepth` |
-| 合入时服务端抢主线头的次数 | 5 | `core.MergeCASAttempts` |
-| 命令行自动重试次数 | 3 | 命令行 |
-| 内联内容上限 | 1 MB | `core.InlineContentLimit` |
-| 单次上传上限 | 100 MB | `core.MaxUploadSize` |
-| 一次写入最多几个文件 | 1000 | 接口 `maxItems` |
-| 批量读最多几个文件 | 100 | 接口 `maxItems` |
-| 分页默认 / 最大 | 100 / 1000 | `core.DefaultPageLimit` / `MaxPageLimit` |
-| 列目录最多几层 | 8 | `core.MaxTreeDepth` |
-| 下载链接有效期 | 5 分钟 | `core.DownloadURLLifetime` |
-| 会话钥匙最长有效期 | 12 小时（建议） | 发钥匙时检查 |
-| 事件长轮询最长 | 60 秒 | 接口 `wait` |
-| 事件里最多带几个文件 | 200 | `core.EventFilesLimit` |
-| webhook 重试退避上限 | 10 分钟 | 部署配置 |
-| 限流 | 按钥匙、进程内存里计数 | v0.1 单实例够用，多实例时再放进 PG 或 Redis |
-| 保留策略：版本被替换后最短保留多久才可回收 | 24 小时 | `core.RetentionMinAge`（部署配置 `HUM_RETENTION_MIN_AGE`），v0.2 用 |
-| 保留策略：区间行删掉到内容删掉的宽限期 | 7 天 | `core.RetentionGracePeriod`，v0.2 用 |
-| 保留策略：回收作业每批几个路径 | 500 | `core.RetentionBatchPaths`，v0.2 用 |
+| How long an inactive draft lives before expiring | 14 days | `core.DraftTTL` |
+| How long after abandon / expiry a draft can be restored | 30 days | `core.DraftRestoreWindow` |
+| Active-change hint lifetime | 2 hours | `core.ActiveHintTTL` |
+| Idempotency record retention | 14 days | `core.IdempotencyTTL` |
+| Idempotency "in progress" lease | 60 seconds | `core.IdempotencyLease` |
+| Maximum draft stack depth | 4 | `core.MaxStackDepth` |
+| Server attempts to win the mainline head on merge | 5 | `core.MergeCASAttempts` |
+| CLI automatic retries | 3 | CLI |
+| Inline content limit | 1 MB | `core.InlineContentLimit` |
+| Single upload limit | 100 MB | `core.MaxUploadSize` |
+| Maximum files per write | 1000 | API `maxItems` |
+| Maximum files per batch read | 100 | API `maxItems` |
+| Page size default / max | 100 / 1000 | `core.DefaultPageLimit` / `MaxPageLimit` |
+| Maximum tree listing depth | 8 | `core.MaxTreeDepth` |
+| Download link lifetime | 5 minutes | `core.DownloadURLLifetime` |
+| Maximum session key lifetime | 12 hours (proposal) | Checked when issuing keys |
+| Maximum event long poll | 60 seconds | API `wait` |
+| Maximum files per event | 200 | `core.EventFilesLimit` |
+| Webhook retry backoff cap | 10 minutes | Deployment config |
+| Rate limit | Per key, counted in process memory | Enough for a single v0.1 instance; move to PG or Redis for multiple instances |
+| Retention: minimum time after a version is replaced before it can be reclaimed | 24 hours | `core.RetentionMinAge` (deployment config `HUM_RETENTION_MIN_AGE`), used in v0.2 |
+| Retention: grace period from removing interval rows to deleting content | 7 days | `core.RetentionGracePeriod`, used in v0.2 |
+| Retention: paths per prune job batch | 500 | `core.RetentionBatchPaths`, used in v0.2 |
 
 ---
 
-## 三、12-18 方案改版后新加的
+## 3. Added after the 12-18 design revision
 
-### D27. 保留策略的默认值和下限（第二十三节第 28 行）
+### D27. Retention defaults and minimums (section 23, row 28)
 
-- 分歧：第二十三节第 28 行的建议 A 写的是「两个都必须写，没有默认」；第 6.13 节的字段表写的是「至少写一个，两个都写时取宽的那个」，它的示例里 `owners.json` 那条只写了 `keep_versions: 5`。
-- **建议：不给默认值，`keep_versions`、`keep_days` 至少写一个，每个至少 1；只写一个时另一个就是「不按它限」。** 一个都没写、或数字小于 1，这次合入回 400 `INVALID_ARGUMENT`，details 指到哪一行（`ConfigInvalidDetails`）。全局最短保留期 24 小时、宽限期 7 天，部署配置可调。
-- 理由：这个能力会让内容回不来，不给默认值，逼配的人想清楚；但「两个都必须写」对「只保留最近 1 版」这种最常见的写法很别扭（还得编一个天数），所以只要求至少一个。表上的检查约束 `CHECK (keep_versions IS NOT NULL OR keep_days IS NOT NULL)` 就是按这个写的；如果周六定成「两个都必须写」，改成两个 `NOT NULL` 即可。
-- 「别处已有原件的副本」这类路径建议配 `keep_versions: 1`（第 6.13 节）。
+- Disagreement: option A in section 23 row 28 says "both must be set, no default"; the field table in section 6.13 says "set at least one; when both are set, the looser wins", and in its example the `owners.json` rule sets only `keep_versions: 5`.
+- **Proposal: no defaults; set at least one of `keep_versions`, `keep_days`, each at least 1; when only one is set, the other means "no limit from it".** If neither is set, or a number is below 1, the merge returns 400 `INVALID_ARGUMENT`, with details pointing to the line (`ConfigInvalidDetails`). Global minimum retention 24 hours, grace period 7 days, both adjustable in deployment config.
+- Reasons: this capability makes content unrecoverable, so no default forces whoever configures it to think it through; but "both must be set" is awkward for the most common form, "keep only the last 1 version" (you would have to make up a number of days), so only at least one is required. The table's check constraint `CHECK (keep_versions IS NOT NULL OR keep_days IS NOT NULL)` follows this; if Saturday decides "both must be set", change it to two `NOT NULL`s.
+- Paths like "copies whose originals live elsewhere" should be configured with `keep_versions: 1` (section 6.13).
 
-### D28. 配了保留策略的路径导不导出到 git（第二十三节第 29 行）
+### D28. Are paths under retention exported to git (section 23, row 29)
 
-- **建议：照第 12.11 节的 A，默认不导出（`export: skip`，现在唯一的取值），v0.1 就做。**
-- 理由：导出规则一旦用过就冻结（第 12.4 节）；内容回收以后同一个提交就导不出一样的哈希，B（只导最新内容）会让同一个提交今天导和下个月导内容不同。v0.1 不做的话，在它做好之前任何部署都不能配 `retention:` 段，不然前后导出的提交对不上。
-- 怎么做：导出第 N 版时按第 N 版时生效的规则集判（`retention_rule_sets` 里 `source_seq <= N` 的最新一套），不按现在的；规则加上的那一版这些文件在 git 里看起来是被删了，去掉的那一版重新出现，提交说明加一行 `Hum-Retention: skip <模式>`；只改了这类路径的变更集不出 git 提交。核心层接口是 `Bridge.RetentionRulesAt`。
-- 验收第 13 条已经改成要验这一点（另用一个测试仓配一条保留策略）。
+- **Proposal: option A of section 12.11, not exported by default (`export: skip`, currently the only value), done in v0.1.**
+- Reasons: export rules are frozen once used (section 12.4); after content is reclaimed, the same commit can no longer be exported with the same hash, and option B (export only the latest content) would make the same commit export different content today and next month. If v0.1 does not do this, no deployment can configure a `retention:` section until it is done, or commits exported before and after would not match.
+- How: when exporting version N, judge by the rule set in effect at version N (the latest set in `retention_rule_sets` with `source_seq <= N`), not by today's; in the version where a rule is added, those files look deleted in git, and they reappear in the version where it is removed, with a line `Hum-Retention: skip <pattern>` added to the commit message; change sets that only touch such paths produce no git commit. The core layer interface is `Bridge.RetentionRulesAt`.
+- Acceptance item 13 now checks this (with a separate test repo configured with a retention rule).
 
-### D29. 「内容没变」怎么返回（第 7.4 节第 7a 步、第 7.14 节）
+### D29. How "unchanged content" is returned (section 7.4 step 7a, section 7.14)
 
-- 方案定了「不建变更集、主线版本号不加、返回 200 和当前版本号，带 `unchanged: true`」，下面是方案没写死、稿子里补上的：
-- **建议：**
-  - 合入的响应里 `unchanged` 字段**一直有**（平时是 `false`），客户端不用判断字段在不在；`unchanged: true` 时 `seq` 是当前主线版本号（不是加 1），`changeset_hash` 是 `null`，`dropped` 里列出全部路径。HTTP 状态就是 200，不用 204 或 304：204 没有响应体，304 是缓存用的，都会让客户端多一种分支。
-  - 草稿关成「已合入」，另加一列 `drafts.merged_unchanged = true`（第 6.9 节没有这一列），`GET /drafts/{id}` 返回 `merged_unchanged`，免得看草稿的人去找一个不存在的变更集。
-  - 操作记录照记一条，`result` 取新值 3「无改动」（`unchanged`）。
-  - 不发 `changeset.merged`，发 `draft.state_changed`（带 `unchanged: true`）。v0.1 原来没有这种事件，这次加上（D20）。
-  - 幂等照存，重放回同样的结果。
-  - 「只改权限位」算改动，照常出版本。
-- v0.1 往主线写只有合入这一条路（后台直接提交 `POST /commit` 在 v0.1 以后），以后加 `POST /commit` 时同样适用。
-- 没定的一处：**往草稿里写的内容和草稿现在的内容一样时（`POST /drafts/{id}/changes`），要不要也不出新的草稿修订版本**。方案只说了主线。建议 v0.1 不管：草稿里多一个修订没有副作用，合入时第 7a 步会兜住。
+- The design settled on "no change set, mainline seq does not go up, return 200 with the current seq and `unchanged: true`". Below is what the design left open and the drafts filled in:
+- **Proposal:**
+  - The merge response **always has** the `unchanged` field (normally `false`), so clients do not have to check whether it is present; with `unchanged: true`, `seq` is the current mainline seq (not plus 1), `changeset_hash` is `null`, and `dropped` lists every path. The HTTP status is just 200, not 204 or 304: 204 has no body, 304 is for caching, and both would give clients one more branch.
+  - The draft is closed as "merged", with an extra column `drafts.merged_unchanged = true` (section 6.9 does not have this column); `GET /drafts/{id}` returns `merged_unchanged`, so someone looking at the draft does not go looking for a change set that does not exist.
+  - The audit log still records an entry, with `result` taking a new value 3, "no change" (`unchanged`).
+  - No `changeset.merged` is sent; `draft.state_changed` (with `unchanged: true`) is sent instead. v0.1 did not originally have this event; it is added now (D20).
+  - Idempotency is stored as usual; a replay returns the same result.
+  - "Only the mode bits changed" counts as a change and creates a version as usual.
+- In v0.1 the only path to write to mainline is merge (direct background commits via `POST /commit` come after v0.1); the same applies when `POST /commit` is added.
+- One thing left open: **when content written into a draft is the same as the draft's current content (`POST /drafts/{id}/changes`), should that also produce no new draft rev**. The design only covers mainline. Proposal: ignore it in v0.1: an extra draft rev has no side effects, and step 7a catches it on merge.
 
-### D30. 谁能改保留策略那一段
+### D30. Who can change the retention section
 
-- 第 6.13 节：把保留调少或给新路径加策略，会让旧内容被回收、回不来，所以 `retention:` 段的改动按「只认人批」处理；v0.1 没有评审，只有带管理权的钥匙能合入改了这一段的草稿。
-- **建议：合入时比较草稿里和主线上 `retention:` 段编译后的结果，不一样就要求钥匙有 `admin`，没有回 403 `OP_FORBIDDEN`（`need: admin`）。** 只改 `rules:`（合并方式）那一段不受影响。
-- 理由：用现成的码，不新加；`MERGE_NOT_ALLOWED` 的意思是「缺 merge」，在这里不贴切。
+- Section 6.13: reducing retention, or adding a rule to new paths, makes old content get reclaimed and unrecoverable, so changes to the `retention:` section are "human approval only"; v0.1 has no review, so only a key with admin rights can merge a draft that changes this section.
+- **Proposal: on merge, compare the compiled `retention:` section in the draft with the one on mainline; if they differ, the key must have `admin`, otherwise 403 `OP_FORBIDDEN` (`need: admin`).** Changing only the `rules:` section (merge modes) is unaffected.
+- Reasons: use an existing code instead of adding one; `MERGE_NOT_ALLOWED` means "lacks merge", which does not fit here.
 
-### D31. 导出时跳过的变更集在 git_map 里记不记
+### D31. Are change sets skipped on export recorded in git_map
 
-- 第 12.11 节写「git_map 里记一行『跳过』（关系取值周六定）」。
-- **建议：不记。** `git_map` 的主键是（仓, git 提交号），被跳过的变更集没有自己的提交号，硬塞一行就得编一个号或改主键。要问「main@N 对应哪个 git 提交」，取 `git_map` 里 `seq <= N` 的最后一条导出行（关系 3）就是：它的树和 main@N 导出的树一样。导出进度照旧记在 `repos.last_exported_seq`（跳过的也算看过，见 `ExportRecord.SkippedThrough`）。`GET /resolve`（git 提交号查变更集）不受影响。
-- 要一起定：`GET /changesets/{seq}` 里的 `git_commits` 字段，对被跳过的变更集是返回空，还是返回「上一个导出提交」。建议返回空，免得人以为那个提交就是这次改动。
+- Section 12.11 says "record a 'skipped' row in git_map (relation value decided Saturday)".
+- **Proposal: no.** The primary key of `git_map` is (repo, git commit id), and a skipped change set has no commit id of its own; forcing a row in would mean inventing an id or changing the primary key. To answer "which git commit does main@N map to", take the last export row (relation 3) in `git_map` with `seq <= N`: its tree is the same as the exported tree of main@N. Export progress is still recorded in `repos.last_exported_seq` (skipped ones count as seen; see `ExportRecord.SkippedThrough`). `GET /resolve` (git commit id to change set) is unaffected.
+- To decide together: for a skipped change set, should the `git_commits` field in `GET /changesets/{seq}` be empty or "the previous exported commit". Proposal: empty, so nobody mistakes that commit for this change.
 
-### D32. 回收作业才用的表和列，v0.1 建不建
+### D32. Tables and columns only the prune job uses: create them in v0.1 or not
 
-- 第 7.13、19.4 节：v0.1 只做配置、表、导出跳过，回收作业放 v0.2。
-- **建议：都建，v0.1 不写、不读。** 包括 `pruned_ranges`、`retention_progress` 两张表，`blobs.reclaim_after`、`blobs.reclaimed_at` 两列，`path_versions` 上的 `pv_blob` 索引，`blobs` 上的 `blobs_reclaim` 部分索引。迁移文件开头和每张表的注释都写明了「v0.1 一直是空的」。
-- 理由：
-  1. 第 19.3 节写的是「保留策略那四张表也在这时定，v0.1 只建不用回收」。
-  2. `pv_blob` 加在最大那张表上，等数据多了再建很慢；代价是每次合入多维护一个索引，要在验收第 19、20 条的压测里看。如果压测显示明显变慢，可以先删掉这个索引，回收作业上线前再建。
-  3. 读接口返回「已回收」的结构（单个读回 410、批量读和列目录里标 `pruned`、历史里并成一条 `kind: pruned`）现在就写进接口定义，v0.2 加回收作业时接口不用改。
-- 顺带定：导入的旧历史线 `legacy/…` 默认不回收（第 6.13 节写了「待确认」），建议 v0.2 做回收作业时再定。
+- Sections 7.13 and 19.4: v0.1 does only config, tables and export skipping; the prune job is in v0.2.
+- **Proposal: create all of them; v0.1 neither writes nor reads them.** This includes the two tables `pruned_ranges` and `retention_progress`, the two columns `blobs.reclaim_after` and `blobs.reclaimed_at`, the `pv_blob` index on `path_versions`, and the partial index `blobs_reclaim` on `blobs`. The top of the migration file and each table's comment say "always empty in v0.1".
+- Reasons:
+  1. Section 19.3 says "the four retention tables are also agreed now; v0.1 creates them but does no pruning".
+  2. `pv_blob` sits on the largest table, and building it later once there is a lot of data is slow; the cost is one more index to maintain on every merge, which has to be checked in the load tests for acceptance items 19 and 20. If the load tests show a clear slowdown, the index can be dropped for now and built before the prune job ships.
+  3. The read API's "pruned" shapes (410 for a single read, `pruned` marked in batch reads and directory listings, merged into one `kind: pruned` entry in history) go into the API definition now, so the API does not change when v0.2 adds the prune job.
+- Also decided along the way: imported old history lines `legacy/…` are not pruned by default (section 6.13 says "to be confirmed"); proposal: decide when v0.2 builds the prune job.
 
-### D33. 变更日志要不要也压（第 6.13 节「没选的做法」第一条）
+### D33. Should the change log be compacted too (section 6.13, first item of "options not chosen")
 
-- 第 6.13 节说，删掉被回收版本的 `changeset_files` 行能再省一些，但变更集的哈希是拿这些行算的，要做就得把规范编码改成「文件清单的哈希」，**这件事要在 v0.1 写死编码之前定**。
-- **建议：不做，保持现在的编码（`hum-changeset-v1` 直接拿每个文件的改前改后哈希算）。** 这些行只有哈希，每行很小；回收以后哈希链照样能从头核到尾，`hum audit verify` 和验收第 17 条都不受影响。
-- 同理，配了保留策略的路径的写入，操作记录照常每次记一条，不改成只记汇总（第 13 节写了「待确认」）。
+- Section 6.13 says deleting the `changeset_files` rows of pruned versions would save a bit more, but change set hashes are computed from those rows; doing it would mean changing the canonical encoding to "a hash of the file list", and **this has to be decided before v0.1 fixes the encoding**.
+- **Proposal: no; keep the current encoding (`hum-changeset-v1` computed directly from each file's before and after hashes).** These rows hold only hashes and each is small; after pruning, the hash chain can still be verified end to end, and `hum audit verify` and acceptance item 17 are unaffected.
+- Likewise, writes to paths under retention still record one audit entry each, not just a summary (section 13 says "to be confirmed").
 
-### D34. 后台程序写的数据分三类（第二十三节第 30 行，**待用户确认**）
+### D34. Data written by background programs falls into three classes (section 23, row 30, **pending user confirmation**)
 
-- 这一条是给第一个使用方的建议，不是 hum 的接口问题，用户还没确认。
-- 建议的分法（第 15.11 节）：
-  1. 别处已有原件的副本（外部文档的快照、从别的系统同步来的字段、由配置生成的文件）：挪进使用方自己的数据库；必须以文件给 agent 读的才放 hum，配 `keep_versions: 1`。
-  2. 沉淀和流水（每轮群聊摘要、群聊时间线、会议纪要）：本身就是知识，留在 hum、完整保留历史，用「只追加」合并。
-  3. 登记记录（材料登记）：本质是要能查的表，记录进使用方自己的数据库；材料本身是文档的放 hum。
-- 另外两个选项：B 全部留在 hum、配「只保留最近几版」（12-18 先定过的做法）；C 全部进使用方自己的数据库（旧方案）。
-- **对这批草稿的影响：** 不管选哪个，hum 这边的表、接口、错误码都不用改，保留策略是通用能力。只影响使用方的改接工作量，和保留策略会被用得多不多（选 B 的话 `pv_blob` 索引的代价、回收作业的量都会大很多，D32 的压测要按 B 的量来跑）。
-- 要在使用方开始改接之前由用户定。
+- This entry is a proposal for the first user, not an API question for hum, and the user has not confirmed it yet.
+- The proposed split (section 15.11):
+  1. Copies whose originals live elsewhere (snapshots of external docs, fields synced from other systems, files generated from config): move into the user's own database; only those that must be read by agents as files go into hum, with `keep_versions: 1`.
+  2. Accumulated records and logs (per-round group chat summaries, group chat timelines, meeting minutes): these are knowledge themselves; they stay in hum with full history, merged as "append-only".
+  3. Registry records (materials registry): really a table that must be queryable; records go into the user's own database; materials that are themselves docs go into hum.
+- Two other options: B, keep everything in hum with "keep only the last few versions" (what was first decided on 12-18); C, everything into the user's own database (the old design).
+- **Impact on these drafts:** whichever is chosen, hum's tables, API and error codes do not change; retention is a general capability. It only affects the user's integration effort and how heavily retention gets used (with B, the cost of the `pv_blob` index and the prune job's volume are much larger, and the D32 load tests must run at B's volume).
+- To be decided by the user before the user starts integration work.
 
-### D35. 命令行读旧版本的参数叫什么
+### D35. What the CLI flag for reading old versions is called
 
-- 分歧：第 8.6 节的例子写 `hum cat <路径> --version main@N`、`hum ls --version main@N`；第十节命令表写的是 `--ref`。
-- **建议：统一用 `--ref`**（第十节是命令行那一节，接口参数也叫 `ref`）。`docs/errors.md` 和接口文件里的下一步命令都按 `--ref` 写了。
+- Disagreement: the examples in section 8.6 use `hum cat <path> --version main@N`, `hum ls --version main@N`; the command table in section 10 uses `--ref`.
+- **Proposal: use `--ref` everywhere** (section 10 is the CLI section, and the API parameter is also `ref`). Next commands in `docs/errors.md` and the API file all use `--ref`.
 
-### D36. 验收第 19、20 条要的东西
+### D36. What acceptance items 19 and 20 need
 
-- 第 19 条（几千个平铺目录不变慢）、第 20 条（照知识库仓的写法连续写 30 分钟）靠同伴二写的造数脚本 `tools/genrepo/`，接口上不加东西。
-- 第 20 条要核「每个幂等键正好对应一个变更集」：内容没变的写入没有变更集，脚本要把 `unchanged: true` 的那部分单独数（对应草稿 `merged_unchanged`、操作记录 `result = unchanged`）。
-- **建议：** 造数脚本只放通用逻辑，规模数字从命令行传，不提交公司的数字和名字（第 19.7 节已经这么写）。第 19 条的阈值「3,000 个目录时 p99 不超过 300 个时的 1.5 倍」是建议值，跑出来再定。
+- Item 19 (thousands of flat directories do not slow it down) and item 20 (write the way a knowledge base repo does for 30 minutes straight) rely on the data generator `tools/genrepo/` written by teammate 2; nothing is added to the API.
+- Item 20 checks "each Idempotency-Key maps to exactly one change set": writes with unchanged content have no change set, so the script must count the `unchanged: true` ones separately (matching the draft's `merged_unchanged` and the audit log's `result = unchanged`).
+- **Proposal:** the data generator holds only generic logic, scale numbers come from the command line, and no company numbers or names are committed (section 19.7 already says this). The item 19 threshold, "p99 at 3,000 directories no more than 1.5x that at 300", is a proposed value, to be decided once it runs.
 
-### D37. 幂等记录里的响应体存原样字节
+### D37. The response body in idempotency records is stored as raw bytes
 
-- 分歧：`migrations/0001_init.sql` 和第 6.7 节把 `idempotency_keys.response` 定成 `jsonb`；接口层重放时要回「和第一次逐字节相同」的响应体（`Idempotent-Replayed: true`，`internal/api` 的测试按字节比）。`jsonb` 存进去会重排键（先按长度再按名字）、去掉空白、去掉重复键，读出来的字节和当时发出的不一样。
-- **建议：改成 `bytea`，存接口层发出的原样字节。** 0001 已经在 main 上，不改它，加 `migrations/0002_idempotency_response_bytes.sql`（Up 把列转成 `bytea`，Down 转回 `jsonb`）。
-- 影响：核心层在业务事务里写最终结果时（D21）写的是 `Idempotency.Encode` 给的字节，不要先转成 JSON 值再存；`internal/store` 的 PG 实现按字节读写。
+- Disagreement: `migrations/0001_init.sql` and section 6.7 define `idempotency_keys.response` as `jsonb`; on replay the API layer must return a response body "byte for byte identical to the first" (`Idempotent-Replayed: true`; the `internal/api` tests compare bytes). `jsonb` reorders keys on the way in (by length, then by name), strips whitespace and drops duplicate keys, so the bytes read back differ from what was sent.
+- **Proposal: change it to `bytea` and store the raw bytes the API layer sent.** 0001 is already on main and is not changed; add `migrations/0002_idempotency_response_bytes.sql` (Up converts the column to `bytea`, Down converts it back to `jsonb`).
+- Impact: when the core layer writes the final result in the business transaction (D21), it writes the bytes `Idempotency.Encode` gives, without first turning them into a JSON value; the PG implementation in `internal/store` reads and writes bytes.
 
-### D38. 事件按钥匙的路径过滤到什么程度
+### D38. How far events are filtered by the key's paths
 
-- 分歧：第 9 节说 `GET /events`「只给有权限路径上的事件」；第 15.3 节说「一个变更集全是订阅方看不到的路径，这条事件对它只剩线和版本号」。
-- **建议：拉取和推送同一个规则（`internal/store` 的 `visibleTo`）：** 钥匙盖住 `/` 的原样给；事件碰到的路径（`outbox.paths`，没有就用 `outbox.prefixes`）一个都读不到的，整条不给（按第 9 节，不发只剩线和版本号的空壳）；读得到一部分的，`paths`、`prefixes` 和 `data` 里凡是绝对路径、或者带 `path` 字段的数组元素，读不到的删掉；不碰任何路径的事件（比如草稿过期）只给盖住 `/` 的钥匙。推送时每条事件都按订阅钥匙**现在**的路径算，钥匙撤了、过期了订阅改「暂停」（第 15.4 节第 3 步）。
-- 推送签名密钥：注册时生成 32 字节随机数，返回它的 base64url（不补 `=`，43 个字符）；HMAC 的密钥就是这串字符本身的字节，接收方照原样用返回的字符串。库里存的是 `HUM_MASTER_KEY` 加密后的字节。
-- webhook 地址默认只许 https；部署可以打开 http（本地测试用）。禁止内网地址的配置还没做。
+- Disagreement: section 9 says `GET /events` "only returns events on paths you have permission for"; section 15.3 says "if a change set touches only paths the subscriber cannot see, the event is reduced to just the line and seq for it".
+- **Proposal: pull and push follow the same rule (`visibleTo` in `internal/store`):** a key covering `/` gets the event as is; if the key can read none of the paths the event touches (`outbox.paths`, or `outbox.prefixes` if absent), the whole event is withheld (per section 9; no empty shell with only the line and seq); if it can read some, then in `paths`, `prefixes` and `data`, anything that is an absolute path, or an array element with a `path` field, that it cannot read is removed; events that touch no path (such as draft expiry) go only to keys covering `/`. On push, each event is judged against the subscription key's **current** paths; if the key is revoked or expires, the subscription becomes "paused" (section 15.4, step 3).
+- Webhook signing secret: 32 random bytes generated at registration, returned as base64url (no `=` padding, 43 characters); the HMAC key is the bytes of that string itself, and the receiver uses the returned string as is. The database stores the bytes encrypted with `HUM_MASTER_KEY`.
+- Webhook URLs allow only https by default; a deployment can enable http (for local testing). Config to forbid internal network addresses is not done yet.
 
-### D39. docker compose 里的对象存储用 SeaweedFS，不用 MinIO
+### D39. docker compose uses SeaweedFS for object storage, not MinIO
 
-- 原定：第 16 节、第 19 节和验收第 1 条写的是「humd + PG + MinIO」。
-- 变化：MinIO 社区版 2025 年 10 月起不再发安装包和镜像，2026 年仓库归档，安全修复只给商业版。官方下载地址现在回 `410 Gone`（12-19 实测）。
-- **决定：`deploy/docker-compose.yml` 默认用 SeaweedFS**（Apache-2.0，单容器带 S3 接口，项目从 2012 年起一直在维护）。humd 只用标准 S3 接口，换成 Garage、RustFS、Ceph RGW 或云厂商的对象存储只改 `HUM_S3_*` 几个变量。
-- 影响：humd 新增 `HUM_S3_CREATE_BUCKET=true`（启动时桶不存在就建，给 compose 和测试用）和 `humd health`（容器健康检查，运行镜像里没有 curl）。
+- Original plan: section 16, section 19 and acceptance item 1 say "humd + PG + MinIO".
+- What changed: MinIO community edition stopped publishing packages and images from October 2025, the repo was archived in 2026, and security fixes go only to the commercial edition. The official download URL now returns `410 Gone` (tested on 12-19).
+- **Decided: `deploy/docker-compose.yml` uses SeaweedFS by default** (Apache-2.0, a single container with an S3 API, maintained continuously since 2012). humd uses only the standard S3 API; switching to Garage, RustFS, Ceph RGW or a cloud vendor's object storage only changes the `HUM_S3_*` variables.
+- Impact: humd adds `HUM_S3_CREATE_BUCKET=true` (create the bucket at startup if missing, for compose and tests) and `humd health` (container health check; the runtime image has no curl).
 
-### D40. 带明文的创建接口，幂等记录里不存明文（#48，Airing 定）
+### D40. Create endpoints that return secrets do not store them in idempotency records (#48, decided by Airing)
 
-- 分歧：D21 和第 9.6 节要求重放回「和第一次逐字节相同」的响应；`POST /keys` 的响应里有钥匙明文，`POST /webhooks` 的响应里有签名密钥。照原样存，`idempotency_keys.response` 里就有 14 天能用的明文，和 D4「库里只存 sha256」、D38「签名密钥加密存」相抵。
-- **决定（Airing 在 #48 定的 C 方案，两个接口都这样）：**
-  - 幂等记录里存去掉明文的结果（`{"key": {...}}`、`{"webhook": {...}}`，没有 `secret`）。`idempotency_keys` 里任何时候都没有能用的密钥，D4 和 D38 照样成立。
-  - 第一次已经成功、同一个键同样的请求体再来：回 409 `SECRET_NOT_REPLAYABLE`，`details` 是 `{key_id}` 或 `{webhook_id}`（第一次建出来的那一个），响应头带 `Idempotent-Replayed: true`，`next` 是吊销或删掉它的命令。调用方吊销钥匙（或删掉推送地址）后重新建。照样不会建出第二行；请求体不一样还是 422 `IDEM_KEY_REUSED`。
-  - 这是第 9.6 节「逐字节相同」的唯一例外。第一次的结果是错误（比如 403）时存的是错误本身，重放逐字节一样。
-  - 退出码 2：按 HTTP 状态猜码的老客户端遇到不认识的 409 也是 2，新旧一致。命令行看到这个码会提示「钥匙已经建过，先吊销再跑一次」。
-- 编号：D37、D38 在 #48 那一串分支上，D39 在 #49 上，都还没进 `main`，这条接着从 D40 编。
-- 影响：`core.Idempotency.Encode` 给的是**要存的**结果；对这两个接口，它和这次发出去的响应只差 `secret`。核心层和 `internal/store` 照旧把 `Encode` 给的字节在业务事务里存下（D21、D37），不用改。
+- Disagreement: D21 and section 9.6 require a replay to return a response "byte for byte identical to the first"; the `POST /keys` response contains the key plaintext, and the `POST /webhooks` response contains the signing secret. Stored as is, `idempotency_keys.response` would hold plaintext usable for 14 days, which contradicts D4 "the database stores only sha256" and D38 "the signing secret is stored encrypted".
+- **Decided (option C, chosen by Airing in #48, for both endpoints):**
+  - The idempotency record stores the result with the plaintext removed (`{"key": {...}}`, `{"webhook": {...}}`, no `secret`). `idempotency_keys` never holds a usable secret, so D4 and D38 still hold.
+  - When the first request already succeeded and the same key arrives with the same body: return 409 `SECRET_NOT_REPLAYABLE`, with `details` `{key_id}` or `{webhook_id}` (the one the first request created), the `Idempotent-Replayed: true` response header, and `next` the command to revoke or delete it. The caller revokes the key (or deletes the webhook) and creates it again. Still no second row is ever created; a different body is still 422 `IDEM_KEY_REUSED`.
+  - This is the only exception to "byte for byte identical" in section 9.6. When the first result was an error (such as 403), the error itself is stored and the replay is byte for byte identical.
+  - Exit code 2: an old client guessing by HTTP status also maps an unknown 409 to 2, so old and new agree. On this code the CLI says "the key was already created; revoke it first, then run again".
+- Numbering: D37 and D38 are on the #48 branch chain and D39 is on #49, none merged into `main` yet, so this entry continues from D40.
+- Impact: `core.Idempotency.Encode` returns the result **to be stored**; for these two endpoints, it differs from the response actually sent only by `secret`. The core layer and `internal/store` still store the bytes `Encode` gives within the business transaction (D21, D37), unchanged.

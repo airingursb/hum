@@ -1,150 +1,150 @@
-# 十六、可靠性与运维
+# 16. Reliability and operations
 
-**hum 托管的仓以 hum 为唯一真源，不在别的托管平台留持续镜像，所以「已经确认的写入一条都不丢」是第一条要求。**做法：合入只在一个事务里做一次比较并交换；PG 和对象存储各自备份；每天导出变更日志、每天给每个顶层目录打一份 git bundle（一个文件装下整个仓历史的 git 格式）当冷备；每月做一次恢复演练；后台作业每天抽检内容哈希、每周重算哈希链。接入方从别的 git 托管平台迁过来、不再留原平台那份以后，就少了一道留底，备份演练从「应该」变成「必须」。
+**Repos hosted on hum treat hum as the single source of truth, with no ongoing mirror on another code host. So the first requirement is "never lose a single confirmed write".** How: a merge does one compare-and-swap inside one transaction; PG and object storage are backed up separately; every day the change log is exported and each top-level directory gets a git bundle (a git-format file that holds a repo's whole history) as a cold backup; a restore drill runs every month; background jobs spot-check content hashes daily and recompute hash chains weekly. Once an adopter moves over from another git host and stops keeping the copy there, one layer of safety is gone, and backup drills go from "should" to "must".
 
-v0.1 做到哪：`docker compose up` 起 humd、PG、SeaweedFS（开源的 S3 兼容对象存储；原定的 MinIO 社区版 2026 年已归档、不再发镜像），健康检查通过（验收清单第 1 条）；合入事务和幂等保证「并发不丢、重放只生效一次」（第 8、9 条）。服务目标、备份演练、校验作业、监控告警都在 v0.1 之后。
+Scope for v0.1: `docker compose up` starts humd, PG and SeaweedFS (open-source S3-compatible object storage; the originally planned MinIO community edition was archived in 2026 and no longer ships images), and the health check passes (acceptance list item 1). The merge transaction and idempotency guarantee "no loss under concurrency, a replay takes effect only once" (items 8 and 9). Service targets, backup drills, verify jobs, and monitoring and alerts all come after v0.1.
 
-## 16.1 服务目标
+## 16.1 Service targets
 
-下面是按设计目标定的初值，每个部署按自己的量调。不设「镜像延迟」这类指标：hum 不依赖持续镜像，构建直接从 hum 取代码。
+These are starting values set from the design goals; each deployment tunes them to its own load. There is no "mirror lag" metric: hum does not depend on an ongoing mirror, and builds fetch code from hum directly.
 
-| 指标 | 目标（初值） | 怎么量 |
+| Metric | Target (starting value) | How to measure |
 |---|---|---|
-| 读接口可用性 | 月 99.9% | 读接口非 5xx 的比例，按分钟聚合 |
-| 读文件延迟 | p99 小于 300 毫秒（缓存命中小于 50 毫秒） | 按确定版本读单个文件，从收到请求到返回 |
-| 合入延迟（不含评审） | p99 小于 3 秒 | 从收到合入请求到事务提交，含三方合并和重试 |
-| 事件投递 | 最老一条没送达的事件不超过 5 分钟 | 和 16.6 的事件积压告警线一致 |
-| 已确认的写入丢失 | 0 | 回过成功的合入，事后一条都找不到算一次丢失；靠校验作业和恢复演练核对 |
-| 恢复写入的时间 | 1 小时内 | 写不了（PG 主库挂、冻结）到恢复写入 |
+| Read API availability | 99.9% per month | Share of non-5xx read API responses, aggregated per minute |
+| File read latency | p99 under 300 ms (under 50 ms on cache hit) | Reading one file at a fixed version, from request received to response |
+| Merge latency (excluding review) | p99 under 3 s | From merge request received to transaction commit, including three-way merge and retries |
+| Event delivery | Oldest undelivered event no older than 5 minutes | Same as the event backlog alert line in 16.6 |
+| Loss of confirmed writes | 0 | A merge that returned success and later cannot be found counts as one loss; checked by verify jobs and restore drills |
+| Time to restore writes | Within 1 hour | From writes failing (PG primary down, frozen) to writes restored |
 
-（p99 指最慢那 1% 请求的耗时。）
+(p99 means the latency of the slowest 1% of requests.)
 
-## 16.2 部署形态
+## 16.2 Deployment shape
 
-| 组件 | 形态 | 为什么 |
+| Component | Shape | Why |
 |---|---|---|
-| humd 接口 | 无状态，多实例，前面一个负载均衡；本机只放内存缓存（内容按哈希、目录按版本、编译好的权限规则） | 挂一个不影响；加实例就能扛更多读 |
-| 后台作业 | 同一个程序以作业角色启动，靠 PG 租约（PG 咨询锁 + `leases` 租约表）保证同一类活同时只有一个实例在做：事件投递按订阅分、导出按目标分、校验和清理各一份 | 实例挂了，租约过期后另一个接手，不用另起协调服务 |
-| PG | 主库 + 只读副本；按确定版本读的查询可以走副本（数据不会再变），副本还没追到这个版本就回主库 | 元数据全在这里，单库够用（第六节） |
-| 对象存储 | 任何兼容 S3 接口的；按保密级别分前缀或分桶（13.4）；服务端加密；开版本保留 | 文件内容、读审计明细、快照包、逻辑备份、冷备 bundle 都在这 |
+| humd API | Stateless, multiple instances behind a load balancer; only in-memory caches locally (content by hash, directories by version, compiled permission rules) | Losing one is fine; add instances to handle more reads |
+| Background jobs | The same binary started in job role. PG leases (PG advisory locks + the `leases` table) ensure only one instance does each kind of work at a time: event delivery split by subscription, export split by target, one each for verify and cleanup | If an instance dies, another takes over once the lease expires; no separate coordination service needed |
+| PG | Primary + read replicas. Queries at a fixed version can go to a replica (the data will not change); if the replica has not caught up to that version, fall back to the primary | All metadata lives here; a single database is enough (section 6) |
+| Object storage | Anything S3-compatible; split prefixes or buckets by confidentiality level (13.4); server-side encryption; versioning on | File content, read audit details, snapshot bundles, logical backups and cold backup bundles all live here |
 
-- v0.1：一份 `docker compose`，三个容器（humd、PG、SeaweedFS），见仓里 `deploy/`。
-- 给团队用的生产部署，起步建议：接口至少 3 个实例、后台作业 2 个实例（一个挂了另一个接手租约），PG 一主一副本。
+- v0.1: one `docker compose` file with three containers (humd, PG, SeaweedFS), see `deploy/` in the repo.
+- Production deployment for a team, suggested starting point: at least 3 API instances, 2 background job instances (if one dies the other takes the lease), PG with one primary and one replica.
 
-**升级**：表结构迁移用 goose（一个 Go 写的数据库迁移工具），只加不改（加列、加表；改名、删列分两次发，先停用再删）；以后加表走新的迁移文件，不改 0001（见 docs/DECISIONS.md 的 D25）；迁移在新版本上线前跑；humd 无状态，逐个换实例。
+**Upgrades**: schema migrations use goose (a database migration tool written in Go), add-only (add columns, add tables; renames and column drops ship in two releases, stop using first and then drop). New tables go in new migration files, not 0001 (see D25 in docs/DECISIONS.md). Migrations run before the new version goes live. humd is stateless, so instances are replaced one at a time.
 
-## 16.3 备份与恢复
+## 16.3 Backup and restore
 
-| 备份什么 | 怎么备 | 多久一次 | 恢复时干什么用 |
+| What to back up | How | How often | Used for in a restore |
 |---|---|---|---|
-| PG | 部署方 PG 自带的备份；能按时间点恢复最好 | 按 PG 的配置 | 首选：直接恢复到事故前的时间点 |
-| 变更日志的逻辑导出 | 把 `refs`、`changesets`、`changeset_files`、草稿三张表、审批、验证证据、标签、`git_map`、钥匙表（只有哈希）、操作记录导成文件放对象存储。区间表 `path_versions`、`dir_versions` 和派生数据能从变更日志重算，不导 | 每天 | PG 备份也坏了时，从它重建一个库 |
-| 对象存储 | 开版本保留，误删能找回 | 持续 | 找回误删的内容 |
-| 冷备 git bundle | 每个顶层目录打一份 git bundle 放对象存储（按保密级别放对应前缀）。来自另一份分析的建议 | 每天 | hum 整个挂了、PG 也恢复不了时，用普通 git 就能读出完整历史；也是恢复演练时的对照 |
+| PG | The deployer's own PG backups; point-in-time recovery is best | Per the PG config | First choice: restore directly to a point before the incident |
+| Logical export of the change log | Export `refs`, `changesets`, `changeset_files`, the three draft tables, approvals, attestations, tags, `git_map`, the keys table (hashes only) and the ops log to files in object storage. The interval tables `path_versions`, `dir_versions` and derived data can be recomputed from the change log and are not exported | Daily | If the PG backup is also broken, rebuild a database from it |
+| Object storage | Versioning on, so accidental deletes can be recovered | Continuous | Recover accidentally deleted content |
+| Cold backup git bundle | Each top-level directory gets a git bundle in object storage (under the prefix for its confidentiality level). Suggested by another analysis | Daily | If hum is entirely down and PG cannot be restored, plain git can read the full history; also the reference for restore drills |
 
-**每月一次恢复演练**（没有它，上面的备份就不算数）：
+**Monthly restore drill** (without it, the backups above do not count):
 
-1. 开一个新的空 PG，用最近一份逻辑导出建库。
-2. 从变更日志重算区间表、目录区间表。
-3. 对每个顶层目录，用区间表重算主线最新版本的 git 树哈希，和当天冷备 bundle 里的头提交比，**必须一致**；同时用 `hum audit verify` 核各条线的变更集哈希链和操作记录链，必须和库外的锚点对得上（13.10）。
-4. 随机抽一批文件，按「路径 + 版本」读出内容，核哈希。
-5. 记下从开始到能读写用了多久，和「恢复写入 1 小时内」的目标比。
-6. 演练结果写一条操作记录；超过一个月没演练就告警。
+1. Start a new empty PG and build the database from the latest logical export.
+2. Recompute the interval table and the directory interval table from the change log.
+3. For each top-level directory, recompute the git tree hash of the latest mainline version from the interval table and compare it with the head commit in that day's cold backup bundle. **They must match.** Also run `hum audit verify` to check every line's changeset hash chain and the ops log chain; both must match the anchors outside the database (13.10).
+4. Pick a random batch of files, read content by "path + version", and verify hashes.
+5. Record how long it took from start until reads and writes worked, and compare with the "restore writes within 1 hour" target.
+6. Write the drill result to the ops log. Alert if no drill has run for more than a month.
 
-**真出事时的恢复顺序**：
+**Restore order in a real incident**:
 
 ```mermaid
 flowchart LR
-  A["冻结所有线（refs.frozen，接口回 423）"] --> B["恢复 PG（按时间点，或从逻辑导出重建）"]
-  B --> C["重算区间表"]
-  C --> D["跑一遍校验作业"]
-  D --> E["核对事故后回过成功的合入还在不在（按幂等记录和操作记录对）"]
-  E --> F["解冻"]
+  A["Freeze all lines (refs.frozen, API returns 423)"] --> B["Restore PG (point in time, or rebuild from logical export)"]
+  B --> C["Recompute interval tables"]
+  C --> D["Run the verify jobs once"]
+  D --> E["Check that merges which returned success after the incident are still there (against idempotency records and the ops log)"]
+  E --> F["Unfreeze"]
 ```
 
-客户端带着同一个幂等键重试的请求，在恢复后照常生效。
+Client retries with the same Idempotency-Key take effect as normal after the restore.
 
-## 16.4 校验作业
+## 16.4 Verify jobs
 
-| 查什么 | 多久一次 | 对不上怎么办 |
+| What to check | How often | What to do on mismatch |
 |---|---|---|
-| 每次导出 git 提交时：导出的树哈希 = 用区间表重算的树哈希 | 每次导出 | 出现一次就告警，停下这个导出目标 |
-| 从对象存储随机读回 1% 的内容，核 sha256 | 每天；每月全量一遍 | 告警；从版本保留或冷备 bundle 找回 |
-| 每条线的变更集哈希链从头重算；操作记录链 `hum audit verify` | 每周 | 告警，拿库外锚点比，查是谁改的库 |
-| 区间表自洽：同一路径的区间不重叠；现存文件恰好一条「到现在仍有效」的区间；目录的「下面还有几项」和实际一致 | 每天 | 告警；从变更日志重算这部分 |
-| 引用完整：区间表、草稿里出现的每个内容哈希，在 `blobs` 表里有一行、在对象存储里有对象（彻底删除的、被保留策略回收的除外） | 每天 | 告警；找回或标记 |
-| 每天的锚点：各线头哈希、操作记录链头写到库外（13.10） | 每天 | 写不出去就告警 |
+| On each git commit export: exported tree hash = tree hash recomputed from the interval table | Every export | Alert on the first occurrence and stop this export target |
+| Read back a random 1% of content from object storage and verify sha256 | Daily; a full pass monthly | Alert; recover from versioning or the cold backup bundle |
+| Recompute each line's changeset hash chain from the start; ops log chain via `hum audit verify` | Weekly | Alert, compare with anchors outside the database, find who changed the database |
+| Interval table consistency: intervals for the same path do not overlap; each live file has exactly one "still valid now" interval; a directory's "entries below" count matches reality | Daily | Alert; recompute that part from the change log |
+| Referential integrity: every content hash that appears in the interval table or drafts has a row in `blobs` and an object in object storage (except purged ones and ones pruned by retention) | Daily | Alert; recover or mark |
+| Daily anchors: each line's head hash and the ops log chain head written outside the database (13.10) | Daily | Alert if the write fails |
 
-这几条不变量检查（「存下来的每份内容都和它的哈希对得上」这类）照 CarterT27/scion 的测试方法写，同一套代码测试时跑、线上作业也跑（第 17.1 节）。
+These invariant checks ("every stored piece of content matches its hash" and the like) are written after CarterT27/scion's testing approach. The same code runs in tests and in production jobs (section 17.1).
 
-## 16.5 故障预案
+## 16.5 Failure playbook
 
-| 故障 | 影响 | 处理 |
+| Failure | Impact | Response |
 |---|---|---|
-| PG 主库挂 | 写不了；按确定版本的读走副本和缓存 | 等切主；客户端带同一个幂等键重试，草稿不丢 |
-| 对象存储出错 | 没缓存的内容读不到，上传失败 | 重试（接口回 503 `UNAVAILABLE`）；本机缓存和实例内存缓存先顶着；告警 |
-| humd 实例在合入中途崩了 | 那次合入没提交 | 事务回滚，什么也没写；客户端用同一个幂等键重试，不会合两次 |
-| 后台作业实例崩了 | 某类活暂停 | 租约过期后别的实例接手，从库里记的进度接着做 |
-| 合入逻辑有 bug，写坏了文件内容 | 主线上内容不对 | 事务里核改前内容（`old_blob`）；导出时树哈希比对会发现；按变更集回滚；必要时冻结这条线 |
-| 跑飞的 agent 狂写 | 拖慢 hum | 按会话限流（第九节，`RATE_LIMITED`），一小时内超限多次就暂停这个会话的写入并通知它的主人；必要时撤它的钥匙 |
-| 事件投递积压 | 构建、索引、通知延迟 | 告警；订阅方按游标自己拉，不丢（15.4） |
-| 往 git 远端的导出卡住（比如推 GitHub） | 远端那份落后 | 告警；不影响合入，也不暂停合入（hum 是源头，构建也从 hum 取） |
-| 有人绕过 hum 直推了导出的 git 远端 | 远端和 hum 分叉 | 导出带「期望的旧头」，推不上去就停下这个目标并告警；人工决定把那个提交导回 hum（交成草稿）还是覆盖 |
-| 共用库里别的服务开着长事务 | 主线那一行的旧版本清不掉，合入越来越慢 | 见 16.7 |
-| 钥匙泄露 | 别人能以这把钥匙的范围读写 | 撤销（下一个请求就拒，签出来的子钥匙一起失效）；按钥匙编号查操作记录，看它做过什么；必要时回滚相关变更集 |
-| `hum audit verify` 报链断了 | 有人直接改过库，或者有 bug | 告警给管理员；和库外锚点比，定位被改的范围；不自动冻结（建议），由管理员决定 |
-| 受限目录读取异常 | 可能有人在批量拿受限内容 | 见 13.6 的告警；撤钥匙 |
+| PG primary down | No writes; reads at a fixed version go to replicas and caches | Wait for failover; clients retry with the same Idempotency-Key, drafts are not lost |
+| Object storage errors | Uncached content cannot be read, uploads fail | Retry (API returns 503 `UNAVAILABLE`); local caches and instance memory caches cover in the meantime; alert |
+| humd instance crashes mid-merge | That merge did not commit | Transaction rolls back, nothing written; the client retries with the same Idempotency-Key and it does not merge twice |
+| Background job instance crashes | One kind of work pauses | Another instance takes over once the lease expires and continues from the progress stored in the database |
+| Merge logic bug corrupts file content | Wrong content on mainline | The transaction checks the before content (`old_blob`); tree hash comparison on export catches it; revert by changeset; freeze the line if needed |
+| Runaway agent writing nonstop | Slows hum down | Rate limit per session (section 9, `RATE_LIMITED`); if it hits the limit several times in an hour, pause the session's writes and notify its owner; revoke its key if needed |
+| Event delivery backlog | Builds, indexing and notifications delayed | Alert; subscribers pull by cursor themselves, nothing is lost (15.4) |
+| Export to a git remote stuck (e.g. pushing to GitHub) | The remote copy falls behind | Alert; does not affect merges and does not pause them (hum is the source, and builds fetch from hum too) |
+| Someone pushes directly to the exported git remote, bypassing hum | Remote and hum diverge | Export carries the "expected old head"; if the push fails, stop this target and alert. A person decides whether to import that commit back into hum (as a draft) or overwrite it |
+| Another service on a shared database holds a long transaction | Old versions of the mainline row cannot be cleaned up, merges get slower and slower | See 16.7 |
+| Key leak | Someone else can read and write within the key's scope | Revoke (the next request is rejected, and child keys issued from it are void too); look up the ops log by key ID to see what it did; revert related changesets if needed |
+| `hum audit verify` reports a broken chain | Someone changed the database directly, or there is a bug | Alert the admin; compare with anchors outside the database to find what was changed; do not freeze automatically (proposal), the admin decides |
+| Unusual reads of a restricted directory | Someone may be bulk-fetching restricted content | See the alerts in 13.6; revoke the key |
 
-## 16.6 监控和告警
+## 16.6 Monitoring and alerts
 
-hum 用 OpenTelemetry（通用的指标格式）出指标，日志一律结构化 JSON；部署的人接自己的看板和告警。接入方要是用别的指标格式、别的告警系统，在对接件这一层转（第 15.5 节）。
+hum exports metrics with OpenTelemetry (a common metrics format), and all logs are structured JSON. Deployers hook up their own dashboards and alerts. If an adopter uses another metrics format or alerting system, convert at the adapter layer (section 15.5).
 
-| 指标 | 告警条件（初值） |
+| Metric | Alert condition (starting value) |
 |---|---|
-| 合入次数、读文件数、上传量 | 只看板；周环比涨超过 50% 时提醒评估容量 |
-| 合入重试率（比较并交换没抢到、重来的比例） | 超过 20% 持续 10 分钟 |
-| 冲突率（有冲突的合入 / 全部合入） | 超过 10% 持续 1 小时 |
-| 有冲突超过 1 天的草稿 | 超过 50 个 |
-| 读 p99 | 超过 1 秒持续 5 分钟 |
-| 导出校验不一致 | 出现一次就告警 |
-| 事件积压 | 超过 1,000 条，或最老一条超过 5 分钟 |
-| 往 git 远端的导出延迟（配了导出目标才有） | 超过 5 分钟 |
-| 密钥扫描命中 | 通知提交人和 agent 会话 |
-| 受限目录读取异常 | 见 13.6 |
-| PG：最老事务的年龄、空闲在事务里的连接数、主线那张表的死行数和清理落后、副本延迟 | 阈值待定（16.7） |
-| 备份作业、恢复演练、每天的锚点 | 失败一次就告警；演练超过一个月没做就告警 |
-| 操作记录链、变更集链校验 | 失败一次就告警 |
+| Merge count, file reads, upload volume | Dashboard only; remind to review capacity when week-over-week growth exceeds 50% |
+| Merge retry rate (share of compare-and-swaps that lost and retried) | Above 20% for 10 minutes |
+| Conflict rate (conflicted merges / all merges) | Above 10% for 1 hour |
+| Drafts conflicted for more than 1 day | More than 50 |
+| Read p99 | Above 1 s for 5 minutes |
+| Export verify mismatch | Alert on the first occurrence |
+| Event backlog | More than 1,000 events, or the oldest older than 5 minutes |
+| Export lag to git remote (only with an export target configured) | More than 5 minutes |
+| Secret scan hit | Notify the submitter and the agent session |
+| Unusual reads of a restricted directory | See 13.6 |
+| PG: age of the oldest transaction, connections idle in transaction, dead rows and vacuum lag on the mainline table, replica lag | Thresholds open (16.7) |
+| Backup jobs, restore drills, daily anchors | Alert on any failure; alert if no drill for more than a month |
+| Ops log chain and changeset chain verification | Alert on any failure |
 
-上面的数字都是初值，上线后按实测调。
+All numbers above are starting values, tuned from real measurements after launch.
 
-## 16.7 PG 的空闲事务超时
+## 16.7 PG idle-in-transaction timeout
 
-另一个 agent 指出的第 4 条硬伤（部分采纳）：
+Flaw no. 4 raised by another agent (partly adopted):
 
-- **风险成立**：PG 改一行其实是写一个新版本、旧版本留着等清理；清理只能清「比库里最老的还在跑的事务更早」的旧版本（复制槽和备库反馈也算在内）。hum 每次合入都改 `refs` 里主线那一行，如果同一个库里有别的服务开着一个忘了提交的长事务，这一行的旧版本就一直清不掉，越积越多，合入越来越慢。和别的服务共用一个库时，别人的问题会拖到 hum。
-- **不采纳「一开始就上单写入者排队器」**：按设计目标的量，抢一行根本不是问题；单写入者在多实例下还要选主，复杂度不值。留作扩容手段（第七节的批量合入、第 7.11 节）。
-- **要做的**：
-  1. hum 自己的账号设 `idle_in_transaction_session_timeout`（事务开着又不干活超过这个时间就断开）和 `statement_timeout`；hum 的合入事务本身只有 5～20 毫秒（估算），设得很短也不受影响。
-  2. **同一个库里所有账号都要设空闲事务超时**：别的服务的长事务一样会挡住清理。和别人共用库时这要对方配合。
-  3. 监控最老事务的年龄、`refs` 表的死行数和清理落后量，超阈值告警（阈值待定）。
-  4. `refs` 表设较低的填充比例（fillfactor），让更新尽量就地完成、少产生要清理的东西（建议，压测时验证有没有用）。
-- 部署建议：hum 用独立的 PG 实例最稳。如果部署方要求和别的服务共用一个库，那这个库的所有账号都要设空闲事务超时，并且对方的长事务也要进监控。
+- **The risk is real**: updating a row in PG actually writes a new version and leaves the old one for vacuum. Vacuum can only clean old versions "older than the oldest transaction still running in the database" (replication slots and standby feedback count too). Every hum merge updates the mainline row in `refs`. If another service on the same database holds a long transaction it forgot to commit, old versions of this row can never be cleaned, pile up, and merges get slower and slower. When sharing a database with other services, their problems drag hum down.
+- **Not adopted: "start with a single-writer queue"**: at the design-goal load, contention on one row is not a problem at all. A single writer needs leader election across instances, and the complexity is not worth it. Keep it as a scaling tool (batched merges in section 7, section 7.11).
+- **To do**:
+  1. Set `idle_in_transaction_session_timeout` (disconnect a transaction that stays open without doing work for longer than this) and `statement_timeout` on hum's own account. hum's merge transaction itself takes only 5-20 ms (estimated), so a very short setting is fine.
+  2. **Every account on the same database needs an idle-in-transaction timeout**: long transactions from other services block vacuum just the same. When sharing a database, this needs the other side's cooperation.
+  3. Monitor the age of the oldest transaction, dead rows in `refs` and vacuum lag, and alert above thresholds (thresholds open).
+  4. Give the `refs` table a lower fillfactor so updates happen in place as much as possible and leave less to clean up (proposal, verify under load testing whether it helps).
+- Deployment advice: a dedicated PG instance for hum is the safest. If the deployer requires sharing a database with other services, every account on that database needs an idle-in-transaction timeout, and the other side's long transactions must be monitored too.
 
-## 16.8 什么时候扩容
+## 16.8 When to scale
 
-靠指标决定什么时候做，而不是一开始全做。
+Let metrics decide when to do each step, instead of doing everything up front.
 
-| 信号 | 做什么 |
+| Signal | What to do |
 |---|---|
-| 读文件峰值超过每秒 2,000，或对象存储读的费用明显上来 | 加区域缓存层（同一套接口，使用方感觉不到） |
-| `path_versions` 超过 5 亿行 | 按 `path_id` 哈希分区（`changeset_files` 按版本号范围分区） |
-| 合入重试率长期超过 30% | 上批量合入：后台把同一时刻互不冲突的几个草稿放进一个事务里合，每个草稿还是各自一个变更集 |
-| 工作区超过 20 万文件，检出、扫改动明显变慢 | 客户端做常驻进程盯文件变化，再往后考虑虚拟文件系统 |
-| hum 的表超过 200 GB，或者它的写入让共用库上别的服务明显变慢 | 挪到单独的 PG 实例：表不建外键、不跨库查，挪的时候只换连接串 |
+| Peak file reads above 2,000 per second, or object storage read costs clearly rising | Add a regional cache layer (same API, invisible to users) |
+| `path_versions` above 500 million rows | Hash-partition by `path_id` (`changeset_files` partitioned by seq range) |
+| Merge retry rate above 30% for a long time | Add batched merges: a background job merges several non-conflicting drafts from the same moment in one transaction, each draft still its own changeset |
+| Workspace above 200,000 files, checkout and change scans clearly slower | The client runs a resident process that watches file changes; later consider a virtual file system |
+| hum's tables above 200 GB, or its writes clearly slow other services on a shared database | Move to a dedicated PG instance: tables have no foreign keys and no cross-database queries, so moving only changes the connection string |
 
-参考：openscion（另一个照 Scion 做的开源实现）实测单条线上每秒约 23～25 次落盘合入，说明「一行比较并交换」够设计目标的每秒 10 次合入。
+Reference: openscion (another open-source implementation modeled on Scion) measured about 23-25 durable merges per second on a single line, which shows "one-row compare-and-swap" is enough for the design goal of 10 merges per second.
 
-## 16.9 值守
+## 16.9 On-call
 
-- 个人或小团队自己部署：一个人能看懂上面的告警、按 16.3 恢复就够。运维手册放在 hum 仓的公开文档里（第十八节）。
-- 给团队用的生产部署：建议至少 2 人轮值；手册覆盖 16.5 每一种故障的处理步骤和回退步骤。轮值和手册由部署方自己维护。
+- Self-hosted by a person or small team: one person who understands the alerts above and can restore per 16.3 is enough. The runbook lives in the public docs in the hum repo (section 18).
+- Production deployment for a team: suggest at least 2 people on rotation; the runbook covers response and rollback steps for every failure in 16.5. The deployer maintains the rotation and runbook.

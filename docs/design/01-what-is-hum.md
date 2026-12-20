@@ -1,139 +1,139 @@
-# 一、hum 是什么
+# 1. What hum is
 
-> 公开版说明：原 1.8 节只和原来的内部背景有关，公开版没有。
+> Note on the public version: the original section 1.8 only concerned the original internal background and is not included here.
 
-## 1.1 一句话
+## 1.1 In one sentence
 
-**hum（Hosted Unified Mainline，托管统一主线）是一个给 agent 用的版本化文件库，代码和文档都能放：内容只在服务端放一份，谁都不用克隆，人和很多 agent 同时往同一份里写，每次改动都有版本号、能追到是谁改的。**
+**hum (Hosted Unified Mainline) is a versioned file store for agents that holds both code and docs: the content lives only on the server, nobody has to clone, people and many agents write to the same copy at once, and every change has a version number and can be traced to who made it.**
 
-最急、也最适合先放进 hum 的，往往不是代码仓，而是知识库这类仓：里面是需求文档、讨论摘要、会议纪要和后台程序反复改写的状态文件，写入方多、写得频繁，又不走构建（第 2.7 节）。代码仓放后面，等构建能从 hum 取代码再切。hum 本身对"放的是代码还是文档"一视同仁：都是路径加内容，按路径配合并方式和保留方式。
+What is most urgent, and best suited to move into hum first, is often not a code repo but a repo like a knowledge base: requirement docs, discussion summaries, meeting notes, and state files that background programs rewrite over and over. It has many writers, frequent writes, and no build (section 2.7). Code repos come later, once the build can fetch code from hum. hum itself treats "code or docs" the same: everything is a path plus content, with merge and retention configured per path.
 
-拿 git 和 Anthropic 的 Scion 来对照，最容易看清它是什么：
+Comparing it with git and Anthropic's Scion is the easiest way to see what it is:
 
-| 对比项 | git | Scion（Anthropic 内部，没开源） | hum |
+| Aspect | git | Scion (internal to Anthropic, not open source) | hum |
 |---|---|---|---|
-| 放什么 | 什么文件都能放，但整套工具（合并、评审、构建）是围着源代码设计的 | 代码：Anthropic 自己的巨大单仓 | 代码和文档都放：源代码、Markdown 文档、JSON 配置、后台程序反复改写的状态文件。按路径配合并方式（三方合并 / 只追加 / 重新生成），按路径配保留方式（全部保留 / 只保留最近几版） |
-| 内容放哪 | 每人本机一份完整副本，各改各的，最后再合 | 服务端一份权威副本，客户端只留有限缓存 | 服务端一份，本机只是缓存；大家对着同一份写 |
-| 设计给谁 | 人；常离线、人来协调 | Anthropic 自己的巨大单仓和成群的 agent | 一直在线、成群并发、要追到是谁改的 agent，以及和它们一起干活的人 |
-| 历史留多少 | 每一版永久留着；后台程序每分钟改一次的状态文件，历史和存储一直涨 | 没公开 | 默认每一版都留；按路径可以配"只保留最近几版"，更早的内容回收，只留一条"这里有过几次改动"的记录（第 6.13 节） |
-| 改动怎么进去 | 本地提交 → 先拉最新、变基 → 推送 | 提交直接在服务端完成，没有推送；移动分支指针 = 数据库里一行做比较并交换 | 改动交进服务端的"草稿"，合入时只对主线那一行做一次 CAS（比较并交换：编号没被别人抢先才写入） |
-| 能不能自己部署 | 能 | 不能，没开源 | 能：一个 PG 库 + 任意兼容 S3 接口的对象存储，`docker compose` 就能起 |
+| What it holds | Any file, but the whole toolchain (merge, review, build) is designed around source code | Code: Anthropic's own huge monorepo | Both code and docs: source code, Markdown docs, JSON config, state files that background programs rewrite over and over. Merge mode configured per path (three-way merge / append-only / regenerate), retention configured per path (keep all / keep only the last few versions) |
+| Where the content lives | Everyone has a full local copy, edits separately, and merges at the end | One authoritative copy on the server; clients keep only a limited cache | One copy on the server; the local machine is only a cache; everyone writes against the same copy |
+| Designed for | People; often offline, coordinated by people | Anthropic's own huge monorepo and swarms of agents | Agents that are always online, run concurrently in swarms, and must be traceable, plus the people working with them |
+| How much history is kept | Every version, forever; for a state file a background program rewrites every minute, history and storage keep growing | Not public | Every version by default; per path you can configure "keep only the last few versions", older content is reclaimed, and only a record "there were N changes here" stays (section 6.13) |
+| How a change gets in | Local commit → pull latest, rebase → push | Commits happen directly on the server, there is no push; moving a branch pointer = a compare-and-swap on one database row | Changes go into a "draft" on the server; a merge does one CAS (compare-and-swap: write only if nobody else took the number first) on the mainline row |
+| Self-hostable | Yes | No, not open source | Yes: one PG database + any S3-compatible object storage; `docker compose` brings it up |
 
-名字的来历：三个字母、一个音节，念"憨姆"，和 git 一样好敲。hum 是哼歌：哼歌不用先抄谱、不用排练，张口就来；git 要先克隆、配仓，hum 打开就读、就写。起名过程见附录 A。
+Where the name comes from: three letters, one syllable, as easy to type as git. To hum is to sing without words: no sheet music to copy, no rehearsal, you just start. git needs a clone and repo setup first; with hum you open it and read and write. The naming process is in appendix A.
 
-几个名字：仓库 `github.com/airingursb/hum`（现在私有，以后开源，建议 Apache-2.0）；服务端程序叫 `humd`；命令行叫 `hum`；`hum mcp` 是在本机起的 MCP 服务（MCP：agent 调外部工具的通用协议），Claude Code 这类 agent 挂上就能读写。
+A few names: the repo is `github.com/airingursb/hum` (private now, open source later, proposal: Apache-2.0); the server is `humd`; the CLI is `hum`; `hum mcp` is a local MCP server (MCP: a common protocol for agents to call external tools) that agents like Claude Code can attach to and read and write through.
 
-## 1.2 要做到什么
+## 1.2 Goals
 
-下面是 hum 本体的目标，对任何部署都成立。最后一列写它放到一个典型接入方身上意味着什么。这里的"典型接入方"指一个让很多 agent 和后台程序一起写知识库和代码的团队，后文都拿它举例。
+These are the goals of hum itself and hold for any deployment. The last column says what each means for a typical adopter. A "typical adopter" here means a team that has many agents and background programs writing to knowledge bases and code together; the rest of the design uses it as the running example.
 
-| # | 目标 | 为什么要这样 | 放到典型接入方身上 |
+| # | Goal | Why | For a typical adopter |
 |---|---|---|---|
-| 1 | 托管在 hum 上的仓，以 hum 为唯一真源 | 两个真源就要同步、对账，出了分叉说不清以谁为准 | 各仓逐个搬上来，**先搬知识库仓**，代码仓放后面（第 2.7 节、第二十节）；原来的 git 托管平台只在迁移期用，之后冻结成只读存档，不留镜像 |
-| 2 | agent 不再整仓克隆 | agent 一次只改几个文件，拉一整个仓既慢又占盘，还会撞托管平台的限流 | 按路径读、按需取文件，改完交成草稿；大知识库仓按需克隆也要几个 GiB，这一步直接省掉 |
-| 3 | 每次改动都能追到人、agent 会话、模型和账号、工单 | git 的作者名是自己填的，后台程序和 agent 用谁的身份提交都分不清 | 很多后台程序借某个人的账号提交，git 里看起来全是这个人写的；换成 hum 后每个写入方一把钥匙，一眼分得清 |
-| 4 | 合入不加全局锁，冲突按文件判 | 别人改别的文件不该拖慢你；锁住整仓在 agent 成群时就是瓶颈 | 原来写知识库仓要占整仓锁，一个慢的后台程序就能把所有人卡住 |
-| 5 | 一切操作都有接口，命令行默认输出 JSON、从不弹交互 | 主要用户是 agent，要能照着错误码和下一步命令自己往下走 | agent 用 `hum` 命令或 `hum mcp`；没有命令行的云端沙箱由平台代交 |
-| 6 | 和 git 双向互通 | 旧历史要能搬进来；构建、IDE、冷备还认 git | 导入各仓的旧历史，提交号一个不变；导出成确定的 git 提交（同样的历史每次导出哈希都一样） |
-| 7 | 构建从 hum 取代码 | 不留别的托管平台当镜像，构建就只能从 hum 取 | 接入方的构建平台如果只认某个 git 托管平台，能不能改从 hum 取，是代码仓接入最大的未知（第二十节）；知识库仓不走构建，不受这件事影响 |
-| 8 | 任何人都能自己部署 | hum 是独立项目，不能只在某一个环境里跑 | 接入方用自己的 PG 和对象存储部署一份，自己专用的东西放在自己的对接件里（1.6） |
-| 9 | 后台程序反复写的副本，不让历史和存储一直涨 | agent 平台里有不少程序生成的文件副本（文档快照、同步结果、生成的说明文件），每天改几百上千次，旧版本几乎没人看；全部永久保留，历史和存储跟着写入量一直涨；还有很多"到点整份重写、内容其实没变"的写入 | 知识库仓里大部分提交往往是后台程序写的。建议分三类处理（第 15.11 节）：别处有原件的副本和登记记录放接入方自己的数据库，摘要、时间线、纪要留在 hum 完整保留；hum 提供两样通用能力：必须以文件给 agent 读的副本配"只保留最近几版"（第 6.13 节），内容没变的写入不出版本（第 7.14 节） |
+| 1 | Repos hosted on hum have hum as their single source of truth | Two sources of truth need syncing and reconciling, and when they diverge nobody can say which one wins | Repos move over one by one, **knowledge base repos first**, code repos later (section 2.7, section 20); the old git hosting platform is used only during migration and then frozen as a read-only archive, with no mirror kept |
+| 2 | Agents no longer clone whole repos | An agent changes only a few files at a time; pulling a whole repo is slow, uses disk, and hits the hosting platform's rate limits | Read by path, fetch files on demand, submit changes as a draft; a large knowledge base repo takes several GiB even with on-demand cloning, and this step goes away |
+| 3 | Every change can be traced to the person, agent session, model and account, and ticket | git author names are self-reported; you cannot tell whose identity a background program or agent committed under | Many background programs commit under one person's account, so in git it all looks like that person wrote it; with hum each writer has its own key and you can tell at a glance |
+| 4 | Merges take no global lock; conflicts are decided per file | Someone changing other files should not slow you down; locking the whole repo is a bottleneck once agents come in swarms | Writing to the knowledge base repo used to take a repo-wide lock, so one slow background program could block everyone |
+| 5 | Every operation has an API; the CLI outputs JSON by default and never prompts | The main users are agents, which must be able to proceed on their own from error codes and next commands | Agents use the `hum` command or `hum mcp`; cloud sandboxes without a CLI submit through the platform |
+| 6 | Two-way interop with git | Old history must move in; build, IDE and cold backup still expect git | Import each repo's old history with every commit id unchanged; export to deterministic git commits (the same history exports to the same hashes every time) |
+| 7 | Build fetches code from hum | With no other hosting platform kept as a mirror, the build can only fetch from hum | If the adopter's build platform only knows one git hosting platform, whether it can switch to fetching from hum is the biggest unknown for moving code repos (section 20); knowledge base repos have no build and are unaffected |
+| 8 | Anyone can self-host | hum is an independent project and cannot run in only one environment | The adopter deploys a copy with its own PG and object storage, and keeps adopter-specific pieces in its own adapter (1.6) |
+| 9 | Copies that background programs rewrite over and over do not make history and storage grow forever | Agent platforms have many program-generated copies of files (doc snapshots, sync results, generated descriptions) that change hundreds or thousands of times a day, and old versions are almost never read; keeping all of them forever makes history and storage grow with write volume; there are also many writes that "rewrite the whole file on schedule with no actual change" | In a knowledge base repo, most commits are often written by background programs. Proposal: handle them in three classes (section 15.11): copies and registry records whose originals live elsewhere go into the adopter's own database; summaries, timelines and minutes stay in hum, fully kept; hum provides two general capabilities: copies that must be read by agents as files get "keep only the last few versions" (section 6.13), and writes with unchanged content create no version (section 7.14) |
 
-## 1.3 这一版不做
+## 1.3 Out of scope for this version
 
-这里的"这一版"指终态设计的第一个完整版本（到第一个接入方能切过来为止），不是这个周末的 v0.1。v0.1 先做读、草稿、合入等核心，其余后面做，范围见第十九节。
+"This version" here means the first complete version of the final design (up to the point the first adopter can switch over), not this weekend's v0.1. v0.1 does the core first: read, drafts, merge; the rest comes later. The scope is in section 19.
 
-| 不做 | 为什么 | 以后怎么加 |
+| Not doing | Why | How to add it later |
 |---|---|---|
-| 虚拟文件系统、区域缓存层、多地域部署 | 现在的量用不上；Scion 也是到了每天几万次合入才需要 | 接口先留好，到量再加（第十六节的扩容信号） |
-| git 服务端（`git clone` 直连 hum） | 做一个完整的 git 服务端工作量大；先靠"导出到任意 git 远端"顶上 | v0.1 先推到 GitHub 这类远端再克隆；直连以后做；本地 git 外壳（本机一个只在本地的 `.git`）也放后面 |
-| 自建搜索（代码和文档都不做） | 不是 hum 的核心 | 搜索服务订阅合入事件增量更新索引；接入方用自己的代码索引和检索工具 |
-| 按字段查询的数据库功能 | hum 存的是"路径 + 内容 + 版本"，不懂文件里的字段，不提供"查所有负责人是某人的需求"这类查询 | 本质是一张要查的表的（比如材料登记），放使用方自己的数据库；要按文件内容查的，订阅合入事件自己建索引；hum 只保证文件和版本是对的 |
-| 离线优先 | 使用方本来就一直在线 | 客户端默认在线，离线只能读本机缓存里已有的文件 |
+| Virtual file system, regional cache tier, multi-region deployment | Not needed at current volume; Scion only needed them at tens of thousands of merges a day | Leave room in the API, add them when volume calls for it (the scaling signals in section 16) |
+| git server (`git clone` straight from hum) | A full git server is a lot of work; "export to any git remote" covers it for now | In v0.1, push to a remote like GitHub and clone from there; direct access later; a local git shell (a local-only `.git` on the machine) also later |
+| Built-in search (neither code nor docs) | Not core to hum | A search service subscribes to merge events and updates its index incrementally; the adopter uses its own code index and retrieval tools |
+| Database features for querying by field | hum stores "path + content + version" and does not understand fields inside files; it offers no query like "all requirements owned by X" | What is really a table to query (for example a materials registry) goes into the user's own database; for queries by file content, subscribe to merge events and build your own index; hum only guarantees files and versions are correct |
+| Offline first | Users are always online anyway | The client is online by default; offline it can only read files already in the local cache |
 
-## 1.4 容量目标
+## 1.4 Capacity targets
 
-"设计目标"对齐 Anthropic 公开文章里的量级（每天 3 万多次合入）。读量、峰值倍数是假设，上线后按实测调。各个部署按自己的量重新估。
+The "design target" matches the scale in Anthropic's public article (over 30,000 merges a day). Read volume and peak multiplier are assumptions, to be tuned against measurements after launch. Each deployment should re-estimate for its own volume.
 
-| 指标 | 设计目标 | 说明 |
+| Metric | Design target | Notes |
 |---|---|---|
-| 每天合入（变更集） | 30,000 | 对齐 Anthropic 公开文章里每天 3 万多次的量级 |
-| 合入峰值 | 每秒 10 次 | 3 万/天平均每秒 0.35 次，按 30 倍峰值留余量（假设） |
-| 读文件峰值 | 每秒 500 个 | 假设 1,000 个 agent 会话同时在跑，每个每小时读约 1,800 个文件 |
-| 同时打开的草稿 | 5,000 | 一个会话一个草稿，过期自动清 |
-| 主干文件数 | 100 万 | 单目录最多 1 万项，超过要告警、建议分目录 |
-| 历史明细行数 | 每年约 5,500 万行 | 3 万次/天 × 平均 5 个文件（假设）× 365 天 |
-| 文件内容存储 | 1 TB 以内 | 按内容去重、zstd 压缩后 |
+| Merges per day (change sets) | 30,000 | Matches the "over 30,000 a day" scale in Anthropic's public article |
+| Peak merges | 10 per second | 30,000/day averages 0.35 per second; headroom for a 30x peak (assumption) |
+| Peak file reads | 500 per second | Assumes 1,000 agent sessions running at once, each reading about 1,800 files an hour |
+| Open drafts at once | 5,000 | One draft per session, expired drafts cleaned up automatically |
+| Files on trunk | 1 million | At most 10,000 entries per directory; above that, alert and suggest splitting the directory |
+| History detail rows | About 55 million a year | 30,000/day × 5 files on average (assumption) × 365 days |
+| File content storage | Under 1 TB | After content dedup and zstd compression |
 
-> 参考值：openscion（社区实现之一）在单条线上每秒约 23～25 次落盘合入，说明"主线一行做比较并交换"的做法够每秒 10 次的目标（第 4.7 节）。
+> Reference: openscion (one community implementation) does about 23-25 durable merges per second on a single line, which shows that "compare-and-swap on one mainline row" is enough for the 10 per second target (section 4.7).
 
-## 1.5 约束
+## 1.5 Constraints
 
-| 约束 | 怎么守 |
+| Constraint | How it holds |
 |---|---|
-| hum 本体不依赖任何特定组织的内部包和服务 | 依赖方向只能是"对接件 → hum"，不能反过来。hum 仓里出现某个组织的内部包名、内部域名，守卫测试（自动检查边界的测试）直接失败。只用开源库：Go 标准库 net/http、pgx、sqlc、goose、go-git 等（第 4.5 节） |
-| 对外只有三个口子 | HTTP 接口、事件推送（webhook）、MCP。对接件只通过这三样和 hum 打交道，不直接读 hum 的库 |
-| 服务不能把状态放本机磁盘 | 部署环境可能是临时盘、多实例（很多容器平台就是这样）。humd 无状态，状态全在 PG 和对象存储；后台作业的进度、租约也放 PG |
-| 内容只能按"路径 + 版本"取 | 不能光凭内容哈希取文件，否则能绕过目录权限（第八节、第十三节） |
-| 开源的是代码，不是数据 | hum 仓里只有平台代码、文档和用合成数据的测试。任何部署里托管的内容都留在部署方自己那里 |
-| 写操作的入口上线前要过一遍安全 | hum 本体：权限、审计、幂等这些做进平台（第十三节）。各个部署：新开的写入口上线前找人过一遍安全；哪些账号、哪些 agent 能读哪些目录，由接入方的对接件签钥匙时控制 |
+| hum itself depends on no organization's internal packages or services | Dependencies may only point "adapter → hum", never the other way. If an organization's internal package name or internal domain appears in the hum repo, a guard test (an automatic boundary check) fails. Only open source libraries: Go standard library net/http, pgx, sqlc, goose, go-git and so on (section 4.5) |
+| Only three external interfaces | The HTTP API, event push (webhook) and MCP. Adapters talk to hum only through these three and never read hum's database directly |
+| The service must not keep state on local disk | The deployment may have ephemeral disks and multiple instances (many container platforms work this way). humd is stateless; all state is in PG and object storage; background job progress and leases also live in PG |
+| Content can only be fetched by "path + version" | Fetching a file by content hash alone is not allowed, or directory permissions could be bypassed (section 8, section 13) |
+| What is open source is the code, not the data | The hum repo holds only platform code, docs and tests with synthetic data. Content hosted in any deployment stays with that deployment |
+| Write entry points get a security review before launch | hum itself: permissions, audit and idempotency are built into the platform (section 13). Each deployment: get a security review before launching a new write entry point; which accounts and which agents can read which directories is controlled by the adopter's adapter when it issues keys |
 
-## 1.6 两层：hum 本体和接入方对接件
+## 1.6 Two layers: hum itself and the adopter's adapter
 
-hum 本体开源，谁都能部署；接入方专用的东西做成"对接件"，放在接入方自己的仓里、由接入方维护。两层之间只走 HTTP 接口、事件推送和 MCP。
+hum itself is open source and anyone can deploy it. Adopter-specific pieces are built as an "adapter" that lives in the adopter's own repo and is maintained by the adopter. The two layers talk only through the HTTP API, event push and MCP.
 
 ```mermaid
 flowchart TB
-  subgraph adapter["接入方对接件（接入方自己维护）"]
+  subgraph adapter["Adopter adapter (maintained by the adopter)"]
     direction LR
-    A1["接入方登录 → hum 钥匙<br>人用自己系统的登录票换 hum 访问钥匙"]
-    A2["替会话签短期钥匙<br>agent 会话写入时用"]
-    A3["后台程序的钥匙<br>换成 hum 的长期服务钥匙"]
-    A4["通知、触发构建<br>订阅 hum 的事件，再发消息、触发构建"]
-    A5["保密级别对接<br>接入方自己的级别对到 hum 的通用级别"]
+    A1["Adopter login → hum key<br>people exchange their own system's login ticket for a hum access key"]
+    A2["Issue short-lived keys for sessions<br>used when agent sessions write"]
+    A3["Keys for background programs<br>exchanged for long-lived hum service keys"]
+    A4["Notifications, triggering builds<br>subscribe to hum events, then send messages and trigger builds"]
+    A5["Confidentiality level mapping<br>the adopter's own levels mapped to hum's generic levels"]
   end
-  subgraph core["hum 本体（开源）"]
+  subgraph core["hum itself (open source)"]
     direction LR
-    C1["服务端 humd<br>读、草稿、合入、按线编号的改动、目录权限、操作记录"]
-    C2["命令行 hum<br>默认输出 JSON；-H 给人看"]
-    C3["MCP 服务 hum mcp<br>没有命令行的 agent 也能读写"]
-    C4["git 桥<br>导入 git 历史、导出成确定的 git 提交"]
-    C5["登录和钥匙<br>自己发的访问钥匙；以后加 OIDC"]
-    C6["事件推送<br>webhook：合入、评审等事发生时往外推"]
+    C1["Server humd<br>read, drafts, merge, changes numbered per line, directory permissions, audit log"]
+    C2["CLI hum<br>JSON output by default; -H for humans"]
+    C3["MCP server hum mcp<br>agents without a CLI can read and write too"]
+    C4["git bridge<br>import git history, export to deterministic git commits"]
+    C5["Login and keys<br>self-issued access keys; OIDC later"]
+    C6["Event push<br>webhook: push out on merge, review and other events"]
   end
-  subgraph base["底座（部署的人自己给）"]
+  subgraph base["Foundation (provided by whoever deploys)"]
     direction LR
-    B1["PG 数据库<br>hum 自带建表迁移"]
-    B2["对象存储<br>任何兼容 S3 接口的都行；开发用本机磁盘或 MinIO"]
+    B1["PG database<br>hum ships its own schema migrations"]
+    B2["Object storage<br>anything S3-compatible; local disk or MinIO for development"]
   end
-  adapter -- "只走 HTTP 接口、事件推送和 MCP" --> core
+  adapter -- "Only through the HTTP API, event push and MCP" --> core
   core --> base
 ```
 
-几点说明：
+A few notes:
 
-- OIDC 是标准的单点登录协议，hum 以后加上，部署方可以直接接自己的登录系统。
-- S3 是亚马逊定的对象存储接口，MinIO 和大多数云厂商的对象存储都兼容。
-- hum 本体不依赖接入方的任何东西；接入方换掉自己的对接件就能接，别的团队写自己的对接件也能接。
+- OIDC is the standard single sign-on protocol. When hum adds it, a deployment can plug in its own login system directly.
+- S3 is Amazon's object storage API; MinIO and most cloud vendors' object storage are compatible with it.
+- hum itself depends on nothing from the adopter. An adopter connects by swapping in its own adapter, and other teams can write their own adapters to connect.
 
-代价：样样都做成可替换，还要写给外人看的部署文档，工作量比只做一个内部服务多一块。
+The cost: making everything replaceable, and writing deployment docs for outsiders, is more work than building one internal service.
 
-## 1.7 哪些东西做成可替换的
+## 1.7 What is made replaceable
 
-hum 本体里一律做成通用、可替换的；接入方专用的写进第十五节（对接件）和第二十节（接入方怎么接）。
+Everything in hum itself is general and replaceable; adopter-specific parts go into section 15 (adapter) and section 20 (how an adopter connects).
 
-| 一个内部服务常常写死的 | hum 本体里改成 | 接入方那边怎么接 |
+| What an internal service often hardcodes | What hum itself uses instead | How the adopter connects |
 |---|---|---|
-| 自己的服务名、命令名 | `humd`、`hum` | 接入方的命令行要不要保留一个转调 `hum` 的子命令，接入方自己定 |
-| 接入方自己的登录票 | **访问钥匙**：带路径范围、能做的操作、能不能自己合入、过期时间；以后加 OIDC 单点登录 | 对接件用接入方的登录票换 hum 钥匙 |
-| 会话写入票（agent 会话写东西用的短期票） | 通用的**短期会话钥匙**：由对接件替某个会话签发；来源（人、会话、模型）从钥匙里取，不信请求头 | 对接件到接入方的会话登记里核对会话属于本人，再签 |
-| 后台程序的机器钥匙 | 长期服务钥匙（库里只存哈希） | 接入方的后台程序各领一把，范围按接入方的规则填 |
-| 某家云的对象存储 | 任何兼容 S3 接口的对象存储；开发用本机磁盘或 MinIO | 部署时配自己对象存储的地址（要确认它的 S3 兼容接口够用） |
-| 共用库里的一个 schema | hum 自带建表，部署的人给一个 PG 库 | 放共用库还是独立实例，是这一份部署的事 |
-| 内部的 Web 框架、构建和发布平台 | Go 标准库 net/http；一个二进制或一个镜像 | 接入方部署 hum 时用自己的构建、发布平台 |
-| 即时消息通知、触发构建 | 只往外推事件（webhook） | 对接件订阅事件后再发通知、触发构建 |
-| 借别的托管平台的合并请求做评审 | hum 自己做评审（v0.1 没有网页，评审页放后面，第十四节） | 接入方的 AI 评审程序改成经接口读草稿 diff、写审批 |
-| 接入方自己的保密级别 | 通用的**目录保密级别**（公开 / 内部 / 受限） | 对接件把自己的级别对上去 |
-| 替使用方决定哪些数据该放数据库、哪些该放文件 | hum 只提供按路径配的**保留策略**（只保留最近几版，第 6.13 节）和"内容没变不出版本"（第 7.14 节） | 机器写的数据怎么分由接入方定；建议分三类，别处有原件的副本和登记记录进接入方的数据库，摘要、时间线、纪要留在 hum（第 15.11 节） |
-| 每张表写死一个空间号 | 部署内的租户列，hum 自己管 | 一个接入方通常用一个租户 |
-| 原托管平台的镜像长期保留 | 不需要镜像；能导出到任意 git 远端 | 原平台只在迁移期用：导入旧历史、影子运行（hum 跟着原平台跑、只对账）、切换后一段回退窗口内能回推，之后冻结成只读存档（第 12.8～12.10 节） |
+| Its own service and command names | `humd`, `hum` | Whether the adopter's CLI keeps a subcommand that forwards to `hum` is the adopter's call |
+| The adopter's own login ticket | **Access keys**: with path scope, allowed ops, whether it can merge on its own, and expiry; OIDC single sign-on later | The adapter exchanges the adopter's login ticket for a hum key |
+| Session write tickets (short-lived tickets agent sessions use to write) | Generic **short-lived session keys**: issued by the adapter on behalf of a session; the origin (person, session, model) is taken from the key, not trusted from request headers | The adapter checks the adopter's session registry that the session belongs to that person, then issues |
+| Machine keys for background programs | Long-lived service keys (only the hash is stored) | Each of the adopter's background programs gets its own key, scoped by the adopter's rules |
+| One cloud's object storage | Any S3-compatible object storage; local disk or MinIO for development | Configure your own object storage address at deploy time (confirm its S3-compatible API is sufficient) |
+| A schema in a shared database | hum ships its own schema; the deployer provides a PG database | Shared database or dedicated instance is up to that deployment |
+| Internal web framework, build and release platform | Go standard library net/http; one binary or one image | The adopter deploys hum with its own build and release platform |
+| Instant message notifications, triggering builds | Only pushes events out (webhook) | The adapter subscribes to events, then sends notifications and triggers builds |
+| Borrowing another hosting platform's merge requests for review | hum does its own review (v0.1 has no web UI; the review page comes later, section 14) | The adopter's AI review program switches to reading draft diffs and writing approvals through the API |
+| The adopter's own confidentiality levels | Generic **directory confidentiality levels** (public / internal / restricted) | The adapter maps its own levels onto them |
+| Deciding for users which data belongs in a database and which in files | hum only provides per-path **retention** (keep only the last few versions, section 6.13) and "unchanged content creates no version" (section 7.14) | How machine-written data is split is the adopter's call; proposal: three classes, with copies and registry records whose originals live elsewhere going into the adopter's database, and summaries, timelines and minutes staying in hum (section 15.11) |
+| A space id hardcoded into every table | A tenant column within the deployment, managed by hum | An adopter usually uses one tenant |
+| Keeping a mirror of the original hosting platform long term | No mirror needed; can export to any git remote | The original platform is used only during migration: import old history, shadow run (hum runs alongside the original platform and only reconciles), push back within a rollback window after cutover, then freeze as a read-only archive (sections 12.8-12.10) |

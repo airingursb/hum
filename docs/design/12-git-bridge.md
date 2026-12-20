@@ -1,46 +1,46 @@
-# 十二、git 桥：导入、导出、从别的平台搬过来
+# 12. Git bridge: import, export, moving over from other platforms
 
-git 桥（代码在 `internal/gitbridge/`；git 对象的编码和哈希用 Go 标准库自己算，拉取、推送调本机 `git` 命令，v0.1 先不引 go-git，见 12.12）负责 hum 和 git 世界之间的来回：把一个 git 仓连全部历史搬进来；把 hum 的主线导出成 git 提交，同样的历史每次导出的提交号都一样；在迁移期跟着原来的平台跑、逐个提交对账。它直接调服务端核心的 Go 接口，不走 HTTP。
+The git bridge (code in `internal/gitbridge/`; git object encoding and hashing are computed with the Go standard library, fetch and push call the local `git` command, and v0.1 does not pull in go-git yet, see 12.12) handles traffic between hum and the git world: it moves a git repo in with its full history; it exports hum's mainline as git commits, with the same history always exporting to the same commit hashes; and during migration it runs alongside the original platform and reconciles commit by commit. It calls the server core's Go interfaces directly, not HTTP.
 
-这里的"挂载"指命名空间里的一个前缀对应一个外部 git 仓，比如 `/hum/` ↔ `github.com/airingursb/hum`。挂载在表结构里就是 `repos` 表的一行（仓 = 命名空间里的一个顶层目录，见 docs/DECISIONS.md 的 D2），下文说"挂载"和"仓"是一回事。导入、影子运行、导出都按挂载做（命名空间怎么排见第五节）。
+A "mount" here means a prefix in the namespace that maps to an external git repo, e.g. `/hum/` ↔ `github.com/airingursb/hum`. In the schema a mount is one row of the `repos` table (a repo = a top-level directory in the namespace, see D2 in docs/DECISIONS.md), so "mount" and "repo" mean the same thing below. Import, shadow run and export all work per mount (namespace layout in section 5).
 
-## 12.1 git 桥做哪几件事
+## 12.1 What the git bridge does
 
-| 事 | 做什么 | 什么时候用 | v0.1 |
+| Job | What it does | When it is used | v0.1 |
 |---|---|---|---|
-| 导入旧历史 | 把一个 git 仓默认分支的全部历史导进一条旧历史线 `legacy/<仓名>`，逐个提交校验 | 每个仓搬进来时一次 | 有 |
-| 影子运行 | 原平台还是源头；它每来一个新提交，hum 就导成主线上的一个变更集，再导出来和原提交比树哈希 | 切换前的观察期 | 后面 |
-| 确定性导出 | 主线按挂载导出成 git 提交，同一段历史每次导出提交号都一样；可以推到任意 git 远端 | 推到 GitHub 当副本、冷备、回退期回推、本地 git 外壳 | 有 |
-| 子模块指针 | 父仓里指向别的挂载的子模块，在 hum 里是普通目录；导出时还原成子模块指针 | 导出含子模块的仓 | 后面 |
-| 草稿预览分支 | 把草稿的某个修订导出成一个 git 分支，给只认 git 的检查流水线跑 | 配了合入前检查、且检查只会从 git 取代码时 | 后面 |
-| 冷备 git bundle | 每天按挂载打一份 git bundle（一个文件装下整个仓历史的 git 格式）放对象存储 | hum 整个挂了也能用 git 读出来 | 后面 |
-| 回退期回推 | 把切换后合入的变更集导成提交，推回原平台 | 切换后回退窗口内要退回原平台时 | 后面 |
+| Import old history | Import the full history of a git repo's default branch into a legacy line `legacy/<repo>`, verifying commit by commit | Once, when each repo moves in | yes |
+| Shadow run | The original platform is still the source; for each new commit there, hum imports it as a changeset on the mainline, exports it again and compares tree hashes with the original commit | Observation period before the switch | later |
+| Deterministic export | Export the mainline per mount as git commits, with the same history always exporting to the same commit hashes; can push to any git remote | Pushing a copy to GitHub, cold backup, push-back during rollback, local git shell | yes |
+| Submodule pointers | A submodule in a parent repo that points at another mount is a normal directory in hum; export turns it back into a submodule pointer | Exporting repos with submodules | later |
+| Draft preview branches | Export a rev of a draft as a git branch, for check pipelines that only understand git | When pre-merge checks are configured and the checks can only fetch code from git | later |
+| Cold backup git bundles | Every day, make a git bundle per mount (a git-format file holding a whole repo's history) and put it in object storage | Even if hum is completely down, the code can be read with git | later |
+| Push-back during rollback | Export changesets merged after the switch as commits and push them back to the original platform | Going back to the original platform within the rollback window after the switch | later |
 
-## 12.2 导入旧历史（旧历史线）
+## 12.2 Importing old history (legacy line)
 
-每个挂载的默认分支，按第一父提交（first-parent：遇到合并提交只沿着它的第一个父提交往前走）从老到新，导进一条只读的旧历史线 `legacy/<仓名>`：
+For each mount's default branch, follow first parents (first-parent: at a merge commit, only walk back along its first parent) from oldest to newest, and import into a read-only legacy line `legacy/<repo>`:
 
-1. **拉仓**：用部署配的凭据把源仓完整拉一份（每个仓只拉一次）。导入接口 `POST /imports` 只收服务端访问得到的地址，服务端自己去拉，凭据放部署配置、不从接口传（见 docs/DECISIONS.md 的 D22）。拉下来的 git 对象按流处理，不整份放进内存，也不依赖本机盘长期存在（hum 可能跑在临时盘上）：导入是后台任务，进度记在 PG 的 `bridge_jobs.progress`，进程重启从上次导到的提交接着来。原始的包另存一份进对象存储，冷备第一份全量 bundle 就用它（12.7）。
-2. **一个提交一个变更集**：主线上的每个提交变成旧历史线上的一个变更集，内容是它和第一父提交的差异（相当于 `git diff-tree -r --no-renames`）。改名先当成"删 + 增"，之后由后台的改名识别作业回填。
-3. **合并提交**也是一个变更集，内容是它带来的净改动。被它带进来的旁支提交不变成变更集，在对照表 `git_map` 里记成"被这个合入带进来"（关系 2），原始元数据存进 `git_commits`。所以旧链接里任何一个提交号都还能查到它落在哪个版本。
-4. **作者**：按部署给的作者对照（邮箱 → hum 里的身份）对上；对不上就原样保留名字和邮箱（`changesets.author` 记成 `import:<邮箱>`）。来源字段标成"导入（来源未知）"（`actor_kind = 4`）；按提交说明和尾注（比如 `Co-authored-by`）推测是不是 agent 写的，只是推测、不保证。git 要的作者名字和邮箱直接从原提交抄进 `changesets.author_name`、`author_email`（见 docs/DECISIONS.md 的 D8）。
-5. **逐个提交校验**：用区间表重算这个版本的 git 树哈希，必须和原提交的树哈希一致，不一致就停下报出是哪个提交。这也是最重要的回放测试（第十七节）：整个仓导入、再导出，逐个提交比树哈希，必须 100% 一致。
-6. **密钥扫描**（后面）：导入时顺便对历史内容扫一遍，只出报告、不拦（旧内容本来就已经在原平台上）。
-7. **主线上记一个"导入快照"**：在主线上写一个变更集（种类 = 导入，`changesets.kind = 3`），内容等于旧历史线的头，这个版本号记进 `repos.cutover_seq`，同时 `repos.last_exported_seq`、`last_exported_sha` 设成这个版本号和源仓头提交。源仓头提交在 `git_map` 里只有旧历史线上那一行（关系 1），主线这一版不另记（主键是仓 + 提交号，见 12.13）。之后主线上这个前缀的历史从这里开始，导出时第一个提交的父提交就是源仓的头提交（12.4），所以推回原远端是快进、不改写历史。
+1. **Fetch the repo**: fetch a full copy of the source repo with the credentials from the deployment (once per repo). The import API `POST /imports` only accepts URLs the server can reach; the server fetches on its own, and credentials come from the deployment config, never through the API (see D22 in docs/DECISIONS.md). Fetched git objects are processed as a stream, never held whole in memory, and do not rely on the local disk persisting (hum may run on ephemeral disk): import is a background job, progress is recorded in PG's `bridge_jobs.progress`, and after a process restart it resumes from the last imported commit. A copy of the raw pack is also stored in object storage; the first full cold backup bundle uses it (12.7).
+2. **One commit, one changeset**: each commit on the main path becomes a changeset on the legacy line, whose content is its diff against its first parent (equivalent to `git diff-tree -r --no-renames`). Renames are first treated as "delete + add", and a background rename detection job backfills them later.
+3. **Merge commits** are also one changeset each, holding the net change they bring in. The side-branch commits they bring in do not become changesets; they are recorded in the `git_map` mapping table as "brought in by this merge" (relation 2), with their raw metadata stored in `git_commits`. So any commit hash in an old link can still be resolved to the version it landed in.
+4. **Authors**: matched using the author mapping from the deployment (email → identity in hum); if there is no match, the name and email are kept as is (`changesets.author` is recorded as `import:<email>`). The source field is marked "imported (source unknown)" (`actor_kind = 4`); whether it was written by an agent is guessed from the commit message and trailers (e.g. `Co-authored-by`), as a guess only, not a guarantee. The author name and email git needs are copied straight from the original commit into `changesets.author_name` and `author_email` (see D8 in docs/DECISIONS.md).
+5. **Verify each commit**: recompute this version's git tree hash from the interval table; it must equal the original commit's tree hash, and if not, stop and report which commit. This is also the most important replay test (section 17): import a whole repo, export it again, compare tree hashes commit by commit, and it must be 100% identical.
+6. **Secret scan** (later): scan historical content during import, reporting only, not blocking (the old content is already on the original platform anyway).
+7. **Record an "import snapshot" on the mainline**: write a changeset on the mainline (kind = import, `changesets.kind = 3`) whose content equals the head of the legacy line; this seq is recorded in `repos.cutover_seq`, and `repos.last_exported_seq` and `last_exported_sha` are set to this seq and the source repo's head commit. The source repo's head commit has only its legacy line row in `git_map` (relation 1); this mainline version gets no row of its own (the primary key is repo + commit hash, see 12.13). From here on, the mainline history for this prefix starts here, and on export the first commit's parent is the source repo's head commit (12.4), so pushing back to the original remote is a fast-forward and does not rewrite history.
 
-**为什么旧历史单放一条线，不直接拼进主线**：主线是统一命名空间里所有仓共用的一条线。把几个仓的历史按时间交错拼成一条，拼出来的先后顺序是人为定的，没有意义；而且原平台上已有的提交号必须保持不变，旧历史本来就不该被"重新生成"。主线从导入快照（或影子运行开始）那一刻起算，之前的历史查旧历史线；`/history` 和 `/blame` 会自动跨过这个切换点接上。只有一个仓的部署（比如 hum 托管自己）也照这个做，规则只有一套。
+**Why old history goes on its own line instead of being spliced into the mainline**: the mainline is one line shared by every repo in the unified namespace. Interleaving several repos' histories by time into one line produces an order that is arbitrary and meaningless; and the commit hashes already on the original platform must stay unchanged, so old history should never be "regenerated" in the first place. The mainline starts at the import snapshot (or the start of the shadow run); earlier history is on the legacy line, and `/history` and `/blame` cross this switch point automatically. Deployments with only one repo (like hum hosting itself) do the same; there is only one set of rules.
 
-导入期间旧历史线 `legacy/<仓名>` 处于冻结状态，往它写回 423 `FROZEN`（v0.1 只有这时会冻结线）。
+During import the legacy line `legacy/<repo>` is frozen, and writes to it get 423 `FROZEN` (in v0.1 this is the only time a line is frozen).
 
-| 还要注意的 | 怎么处理 |
+| Also note | How it is handled |
 |---|---|
-| LFS（大文件放在 git 外面、仓里只留一个指针文件） | 指针文件按原样导入（它就是仓里的内容，树哈希才对得上）；LFS 对象本身 v0.1 不拉。要不要把 LFS 对象也搬进对象存储、以后怎么读，待确认 |
-| 标签 | （后面）导进标签表，指向对应的变更集；指向旁支提交的标签按 `git_map` 落到带它进来的那个合入 |
-| 默认分支以外的分支 | 不导。还没合的分支在切换时处理（12.8 第 3 步） |
-| 子模块 | 旧历史线里照原样保留子模块指针（树哈希才对得上），见 12.5 |
-| 多个根提交、空提交、权限位来回改、软链 | 都要原样导入、原样导出。用 CarterT27/scion 带的边界用例仓（专门造了 15 种边界）测往返一致 |
+| LFS (large files stored outside git, with only a pointer file in the repo) | Pointer files are imported as is (they are the repo's content, which keeps tree hashes matching); v0.1 does not fetch the LFS objects themselves. Whether to also move LFS objects into object storage, and how to read them later, is to be confirmed |
+| Tags | (later) Imported into the tag table, pointing at the matching changeset; tags pointing at side-branch commits land on the merge that brought them in, per `git_map` |
+| Branches other than the default | Not imported. Unmerged branches are handled at the switch (12.8 step 3) |
+| Submodules | The legacy line keeps submodule pointers as is (which keeps tree hashes matching), see 12.5 |
+| Multiple root commits, empty commits, mode bits changed back and forth, symlinks | All must be imported as is and exported as is. Round trips are tested with the edge-case repo shipped with CarterT27/scion (built with 15 kinds of edge cases) |
 
-git 桥用到的表（完整字段在第六节和 `migrations/0001_init.sql`，这里只列 git 桥关心的字段）：
+Tables the git bridge uses (full columns in section 6 and `migrations/0001_init.sql`; only the columns the git bridge cares about are listed here):
 
 ```sql
 -- repos: a namespace prefix <-> an external git repo ("mount" in this section, DECISIONS D2)
@@ -83,284 +83,284 @@ CREATE TABLE git_commits (
 );
 ```
 
-`message` 和 `extra_headers` 存原始字节、不做任何规范化，这样任何一个旧提交都能从 hum 里原样重建出来，提交号不变（冷备和回放测试要用）。
+`message` and `extra_headers` store raw bytes with no normalization at all, so any old commit can be rebuilt from hum exactly, with the same commit hash (cold backups and replay tests need this).
 
-## 12.3 影子运行：原平台还是源头
+## 12.3 Shadow run: the original platform is still the source
 
-搬一个正在用的仓时，不能一下子切过来。先让 hum 跟着原平台跑一段时间，只对账、不接写入：
+A repo in active use cannot be switched in one go. First, hum runs alongside the original platform for a while, only reconciling and accepting no writes:
 
-1. 开始时，把原平台上这个仓的当前头作为"导入快照"变更集写进主线（12.2 第 7 步），记下对应的提交号。挂载进"影子"模式（`repos.mode = 2` 跟随）。
-2. 之后原平台默认分支上每来一个新提交，就导成主线上的一个变更集，按到达顺序编号，`git_map` 记成一一对应。触发方式优先用原平台的推送 webhook；拿不到就每 1～2 分钟查一次默认分支的头（频率要和原平台确认，别撞上它的限流）。
-3. 影子导出：把主线上这个变更集再按 12.4 的规则导出成 git 提交，**不推**，只和原平台上那个提交比树哈希，必须一致；不一致就告警，并把这个挂载改成"暂停"，人工查清再接着来。
-4. 这段时间 hum 里这个前缀只能读，写入回 423 `MOUNT_READ_ONLY`（这个码 v0.1 预留，影子运行做出来时才会返回）。读到的内容和原平台一致，agent 可以提前改成从 hum 读，先把读的链路验证掉。
+1. At the start, write the repo's current head on the original platform to the mainline as the "import snapshot" changeset (12.2 step 7) and record the matching commit hash. The mount enters "shadow" mode (`repos.mode = 2`, follow).
+2. After that, each new commit on the original platform's default branch is imported as a changeset on the mainline, numbered in arrival order, with a one-to-one entry in `git_map`. Prefer the original platform's push webhook as the trigger; if that is unavailable, poll the default branch head every 1 to 2 minutes (confirm the frequency with the original platform so it does not hit its rate limit).
+3. Shadow export: export this mainline changeset again as a git commit by the rules in 12.4, **without pushing**, and only compare its tree hash with the commit on the original platform; they must match. On mismatch, alert and switch the mount to "paused"; continue only after a human has found the cause.
+4. During this time the prefix is read-only in hum, and writes get 423 `MOUNT_READ_ONLY` (this code is reserved in v0.1 and only returned once the shadow run is built). Reads return the same content as the original platform, so agents can switch to reading from hum early, validating the read path first.
 
-## 12.4 确定性导出：提交号怎么做到每次一样
+## 12.4 Deterministic export: how commit hashes come out the same every time
 
-目标：**同一个变更集、同一个父提交，导出的提交号一定一样**。导出器重试、换一个实例接手、隔一个月重导，都不会在远端分叉；草稿修订和预览分支的提交号一一对应；冷备 bundle 能和远端逐个比对。做法是：提交里每一个字段都只来自变更集本身和冻结的规则，绝不用"现在几点""这台机器叫什么"这类会变的值。规则照 CarterT27/scion 写好的"导出成 git 提交的规则"（它的 git 网关设计第 G4 节，只有设计、没实现）来定，先写进文档再写代码。
+Goal: **the same changeset with the same parent always exports to the same commit hash**. Exporter retries, another instance taking over, or a re-export a month later never fork the remote; draft revs and preview branch commit hashes map one to one; cold backup bundles can be compared with the remote commit by commit. How: every field of a commit comes only from the changeset itself and the frozen rules, never from changing values like "what time is it now" or "what is this machine called". The rules follow the "rules for exporting to git commits" written in CarterT27/scion (section G4 of its git gateway design, designed but not implemented), written into the docs before the code.
 
-### 一个提交的每个字段
+### Each field of a commit
 
-| 字段 | 规则 | 为什么 |
+| Field | Rule | Why |
 |---|---|---|
-| tree（目录树） | 用区间表算出这个变更集版本下、这个挂载前缀里的全部文件。目录项按 git 的规矩排序：按名字的字节序，目录比较时当作名字后面多一个 `/`。权限位只有 `100644`（普通）、`100755`（可执行）、`120000`（软链）、`160000`（子模块指针），目录是 `40000`。空目录不出现（git 不存空目录）。按那一版的规则集配了"只保留最近几版"、导出方式是 `skip` 的路径不进树（12.11） | git 的树哈希对排序和权限位写法很敏感，差一个字节提交号就变 |
-| parent（父提交） | 这个挂载上一次导出的提交。第一次导出：导入快照对应的源仓头提交；全新建的仓（没导入过）第一次导出没有父提交。只有碰到这个前缀的变更集才产生提交，别的仓的变更集跳过；只改了"不导出"路径的变更集也跳过（12.11）。永远只有一个父提交，不产生合并提交 | 主线是一条直线；推回原远端是快进 |
-| author（作者）名字和邮箱 | 合入时就把作者的显示名和邮箱写进变更集（`changesets.author_name`、`author_email`，从钥匙上抄，见 docs/DECISIONS.md 的 D8），导出只读变更集里的值，不现查用户表或钥匙。人写的：本人。agent 会话写的：委托它的那个人（agent、模型写进尾注）。服务钥匙写的：钥匙名 + 部署配的统一邮箱（比如 `<钥匙名>@noreply.<部署域名>`）。<br>清洗：去掉 `<`、`>`、换行和控制字符，连续空白合成一个空格，去掉首尾空白；名字清洗后为空就用邮箱 `@` 前面那段 | 人会改名、离职，现查用户表会让一年前的提交重导出来不一样。git 不允许名字里有尖括号和换行 |
-| author 时间 | 变更集的合入时间，截到秒，时区一律写 `+0000` | 不用导出时的时间；不跟导出机器的时区走 |
-| committer（提交者） | 部署配置里写死的平台身份（比如 `hum <hum@noreply.<部署域名>>`）；时间和作者时间相同 | 表明"这是 hum 导出的"；不用导出器所在实例的名字 |
-| 提交说明 | 合入时已经规范化后存进变更集：UTF-8；换行统一成 `\n`；去掉每行行尾空白；去掉开头和结尾的空行。导出时 = 说明正文 + 一个空行 + 尾注块 + 结尾一个 `\n`。<br>尾注块：先原样保留说明里已有的尾注（比如 `Co-authored-by`），再按固定顺序加 hum 的：`Hum-Changeset: main@1236`（必有）、`Hum-Draft: d_…@r1`、`Hum-Session: …`、`Hum-Agent: claude-code/<模型>`、`Hum-Ticket: …`（后四个有才加）。部署可以加自己的规则（比如某个接入方要求"提交说明末尾带工单号"），规则写进配置，随导出规则版本冻结 | 规范化放在合入时做一次，导出就只是拼接；尾注让 git 那边能找回变更集和会话 |
-| 额外的提交头 | 默认不加。CarterT27/scion 的设计是在提交头里多带一行变更集编号、不动说明文字；GitHub 和别的平台认不认这种提交头要实测，认的话作为可选项 | 待确认 |
-| 编码头、签名 | 不写 `encoding` 头（一律 UTF-8）；不签名 | 签名在提交对象里，换一把签名钥匙提交号就变 |
-| 文件内容 | 原样字节，不转换换行符；文件的 git blob 哈希在上传时就算好存在 `blobs.git_sha1` | 导出时不用重读内容就能算树哈希 |
+| tree | Use the interval table to compute every file under this mount prefix at this changeset's version. Directory entries are sorted git's way: by the byte order of the name, with directories compared as if the name had a trailing `/`. Mode bits are only `100644` (normal), `100755` (executable), `120000` (symlink), `160000` (submodule pointer); directories are `40000`. Empty directories do not appear (git does not store empty directories). Paths that the rule set at that version configures as "keep only the last few versions" with export mode `skip` are left out of the tree (12.11) | git tree hashes are sensitive to sort order and how mode bits are written; one byte off and the commit hash changes |
+| parent | The mount's previously exported commit. First export: the source repo head commit matching the import snapshot; a brand-new repo (never imported) has no parent on its first export. Only changesets that touch this prefix produce commits; other repos' changesets are skipped; changesets that only change "not exported" paths are skipped too (12.11). Always exactly one parent, never a merge commit | The mainline is a straight line; pushing back to the original remote is a fast-forward |
+| author name and email | The author's display name and email are written into the changeset at merge time (`changesets.author_name`, `author_email`, copied from the key, see D8 in docs/DECISIONS.md); export only reads the values in the changeset and never looks up the user table or key at export time. Written by a person: that person. Written by an agent session: the person who delegated to it (agent and model go in trailers). Written by a service key: the key name + a uniform email configured by the deployment (e.g. `<key name>@noreply.<deployment domain>`).<br>Sanitizing: remove `<`, `>`, newlines and control characters, collapse runs of whitespace into one space, trim leading and trailing whitespace; if the name is empty after sanitizing, use the part of the email before `@` | People rename and leave; looking up the user table at export time would make a commit from a year ago export differently. git does not allow angle brackets or newlines in names |
+| author time | The changeset's merge time, truncated to seconds, with time zone always `+0000` | Not the export time; does not follow the export machine's time zone |
+| committer | A platform identity fixed in the deployment config (e.g. `hum <hum@noreply.<deployment domain>>`); time equal to the author time | Shows "this was exported by hum"; does not use the name of the exporter's instance |
+| Commit message | Normalized at merge time and stored in the changeset: UTF-8; line endings unified to `\n`; trailing whitespace removed from each line; leading and trailing blank lines removed. On export = message body + one blank line + trailer block + a final `\n`.<br>Trailer block: first keep any trailers already in the message as is (e.g. `Co-authored-by`), then add hum's in a fixed order: `Hum-Changeset: main@1236` (always), `Hum-Draft: d_…@r1`, `Hum-Session: …`, `Hum-Agent: claude-code/<model>`, `Hum-Ticket: …` (the last four only when present). A deployment can add its own rules (e.g. an adopter requires "the commit message ends with the ticket ID"); the rules go in config and are frozen with the export rule version | Normalizing once at merge time makes export pure concatenation; trailers let the git side find the changeset and session again |
+| Extra commit headers | None by default. The CarterT27/scion design adds a commit header line with the changeset ID, leaving the message untouched; whether GitHub and other platforms accept such headers needs testing, and if they do it becomes an option | To be confirmed |
+| Encoding header, signature | No `encoding` header (always UTF-8); no signing | The signature is inside the commit object, so changing the signing key would change the commit hash |
+| File content | Raw bytes, no line ending conversion; each file's git blob hash is computed at upload and stored in `blobs.git_sha1` | Tree hashes can be computed on export without re-reading content |
 
-**规则一旦用过就冻结**。规则有版本号，挂载第一次导出时记下用的是哪一版（`repos.export_rule_version`）。以后要改规则只能出新一版，只对之后的提交生效；已经导出过的提交从不重导。导入的旧提交保留原提交号，永远不重新生成。
+**Rules are frozen once used**. Rules have a version number, and a mount records which version it used on its first export (`repos.export_rule_version`). Changing the rules later means a new version that only applies to later commits; commits already exported are never re-exported. Imported old commits keep their original hashes and are never regenerated.
 
-### 导出一步一步怎么做
+### Export, step by step
 
-1. 从 `repos` 取这个挂载的 `last_exported_seq`、`last_exported_sha`；从 `export_trees` 取上一次导出时每个目录的树哈希。
-2. 按版本号顺序，取 `last_exported_seq` 之后、碰到这个前缀的变更集。
-3. 对一个变更集：列出它改了的路径，从叶子往上，只重算这些路径上的那几层目录。子目录的哈希查 `export_trees`，文件的哈希查 `blobs.git_sha1`，都不读文件内容。得到新的根树哈希。
-4. 按上表拼出提交对象，算出提交号。
-5. 校验：这个根树哈希 = 用区间表直接重算的树哈希。每个导出的提交在导出时都比一次，对不上就停下告警（说明合入或导出有 bug）。
-6. 要推到远端的：把新对象（新内容、新目录树、新提交）打成一个包，带上"期望的旧头"推到默认分支。远端的头不是我们上次推的（有人绕过 hum 直接推了），就推不上去：这时把挂载改成"暂停"并告警，由人决定把那个提交当成草稿导回 hum（`hum import-git --as-draft`），还是覆盖掉。
-7. 推成功（或者不推、只记）后，在同一个事务里写 `git_map`（关系 3）、更新 `export_trees` 和 `repos.last_exported_*`。
+1. Read the mount's `last_exported_seq` and `last_exported_sha` from `repos`; read each directory's tree hash from the last export from `export_trees`.
+2. In seq order, take the changesets after `last_exported_seq` that touch this prefix.
+3. For one changeset: list the paths it changed, and from the leaves upward recompute only the directory levels on those paths. Subdirectory hashes come from `export_trees`, file hashes from `blobs.git_sha1`, and no file content is read. This gives the new root tree hash.
+4. Build the commit object per the table above and compute the commit hash.
+5. Verify: this root tree hash = the tree hash recomputed directly from the interval table. Every exported commit is compared at export time; on mismatch, stop and alert (it means a bug in merge or export).
+6. If pushing to a remote: pack the new objects (new content, new trees, new commits) and push to the default branch with the "expected old head". If the remote head is not what we last pushed (someone bypassed hum and pushed directly), the push fails: switch the mount to "paused" and alert, and a human decides whether to import that commit back into hum as a draft (`hum import-git --as-draft`) or overwrite it.
+7. After a successful push (or when not pushing, just recording), write `git_map` (relation 3), update `export_trees` and `repos.last_exported_*` in the same transaction.
 
-导出接口是 `POST /exports`，和导入一样是后台任务，进度、结果记在 `bridge_jobs`，推送凭据放部署配置（见 docs/DECISIONS.md 的 D22）。
+The export API is `POST /exports`; like import it is a background job, progress and result are recorded in `bridge_jobs`, and push credentials come from the deployment config (see D22 in docs/DECISIONS.md).
 
-不依赖本机磁盘：导出器的全部状态在 PG 里，重启或换实例后从 `export_trees` 接着来，不用重新克隆。这一点对大仓很要紧：一个由很多后台程序和 agent 一起写了几年的知识库仓，光提交和目录对象就可能有好几个 GiB。
+No dependence on local disk: all exporter state is in PG, and after a restart or instance change it resumes from `export_trees` without re-cloning. This matters for large repos: a knowledge base repo written for years by many background programs and agents can have several GiB of commit and tree objects alone.
 
-用三种测试守住（第十七节）：金样测试（同一个变更集导两次，提交号一样，验收清单第 13 条）；回放测试（整仓导入再导出，逐个提交比树哈希）；边界用例仓往返一致。
+Guarded by three kinds of tests (section 17): golden tests (export the same changeset twice, same commit hash, acceptance checklist item 13); replay tests (import a whole repo and export it again, comparing tree hashes commit by commit); round-trip consistency on the edge-case repo.
 
-## 12.5 子模块指针
+## 12.5 Submodule pointers
 
-一个仓用子模块引用另一个仓，两个仓又都搬进了 hum 时，统一命名空间里子模块所在的位置就是一个普通目录，一次改动可以同时改父仓和子仓的文件，一个变更集原子合入，不再需要单独提交"推进子模块指针"。
+When one repo references another through a submodule and both have moved into hum, the submodule location in the unified namespace is just a normal directory. One change can edit files in both the parent and the child repo and merge atomically as one changeset, with no more separate "bump the submodule pointer" commits.
 
-| 情况 | 导入时 | 在主线里 | 导出时 |
+| Case | On import | In the mainline | On export |
 |---|---|---|---|
-| 子模块指向的仓也搬进了 hum（是另一个挂载，挂在父仓前缀下面） | 父仓的旧历史线照原样保留子模块指针（树哈希才对得上） | 普通目录，内容来自子仓那个挂载 | 先导出子仓的新提交，再导出父仓的提交，父仓树里这个位置写成 `160000` 子模块指针，指向刚导出的子仓提交。一个变更集同时改了父仓和子仓：两边各生成一个提交，尾注里是同一个 `Hum-Changeset` |
-| 子模块指向的仓不在 hum 里（外部子模块） | 照原样保留 | 一个"外部子模块"类型的条目，内容是对方的提交号；hum 不去拉对方的内容 | 原样写成子模块指针 |
+| The submodule's repo has also moved into hum (it is another mount, under the parent repo's prefix) | The parent repo's legacy line keeps the submodule pointer as is (which keeps tree hashes matching) | A normal directory, with content from the child repo's mount | Export the child repo's new commit first, then the parent repo's commit, with this location in the parent tree written as a `160000` submodule pointer to the just-exported child commit. If one changeset changes both parent and child: each side gets one commit, and both trailers carry the same `Hum-Changeset` |
+| The submodule's repo is not in hum (an external submodule) | Kept as is | An "external submodule" entry whose content is the other repo's commit hash; hum does not fetch the other repo's content | Written as a submodule pointer as is |
 
-- `.gitmodules` 文件当普通文件对待，hum 不改它。仓的地址变了（比如原平台冻结了），要改就作为一次普通改动去改。
-- 导出顺序靠挂载之间的父子关系定：子挂载永远先于父挂载导出同一个变更集。
-- 本地 git 外壳只检出了一部分时，子模块位置按检出的内容算，不写指针（10.7）。
-- v0.1 只允许一层仓（`/hum/` 这种顶层目录，不允许 `/team/hum/`，见 docs/DECISIONS.md 的 D2），挂在父仓前缀下面的子挂载要等允许多层以后才有。
+- The `.gitmodules` file is treated as a normal file, and hum does not change it. If a repo's URL changes (e.g. the original platform is frozen), changing it is a normal change.
+- Export order follows the parent-child relation between mounts: a child mount always exports a given changeset before its parent mount.
+- When the local git shell has only checked out part of the tree, a submodule location is computed from the checked-out content and no pointer is written (10.7).
+- v0.1 allows only one level of repos (top-level directories like `/hum/`, not `/team/hum/`, see D2 in docs/DECISIONS.md), so child mounts under a parent repo's prefix only come once multiple levels are allowed.
 
-> 有的部署切换后不再往原平台持续导出镜像，看起来用不到这一节。但 hum 是通用的：导出到 GitHub、冷备 bundle、回退期回推原平台，都要把带子模块的仓还原成 git 认的样子，所以保留，只是放到 v0.1 之后。
+> Some deployments stop exporting a mirror to the original platform after the switch, and this section seems unnecessary for them. But hum is general: exporting to GitHub, cold backup bundles and pushing back to the original platform during rollback all need repos with submodules restored to the shape git expects, so this stays, just after v0.1.
 
-## 12.6 草稿预览分支（给合入前检查用）
+## 12.6 Draft preview branches (for pre-merge checks)
 
-有的检查流水线只会从 git 仓取代码。目录配了"合入前要跑检查"、而检查又只认 git 时，导出器把草稿的当前修订导出成远端上的一个分支，流水线照常跑：
+Some check pipelines can only fetch code from a git repo. When a directory is configured with "run checks before merge" and the checks only understand git, the exporter exports the draft's current rev as a branch on the remote and the pipeline runs as usual:
 
-1. 分支名 `hum-draft/<草稿号>`。
-2. 提交的父提交 = 草稿基线版本的导出提交（还没导出到那个版本就先导出）；树 = 基线加上草稿当前修订的改动；作者是草稿主人；时间是这个修订的写入时间；说明是草稿标题加尾注 `Hum-Draft: d_…@r3`、`Hum-Base: main@1234`。照 12.4 的规则，所以"草稿 d 的修订 r（在基线 b 上）"只对应一个提交号，检查结果能准确对回去。
-3. 流水线的结果作为验证证据挂回（草稿、修订、基线版本），见第十四节。
-4. 草稿写了新修订：分支直接指到新提交（这个分支只归 hum 管，可以强推）。
-5. 草稿合入、放弃或过期后删掉这个分支。只给要跑检查的草稿建，不会让远端的分支重新堆起来。
+1. Branch name `hum-draft/<draft ID>`.
+2. The commit's parent = the exported commit of the draft's base version (export up to that version first if needed); tree = the base plus the draft's current rev changes; author is the draft owner; time is when this rev was written; message is the draft title plus trailers `Hum-Draft: d_…@r3` and `Hum-Base: main@1234`. It follows the rules in 12.4, so "draft d at rev r (on base b)" maps to exactly one commit hash, and check results map back precisely.
+3. The pipeline result is attached back as an attestation (draft, rev, base version), see section 14.
+4. When the draft gets a new rev: the branch points straight at the new commit (this branch belongs to hum only and can be force-pushed).
+5. Delete the branch after the draft is merged, abandoned or expired. Branches are only created for drafts that need checks, so branches do not pile up on the remote again.
 
-能不用 git 就不用：流水线如果能改成用只读钥匙从 hum 取这个修订的快照包（`GET /snapshots?ref=draft/d_…@r3`），就不需要预览分支。切换后不留原平台镜像的部署，走的就是快照包这条路（12.10）。v0.1 两样都不做。
+Avoid git where possible: if the pipeline can instead fetch this rev's snapshot archive from hum with a read-only key (`GET /snapshots?ref=draft/d_…@r3`), no preview branch is needed. Deployments that keep no original platform mirror after the switch take the snapshot archive route (12.10). v0.1 does neither.
 
-## 12.7 冷备 git bundle
+## 12.7 Cold backup git bundles
 
-中心化的代价是只有一份。原平台冻结以后，少了一份"大家各有一份克隆"的留底，所以每天按挂载打一份 git bundle 放对象存储，hum 整个挂了也能用普通的 git 把代码读出来。
+The cost of centralizing is having only one copy. Once the original platform is frozen, the safety net of "everyone has a clone" is gone, so every day a git bundle per mount goes into object storage, and even if hum is completely down, the code can be read with plain git.
 
-1. 第一份全量：导入或切换时源仓的原始包（12.2 第 1 步存下的）。
-2. 之后每天一份增量：只含前一天新导出的提交（git bundle 支持"以某些提交为前提"的增量包）。没有新提交的挂载那天不打。
-3. 建议每月再打一份全量，恢复时不用从第一天的增量一路接上。
-4. 存放：对象存储的 `backups/bundles/<挂载>/<日期>.bundle`，和 hum 的数据分开的保留策略（保留多久待定）。
-5. 恢复：`git clone` 最近一份全量，再按日期顺序 `git fetch` 之后的增量。
-6. 每月的恢复演练（第十六节）里顺带验：用 bundle 恢复出的仓，头提交的树哈希 = hum 里同一版本重算的树哈希。
+1. The first full bundle: the source repo's raw pack from import or the switch (stored in 12.2 step 1).
+2. Then one incremental bundle per day: only the commits newly exported the previous day (git bundle supports incremental bundles that "assume certain commits as prerequisites"). Mounts with no new commits get no bundle that day.
+3. Proposal: also make a full bundle every month, so a restore does not have to chain incrementals from day one.
+4. Storage: `backups/bundles/<mount>/<date>.bundle` in object storage, with retention separate from hum's data (how long to keep is open).
+5. Restore: `git clone` the most recent full bundle, then `git fetch` the later incrementals in date order.
+6. Checked as part of the monthly restore drill (section 16): for a repo restored from bundles, the head commit's tree hash = the tree hash recomputed in hum for the same version.
 
-因为导出是确定的，bundle 里的提交号和推到远端的、本地 git 外壳里的（检出全部目录时）都是同一个，三处能互相核对。
+Because export is deterministic, commit hashes in the bundle, on the remote and in the local git shell (when all directories are checked out) are the same, and the three can check each other.
 
-## 12.8 从别的代码平台搬过来：通用步骤
+## 12.8 Moving over from another code platform: general steps
 
-按挂载一个一个搬，不一次全搬。每个挂载走一遍下面这几步（从第 0 步准备开始）：
+Move one mount at a time, never all at once. Each mount goes through the steps below (starting from step 0, preparation):
 
 ```mermaid
 flowchart LR
-    S0["0 盘点和准备<br>谁在写、构建怎么取代码、<br>要原平台给什么权限"] --> S1["1 导入旧历史<br>逐个提交对树哈希，<br>100% 一致"]
-    S1 --> S2["2 影子运行<br>原平台是源头，hum 跟着导、只对账；<br>读的链路先切"]
-    S2 --> S3["3 切换窗口<br>约 15 分钟；hum 成为源头"]
-    S3 --> S4["4 观察和回退窗口<br>窗口内能退回原平台"]
-    S4 --> S5["5 冻结原平台<br>只读存档；旧链接还能打开"]
-    S4 -.->|回退，见 12.9| S2
+    S0["0 Inventory and preparation<br>who writes, how builds fetch code,<br>what access the original platform must grant"] --> S1["1 Import old history<br>compare tree hashes commit by commit,<br>100% identical"]
+    S1 --> S2["2 Shadow run<br>original platform is the source, hum follows and only reconciles;<br>switch the read path first"]
+    S2 --> S3["3 Cutover window<br>about 15 minutes; hum becomes the source"]
+    S3 --> S4["4 Observation and rollback window<br>can go back to the original platform within the window"]
+    S4 --> S5["5 Freeze the original platform<br>read-only archive; old links still open"]
+    S4 -.->|rollback, see 12.9| S2
 ```
 
-| 步 | 做什么 | 做完的条件 | 原平台 | hum 里这个前缀 |
+| Step | What happens | Done when | Original platform | This prefix in hum |
 |---|---|---|---|---|
-| 0 盘点和准备 | 列出要搬的仓和它们在命名空间里放哪；查子模块、LFS；列出所有写入方（人、agent、后台程序、发版脚本）和它们怎么写，给每个写入方加一个"走 hum / 走原平台"的开关；查构建、检查流水线从哪取代码；已经不用的仓不搬，只在对照表里登记，旧链接还能跳回原平台；向原平台要权限（全量读、推送事件或允许定时查、切换时能把默认分支设成只读、回退时能推） | 写入方清单和开关都有了；原平台权限到位 | 照常用 | 不存在 |
-| 1 导入旧历史 | 按 12.2 导进旧历史线，主线写导入快照 | 逐个提交树哈希 100% 一致；密钥扫描报告出了（后面） | 照常用 | 导入中，只读 |
-| 2 影子运行 | 按 12.3 跟着原平台导、逐个对账；读的一方（agent、构建、各种服务）开始改成从 hum 读；做一次备份恢复演练 | 连续 N 天零差异（N 由部署定，比如 14 天）；备份恢复演练通过；写入方开关都能用 | 照常用，是源头 | 影子，只读（写入回 `MOUNT_READ_ONLY`） |
-| 3 切换窗口 | 前一天通知所有写入方；列出还没合的合并请求：能合的先合，合不了的用 `hum import-git --branch <分支> --as-draft` 转成草稿。窗口内：原平台默认分支改成只读（或只许 hum 推）；hum 做最后一次同步，把原平台最新提交导进主线，比对树哈希一致；挂载改成"主"；打开写入方开关，大家改走 hum | 树哈希一致；写入方都切过来了 | 默认分支只读 | 主，hum 是源头 |
-| 4 观察和回退窗口 | 盯冲突率、错误率、构建成功率；每天跑一遍校验；要退就按 12.9 退 | 窗口期满（窗口长度由部署定，比如 14 天）没回退 | 只读；回退时才推 | 主 |
-| 5 冻结原平台 | 原平台上这个仓冻结成只读存档；旧链接靠 `git_map` 和 `/resolve` 换成变更集；留底改靠 hum 自己的备份和冷备 bundle | — | 只读存档 | 主 |
+| 0 Inventory and preparation | List the repos to move and where they go in the namespace; check for submodules and LFS; list every writer (people, agents, background programs, release scripts) and how they write, and give each writer a "use hum / use the original platform" switch; find where build and check pipelines fetch code; repos no longer in use are not moved, only registered in the mapping table so old links still redirect to the original platform; request access from the original platform (full read, push events or permission to poll, making the default branch read-only at the switch, pushing on rollback) | The writer list and switches exist; original platform access is in place | In normal use | Does not exist |
+| 1 Import old history | Import into the legacy line per 12.2, write the import snapshot on the mainline | Tree hashes 100% identical commit by commit; secret scan report produced (later) | In normal use | Importing, read-only |
+| 2 Shadow run | Follow and reconcile commit by commit per 12.3; readers (agents, builds, various services) start reading from hum; run one backup restore drill | N consecutive days with zero differences (N set by the deployment, e.g. 14 days); backup restore drill passed; all writer switches work | In normal use, the source | Shadow, read-only (writes get `MOUNT_READ_ONLY`) |
+| 3 Cutover window | Notify all writers the day before; list unmerged merge requests: merge what can be merged, and turn the rest into drafts with `hum import-git --branch <branch> --as-draft`. Within the window: make the original platform's default branch read-only (or allow only hum to push); hum does a final sync, importing the original platform's latest commits into the mainline and checking tree hashes match; switch the mount to "primary"; flip the writer switches so everyone uses hum | Tree hashes match; all writers have switched | Default branch read-only | Primary, hum is the source |
+| 4 Observation and rollback window | Watch conflict rate, error rate and build success rate; run verification daily; roll back per 12.9 if needed | The window ends (length set by the deployment, e.g. 14 days) without a rollback | Read-only; pushed to only on rollback | Primary |
+| 5 Freeze the original platform | Freeze the repo on the original platform as a read-only archive; old links are translated to changesets via `git_map` and `/resolve`; the safety net becomes hum's own backups and cold backup bundles | — | Read-only archive | Primary |
 
-### 挂载的状态
+### Mount states
 
-| 状态 | 源头是谁 | hum 里能不能写 | 怎么进来 | 能去哪 |
+| State | Source | Writable in hum | Entered by | Can go to |
 |---|---|---|---|---|
-| 导入中 | 原平台 | 不能 | 开始导入 | 影子（全部校验通过） |
-| 影子 | 原平台 | 不能（`MOUNT_READ_ONLY`） | 导入完成；或回退完成 | 切换中、暂停 |
-| 暂停 | 原平台 | 不能 | 影子运行对不上；或导出时发现远端被绕过直推 | 影子（查清、重新对齐后） |
-| 切换中 | 两边都不接写入（几分钟） | 不能（`FROZEN`） | 切换窗口开始 | 主；或回到影子（放弃这次切换） |
-| 主 | hum | 能 | 切换完成 | 回退中（只在回退窗口内） |
-| 回退中 | 正在交还原平台 | 不能（`FROZEN`） | 决定回退 | 影子 |
+| Importing | Original platform | No | Starting an import | Shadow (all verification passed) |
+| Shadow | Original platform | No (`MOUNT_READ_ONLY`) | Import finished; or rollback finished | Cutting over, Paused |
+| Paused | Original platform | No | Shadow run mismatch; or export found the remote pushed to directly, bypassing hum | Shadow (after the cause is found and things are realigned) |
+| Cutting over | Neither side accepts writes (a few minutes) | No (`FROZEN`) | Cutover window starts | Primary; or back to Shadow (this cutover abandoned) |
+| Primary | hum | Yes | Cutover finished | Rolling back (only within the rollback window) |
+| Rolling back | Being handed back to the original platform | No (`FROZEN`) | Decision to roll back | Shadow |
 
 ```mermaid
 stateDiagram-v2
-    [*] --> importing: 开始导入
-    importing --> shadow: 全部校验通过
-    shadow --> cutting_over: 切换窗口开始
-    shadow --> paused: 对账不一致 / 远端被直推
-    paused --> shadow: 查清、重新对齐
-    cutting_over --> primary: 切换完成
-    cutting_over --> shadow: 放弃这次切换
-    primary --> rolling_back: 回退窗口内决定回退
-    rolling_back --> shadow: 回推完成
+    [*] --> importing: start import
+    importing --> shadow: all verification passed
+    shadow --> cutting_over: cutover window starts
+    shadow --> paused: reconciliation mismatch / remote pushed directly
+    paused --> shadow: cause found, realigned
+    cutting_over --> primary: cutover finished
+    cutting_over --> shadow: cutover abandoned
+    primary --> rolling_back: decide to roll back within the window
+    rolling_back --> shadow: push-back finished
 ```
 
-图里的英文名和表里对应：importing = 导入中，shadow = 影子，paused = 暂停，cutting_over = 切换中，primary = 主，rolling_back = 回退中。
+The state names in the diagram map to the table: importing = Importing, shadow = Shadow, paused = Paused, cutting_over = Cutting over, primary = Primary, rolling_back = Rolling back.
 
-**怎么存**：第六节和 v0.1 的 `repos.mode` 只有三种取值：1 正常（= 上表的"主"，也是不经迁移直接建的仓的状态）、2 跟随（= 影子，预留）、3 冻结（预留）。v0.1 导入期间靠冻结 `legacy/<仓名>` 线（写入回 `FROZEN`）和 `bridge_jobs` 的任务状态表示"导入中"。上表其余几种状态（导入中、暂停、切换中、回退中）和回退窗口的截止时间，等做影子运行时用新的迁移文件加上（以后加表加列走新的迁移文件，不改 0001，见 docs/DECISIONS.md 的 D25）。
+**How it is stored**: section 6 and v0.1's `repos.mode` have only three values: 1 normal (= "Primary" above, also the state of repos created directly without migration), 2 follow (= Shadow, reserved), 3 frozen (reserved). During v0.1 imports, "Importing" is represented by freezing the `legacy/<repo>` line (writes get `FROZEN`) and the job state in `bridge_jobs`. The other states in the table (Importing, Paused, Cutting over, Rolling back) and the rollback window deadline will be added in a new migration file when the shadow run is built (new tables and columns go in new migration files, 0001 is never changed, see D25 in docs/DECISIONS.md).
 
-## 12.9 回退：窗口内怎么退回原平台
+## 12.9 Rollback: going back to the original platform within the window
 
-1. **只停这一个前缀**：挂载改成"回退中"，这个前缀下的写入回 423；别的仓照常写。不冻结整条主线：统一命名空间里主线是所有仓共用的，冻结整条线会连累别的仓，所以按前缀停。
-2. 等正在进行的合入完成。
-3. 把切换以后合入、碰到这个前缀的变更集，按 12.4 的规则导成提交（第一个的父提交是切换时原平台的头），带"期望的旧头"一次推回原平台的默认分支。一个变更集同时改了几个仓的，只导出这个前缀里的那部分；别的仓的部分留在 hum 里不动。
-4. 解除原平台默认分支的只读，恢复原来的权限；写入方开关切回原平台。
-5. 配了"只保留最近几版"的路径（12.11）：原平台上本来有这些文件，按普通导出推回去会变成"被删了"。所以回退推回时这类路径按"完整导出"处理，带上每一版的内容；回收作业在回退窗口里不动这个仓的内容（6.13），内容都在。这份推回原平台的提交号和平时的导出不一样，只用于回退（建议）。
-6. 进行中的草稿（碰到这个前缀的）留在 hum 里，同时每个导出一个补丁文件（基线是草稿基线的导出提交，git 补丁格式），通过事件交给作者，由作者在原平台上重新提交。不往原平台搬草稿。
-7. 挂载改回"影子"，hum 接着跟原平台导入、对账，以后可以再切一次。
+1. **Stop only this prefix**: switch the mount to "Rolling back", and writes under this prefix get 423; other repos keep writing as usual. The whole mainline is not frozen: in the unified namespace the mainline is shared by every repo, and freezing the whole line would drag other repos down, so it stops per prefix.
+2. Wait for in-flight merges to finish.
+3. Export the changesets merged since the switch that touch this prefix as commits per the rules in 12.4 (the first one's parent is the original platform's head at the switch), and push them back to the original platform's default branch in one go with the "expected old head". For a changeset that changed several repos at once, only the part in this prefix is exported; the other repos' parts stay in hum untouched.
+4. Lift the read-only setting on the original platform's default branch and restore the original permissions; flip the writer switches back to the original platform.
+5. Paths configured as "keep only the last few versions" (12.11): these files exist on the original platform, and a normal export push would show them as "deleted". So on rollback push-back these paths are handled as "full export", with every version's content; the prune job leaves this repo's content alone during the rollback window (6.13), so the content is all there. The commit hashes of this push-back differ from normal exports and are only used for rollback (proposal).
+6. In-progress drafts (touching this prefix) stay in hum, and each is also exported as a patch file (based on the exported commit of the draft's base, in git patch format) and delivered to its author via an event; the author resubmits it on the original platform. Drafts are not moved to the original platform.
+7. Switch the mount back to "Shadow"; hum keeps importing from and reconciling with the original platform, and the switch can be tried again later.
 
-**为什么回退只在窗口内**：窗口一过，原平台冻结成存档，hum 上已经合入了大量改动、开着大量草稿，再一次性推回去风险和工作量都大。如果部署选择"持续把主线导出到原平台当镜像"，那随时都能退；不留镜像的部署，过了窗口就只能靠 hum 自己的备份和冷备 bundle，所以每个仓的观察期要盯紧。
+**Why rollback is only within the window**: once the window passes, the original platform is frozen as an archive, and hum has merged many changes and has many open drafts, so pushing everything back at once is risky and a lot of work. If a deployment chooses to "keep exporting the mainline to the original platform as a mirror", it can roll back any time; deployments without a mirror can only rely on hum's own backups and cold backup bundles once the window passes, so each repo's observation period must be watched closely.
 
-## 12.10 例子：一个团队从别的 git 托管平台搬过来
+## 12.10 Example: a team moving over from another git hosting platform
 
-一个团队的若干个仓放在某个 git 托管平台（比如 GitLab、GitHub）上，其中有一个由很多后台程序和 agent 同时写的大知识库仓，最先搬它（为什么先做知识库仓、代码仓放后面，见第 2.7 节）。这个团队定了几件事：
+A team keeps several repos on a git hosting platform (e.g. GitLab, GitHub), including one large knowledge base repo written by many background programs and agents at once, which moves first (for why the knowledge base repo goes first and code repos later, see section 2.7). The team decided a few things:
 
-| 事 | 这个团队的做法 |
+| Item | What this team does |
 |---|---|
-| 要不要原平台镜像 | **不要。**人、agent、构建、评审都直接对 hum。原平台只在迁移期用三件事：导入旧历史、影子运行、切换后回退窗口内能回推。之后冻结成只读存档，不再写，也不再当镜像 |
-| 回退窗口 | 每个仓切换后一段时间（比如 14 天）。回退时进行中的草稿留在 hum，导成补丁给作者，不搬回原平台 |
-| 冷备 | 每天按挂载打一份 git bundle 放对象存储。少了原平台这份留底，每月恢复演练从"应该"变成"必须" |
-| 影子运行多久 | 连续 N 天零差异，加备份恢复演练通过、写入方都有开关，才能切 |
-| 旧链接 | `git_map` 永久保留，`/resolve` 把旧提交号换成变更集；原平台旧仓冻结后旧链接还能打开 |
-| 子模块 | 主仓的几个子模块在 hum 里是普通目录。原来经常要单独提交"推进子模块指针"，以后没有了，发版只需要打标签、触发发布。子模块指针只在回退期回推、冷备 bundle 时才要还原 |
-| 草稿预览分支 | 不用（没有原平台镜像可推）。合入前检查改成流水线用只读构建钥匙从 hum 取这个修订的快照包 |
+| Keep an original platform mirror or not | **No.** People, agents, builds and review all work directly against hum. The original platform is used for only three things during migration: importing old history, the shadow run, and push-back within the rollback window after the switch. After that it is frozen as a read-only archive, no longer written to and no longer a mirror |
+| Rollback window | A period after each repo's switch (e.g. 14 days). On rollback, in-progress drafts stay in hum and are exported as patches for their authors, not moved back to the original platform |
+| Cold backup | A daily git bundle per mount in object storage. Without the original platform as a safety net, the monthly restore drill goes from "should" to "must" |
+| How long the shadow run lasts | N consecutive days with zero differences, plus a passed backup restore drill and switches for all writers, before switching |
+| Old links | `git_map` is kept forever, and `/resolve` translates old commit hashes to changesets; old links still open after the old repo on the original platform is frozen |
+| Submodules | The main repo's few submodules are normal directories in hum. Separate "bump the submodule pointer" commits used to be frequent; they are gone, and releasing only needs a tag and a release trigger. Submodule pointers only need restoring for rollback push-back and cold backup bundles |
+| Draft preview branches | Not used (there is no original platform mirror to push to). Pre-merge checks instead have the pipeline fetch the rev's snapshot archive from hum with a read-only build key |
 
-迁移期还碰原平台的三件事，要原平台给的权限：
+The three things during migration that still touch the original platform, and the access it must grant:
 
-| 什么时候 | 做什么 | 要原平台给什么 |
+| When | What | What the original platform must grant |
 |---|---|---|
-| 导入时（每个仓一次） | 导入旧历史 | 对接件的应用凭据能全量读要搬的这些仓 |
-| 影子运行期间 | 原平台还是源头，hum 跟着导、逐个提交对树哈希 | 同上；推送事件回调，或者允许 1～2 分钟查一次默认分支的头。不少托管平台对读取有限流（比如按 IP 或按账号限制一段时间里能读多少个仓），一次拉很多个仓容易撞上，查询频率要和原平台确认，必要时把各仓的查询时间错开 |
-| 切换后回退窗口内 | 原平台旧仓冻结只读；要回退就把切换以后合入的变更集一次导成提交推回去、再解冻 | 只在真的回退时要推送权限；默认分支能不能设成只读或只许 hum 推，待确认 |
+| At import (once per repo) | Import old history | Full read on the repos being moved for the adapter's app credential |
+| During the shadow run | The original platform is still the source; hum follows and compares tree hashes commit by commit | Same as above; push event callbacks, or permission to poll the default branch head every 1 to 2 minutes. Many hosting platforms rate-limit reads (e.g. limiting how many repos an IP or account can read in a period), and fetching many repos at once easily hits it; confirm the polling frequency with the original platform and stagger each repo's polling if needed |
+| Within the rollback window after the switch | The old repo on the original platform is frozen read-only; to roll back, export the changesets merged since the switch as commits in one go, push them back, then unfreeze | Push access only for an actual rollback; whether the default branch can be made read-only or allow only hum to push is to be confirmed |
 
-先后顺序：
+Order:
 
-1. **先问清楚几件最没底的事**：构建发布流水线能不能从原平台以外的来源取代码，这是最大的未知；原来挂在原平台上的代码扫描（比如安全或合规要求的扫描），代码离开原平台以后怎么接；服务之间有没有按原平台的地址互相引用代码（比如 Go 模块路径写的是 `git.example.com/team/lib`），不留原平台，就要 hum 提供 Go 模块代理的几个只读接口，或者把依赖放进仓里。都待确认。
-2. **先切知识库仓**：它不走构建，读它的是后台任务、常驻服务、agent 的工作目录，都改成直接读 hum 或用跟随器（11.2 第 11 张卡），不用等构建那件事。
-3. **再切一个小代码仓**，把"hum → 构建流水线 → 发布"整条走通：给构建流水线签一把只读的构建钥匙（构建取代码的票），范围只够读要构建的前缀，订阅合入事件后用它取 `main@N` 的快照。
-4. **逐个切其余代码仓，最后切带子模块的主仓。**
+1. **First, settle the few things we are least sure of**: whether build and release pipelines can fetch code from a source other than the original platform, which is the biggest unknown; how code scans attached to the original platform (e.g. scans required for security or compliance) get connected once the code leaves it; whether services reference each other's code by original platform URLs (e.g. Go module paths written as `git.example.com/team/lib`), in which case, without the original platform, hum must provide the few read-only endpoints of a Go module proxy, or the dependencies must be vendored into the repo. All to be confirmed.
+2. **Switch the knowledge base repo first**: it has no build; its readers are background jobs, long-running services and agent working directories, which all change to reading hum directly or using the follower (card 11 in 11.2), without waiting on the build question.
+3. **Then switch one small code repo** and get the whole "hum → build pipeline → release" path working: issue a read-only build key (the ticket builds use to fetch code) to the build pipeline, scoped only to reading the prefix to build, and after subscribing to merge events use it to fetch the snapshot of `main@N`.
+4. **Switch the remaining code repos one by one, and the main repo with submodules last.**
 
-接入方对接件在迁移里负责的（第十五节）：原平台的应用凭据放在接入方那份部署的配置里，hum 本体只认"一个 git 地址 + 凭据"；作者对照（原平台提交邮箱 → 接入方账号 → hum 身份）由对接件生成后交给导入；还没合的合并请求由对接件拉下分支，再调 `hum import-git --branch … --as-draft` 转成草稿；发版脚本里记 git 提交号的地方（比如写进包元数据的 `gitHead`）改成记变更集号。
+What the adopter's adapter is responsible for in the migration (section 15): the original platform's app credential lives in the config of the adopter's deployment, and hum itself only knows "a git URL + credentials"; the author mapping (original platform commit email → adopter account → hum identity) is generated by the adapter and handed to the import; unmerged merge requests are handled by the adapter fetching the branch and then calling `hum import-git --branch … --as-draft` to turn it into a draft; places in release scripts that record git commit hashes (e.g. `gitHead` written into package metadata) switch to recording changeset IDs.
 
-**v0.1 的自举就是这套步骤最简单的一次**：GitHub 上的 `airingursb/hum` 是原平台。周六导入全部历史（第 1 步，验收清单第 3 条）；不做影子运行；周日下午切换（第 3 步），周六以后 GitHub 上如果又有新提交，切换时重新导入一次，当作最后一次同步：从这时起三个人的 agent 只通过 hum 改 hum，GitHub 上那份变成 hum 导出的副本，每次合入后 `hum export-git` 推上去，哈希对得上（验收清单第 13、18 条）。因为一直在往 GitHub 导出，随时能退回 GitHub，没有回退窗口的限制。
+**v0.1's bootstrap is the simplest run of these steps**: `airingursb/hum` on GitHub is the original platform. On Saturday, import the full history (step 1, acceptance checklist item 3); no shadow run; switch Sunday afternoon (step 3), and if GitHub got new commits after Saturday, re-import at the switch as the final sync. From then on, the three people's agents change hum only through hum, and the copy on GitHub becomes a copy exported from hum, pushed with `hum export-git` after every merge, with matching hashes (acceptance checklist items 13 and 18). Because export to GitHub never stops, going back to GitHub is possible any time, with no rollback window limit.
 
-## 12.11 只保留最近几版的路径怎么导出
+## 12.11 Exporting paths that keep only the last few versions
 
-配了"只保留最近几版"（6.13）的路径，旧版本的内容迟早会被回收。导出到 git 要的是"每个提交时每个文件的内容"，两件事放在一起就会打架：内容回收以后，这些提交就再也导不出一样的哈希了。所以要定这类路径导不导出。
+For paths configured as "keep only the last few versions" (6.13), old versions' content will sooner or later be reclaimed. Export to git needs "every file's content at every commit", so the two clash: once content is reclaimed, those commits can never be exported to the same hashes again. So we must decide whether these paths are exported.
 
-| 做法 | 好处 | 问题 |
+| Option | Pros | Cons |
 |---|---|---|
-| A. 默认不导出（建议） | 导出的 git 提交只由"不回收的路径"决定，回收对它没有任何影响，"同样的历史每次导出哈希都一样"照样成立；只改了这类路径的变更集不产生 git 提交，导出的 git 历史里不再夹着一大串程序生成的副本改动 | git 那边看不到这些状态文件。要看的用 hum 读（按路径读、跟随器） |
-| B. 只导出最新内容 | git 那边也能看到这些文件 | "最新"取决于什么时候导：同一个提交，今天导和下个月导内容不一样，提交号就不一样，确定性导出没了；要保住确定性，就得把这些文件单独放进一个"每天一次的状态提交"，git 历史就不再和 hum 的变更集一一对应 |
+| A. Not exported by default (proposal) | Exported git commits depend only on paths that are never reclaimed, so reclaiming has no effect on them and "the same history always exports to the same hashes" still holds; changesets that only change these paths produce no git commit, so the exported git history is no longer interleaved with long runs of program-generated copy changes | The git side cannot see these state files. Whoever needs them reads them through hum (read by path, follower) |
+| B. Export only the latest content | The git side can see these files too | "Latest" depends on when the export runs: the same commit exported today and next month has different content and so a different commit hash, and deterministic export is lost; keeping determinism would mean putting these files in a separate "once-a-day state commit", and the git history would no longer map one to one onto hum changesets |
 
-**建议选 A：这类路径默认不导出到 git**（`export: skip`，也是现在唯一的取值，存在 `retention_rules.export_mode = 1`）。理由：hum 的确定性导出是冷备、回退、本地 git 外壳共用的基础，不能让一个存法的选择把它弄得不确定；而这类副本别处本来就有原件，留在 hum 里给 agent 读就够了。真有人要在 git 里看，以后再加一种"另开一个只放这类副本的 git 仓、每天一次快照"的导出，不碰主导出。待确认（第二十三节；v0.1 的做法见 docs/DECISIONS.md 的 D28）。
+**Proposal: choose A, these paths are not exported to git by default** (`export: skip`, currently the only value, stored as `retention_rules.export_mode = 1`). Reasons: hum's deterministic export is the shared foundation of cold backups, rollback and the local git shell, and a storage choice must not make it nondeterministic; and these copies have originals elsewhere, so keeping them in hum for agents to read is enough. If someone really wants to see them in git, a later export type can be added that "opens a separate git repo holding only these copies, with a daily snapshot", without touching the main export. To be confirmed (section 23; v0.1's approach in D28 in docs/DECISIONS.md).
 
-### 具体规则
+### Detailed rules
 
-1. **按当时的规则判，不按现在的**。导出第 N 版时，看的是第 N 版时生效的那套规则（`retention_rule_sets` 里 `source_seq <= N` 的最新一套）。规则在仓里、跟着版本走，所以导出仍然只取决于历史本身，换实例、隔一个月重导都一样。这和"权限按当前规则判"（第十三节）不矛盾：那是谁能读，这是导出的内容是什么。
-2. **规则加上的那一版**：这些文件从导出的树里消失，在 git 那边看起来是一次删除；**规则去掉的那一版**：这些文件以当时的内容重新出现。提交说明里加一行尾注 `Hum-Retention: skip <模式>` 说明为什么，给 git 那边的人看。
-3. **只改了这类路径的变更集不产生 git 提交**，`git_map` 里也不记（被跳过的变更集没有自己的提交号，硬塞一行就得编一个号或改主键，见 docs/DECISIONS.md 的 D31）。要问"`main@N` 对应哪个 git 提交"，取 `git_map` 里 `seq <= N` 的最后一条导出行（关系 3）就是：它的树和 `main@N` 导出的树一样。导出进度照旧记在 `repos.last_exported_seq`（跳过的也算看过）；`/resolve` 和尾注照样能把 git 提交对回变更集。
-4. **回收不碰导出要用的内容**：一段版本里只要有一版这个路径不在"不导出"的规则下，这段就不回收（6.13 回收第 2 步）。所以已经按普通文件导出过的历史，以后重导一定拿得到内容。
-5. **导入的旧历史不受影响**：旧历史线保留原提交号、不重新生成（12.2），旧历史线默认也不回收。
-6. **影子运行的对账**：影子运行比的是"原平台的提交"和"hum 里同一版的完整树"（包括这类路径），用区间表直接算，不走导出；比对在导入那一刻做，那时内容都在。
-7. **冷备 git bundle 里没有这类路径**：它们的变更日志在每天的逻辑备份里，内容按策略本来就只留最近几版。
-8. **回退期推回原平台**：见 12.9 第 5 步，按完整导出推回，只用于回退。
+1. **Judge by the rules in effect then, not now**. When exporting version N, use the rule set in effect at version N (the latest set in `retention_rule_sets` with `source_seq <= N`). The rules live in the repo and are versioned with it, so export still depends only on the history itself; another instance or a re-export a month later gives the same result. This does not contradict "permissions are judged by the current rules" (section 13): that is about who can read; this is about what the exported content is.
+2. **At the version where a rule is added**: these files disappear from the exported tree, which looks like a deletion on the git side; **at the version where a rule is removed**: these files reappear with their content at that time. A trailer `Hum-Retention: skip <pattern>` is added to the commit message to explain why, for people on the git side.
+3. **Changesets that only change these paths produce no git commit** and get no `git_map` row (a skipped changeset has no commit hash of its own; forcing a row in would mean inventing a hash or changing the primary key, see D31 in docs/DECISIONS.md). To answer "which git commit does `main@N` map to", take the last export row (relation 3) in `git_map` with `seq <= N`: its tree is the same as the exported tree of `main@N`. Export progress is still recorded in `repos.last_exported_seq` (skipped changesets count as seen); `/resolve` and trailers can still map git commits back to changesets.
+4. **Reclaiming never touches content export needs**: if any version in a span of versions has this path not under a "not exported" rule, that span is not reclaimed (6.13 prune step 2). So history already exported as normal files always has its content available for a later re-export.
+5. **Imported old history is not affected**: the legacy line keeps original commit hashes and is never regenerated (12.2), and legacy lines are not pruned by default either.
+6. **Shadow run reconciliation**: the shadow run compares "the original platform's commit" with "the full tree of the same version in hum" (including these paths), computed directly from the interval table, not through export; the comparison happens at import time, when all content is still there.
+7. **Cold backup git bundles do not include these paths**: their change log is in the daily logical backup, and by policy only the last few versions of content are kept anyway.
+8. **Push-back to the original platform during rollback**: see 12.9 step 5; pushed back as a full export, only for rollback.
 
-v0.1 就做第 1～3 条（导出时跳过）：导出规则一旦用过就冻结（12.4），以后再加"跳过"会让已经导出过的提交对不上。时间不够挪到 v0.2 的话，在它做好之前任何部署都不能配 `retention:` 段（7.13）。
+v0.1 implements rules 1 to 3 (skip on export): export rules are frozen once used (12.4), and adding "skip" later would make already-exported commits mismatch. If time runs out and this moves to v0.2, no deployment may configure a `retention:` block until it is done (7.13).
 
-## 12.12 v0.1 的实现（`internal/gitbridge` 第一版）
+## 12.12 The v0.1 implementation (first version of `internal/gitbridge`)
 
-和第 4.5 节不一样的地方，以及几处设计没写到、代码里先这么做的（建议，周六一起过）：
+Where it differs from section 4.5, and a few things the design did not cover that the code does this way for now (proposal, to go over together on Saturday):
 
-| 事 | 做法 | 为什么 |
+| Item | Approach | Why |
 |---|---|---|
-| 不引 go-git | blob、目录树、提交的编码和哈希用标准库写（`crypto/sha1`、`compress/zlib`），测试里和 `git hash-object`、`git mktree`、`git write-tree`、`git commit-tree` 逐个比；拉取源仓、读源仓对象（`git rev-list --first-parent`、`git cat-file --batch`）、推送（`git push --force-with-lease`）调本机 `git`，部署镜像要装 `git` | 第 4.5 节要 go-git 做的就是"算哈希、读写对象"这两件，标准库够；推送走 git 自己的协议实现最不容易错。要换 go-git 只换 `git.go` 里拉取、读对象、推送这几处，编码和导出规则不动 |
-| 调 `git` 的环境 | 和本机配置隔离：`GIT_CONFIG_NOSYSTEM=1`、`GIT_CONFIG_GLOBAL=/dev/null`、`GIT_TERMINAL_PROMPT=0`；`GIT_ALLOW_PROTOCOL` 导入只许 `https:file`，导出多一个 `ssh`；地址收 https（不带用户名密码）和服务器上的绝对路径，导出另收 `ssh://…` 和 `user@host:path`；绝对路径也可以写成 `file:///绝对路径`（或 `file://localhost/…`），服务端先换成路径本身再检查、再交给 git，路径里不许有 `..`；别的主机名、带查询或片段的 `file://` 拒掉；地址里带用户名密码的直接拒（D22） | 凭据只从部署配置来：https 的用户名密码经子进程的环境变量交给 credential helper，ssh 用 `GIT_SSH_COMMAND`，都不进命令行、不进地址、不落盘 |
-| 导入时怎么算差异 | 自己比两棵树（同哈希的子树直接跳过），结果等于 `git diff-tree -r --no-renames`（测试逐个提交比过）；先删后加，文件变目录、目录变文件都对；`100664` 这类 git 早就不写的权限位 hum 存不下，直接报出是哪个提交 | 不用每个提交起一个 `git diff-tree` 进程；读对象只用一个常驻的 `git cat-file --batch`，内容按流交给 `PutBlob`，不整份放内存 |
-| 导入校验 | 每个提交两道：本地按差异更新的树哈希 = 源提交的树哈希；再从核心按 `legacy/<仓>@N` 用 `ListTree` + `BlobInfo` 重算一遍，也要相等（每 N 个提交一次可配，默认每个）。最后主线导入快照再比一次 | 第 12.2 节第 5 步、验收第 3 条 |
-| 导出器的起点 | 每次导出开始时，从核心按区间表重算一次起点版本的树（`ListTree` + `BlobInfo`，按那一版的保留规则去掉"不导出"的路径），之后逐个变更集只重算改到的目录；`export_trees` 只写不读 | `core.Bridge` 没有读 `export_trees` 的方法；重算一次起点的代价是一个仓的文件数，换来不依赖本机盘、换实例也一样 |
-| 推送 | 每次建一个临时空仓，浅拉远端头（`--depth=1`），只写这次新出的对象（松散对象），带"期望的旧头"推，推完删掉 | 第 12.4 节第 6 步；不留本机状态 |
-| 远端落后、或推了没记上 | 远端头是 hum 以前导出的某个提交（`git_map` 关系 3，比如之前导出没推）：从那一版重新导出一遍补推，重算出的提交号必须和记下的一样；远端头不在 `git_map` 里：先照常往后算，算出的提交里有它（推成功了但 `RecordExport` 没写进去），就接着推、补记；没有，就是有人绕过 hum 直推，停下报错，不覆盖 | 确定性导出的直接用处 |
-| 保留规则变了的那一版 | 按那一版的规则从核心重算整棵树（规则加上的路径消失，去掉的路径以当时的内容重新出现），提交说明加 `Hum-Retention: skip <模式>`，只给这一版新加的模式写，去掉的不写；只改了"不导出"路径的变更集不出提交（D31）。规则集只在改了 `.hum/merge.yaml` 的那一版才重新问核心 | 第 12.11 节第 1～3 条 |
-| 提交说明 | 已有的尾注段（最后一段，不是第一段，每行都像 `键: 值`）原样留着，hum 的尾注接在同一段后面；`Hum-Agent` 写 `<运行时>/<模型>`，只有一个就只写那一个；`Hum-Retention` 排在 12.4 那几行之后；作者名字和 `@` 前那段都空时用主体名（`user:…`），再空用 `hum` | 第 12.4 节没写到这几处 |
-| 子模块指针的内容 | 存成 40 位小写十六进制的提交号（导入时这么写，导出时这么读） | 核心只说"内容是对方的提交号" |
-| 任务 | `Runner` 收 `POST /imports`、`POST /exports`（要 `admin`），一个仓同一时间只跑一个任务；进度每个提交写一次 `bridge_jobs.progress`，导入的进程重启后从 `last_git_sha` 接着导（`git_map` 本来就幂等）；`JobStore` 是接口，内存版给测试和单进程用，PG 版由存储层实现 | D22 |
-| 导入导出要整个仓的路径 | 开导入、导出任务时，除了 `admin`，钥匙的路径还必须盖住整个仓根 `/<仓>/`（`/<仓>/` 或 `/`），不然回 403 `PATH_FORBIDDEN`（`details.path` 是仓根）；排队的任务真正跑起来时，按重新认证的钥匙再查一遍（`Import`、`Export` 一开头就查），钥匙中途被收窄的任务直接失败，什么都不读、不推 | 导入、导出都以调用方身份经 `ListTree` 读核心：只盖住 `/hum/docs/` 的管理钥匙只看得到半棵树，下一次导出会把其余文件从镜像里全删掉，还当成快进推上去。v0.1 先拒；以后要放开，得让任务用整个仓的视图跑 |
+| No go-git | Encoding and hashing of blobs, trees and commits are written with the standard library (`crypto/sha1`, `compress/zlib`), with tests comparing one by one against `git hash-object`, `git mktree`, `git write-tree` and `git commit-tree`; fetching the source repo, reading source objects (`git rev-list --first-parent`, `git cat-file --batch`) and pushing (`git push --force-with-lease`) call the local `git`, so the deployment image must include `git` | What section 4.5 wanted go-git for is "compute hashes, read and write objects", and the standard library is enough for that; pushing through git's own protocol implementation is least likely to go wrong. Switching to go-git only means replacing the fetch, object read and push parts in `git.go`; encoding and export rules stay |
+| Environment for calling `git` | Isolated from local config: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_TERMINAL_PROMPT=0`; `GIT_ALLOW_PROTOCOL` allows only `https:file` for import, plus `ssh` for export; accepted URLs are https (without username or password) and absolute paths on the server, and export also accepts `ssh://…` and `user@host:path`; absolute paths can also be written as `file:///absolute/path` (or `file://localhost/…`), which the server turns into the plain path before checking and handing it to git, with no `..` allowed in the path; other hostnames and `file://` URLs with a query or fragment are rejected; URLs containing a username or password are rejected outright (D22) | Credentials come only from the deployment config: https usernames and passwords go to a credential helper through the child process's environment variables, ssh uses `GIT_SSH_COMMAND`, and none of them go on the command line, into the URL or to disk |
+| Computing diffs on import | Compare the two trees ourselves (skipping subtrees with the same hash); the result equals `git diff-tree -r --no-renames` (tests compare commit by commit); delete before add, so file-to-directory and directory-to-file changes are right; mode bits like `100664` that git stopped writing long ago cannot be stored in hum, so the offending commit is reported directly | No `git diff-tree` process per commit; object reads use one long-running `git cat-file --batch`, and content is streamed to `PutBlob` without being held whole in memory |
+| Import verification | Two checks per commit: the tree hash updated locally from the diff = the source commit's tree hash; then recompute it from the core by `legacy/<repo>@N` with `ListTree` + `BlobInfo`, which must also match (configurable to every N commits, default every commit). Finally, compare once more on the mainline import snapshot | Section 12.2 step 5, acceptance item 3 |
+| Exporter starting point | At the start of each export, recompute the tree at the starting version from the core via the interval table (`ListTree` + `BlobInfo`, removing "not exported" paths by that version's retention rules), then for each changeset recompute only the directories it touched; `export_trees` is written but never read | `core.Bridge` has no method to read `export_trees`; recomputing the starting point once costs one repo's file count, and in return there is no dependence on local disk and switching instances changes nothing |
+| Push | Each time, create a temporary empty repo, shallow-fetch the remote head (`--depth=1`), write only the objects new in this export (loose objects), push with the "expected old head", and delete it afterwards | Section 12.4 step 6; no local state kept |
+| Remote behind, or pushed but not recorded | If the remote head is some commit hum exported earlier (`git_map` relation 3, e.g. an earlier export that was not pushed): re-export from that version and push the missing commits, and the recomputed commit hashes must match the recorded ones; if the remote head is not in `git_map`: compute forward as usual, and if it is among the computed commits (the push succeeded but `RecordExport` did not record it), keep pushing and record it; if not, someone bypassed hum and pushed directly, so stop and report an error, without overwriting | A direct use of deterministic export |
+| The version where retention rules change | Recompute the whole tree from the core by that version's rules (paths a rule adds disappear, paths a rule removes reappear with their content at that time), and add `Hum-Retention: skip <pattern>` to the commit message, only for patterns newly added at this version, not for removed ones; changesets that only change "not exported" paths produce no commit (D31). The rule set is fetched from the core again only at versions that change `.hum/merge.yaml` | Section 12.11 rules 1 to 3 |
+| Commit message | An existing trailer block (the last paragraph, not the first, where every line looks like `key: value`) is kept as is, and hum's trailers are appended to that same paragraph; `Hum-Agent` is written as `<runtime>/<model>`, or just whichever one exists; `Hum-Retention` comes after the lines from 12.4; if both the author name and the part before `@` are empty, use the principal name (`user:…`), and if that is empty too, use `hum` | Section 12.4 did not cover these |
+| Submodule pointer content | Stored as a 40-character lowercase hex commit hash (written this way on import, read this way on export) | The core only says "the content is the other repo's commit hash" |
+| Jobs | `Runner` takes `POST /imports` and `POST /exports` (requires `admin`), running only one job per repo at a time; progress is written to `bridge_jobs.progress` once per commit, and after a process restart an import resumes from `last_git_sha` (`git_map` is idempotent anyway); `JobStore` is an interface, with an in-memory version for tests and single-process use, and a PG version implemented by the storage layer | D22 |
+| Import and export need the whole repo's paths | When starting an import or export job, besides `admin`, the key's paths must cover the whole repo root `/<repo>/` (`/<repo>/` or `/`), otherwise 403 `PATH_FORBIDDEN` (`details.path` is the repo root); when a queued job actually runs, it checks again with the re-authenticated key (at the start of `Import` and `Export`), and a job whose key was narrowed in the meantime fails outright, reading and pushing nothing | Both import and export read the core through `ListTree` as the caller: an admin key covering only `/hum/docs/` sees only half the tree, and the next export would delete every other file from the mirror and push that as a fast-forward. v0.1 rejects this for now; allowing it later needs jobs to run with a whole-repo view |
 
-还要核心层配合的（周六一起定）：
+Things the core layer needs to support (to settle together on Saturday):
 
-1. `SnapshotToMain` 除了 `cutover_seq`，同时把 `repos.last_exported_seq`、`last_exported_sha` 设成导入快照的版本号和源仓头提交。导出第一个提交的父提交要用它（12.4），`core.Bridge` 里没有别的办法拿到源仓头提交号；没设的话导出直接报错，不瞎猜。
-2. `git_map` 的主键是（仓, 提交号），源仓头提交在旧历史线上已经记了关系 1，导入快照再记一行关系 1 会撞主键。建议主线那条不记，`/resolve` 照旧落到旧历史线。
-3. `ImportedChangeset.SideCommits` 只有提交号，没有旁支提交的原始元数据，`git_commits` 里写不了它们（12.2 第 3 步要写）。
-4. `ExportRecord.ChangedTrees` 按目录路径（`/<仓>/docs/`，根是 `/<仓>/`）给，表里是 `dir_id`，由核心换；目录被删光时 `ExportRecord` 里没法说"删掉这行"；`export_rule_version` 也不在 `ExportRecord` 里（gitbridge 的 `ExportRuleVersion` 现在是 1）。
-5. `core.Changeset` 没有接口文件里的 `git_commits` 字段。现在加了 `GitCommits`，接口层照它回 `git_commits`（没有就是空数组，跳过导出的变更集也是空，D31 的建议）；PostgreSQL 核心的 `Changeset` 还没填，要按 `git_map (ref_id, seq)` 查出这一版的提交号（关系 1、2、3）。
-6. 导出时远端被绕过直推、树哈希对不上，没有专门的错误码，任务里先记 `INTERNAL` 加说明；第 12.4 节第 6 步要把挂载改成"暂停"，v0.1 没有这个状态（12.8）。
+1. `SnapshotToMain`, besides `cutover_seq`, also sets `repos.last_exported_seq` and `last_exported_sha` to the import snapshot's seq and the source repo head commit. The first exported commit's parent needs it (12.4), and `core.Bridge` has no other way to get the source repo head commit hash; if it is not set, export fails outright instead of guessing.
+2. `git_map`'s primary key is (repo, commit hash). The source repo head commit already has a relation 1 row on the legacy line, so another relation 1 row for the import snapshot would collide with the primary key. Proposal: record nothing for the mainline, and `/resolve` still lands on the legacy line.
+3. `ImportedChangeset.SideCommits` has only commit hashes, not the side commits' raw metadata, so they cannot be written to `git_commits` (which 12.2 step 3 requires).
+4. `ExportRecord.ChangedTrees` is keyed by directory path (`/<repo>/docs/`, root is `/<repo>/`), while the table has `dir_id`, which the core translates; when a directory is deleted entirely, `ExportRecord` has no way to say "delete this row"; `export_rule_version` is not in `ExportRecord` either (gitbridge's `ExportRuleVersion` is 1 for now).
+5. `core.Changeset` lacks the `git_commits` field from the API definition. `GitCommits` is added now, and the API layer returns `git_commits` from it (an empty array if none; also empty for changesets skipped by export, per the proposal in D31); the PostgreSQL core's `Changeset` does not fill it yet and needs to look up this version's commit hashes from `git_map (ref_id, seq)` (relations 1, 2, 3).
+6. When export finds the remote pushed to directly, bypassing hum, or a tree hash mismatch, there is no dedicated error code; the job records `INTERNAL` with an explanation for now; section 12.4 step 6 wants the mount switched to "paused", but v0.1 has no such state (12.8).
 
-## 12.13 核心层这边的 git 桥方法（`internal/core/pgcore`，v0.1）
+## 12.13 The git bridge methods on the core side (`internal/core/pgcore`, v0.1)
 
-`core.Bridge` 里写入的三个方法在 PostgreSQL 核心里的做法，以及设计没写到、先这么定的地方（建议，周六一起过）。编号接在 git 桥实现那一节（12.12，在 `siyao/gitbridge` 分支上）后面，那一节列的"还要核心层配合的"几条在这里逐条回应。
+How the three write methods in `core.Bridge` work in the PostgreSQL core, and the places the design did not cover that are settled this way for now (proposal, to go over together on Saturday). The numbering follows the git bridge implementation section (12.12, on the `siyao/gitbridge` branch), and the items listed there under "things the core layer needs to support" are answered here one by one.
 
-### 导入一个提交：`AppendImported`
+### Importing one commit: `AppendImported`
 
-| 事 | 做法 | 为什么 |
+| Item | Approach | Why |
 |---|---|---|
-| 写到哪 | 旧历史线 `legacy/<仓>` 的下一个版本，种类 = 导入（`kind = 3`），和合入共用同一段写区间表的代码（关文件区间、开文件区间、维护目录区间） | 第 12.2 节第 2 步；只有一套写区间表的逻辑 |
-| 父提交 | 第一个父提交必须是旧历史线头对应的提交（`git_map` 关系 1）；旧历史线是空的时候必须是根提交。不对就回 `INVALID_ARGUMENT`，说出期望的提交号 | 按第一父提交一条线往下接，接错了宁可停下 |
-| 重复调 | 提交号已经在 `git_map` 里（关系 1）就直接返回那个变更集，什么都不写；是旁支提交（关系 2）就回 `ALREADY_EXISTS` | 导入进程重启后从上次接着导（D22） |
-| 内容 | 每个文件的内容必须先用 `PutBlob` 存好，缺了回 `BLOB_MISSING`；路径必须在这个仓下面；删一个旧历史线上没有的文件回 `INVALID_ARGUMENT`；和当前一样的文件直接跳过；空提交也写一个没有文件的变更集 | 第 12.2 节"空提交要原样导入" |
-| 作者、时间、说明 | `author` = `import:<邮箱>`（邮箱空就用名字），`author_name`、`author_email` 照抄，`actor_kind = 4`，没有钥匙号。变更集时间用提交者时间（没有就用作者时间）。说明按合入时同样的规则规范化存进 `changesets.message`；原始字节存进 `git_commits.message` | 部署配置里还没有"邮箱 → hum 身份"的对照，先都记成 `import:<邮箱>`；按尾注猜是不是 agent 写的也还没做 |
-| `git_map`、`git_commits` | 同一个事务里写提交本身（关系 1）、旁支提交（关系 2，已经有的不覆盖），提交本身的原始元数据进 `git_commits` | 第 12.2 节第 3 步 |
-| 旁支提交的原始元数据（12.12 第 3 条） | `ImportedChangeset` 加了可选的 `SideCommitMeta`，给了就同时写进 `git_commits`；不给的旁支提交只有 `git_map` 那一行。git 桥还没填这个字段 | 不改原来的字段，git 桥那边补上就行 |
-| 变更集的 `git_commits`（12.12 第 5 条） | `Changeset` 按 `git_map (ref_id, seq)` 查出关系 1、2、3 的提交号，按提交号的字节排好填进 `GitCommits`；没有就是空列表（跳过导出的变更集也是空，D31）。草稿预览（关系 4，预留）不列 | 一个变更集对哪些提交，`git_map` 里已经全有，不另存 |
-| 名字只差大小写 | git 允许同一个目录里有 `README` 和 `readme`，hum 不允许（6.2），这种提交回 `CASE_COLLISION`，说出是哪个提交 | 区间表的"同目录活名字"唯一索引挡住；要导这种仓得先在源仓改名 |
-| 存不下的字节 | `git_commits` 的名字和邮箱是 text 列：不是 UTF-8 的字节换成替换字符，`\0` 也换掉，这两列这时不再逐字节一样（说明和额外提交头是 bytea，逐字节一样） | 表结构就是 text；真碰到再加迁移改成 bytea |
-| 事件、操作记录 | 导入的每个提交不发事件、不写操作记录（`EnsureLegacyRef` 写一条 `import.start`） | 一个仓几万个提交，逐个记没有用 |
-| 导入期间冻结（12.12 没列，12.2 要求） | `EnsureLegacyRef` 建旧历史线时就把它冻结（`refs.frozen`，原因 `git import in progress`），导入快照写完前再调也保持冻结；`AppendImported` 不受冻结限制 | 第 12.2 节"导入期间旧历史线冻结"，不另加 `Bridge` 方法 |
+| Where it writes | The next version on the legacy line `legacy/<repo>`, kind = import (`kind = 3`), sharing the same interval table write code as merge (close file intervals, open file intervals, maintain directory intervals) | Section 12.2 step 2; only one set of interval table write logic |
+| Parent | The first parent must be the commit matching the legacy line head (`git_map` relation 1); when the legacy line is empty it must be a root commit. Otherwise return `INVALID_ARGUMENT`, naming the expected commit hash | Follows first parents along one line; if it connects wrongly, better to stop |
+| Repeated calls | If the commit hash is already in `git_map` (relation 1), return that changeset directly and write nothing; if it is a side commit (relation 2), return `ALREADY_EXISTS` | After a restart, the import process resumes from where it left off (D22) |
+| Content | Every file's content must be stored with `PutBlob` first, otherwise `BLOB_MISSING`; paths must be under this repo; deleting a file not on the legacy line returns `INVALID_ARGUMENT`; files identical to the current ones are skipped; an empty commit also writes a changeset with no files | Section 12.2 "empty commits must be imported as is" |
+| Author, time, message | `author` = `import:<email>` (the name if the email is empty), `author_name` and `author_email` copied as is, `actor_kind = 4`, no key ID. The changeset time is the committer time (author time if absent). The message is normalized by the same rules as merge and stored in `changesets.message`; the raw bytes go into `git_commits.message` | The deployment config has no "email → hum identity" mapping yet, so everything is recorded as `import:<email>` for now; guessing from trailers whether an agent wrote it is not done yet either |
+| `git_map`, `git_commits` | In the same transaction, write the commit itself (relation 1) and side commits (relation 2, existing rows are not overwritten); the commit's own raw metadata goes into `git_commits` | Section 12.2 step 3 |
+| Raw metadata of side commits (12.12 item 3) | `ImportedChangeset` gets an optional `SideCommitMeta`; when given, it is also written to `git_commits`; side commits without it only get the `git_map` row. The git bridge does not fill this field yet | The existing fields are unchanged; the git bridge just needs to fill it in |
+| A changeset's `git_commits` (12.12 item 5) | `Changeset` looks up the relation 1, 2 and 3 commit hashes from `git_map (ref_id, seq)`, sorts them by commit hash bytes and fills `GitCommits`; an empty list if none (also empty for changesets skipped by export, D31). Draft previews (relation 4, reserved) are not listed | `git_map` already has every commit a changeset maps to; nothing is stored separately |
+| Names that differ only in case | git allows `README` and `readme` in the same directory, hum does not (6.2); such a commit returns `CASE_COLLISION`, naming the commit | Blocked by the interval table's "live name in the same directory" unique index; importing such a repo needs a rename in the source repo first |
+| Bytes that cannot be stored | Names and emails in `git_commits` are text columns: non-UTF-8 bytes are replaced with the replacement character, and `\0` is replaced too, so these two columns are no longer byte-for-byte identical in that case (the message and extra commit headers are bytea and stay byte-for-byte identical) | The schema uses text; if it actually comes up, add a migration to make them bytea |
+| Events, ops log | Imported commits send no events and write no ops log entries (`EnsureLegacyRef` writes one `import.start`) | A repo has tens of thousands of commits; recording each one is useless |
+| Frozen during import (not listed in 12.12, required by 12.2) | `EnsureLegacyRef` freezes the legacy line when creating it (`refs.frozen`, reason `git import in progress`), and calling it again before the import snapshot is written keeps it frozen; `AppendImported` is not blocked by the freeze | Section 12.2 "the legacy line is frozen during import", without adding a `Bridge` method |
 
-### 主线上的导入快照：`SnapshotToMain`
+### The import snapshot on the mainline: `SnapshotToMain`
 
-| 事 | 做法 | 为什么 |
+| Item | Approach | Why |
 |---|---|---|
-| 写什么 | 主线上一个种类 = 导入的变更集，让这个仓前缀下的内容正好等于旧历史线的头：旧历史线头有的加上或改成那样，主线上这个前缀下多出来的删掉（导入期间有人往主线这个前缀写过也一样）。作者是调用的管理钥匙，`actor_kind = 4`。发 `changeset.merged`（`kind = import`、`draft = null`），写操作记录 `import.snapshot` | 第 12.2 节第 7 步；主线上的东西都要能被订阅方看到 |
-| 头提交 | 传进来的提交号必须是旧历史线头对应的提交（`git_map` 关系 1），不对回 `INVALID_ARGUMENT`；主线冻结时回 `FROZEN` | 快照只能对着导完的头打 |
-| 重复调 | 已经打过快照：旧历史线的头和主线这个前缀下一样，直接返回那个变更集；旧历史线又导进了新提交（第 12.8 节第 3 步的最后一次同步）、而且快照之后主线没动过，就再打一个快照，`cutover_seq` 和导出起点改成新的；主线动过了回 `ALREADY_EXISTS`（再打会盖掉 hum 里写的东西）；传进来的不是旧历史线的头也回 `ALREADY_EXISTS` | 导入任务重启后可以重调；切换前最后一次同步要能进主线 |
-| 导出起点（12.12 第 1 条） | 同一个事务里写 `repos.cutover_seq`，同时把 `last_exported_seq`、`last_exported_sha` 设成快照的版本号和源仓头提交。导出从快照之后开始，第一个导出提交的父提交就是源仓头提交 | 第 12.4 节"第一次导出的父提交 = 导入快照对应的源仓头提交"；`core.Bridge` 里没有别的地方能拿到它 |
-| `git_map` 主键冲突（12.12 第 2 条） | **主线快照不记 `git_map`**。源仓头提交只有旧历史线上那一行（关系 1），`/resolve` 和 `git:<提交号>` 落到 `legacy/<仓>@N`；主线这一版对应哪个提交，看 `repos.cutover_seq` 和第一次导出前的 `last_exported_sha`。不加迁移 | 一个提交号只对一个版本，主键不用改；快照的内容和旧历史线头一模一样，落到旧历史线不丢信息。第 12.2 节第 7 步"`git_map` 里记它和源仓头提交一一对应"按这个改 |
-| `.hum/merge.yaml` | 快照带进来的这个文件当场编译（合并规则、保留规则集，规则集的 `source_seq` = 快照版本号），和合入一样；文件写错了回 `INVALID_ARGUMENT`（`ConfigInvalidDetails`），快照不写 | 主线上的规则只从主线上的文件来（6.13）；导入不绕过 D30 之外的检查 |
-| 解冻 | 旧历史线解除冻结（快照写完 = 导入完成）。之后再调 `EnsureLegacyRef` 不会再冻结 | 第 12.2 节、第 12.8 节"导入中"只到快照为止 |
-| 还没做的 | 导入期间主线上这个前缀没有设成只读（第 12.8 节表里写"导入中，只读"），靠快照把多出来的改动删掉；`repos.remote_url`、`default_branch` 没有地方传进来，还是空的 | 要设只读得等 `repos.mode` 有"导入中"这个状态（12.8 说用新迁移加）|
+| What it writes | One changeset of kind = import on the mainline that makes the content under this repo prefix exactly equal to the legacy line head: what the legacy line head has is added or changed to match, and anything extra under this prefix on the mainline is deleted (the same applies if someone wrote to this prefix on the mainline during import). The author is the calling admin key, `actor_kind = 4`. Sends `changeset.merged` (`kind = import`, `draft = null`) and writes the ops log entry `import.snapshot` | Section 12.2 step 7; everything on the mainline must be visible to subscribers |
+| Head commit | The commit hash passed in must be the commit matching the legacy line head (`git_map` relation 1), otherwise `INVALID_ARGUMENT`; when the mainline is frozen, `FROZEN` | A snapshot can only be taken of the fully imported head |
+| Repeated calls | Already snapshotted: if the legacy line head equals what is under this prefix on the mainline, return that changeset directly; if the legacy line got new imported commits (the final sync in section 12.8 step 3) and the mainline has not moved since the snapshot, take another snapshot and update `cutover_seq` and the export starting point; if the mainline has moved, return `ALREADY_EXISTS` (another snapshot would overwrite what was written in hum); if what is passed in is not the legacy line head, also `ALREADY_EXISTS` | The import job can call it again after a restart; the final sync before cutover must be able to reach the mainline |
+| Export starting point (12.12 item 1) | In the same transaction, write `repos.cutover_seq` and set `last_exported_seq` and `last_exported_sha` to the snapshot's seq and the source repo head commit. Export starts after the snapshot, and the first exported commit's parent is the source repo head commit | Section 12.4 "the parent on first export = the source repo head commit matching the import snapshot"; there is no other place in `core.Bridge` to get it |
+| `git_map` primary key conflict (12.12 item 2) | **The mainline snapshot gets no `git_map` row**. The source repo head commit has only its legacy line row (relation 1), and `/resolve` and `git:<commit hash>` land on `legacy/<repo>@N`; which commit this mainline version maps to is found from `repos.cutover_seq` and `last_exported_sha` before the first export. No migration needed | One commit hash maps to one version, so the primary key need not change; the snapshot's content is identical to the legacy line head, so landing on the legacy line loses nothing. Section 12.2 step 7's "`git_map` records it as one-to-one with the source repo head commit" is changed accordingly |
+| `.hum/merge.yaml` | If the snapshot brings in this file, it is compiled on the spot (merge rules, retention rule set, with the rule set's `source_seq` = the snapshot's seq), the same as on merge; if the file is invalid, return `INVALID_ARGUMENT` (`ConfigInvalidDetails`) and the snapshot is not written | Mainline rules come only from files on the mainline (6.13); import does not bypass checks beyond D30 |
+| Unfreeze | The legacy line is unfrozen (snapshot written = import done). Calling `EnsureLegacyRef` again afterwards does not freeze it again | Sections 12.2 and 12.8: "Importing" lasts only until the snapshot |
+| Not done yet | During import, this prefix on the mainline is not made read-only (the table in section 12.8 says "Importing, read-only"); the snapshot deletes any extra changes instead; `repos.remote_url` and `default_branch` have no way to be passed in and stay empty | Making it read-only must wait until `repos.mode` has an "Importing" state (12.8 says to add it with a new migration) |
 
-### 记下导出进度：`RecordExport`
+### Recording export progress: `RecordExport`
 
-| 事 | 做法 | 为什么 |
+| Item | Approach | Why |
 |---|---|---|
-| 写什么 | 一个事务里写 `git_map`（关系 3）、`export_trees`、`repos.last_exported_seq`（= `SkippedThrough`，至少是这个提交的版本号）和 `last_exported_sha` | 第 12.4 节第 7 步 |
-| 目录怎么对上（12.12 第 4 条） | `ChangedTrees` 的键是以 `/` 结尾的目录路径（`/<仓>/` 是根），核心换成 `dir_id`；不在这个仓下、或从没登记过的目录回 `INVALID_ARGUMENT`。`ChangedTrees` 里没有根、`RootTreeSHA` 不为空时，根那一行按 `RootTreeSHA` 更新 | 表里是 `dir_id`，git 桥只知道路径 |
-| 目录删光了 | 树哈希给全零、或 `TreeEntries` 里这个目录给 0，就删掉那一行 | `ExportRecord` 原来没法说"删掉这行"；不加字段，用约定 |
-| 只前进、不产生提交 | `CommitSHA` 全零 = 只记进度：`SkippedThrough` 之前的变更集都看过了、没出提交（D31），只更新 `last_exported_seq` | 跳过的变更集不记 `git_map` |
-| 重复记、往回记 | 同一个提交在同一个版本号上已经记过：再记一次不报错；如果进度已经过了它（远端落后、补推旧提交），什么都不改。同一个提交号已经对着别的版本或别的关系（比如导入的旧提交）回 `ALREADY_EXISTS`；没记过的提交、版本号不在进度之后回 `INVALID_ARGUMENT`；`SkippedThrough` 超过主线头也回 `INVALID_ARGUMENT` | 进度永远不往回走；12.12"远端落后、或推了没记上"那一行要能重放 |
-| 导出规则版本（12.12 第 4 条） | `ExportRecord` 加了 `RuleVersion`（0 当 1）。第一次记的时候写进 `repos.export_rule_version`，之后版本不一样回 `INVALID_ARGUMENT` | 第 12.4 节"规则一旦用过就冻结" |
-| 没存的 | `Pushed` 没有列可存，核心不记（推没推看 `bridge_jobs.result`）；`export_trees` 由核心存，但 `core.Bridge` 还没有读它的方法，git 桥每次从区间表重算起点（12.12） | 需要的时候再加读方法 |
+| What it writes | In one transaction, write `git_map` (relation 3), `export_trees`, `repos.last_exported_seq` (= `SkippedThrough`, at least this commit's seq) and `last_exported_sha` | Section 12.4 step 7 |
+| Matching directories (12.12 item 4) | `ChangedTrees` is keyed by directory paths ending in `/` (`/<repo>/` is the root), which the core translates to `dir_id`; directories outside this repo or never registered return `INVALID_ARGUMENT`. When `ChangedTrees` has no root and `RootTreeSHA` is not empty, the root row is updated from `RootTreeSHA` | The table has `dir_id`, and the git bridge only knows paths |
+| Directory deleted entirely | An all-zero tree hash, or 0 for this directory in `TreeEntries`, deletes that row | `ExportRecord` had no way to say "delete this row"; no new field, just a convention |
+| Advance without a commit | `CommitSHA` all zero = record progress only: changesets up to `SkippedThrough` have been seen and produced no commit (D31); only `last_exported_seq` is updated | Skipped changesets get no `git_map` row |
+| Repeated or backward records | The same commit already recorded at the same seq: recording it again is not an error; if progress has already passed it (remote behind, pushing old commits again), nothing changes. The same commit hash already recorded against another version or another relation (e.g. an imported old commit) returns `ALREADY_EXISTS`; a commit never recorded whose seq is not after the progress returns `INVALID_ARGUMENT`; `SkippedThrough` beyond the mainline head also returns `INVALID_ARGUMENT` | Progress never moves backward; the 12.12 row "remote behind, or pushed but not recorded" must be replayable |
+| Export rule version (12.12 item 4) | `ExportRecord` gets `RuleVersion` (0 treated as 1). The first record writes it to `repos.export_rule_version`; a different version later returns `INVALID_ARGUMENT` | Section 12.4 "rules are frozen once used" |
+| Not stored | `Pushed` has no column to store it, so the core does not record it (whether it was pushed is in `bridge_jobs.result`); `export_trees` is stored by the core, but `core.Bridge` has no method to read it yet, so the git bridge recomputes the starting point from the interval table every time (12.12) | Add a read method when needed |

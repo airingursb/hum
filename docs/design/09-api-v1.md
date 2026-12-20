@@ -1,88 +1,88 @@
-# 九、接口 v1
+# 9. API v1
 
-humd 对外只有一套 HTTP + JSON 接口，命令行 `hum`、本机 MCP 服务 `hum mcp`、以后的网页、各接入方的对接件都调这一套，没有走后门的私有接口。接口定义的源头是仓里的 `api/openapi.yaml`（OpenAPI：一种描述 HTTP 接口的标准格式），周六上午三人一起定，之后改要三人都同意。下面是这一节的说明和例子，字段、错误码以 `api/openapi.yaml` 和 `docs/errors.md` 为准；几处起草时没对齐的地方怎么定的，见 `docs/DECISIONS.md`（下文写作「见 Dx」）。
+humd exposes a single HTTP + JSON API. The `hum` CLI, the local MCP server `hum mcp`, the future web UI, and every adopter's adapter all call this same API; there are no private back-door endpoints. The source of truth for the API definition is `api/openapi.yaml` in the repo (OpenAPI: a standard format for describing HTTP APIs), defined by all three of us on Saturday morning; later changes need all three to agree. Below are this section's explanations and examples; for fields and error codes, `api/openapi.yaml` and `docs/errors.md` win. For how the few points that were out of sync during drafting were settled, see `docs/DECISIONS.md` (written below as "see Dx").
 
-hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别的前缀下（比如 `/api/code/v1/*`），在网关上转到 humd 的 `/api/v1/*` 就行，要不要在接入方自己的接口登记处登记是接入方的事（第十五节）。
+hum's API lives under `/api/v1`. An adopter that wants to expose it under a different prefix on its own gateway (e.g. `/api/code/v1/*`) just forwards to humd's `/api/v1/*` at the gateway; whether to register it in the adopter's own API registry is the adopter's business (section 15).
 
-## 9.1 通用约定
+## 9.1 General conventions
 
-| 事 | 约定 | 为什么 |
+| Topic | Convention | Why |
 |---|---|---|
-| 前缀 | 所有接口挂在 `/api/v1` 下；健康检查 `/healthz`、`/readyz` 不带前缀、不要钥匙 | 根路径留给以后的网页和服务端 MCP（`/mcp`） |
-| 身份 | 请求头 `Authorization: Bearer hum_…`。钥匙明文是 `hum_` 加 43 个 base64url 字符（32 字节随机数）；服务端只存整串明文的 sha256，不存明文；另有一个和明文无关的钥匙号 `k_<ULID>`（ULID：一种按时间排序的 26 位 ID），日志和操作记录里用它指代钥匙。不缓存，每个请求查一次库，吊销下一个请求就生效（见 D4）。钥匙的种类（人用的长期钥匙、短期会话钥匙、后台程序的长期服务钥匙、构建用钥匙）、范围和怎么签发见第十三节 | 来源（人、会话、模型、工单）只从钥匙里取，请求头里自报的不信；明文里不放钥匙号，日志里打出钥匙号不会泄露明文 |
-| 格式 | 请求和返回都是 UTF-8 的 JSON。内容哈希一律写成 `sha256:<64 位十六进制>`；git 提交号是 40 位十六进制；时间一律 RFC 3339、UTC，精确到秒；只有 `GET /audit` 的 `at` 写到微秒，和哈希链里算哈希用的精度一致（D18），客户端拿返回的字段就能自己重算 | 带前缀是为了以后换哈希算法时不歧义 |
-| 路径 | 统一命名空间里的绝对路径，以 `/` 开头（比如 `/hum/docs/a.md`）；目录前缀以 `/` 结尾。服务端收到后先转成 Unicode NFC 再处理，返回的是转换后的路径，规则见 10.4。命令行可以接受相对写法（`docs/`），自己补成 `/<当前仓>/docs/`（见 D23） | macOS 文件名是 NFD，不统一会出现「看着一样的两个文件」 |
-| 仓 | 仓 = 命名空间里的一个顶层目录 `/<名字>/`，在 `repos` 表里登记。所有写入的路径都必须落在某个登记过的仓下面，否则 400 `INVALID_PATH`（`reason: outside_repo`）。v0.1 只允许一层（见 D2） | git 导入导出按仓做，「一个 git 仓 = 一个顶层目录」最简单 |
-| 版本写法 | 凡是收版本的参数（`ref`、`from`、`to`、`base`）v0.1 认这几种：`main`（主线最新）、`main@123456`、`legacy/<仓>` 和 `legacy/<仓>@88`（导入的旧历史线）、`draft/d_01JF…`（草稿最新修订）和 `draft/d_01JF…@r3`、`git:<7～40 位提交号>`（按对照表换成变更集，见第十二节）。`main-green`（绿线：最近一个通过检查的主线版本）、`tag/*`、`release/*` 是以后的写法，v0.1 传了回 400 `INVALID_ARGUMENT`，不悄悄退回主线（见 D3） | 版本号一直往上加，一眼看出新旧；传了不认的名字就报错，免得 agent 以为对着绿线写、其实对着最新主线 |
-| 读到的版本 | 凡是按 `main`、`draft/d_…` 这种会动的名字读，响应头都带实际读到的版本：主线是 `X-Hum-Seq: 123456`，草稿是 `X-Hum-Draft-Rev: 3`；返回体里也有 `seq`（和 `draft_rev`）字段。客户端接下来的读用 `main@123456` | 保证一次任务里看到的是同一个版本 |
-| 幂等 | 写接口必须带 `Idempotency-Key` 头，重放的响应带 `Idempotent-Replayed: true`；规则和例外见 9.6 | agent 超时重试很常见 |
-| 请求号 | 每个响应都带 `X-Request-Id`，错误返回体里的 `request_id` 和它一样，查日志用 | — |
-| 客户端版本 | 客户端带 `User-Agent: hum/0.1.0 (…)`；服务端在响应头 `Hum-Server-Version` 回自己的版本 | 出问题时知道是哪一版对哪一版 |
+| Prefix | All endpoints live under `/api/v1`; health checks `/healthz` and `/readyz` have no prefix and need no key | The root path is kept for the future web UI and server-side MCP (`/mcp`) |
+| Identity | Request header `Authorization: Bearer hum_…`. The plaintext key is `hum_` plus 43 base64url characters (32 random bytes); the server stores only the sha256 of the full plaintext, never the plaintext; there is also a key ID `k_<ULID>` unrelated to the plaintext (ULID: a time-sortable 26-character ID), used to refer to the key in logs and the audit log. No caching: every request hits the database, so a revocation takes effect on the next request (see D4). Key kinds (long-lived person keys, short-lived session keys, long-lived service keys for background programs, build keys), scope and issuance are in section 13 | Provenance (person, session, model, ticket) comes only from the key; self-reported request headers are not trusted; the plaintext does not contain the key ID, so logging the key ID never leaks the plaintext |
+| Format | Requests and responses are UTF-8 JSON. Content hashes are always written as `sha256:<64 hex digits>`; git commit IDs are 40 hex digits; times are always RFC 3339, UTC, to the second; only `at` in `GET /audit` goes to microseconds, matching the precision used to compute hashes in the hash chain (D18), so clients can recompute from the returned fields | The prefix avoids ambiguity if the hash algorithm changes later |
+| Paths | Absolute paths in the unified namespace, starting with `/` (e.g. `/hum/docs/a.md`); directory prefixes end with `/`. The server normalizes to Unicode NFC before processing and returns the normalized path; rules in 10.4. The CLI accepts relative forms (`docs/`) and expands them to `/<current repo>/docs/` itself (see D23) | macOS file names are NFD; without normalization you get "two files that look identical" |
+| Repos | A repo = a top-level directory `/<name>/` in the namespace, registered in the `repos` table. Every written path must fall under a registered repo, otherwise 400 `INVALID_PATH` (`reason: outside_repo`). v0.1 allows one level only (see D2) | git import and export work per repo; "one git repo = one top-level directory" is simplest |
+| Version syntax | Every parameter that takes a version (`ref`, `from`, `to`, `base`) accepts these forms in v0.1: `main` (latest mainline), `main@123456`, `legacy/<repo>` and `legacy/<repo>@88` (imported legacy line), `draft/d_01JF…` (latest draft rev) and `draft/d_01JF…@r3`, `git:<7–40 digit commit ID>` (mapped to a changeset via the mapping table, see section 12). `main-green` (green line: the latest mainline version that passed checks), `tag/*` and `release/*` are future forms; in v0.1 they return 400 `INVALID_ARGUMENT` instead of silently falling back to mainline (see D3) | Seqs only go up, so newer vs. older is obvious at a glance; an unrecognized name is an error, so an agent never thinks it is writing against the green line when it is actually on latest mainline |
+| Version read | Whenever you read by a moving name like `main` or `draft/d_…`, the response header carries the version actually read: `X-Hum-Seq: 123456` for mainline, `X-Hum-Draft-Rev: 3` for drafts; the body also has `seq` (and `draft_rev`). Later reads by the client use `main@123456` | Guarantees a task sees one consistent version |
+| Idempotency | Write endpoints must carry an `Idempotency-Key` header; replayed responses carry `Idempotent-Replayed: true`; rules and exceptions in 9.6 | Agents retry on timeout all the time |
+| Request ID | Every response carries `X-Request-Id`; `request_id` in error bodies matches it, for log lookup | — |
+| Client version | Clients send `User-Agent: hum/0.1.0 (…)`; the server returns its own version in the `Hum-Server-Version` response header | When something breaks, you know which version talked to which |
 
-## 9.2 全部接口
+## 9.2 All endpoints
 
-路径省略了 `/api/v1` 前缀（健康检查本来就不带）。「要什么权限」指钥匙上要有的操作，取值是 `read`（读）、`write`（写）、`merge`（合入）、`admin`（管理）、`issue`（签发钥匙），这五种 v0.1 就生效；`review`（评审）、`attest`（挂验证证据）、`act_for`（替别人做）先预留（见 D6）。另外还要路径落在钥匙的路径范围里、目录权限也允许（第十三节）。「v0.1」一列：「有」是这个周末做，「后面」是 v0.1 之后（第二十节）。
+Paths omit the `/api/v1` prefix (health checks never had it). "Permission" means the op the key must have, one of `read`, `write`, `merge`, `admin`, `issue` (issue keys); these five are in effect in v0.1; `review`, `attest` (attach attestations) and `act_for` (act on behalf of others) are reserved (see D6). In addition, the path must fall within the key's path scope and directory permissions must allow it (section 13). The "v0.1" column: "Yes" is built this weekend, "Later" is after v0.1 (section 20).
 
-| 类 | 方法和路径 | 做什么 | 要什么权限 | v0.1 |
+| Category | Method and path | What it does | Permission | v0.1 |
 |---|---|---|---|---|
-| 读 | `GET /refs` | 列出各条线（主线、发布线、旧历史线）和它们的头版本、头哈希、冻结没有 | read | 有（只有 `main` 和 `legacy/<仓>` 线） |
-| 读 | `GET /tree` | 列目录。参数 `ref`、`path`（以 `/` 结尾；`/` 列出各仓）、`depth`（默认 1，上限 8）、`cursor`、`limit`。返回名字、类型、内容哈希、大小、权限位。没权限的子目录直接不出现 | read | 有 |
-| 读 | `GET /files` | 读单个文件。参数 `ref`、`path`、`lines`（可选，按行区间读，可以多段，比如 `10-40,80-`，见 D17）、`hints`（默认带活跃改动提示）。文本文件内容放 `content`，二进制放 `content_b64`，超过 1 MB 的给 5 分钟有效的下载地址 `download_url` | read | 有 |
-| 读 | `POST /files:batchGet` | 批量读：`{ref, files: [{path, lines?}], hints?}`，一次最多 100 个文件（初值）。只读的 POST，不用幂等键。不存在的文件回 `exists: false`；有一个路径在钥匙范围外，整个请求回 `PATH_FORBIDDEN` | read | 有 |
-| 读 | `GET /diff` | 两个版本之间某个前缀下每个路径的净改动。参数 `from`（不含）、`to`（含）、`prefix`、`format`（`files` 只列文件 / `unified` 带逐行 diff） | read | 有 |
-| 读 | `GET /changesets/{seq}` | 一个变更集的元数据（说明、来源、评审快照）、改了哪些文件、对应的 git 提交号。参数 `ref` 默认 `main`：线名里有斜杠（`legacy/hum`），放进路径要转义，所以放查询参数（见 D16） | read（只列有权限的文件） | 有 |
-| 读 | `GET /history` | 某个文件的改动历史，新的在前。参数 `path`、`ref`、`expand`、`cursor`、`limit`。跨过导入快照自动接上旧历史线（第十二节）；每条带会话号和工单号。v0.1 只做主线上的单个文件 | read | 有 |
-| 读 | `GET /blame` | 逐行来源：每行最后是哪个变更集、哪个会话、哪张单改的 | read | 后面 |
-| 读 | `GET /resolve` | 旧 git 提交号换变更集。参数 `repo`（仓名）、`git`（提交号，至少 7 位，在仓里要唯一） | read | 有 |
-| 读 | `GET /active-changes` | 活跃改动提示：给一组路径或前缀（`paths`，逗号分隔，最多 100 个），返回哪些进行中的草稿也在改它们；`exclude_draft` 排除自己的草稿（9.5） | read | 有 |
-| 读 | `GET /retention` | 查一个路径的保留策略（6.13）。参数 `path`、`ref`（默认 `main`）。返回：匹配的是哪个仓、哪一条（`pattern`、`keep_versions`、`keep_days`、`export`）、这套规则从第几版起生效（`rule_set_seq`）；最早还能读的版本 `oldest_kept`；被回收过几段、合计几次改动（v0.1 都是 0）。没匹配任何策略时返回 `{"path": …, "keep": "all"}`。命令行 `hum retention show <路径>` | read | 有（回收作业在 v0.2，v0.1 的 `oldest_kept` 就是这个路径的第一版） |
-| 读 | `GET /snapshots` | 某前缀最近的快照包（某个版本下这个前缀所有文件打成的一个压缩包）的下载地址，给沙箱和构建用 | read | 后面 |
-| 上传 | `POST /drafts/{id}/uploads:check` | 给一组 `{path, sha256, size}`，回每一个要不要上传（`need`）。只读的 POST，不用幂等键；钥匙要对每个路径有写权限。只按这个草稿回答，不跨草稿回答「服务端有没有这份内容」，防止拿哈希去探别人仓里有没有某个文件（见 D12、第十三节）。v0.1 只有一个保密级别，照实回答；以后受限目录永远回「请上传」 | write | 有 |
-| 上传 | `PUT /drafts/{id}/uploads/{sha256}` | 上传一份内容到这个草稿的暂存区（流式，100 MB 以内，必须带 `Content-Length`）。服务端边收边算哈希，对不上回 `HASH_MISMATCH`、什么都不留。按内容寻址，不用幂等键，同样内容再传一遍回 200。合入时才变成全局内容；草稿放弃时暂存区一起清掉 | write | 有 |
-| 上传 | `POST /blobs/{sha256}:uploadUrl` | 100 MB 以上：签 5 分钟的分片直传地址，直传对象存储的暂存区，传完服务端读回校验 | write | 后面 |
-| 草稿 | `POST /drafts` | 开草稿：声明路径范围、基线、标题、工单；可选叠在别的草稿上（最多叠 4 层）。返回里带活跃改动提示 | write | 有（叠草稿周日做） |
-| 草稿 | `GET /drafts` | 列草稿，最近有动静的在前。参数 `owner`（不填是自己的）、`state`（不填是没结束的）、`prefix`、`cursor`、`limit` | read | 有 |
-| 草稿 | `GET /drafts/{id}` | 草稿详情：状态、修订号、基线、路径范围、改了哪些文件、未解决的冲突个数、`merged_seq`、`merged_unchanged`。草稿主人、对草稿全部路径有 `merge` 的钥匙能看 | read | 有 |
-| 草稿 | `GET /drafts/{id}/diff` | 草稿某个修订相对基线（或相对更早的修订）的改动。参数 `rev`、`against`（`base` / `r2`）、`format` | read | 有 |
-| 草稿 | `GET /drafts/{id}/conflicts` | 还没解决的冲突，和 `MERGE_CONFLICT` 的 `details` 是同一个对象；没有冲突时列表为空。命令行 `hum conflicts` 用（见 D15） | read | 有 |
-| 草稿 | `POST /drafts/{id}/changes` | 往草稿里写一批改动，生成新修订（9.4） | write | 有 |
-| 草稿 | `POST /drafts/{id}/scope` | 扩大或缩小声明的路径范围（`add`、`remove`，带 `expected_rev`），会重新查钥匙、重新给提示；不生成新修订。去掉的前缀里还有改过的文件回 `INVALID_ARGUMENT` | write | 有 |
-| 草稿 | `POST /drafts/{id}/rebase` | 把基线挪到新版本（命令行叫 `hum sync`；`to` 默认 `main`）：能合的合掉；合不上的记成冲突，新修订照样写下、草稿变成「有冲突」，返回 409 `MERGE_CONFLICT` | write | 有 |
-| 草稿 | `POST /drafts/{id}/resolve` | 解决冲突：每个路径选一种方式，`draft`（用草稿自己的）/ `target`（用要合进去的那一边的，等于放弃草稿在这个路径上的改动）/ `content`（直接给解好的内容）。生成一个新修订；冲突都解完草稿回到「打开」（见 D9） | write | 有 |
-| 草稿 | `POST /drafts/{id}/merge` | 合入（命令行叫 `hum submit`）：带上要合的修订号；规则满足就直接合（第七节的合入算法）。钥匙没有 `merge` 回 403 `MERGE_NOT_ALLOWED`，草稿不变（见 D11） | merge | 有 |
-| 草稿 | `POST /drafts/{id}/abandon` | 放弃草稿（30 天内能恢复） | write（只能放弃自己的；`admin` 可以放弃别人的） | 有 |
-| 草稿 | `POST /drafts/{id}/restore` | 恢复被放弃或过期的草稿（关闭后 30 天内）。基线不变，冲突到合入或同步时再出来 | write | 有 |
-| 草稿 | `POST /drafts/{id}/fork` | 从这个草稿的某个修订派生一个平行草稿（想试两种做法时用） | write | 后面 |
-| 草稿 | `POST /drafts/{id}/children` | 开子草稿：子草稿合入时合进父草稿，不进主线 | write | 后面 |
-| 草稿 | `POST /drafts/{id}/fold` | 把子草稿收回父草稿 | write | 后面 |
-| 草稿 | `POST /drafts/{id}/attestations` | 挂验证证据：跑了什么检查、在哪个基线上、结果和链接，绑在（草稿、修订、基线版本）上 | attest（CI 的服务钥匙） | 后面 |
-| 直接写 | `POST /commit` | 后台程序一次请求完成写入：建临时草稿 → 写入 → 按规则自动放行 → 合入 | write + merge，且规则允许免评审 | 后面 |
-| 直接写 | `POST /revert` | 给指定变更集生成回滚草稿 | write | 后面 |
-| 评审 | `POST /drafts/{id}/approvals` | 批准或要求修改，绑定修订号和当时那些文件的内容哈希 | review | 后面 |
-| 评审 | `GET /drafts/{id}/review-status` | 还差谁批、哪些文件规则自动放行、缺哪些验证证据 | read | 后面 |
-| 管理 | `POST /repos` | 建仓（仓 = 命名空间里的一个顶层目录，带合并方式、权限这些配置，见第五节和 D2）。建仓不建目录，第一次合入文件时才出现；重名回 409 `ALREADY_EXISTS` | admin | 有 |
-| 管理 | `GET /repos` | 列出钥匙能读的仓 | read | 有 |
-| 管理 | `GET /whoami` | 当前这把钥匙的信息（不带明文）；`hum key show` 不带钥匙号时用 | 不要额外权限 | 有 |
-| 管理 | `POST /keys` | 签发钥匙：路径要被自己的路径覆盖、操作是自己操作的子集、过期不晚于自己。明文只在这次返回里出现一次。会话钥匙要带 `agent_session` 和 `expires_in`（建议最长 12 小时）。第一把管理员钥匙不走接口，在服务器上跑 `humd bootstrap` 打出（见 D7） | issue | 有 |
-| 管理 | `GET /keys` | 列出自己签的钥匙（`admin` 看全部），从不带明文 | issue | 有 |
-| 管理 | `GET /keys/{id}` | 看一把钥匙（不带明文）。钥匙自己、签发链上的人、`admin` 能看 | 不要额外权限 | 有 |
-| 管理 | `DELETE /keys/{id}` | 吊销这把钥匙和它签出的所有钥匙，下一个请求就生效。签发链上的人、`admin` 能吊销 | issue | 有 |
-| 管理 | `POST /imports`、`GET /imports/{id}` | 从一个 git 仓导入全部历史（后台任务），查进度和校验结果。服务端自己去拉，只收它访问得到的地址（https 或服务器上的路径），拉取凭据放部署配置、不从接口传（见 D22） | admin | 有 |
-| 管理 | `POST /exports`、`GET /exports/{id}` | 把某个仓的主线确定性地导出成 git 提交并推到指定远端（后台任务），查进度。推送凭据同样放部署配置 | admin | 有 |
-| 管理 | `GET /mounts` | 各挂载（命名空间前缀 ↔ 外部 git 仓）的模式：影子 / 主 / 冻结，导出落后多少 | admin | 后面 |
-| 管理 | `POST /refs/{name}:freeze`、`:unfreeze` | 冻结、解冻一条线（切换窗口、事故） | admin | 后面 |
-| 管理 | `GET /audit` | 按编号往后翻操作记录（参数 `after`、`principal`、`action`、`limit`） | admin | 有 |
-| 管理 | `POST /audit:verify` | 从头重算操作记录的哈希链和各条线的变更集链，报出第一条对不上的。只读的 POST，不用幂等键 | admin | 有 |
-| 管理 | `POST /admin/purge` | 彻底删除某份内容（第十三节） | admin | 后面 |
-| 健康 | `GET /healthz`、`GET /readyz` | 活着没有；PG 和对象存储连得上没有 | 不要钥匙 | 有 |
-| 订阅 | `GET /events` | 按编号拉事件（`after`），长轮询（`wait` 最长 60 秒）；可按类型、前缀过滤（第十五节） | read（只给有权限路径上的事件） | 有 |
-| 订阅 | `POST /webhooks`、`GET /webhooks`、`DELETE /webhooks/{id}` | 注册、列出、删除推送地址；推送带签名（签名密钥只在注册时返回一次），失败会重试 | admin | 有 |
+| Read | `GET /refs` | List the lines (mainline, release lines, legacy lines) with their head version, head hash, and whether frozen | read | Yes (only `main` and `legacy/<repo>` lines) |
+| Read | `GET /tree` | List a directory. Parameters `ref`, `path` (ending with `/`; `/` lists the repos), `depth` (default 1, max 8), `cursor`, `limit`. Returns name, type, content hash, size, mode. Subdirectories without permission simply do not appear | read | Yes |
+| Read | `GET /files` | Read one file. Parameters `ref`, `path`, `lines` (optional, read by line ranges, multiple ranges allowed, e.g. `10-40,80-`, see D17), `hints` (active-change hints on by default). Text file content goes in `content`, binary in `content_b64`; over 1 MB you get a `download_url` valid for 5 minutes | read | Yes |
+| Read | `POST /files:batchGet` | Batch read: `{ref, files: [{path, lines?}], hints?}`, up to 100 files at a time (initial value). A read-only POST, no Idempotency-Key needed. Missing files return `exists: false`; if any path is outside the key's scope, the whole request returns `PATH_FORBIDDEN` | read | Yes |
+| Read | `GET /diff` | Net change per path under a prefix between two versions. Parameters `from` (exclusive), `to` (inclusive), `prefix`, `format` (`files` lists files only / `unified` includes line diffs) | read | Yes |
+| Read | `GET /changesets/{seq}` | A changeset's metadata (message, provenance, review snapshot), which files it changed, and the matching git commit ID. Parameter `ref` defaults to `main`: line names contain slashes (`legacy/hum`) that would need escaping in the path, so it is a query parameter (see D16) | read (lists only files you have permission for) | Yes |
+| Read | `GET /history` | A file's change history, newest first. Parameters `path`, `ref`, `expand`, `cursor`, `limit`. Crosses the import snapshot automatically into the legacy line (section 12); each entry carries the session ID and ticket. v0.1 does single files on mainline only | read | Yes |
+| Read | `GET /blame` | Per-line origin: which changeset, session and ticket last changed each line | read | Later |
+| Read | `GET /resolve` | Map an old git commit ID to a changeset. Parameters `repo` (repo name), `git` (commit ID, at least 7 digits, unique within the repo) | read | Yes |
+| Read | `GET /active-changes` | Active-change hints: given a set of paths or prefixes (`paths`, comma-separated, up to 100), return which in-progress drafts are also changing them; `exclude_draft` excludes your own draft (9.5) | read | Yes |
+| Read | `GET /retention` | Look up the retention for a path (6.13). Parameters `path`, `ref` (default `main`). Returns: which repo and which rule matched (`pattern`, `keep_versions`, `keep_days`, `export`), the version this rule set took effect from (`rule_set_seq`); the oldest still-readable version `oldest_kept`; how many ranges and how many changes in total have been pruned (all 0 in v0.1). With no matching rule it returns `{"path": …, "keep": "all"}`. CLI: `hum retention show <path>` | read | Yes (the prune job is in v0.2; in v0.1 `oldest_kept` is the path's first version) |
+| Read | `GET /snapshots` | Download URL for the latest snapshot bundle of a prefix (all files under the prefix at a version, packed into one archive), for sandboxes and builds | read | Later |
+| Upload | `POST /drafts/{id}/uploads:check` | Given a list of `{path, sha256, size}`, say for each whether it needs uploading (`need`). A read-only POST, no Idempotency-Key needed; the key needs write permission on every path. Answers only for this draft, never across drafts about "does the server have this content", to stop anyone probing by hash whether a file exists in someone else's repo (see D12, section 13). v0.1 has only one confidentiality level and answers truthfully; later, restricted directories always answer "please upload" | write | Yes |
+| Upload | `PUT /drafts/{id}/uploads/{sha256}` | Upload one piece of content into this draft's staging area (streamed, up to 100 MB, `Content-Length` required). The server hashes as it receives; on mismatch it returns `HASH_MISMATCH` and keeps nothing. Content-addressed, so no Idempotency-Key; uploading the same content again returns 200. It becomes global content only on merge; abandoning the draft clears the staging area too | write | Yes |
+| Upload | `POST /blobs/{sha256}:uploadUrl` | Over 100 MB: sign a 5-minute multipart direct-upload URL into the object storage staging area; the server reads it back to verify afterwards | write | Later |
+| Drafts | `POST /drafts` | Open a draft: declare path scope, base, title, ticket; optionally stack on another draft (up to 4 levels). The response includes active-change hints | write | Yes (stacked drafts on Sunday) |
+| Drafts | `GET /drafts` | List drafts, most recently active first. Parameters `owner` (default: your own), `state` (default: not closed), `prefix`, `cursor`, `limit` | read | Yes |
+| Drafts | `GET /drafts/{id}` | Draft details: state, draft rev, base, path scope, changed files, number of unresolved conflicts, `merged_seq`, `merged_unchanged`. Visible to the draft owner and to keys with `merge` on all the draft's paths | read | Yes |
+| Drafts | `GET /drafts/{id}/diff` | Changes in a draft rev relative to the base (or an earlier rev). Parameters `rev`, `against` (`base` / `r2`), `format` | read | Yes |
+| Drafts | `GET /drafts/{id}/conflicts` | Unresolved conflicts, the same object as the `details` of `MERGE_CONFLICT`; an empty list when there are none. Used by the CLI's `hum conflicts` (see D15) | read | Yes |
+| Drafts | `POST /drafts/{id}/changes` | Write a batch of changes into the draft, producing a new draft rev (9.4) | write | Yes |
+| Drafts | `POST /drafts/{id}/scope` | Widen or narrow the declared path scope (`add`, `remove`, with `expected_rev`); re-checks the key and re-issues hints; does not create a new draft rev. Removing a prefix that still has changed files returns `INVALID_ARGUMENT` | write | Yes |
+| Drafts | `POST /drafts/{id}/rebase` | Move the base to a new version (CLI: `hum sync`; `to` defaults to `main`): what merges cleanly is merged; what does not is recorded as conflicts, the new draft rev is still written, the draft becomes "conflicted", and 409 `MERGE_CONFLICT` is returned | write | Yes |
+| Drafts | `POST /drafts/{id}/resolve` | Resolve conflicts: pick one strategy per path, `draft` (keep the draft's version) / `target` (take the side being merged into, i.e. drop the draft's change on this path) / `content` (supply resolved content directly). Produces a new draft rev; once all conflicts are resolved, the draft returns to "open" (see D9) | write | Yes |
+| Drafts | `POST /drafts/{id}/merge` | Merge (CLI: `hum submit`): carries the draft rev to merge; merges directly if the rules are met (merge algorithm in section 7). A key without `merge` gets 403 `MERGE_NOT_ALLOWED` and the draft is unchanged (see D11) | merge | Yes |
+| Drafts | `POST /drafts/{id}/abandon` | Abandon a draft (restorable within 30 days) | write (only your own; `admin` can abandon others') | Yes |
+| Drafts | `POST /drafts/{id}/restore` | Restore an abandoned or expired draft (within 30 days of closing). The base is unchanged; conflicts surface at merge or sync time | write | Yes |
+| Drafts | `POST /drafts/{id}/fork` | Fork a parallel draft from a draft rev (for trying two approaches) | write | Later |
+| Drafts | `POST /drafts/{id}/children` | Open a child draft: when the child merges, it merges into the parent draft, not the mainline | write | Later |
+| Drafts | `POST /drafts/{id}/fold` | Fold a child draft back into its parent | write | Later |
+| Drafts | `POST /drafts/{id}/attestations` | Attach an attestation: which check ran, on which base, the result and a link, bound to (draft, draft rev, base version) | attest (CI service key) | Later |
+| Direct write | `POST /commit` | Background programs write in one request: create a temporary draft → write → auto-pass by rules → merge | write + merge, and rules allow skipping review | Later |
+| Direct write | `POST /revert` | Generate a revert draft for a given changeset | write | Later |
+| Review | `POST /drafts/{id}/approvals` | Approve or request changes, bound to the draft rev and the content hashes of the files at that time | review | Later |
+| Review | `GET /drafts/{id}/review-status` | Who still needs to approve, which files auto-pass by rule, which attestations are missing | read | Later |
+| Admin | `POST /repos` | Create a repo (a repo = a top-level directory in the namespace, with config such as merge strategies and permissions; see section 5 and D2). Creating a repo does not create a directory; it appears with the first merged file; a duplicate name returns 409 `ALREADY_EXISTS` | admin | Yes |
+| Admin | `GET /repos` | List repos the key can read | read | Yes |
+| Admin | `GET /whoami` | Info about the current key (no plaintext); used by `hum key show` without a key ID | No extra permission | Yes |
+| Admin | `POST /keys` | Issue a key: its paths must be covered by your own, its ops a subset of yours, its expiry no later than yours. The plaintext appears only once, in this response. Session keys must carry `agent_session` and `expires_in` (proposed maximum 12 hours). The first admin key does not go through the API; run `humd bootstrap` on the server to print it (see D7) | issue | Yes |
+| Admin | `GET /keys` | List keys you issued (`admin` sees all), never with plaintext | issue | Yes |
+| Admin | `GET /keys/{id}` | View one key (no plaintext). Visible to the key itself, anyone up its issuance chain, and `admin` | No extra permission | Yes |
+| Admin | `DELETE /keys/{id}` | Revoke this key and every key it issued, effective on the next request. Anyone up its issuance chain, and `admin`, can revoke | issue | Yes |
+| Admin | `POST /imports`, `GET /imports/{id}` | Import a git repo's full history (background job); check progress and verification results. The server fetches it itself and accepts only addresses it can reach (https or a path on the server); fetch credentials live in deployment config and are never passed through the API (see D22) | admin | Yes |
+| Admin | `POST /exports`, `GET /exports/{id}` | Deterministically export a repo's mainline as git commits and push to a given remote (background job); check progress. Push credentials also live in deployment config | admin | Yes |
+| Admin | `GET /mounts` | Mode of each mount (namespace prefix ↔ external git repo): shadow / primary / frozen, and how far the export lags | admin | Later |
+| Admin | `POST /refs/{name}:freeze`, `:unfreeze` | Freeze or unfreeze a line (cutover windows, incidents) | admin | Later |
+| Admin | `GET /audit` | Page forward through the audit log by ID (parameters `after`, `principal`, `action`, `limit`) | admin | Yes |
+| Admin | `POST /audit:verify` | Recompute the audit log hash chain and each line's changeset chain from the start, reporting the first entry that does not match. A read-only POST, no Idempotency-Key needed | admin | Yes |
+| Admin | `POST /admin/purge` | Purge a piece of content (section 13) | admin | Later |
+| Health | `GET /healthz`, `GET /readyz` | Is it alive; can it reach PG and object storage | No key | Yes |
+| Subscribe | `GET /events` | Pull events by ID (`after`), long polling (`wait` up to 60 seconds); filter by type and prefix (section 15) | read (only events on paths you have permission for) | Yes |
+| Subscribe | `POST /webhooks`, `GET /webhooks`, `DELETE /webhooks/{id}` | Register, list and delete push URLs; pushes are signed (the signing secret is returned only once, at registration); failures are retried | admin | Yes |
 
-## 9.3 读的例子
+## 9.3 Read examples
 
-### 按行区间读一个文件
+### Read a file by line range
 
-agent 往往只要看一个函数，没必要把几千行的文件整份拿回来。按行区间读在服务端切好再返回，很便宜。
+An agent often only needs to look at one function; there is no need to fetch a several-thousand-line file in full. Reading by line range is sliced on the server before returning, so it is cheap.
 
 ```
 GET /api/v1/files?ref=main&path=/hum/internal/merge/diff3.go&lines=10-40
@@ -113,19 +113,19 @@ X-Hum-Seq: 1236
 }
 ```
 
-| 情况 | 返回 |
+| Case | Response |
 |---|---|
-| 不带 `lines` | 整份内容：文本放 `content`，二进制放 `content_b64`；超过 1 MB 的都不带内容，改带 `download_url`（5 分钟有效） |
-| 带 `lines` | 返回 `ranges`，每段带实际的起止行；可以多段（`10-40,80-`，`80-` 表示到文件末尾）。`blob` 永远是整个文件的哈希，可以直接当后面写入的 `base_blob` 用（见 D17） |
-| `lines` 超出文件行数 | 截到最后一行，`to` 回实际的，`truncated: true`；起始行超出就回空内容，不报错 |
-| 二进制文件带 `lines` | 422 `NOT_TEXT` |
-| 行怎么数 | 按 `\n` 分行，从 1 数起；`\r\n` 的 `\r` 留在行尾不去掉（内容按字节原样存） |
-| 没权限 | 普通目录回 403 `PATH_FORBIDDEN`，写清缺哪条权限；受限目录回 404，不暴露存不存在（第十三节） |
-| 要读的版本已被保留策略回收 | 410 `VERSION_PRUNED`，`details` 里带最早还能读的版本（8.6；码先定，回收作业 v0.2 才有） |
+| No `lines` | Full content: text in `content`, binary in `content_b64`; anything over 1 MB has no content and carries `download_url` instead (valid 5 minutes) |
+| With `lines` | Returns `ranges`, each with the actual start and end lines; multiple ranges allowed (`10-40,80-`, where `80-` means to end of file). `blob` is always the hash of the whole file and can be used directly as `base_blob` for a later write (see D17) |
+| `lines` beyond the file's line count | Truncated to the last line, `to` returns the actual value, `truncated: true`; a start line beyond the end returns empty content, not an error |
+| `lines` on a binary file | 422 `NOT_TEXT` |
+| How lines are counted | Split on `\n`, counting from 1; the `\r` of `\r\n` stays at the end of the line (content is stored byte for byte) |
+| No permission | Ordinary directories return 403 `PATH_FORBIDDEN`, stating which permission is missing; restricted directories return 404, revealing nothing about existence (section 13) |
+| The requested version was pruned by retention | 410 `VERSION_PRUNED`, with the oldest still-readable version in `details` (8.6; the code is defined now, the prune job arrives in v0.2) |
 
-内容只能通过「路径 + 版本」拿，没有「按哈希直接下载」的接口：谁都能按哈希取，就等于绕过了目录权限。服务端先确认你对这个路径有读权限、这个路径在这个版本确实是这个哈希，再给内容或签下载地址。客户端本机缓存里已经有这个哈希的，拿到目录清单就够了，不用再下载（第八节）。
+Content can only be fetched by "path + version"; there is no "download by hash" endpoint: if anyone could fetch by hash, that would bypass directory permissions. The server first confirms you have read permission on the path and that the path really has this hash at this version, then returns the content or signs a download URL. If the client's local cache already has the hash, the directory listing is enough and no download is needed (section 8).
 
-### 列目录
+### List a directory
 
 ```
 GET /api/v1/tree?ref=main@1236&path=/hum/internal/&depth=1&limit=200
@@ -144,11 +144,11 @@ GET /api/v1/tree?ref=main@1236&path=/hum/internal/&depth=1&limit=200
 }
 ```
 
-排序按名字的 UTF-8 字节序。`depth` 大于 1 时目录项带 `children`；`depth` 上限初值 8，防止一次把整个仓列出来（估算：初值，按实测调）。游标里记着版本号，翻第二页读的还是第一页那个版本。
+Sorted by the UTF-8 byte order of names. When `depth` is greater than 1, directory entries carry `children`; the `depth` cap starts at 8 to stop listing the whole repo in one go (estimate: initial value, tune by measurement). The cursor records the seq, so page two reads the same version as page one.
 
-## 9.4 写的例子
+## 9.4 Write examples
 
-### 开草稿
+### Open a draft
 
 ```
 POST /api/v1/drafts
@@ -179,13 +179,13 @@ Idempotency-Key: sess-7f3a:turn-4:1
 }
 ```
 
-- `paths` 是这个草稿打算改的路径范围（学 Lit 的「先声明意图」），文件或以 `/` 结尾的目录前缀，不支持通配符，最多 200 个。开的时候就对着钥匙查一遍权限，范围外的路径直接 403，不用等写到一半才发现；也靠它算活跃改动提示。之后往范围外写回 422 `OUT_OF_DRAFT_SCOPE`，要扩范围就再开草稿或用 `hum draft scope --add`（对应 `POST /drafts/{id}/scope`，会重新查权限、重新给提示）。
-- `base` 不填时用主线最新版，`base.requested` 记着客户端要的是什么（没传就是 `main`），`base.seq` 是实际用的版本号。v0.1 没有检查结果，也就没有绿线，传 `main-green` 回 400 `INVALID_ARGUMENT`；v0.2 加绿线时默认值要不要改成绿线再定（见 D3、第二十三节）。
-- `stacked_on` 填另一个草稿号就是叠草稿：基线跟着那个草稿的最新修订走（这时 `base` 不看），那个草稿没合入之前这个草稿不能合入（第七节）。最多叠 4 层。
-- `ticket` 只在钥匙上没带工单号时才用；来源以钥匙为准。
-- 草稿 14 天没有动静就过期（`expires_at`），过期或放弃后 30 天内能恢复。
+- `paths` is the path scope this draft intends to change (learned from Lit's "declare intent first"): files or directory prefixes ending in `/`, no wildcards, up to 200. Permissions are checked against the key at open time, so out-of-scope paths get 403 right away instead of being discovered halfway through writing; active-change hints are also computed from it. Writing outside the scope later returns 422 `OUT_OF_DRAFT_SCOPE`; to widen the scope, open another draft or use `hum draft scope --add` (maps to `POST /drafts/{id}/scope`, which re-checks permissions and re-issues hints).
+- When `base` is omitted, the latest mainline version is used; `base.requested` records what the client asked for (`main` if not given), and `base.seq` is the seq actually used. v0.1 has no check results and therefore no green line, so passing `main-green` returns 400 `INVALID_ARGUMENT`; whether the default should become the green line when v0.2 adds it is decided then (see D3, section 23).
+- Setting `stacked_on` to another draft ID makes a stacked draft: the base follows that draft's latest draft rev (`base` is ignored), and this draft cannot merge until that one has (section 7). Up to 4 levels.
+- `ticket` is used only when the key carries no ticket; provenance comes from the key.
+- A draft expires after 14 days without activity (`expires_at`), and can be restored within 30 days of expiring or being abandoned.
 
-### 往草稿里写
+### Write into a draft
 
 ```
 POST /api/v1/drafts/d_01JFR2K9Q8.../changes
@@ -222,19 +222,19 @@ Idempotency-Key: sess-7f3a:turn-4:2
 }
 ```
 
-| 字段 | 说明 |
+| Field | Description |
 |---|---|
-| `expected_rev` | 我以为草稿现在是第几个修订。不是最新的 → 412 `REV_MISMATCH`，防两个进程同时往一个草稿里写 |
-| `op` | `add` / `modify` / `delete` / `chmod`（只改权限位）。改名 = 删旧路径 + 用 `copy_from` 加新路径，v0.1 不单独做改名操作；改名识别由后台作业事后做 |
-| `base_blob` | 这个路径在草稿当前视图里的内容（草稿里改过就看草稿，没改过就看草稿的基线版本）。`modify`、`delete`、`chmod` 必须带，`add` 不带；对不上 → 409 `BASE_MISMATCH`，`details` 里有每个路径的 `expected` 和 `actual`。这一条保证 agent 不会覆盖它没看过的内容 |
-| `content_b64` / `new_blob` / `copy_from` | `add`、`modify` 三选一给新内容（见 D13）：1 MB 以内可以直接带内容（base64）；更大的先 `PUT /drafts/{id}/uploads/{sha256}` 传进这个草稿的暂存区再引用哈希，引用了没传到这个草稿的 → 422 `BLOB_MISSING`；`copy_from` 是从某个版本的某个文件拷（`{path, version}`） |
-| `mode` | `file` / `exec` / `symlink`（内容是指向的目标）/ `gitlink`（外部子模块，内容是对方的提交号，见第十二节） |
-| `resolve` | 填 `true` 表示这次写入顺便解决这个文件上没解决的冲突（等于 `take: content`） |
-| `message` | 这次修订的说明，可选 |
+| `expected_rev` | The draft rev I think the draft is at. If it is not the latest → 412 `REV_MISMATCH`, which stops two processes writing into one draft at once |
+| `op` | `add` / `modify` / `delete` / `chmod` (mode only). Rename = delete the old path + add the new path with `copy_from`; v0.1 has no separate rename op; rename detection is done afterwards by a background job |
+| `base_blob` | This path's content in the draft's current view (the draft's version if the draft changed it, otherwise the draft's base version). Required for `modify`, `delete`, `chmod`, not for `add`; mismatch → 409 `BASE_MISMATCH`, with `expected` and `actual` for each path in `details`. This guarantees an agent never overwrites content it has not seen |
+| `content_b64` / `new_blob` / `copy_from` | `add` and `modify` give new content in exactly one of these (see D13): up to 1 MB can be inline (base64); larger content is first uploaded with `PUT /drafts/{id}/uploads/{sha256}` into this draft's staging area and then referenced by hash; referencing something not uploaded to this draft → 422 `BLOB_MISSING`; `copy_from` copies a file at some version (`{path, version}`) |
+| `mode` | `file` / `exec` / `symlink` (content is the target) / `gitlink` (external submodule, content is its commit ID, see section 12) |
+| `resolve` | `true` means this write also resolves the unresolved conflict on this file (same as `take: content`) |
+| `message` | Description of this draft rev, optional |
 
-一次最多 1000 个改动（初值）。服务端检查顺序（任何一步不过就整批拒，不会只写进一半）：钥匙的路径范围 → 草稿主人和草稿状态 → 草稿声明的范围 → 路径规则（10.4）→ 叠在下面的草稿是否已跟上 → `expected_rev` → 每个路径的 `base_blob` → 这些文件上有没有没解决的冲突（有就回 409 `CONFLICT_UNRESOLVED`，除非这条改动带 `resolve: true`）→ 内容是否已上传。都过了才写一个新修订、修订号加 1、记下幂等结果。以后有了评审，以前的批准里涉及这次改了的文件的那部分会作废（第十四节）；v0.1 没有评审。
+Up to 1000 changes per request (initial value). The server checks in this order (if any step fails, the whole batch is rejected; nothing is half-written): key path scope → draft owner and draft state → the draft's declared scope → path rules (10.4) → whether the draft stacked underneath is up to date → `expected_rev` → each path's `base_blob` → whether these files have unresolved conflicts (if so, 409 `CONFLICT_UNRESOLVED`, unless the change carries `resolve: true`) → whether content has been uploaded. Only when all pass is a new draft rev written, the draft rev incremented, and the idempotent result recorded. Once review exists, the parts of earlier approvals covering files changed here become void (section 14); v0.1 has no review.
 
-### 合入（`hum submit`）
+### Merge (`hum submit`)
 
 ```
 POST /api/v1/drafts/d_01JFR2K9Q8.../merge
@@ -256,13 +256,13 @@ Idempotency-Key: sess-7f3a:turn-5:1
 }
 ```
 
-- `rev` 必须等于草稿当前的修订号。
-- `auto_merged` 列出合入时和主线上别人的改动自动三方合并过的文件，评审和事后追查都能看到「这是自动合的」。`dropped` 列出两边已经是同样内容、从这次改动里去掉的路径。`attempts` 是比较并交换（先比对主线头还是不是我以为的那个版本，是才写入）跑了几次：第七节的算法在事务外先把每个文件合好，再对主线头做一次比较并交换；抢输了只重新判断这期间被别人改过的文件，最多 5 次（初值），用完回 409 `REF_MOVED`，客户端带同一个幂等键再试（见 D24）。
-- **内容没变**：草稿里每个文件都已经和主线当前版本一样时，不建变更集、主线版本号不加，照样回 200，`unchanged: true`、`seq` 是当前主线版本号、`changeset_hash` 是 `null`、`dropped` 列出全部路径。`unchanged` 字段一直都有（平时是 `false`），客户端不用判断字段在不在。草稿关成「已合入」，`GET /drafts/{id}` 里 `merged_unchanged: true`；操作记录照记一条，结果是「无改动」（`unchanged`）；不发 `changeset.merged` 事件，只发 `draft.state_changed`（带 `unchanged: true`）；幂等照存（7.14，见 D29）。只改权限位算改动，照常出版本。
-- 钥匙没有 `merge` → 403 `MERGE_NOT_ALLOWED`，草稿状态不变，有 `merge` 的人用同一个接口合（v0.1 还不会把草稿转成「待评审」，见 D11）。
-- 草稿改了仓里 `.hum/merge.yaml` 的 `retention:` 段（保留策略）：合入时比较草稿里和主线上这一段编译后的结果，不一样就要求钥匙有 `admin`，没有回 403 `OP_FORBIDDEN`（`need: admin`）。这是 v0.1 没有评审时「这一段只认人批」的替代（6.13，见 D30）。`.hum/merge.yaml` 写错了（保留策略两个数都没写、数字小于 1、路径模式写错等）回 400 `INVALID_ARGUMENT`，`details` 指到哪个文件哪一行（见 D27）。
+- `rev` must equal the draft's current draft rev.
+- `auto_merged` lists files that were automatically three-way merged with others' changes on the mainline during the merge, so both review and later investigation can see "this was merged automatically". `dropped` lists paths removed from this change because both sides already have the same content. `attempts` is how many times the compare-and-swap (check that the mainline head is still the version I expected, and only then write) ran: the algorithm in section 7 merges each file outside the transaction first, then does one compare-and-swap on the mainline head; on losing, it re-checks only files others changed in the meantime, up to 5 times (initial value), after which it returns 409 `REF_MOVED` and the client retries with the same Idempotency-Key (see D24).
+- **No content change**: when every file in the draft already equals the current mainline version, no changeset is created and the mainline seq does not increase; it still returns 200 with `unchanged: true`, `seq` set to the current mainline seq, `changeset_hash` set to `null`, and `dropped` listing every path. The `unchanged` field is always present (normally `false`), so clients need not check whether it exists. The draft closes as "merged", with `merged_unchanged: true` in `GET /drafts/{id}`; the audit log still records an entry with result "no change" (`unchanged`); no `changeset.merged` event is sent, only `draft.state_changed` (with `unchanged: true`); the idempotent result is still stored (7.14, see D29). A mode-only change counts as a change and produces a version as usual.
+- A key without `merge` → 403 `MERGE_NOT_ALLOWED`, draft state unchanged; someone with `merge` merges through the same endpoint (v0.1 does not yet move the draft to "in review", see D11).
+- If the draft changes the `retention:` section (retention) of the repo's `.hum/merge.yaml`: at merge, the compiled result of this section in the draft is compared with the mainline's; if they differ, the key must have `admin`, otherwise 403 `OP_FORBIDDEN` (`need: admin`). This stands in for "only a person may approve this section" while v0.1 has no review (6.13, see D30). A malformed `.hum/merge.yaml` (retention with neither number set, a number below 1, a bad path pattern, etc.) returns 400 `INVALID_ARGUMENT`, with `details` pointing at the file and line (see D27).
 
-### 合不上：结构化冲突
+### When it does not merge: structured conflicts
 
 ```
 409 Conflict
@@ -308,13 +308,13 @@ Idempotency-Key: sess-7f3a:turn-5:1
 }
 ```
 
-冲突的三方一律叫 `base`（共同祖先）、`target`（要合进去的那一边，通常是主线）、`draft`（草稿自己），不用 ours / theirs：这两个词在 git 里 rebase 和 merge 时意思是反的，agent 和人都常搞错；hum 里永远是草稿往线上合，这三个名字不会有歧义（见 D9）。`target_changes` 写清对面那一边是谁、哪个会话、哪张单改的。`hunks` 里每段文字太长时不带全文、`truncated: true`，按行区间去读。
+The three sides of a conflict are always called `base` (common ancestor), `target` (the side being merged into, usually the mainline) and `draft` (the draft itself), never ours / theirs: in git those two words swap meaning between rebase and merge, and agents and people both get them wrong; in hum a draft always merges into a line, so these three names are unambiguous (see D9). `target_changes` says who changed the other side, in which session and under which ticket. When a hunk's text is too long, `hunks` omits the full text and sets `truncated: true`; read it by line range instead.
 
-冲突的种类：`both_modified`（两边都改了同一处、合不上）、`modify_delete`（一边改一边删，不自动选）、`add_add`（两边各自新建了同一个路径、内容不同）、`binary`（二进制文件两边都改了）、`mode`（权限位两边改得不一样）、`case_collision`（只差大小写）、`file_dir`（同一路径一边是文件一边是目录）、`regenerate`（预留：按路径配了「重新生成」的文件，比如锁文件，不合、退回重新生成）、`stack_parent_gone`（叠在下面的草稿被放弃了）。agent 照着 `hunks` 改了再写（带 `resolve: true`），或者调 `POST /drafts/{id}/resolve` 选一种方式，再重新合入。`GET /drafts/{id}/conflicts` 和事件 `draft.conflict` 里也是这同一个对象。
+Conflict kinds: `both_modified` (both sides changed the same place and it does not merge), `modify_delete` (one side modified, the other deleted; no automatic choice), `add_add` (both sides created the same path with different content), `binary` (both sides changed a binary file), `mode` (both sides changed the mode differently), `case_collision` (names differ only in case), `file_dir` (the same path is a file on one side and a directory on the other), `regenerate` (reserved: a file configured per path as "regenerate", such as a lock file, is not merged but sent back for regeneration), `stack_parent_gone` (the draft stacked underneath was abandoned). The agent edits per `hunks` and writes again (with `resolve: true`), or calls `POST /drafts/{id}/resolve` to pick a strategy, then merges again. `GET /drafts/{id}/conflicts` and the `draft.conflict` event carry this same object.
 
-## 9.5 活跃改动提示
+## 9.5 Active-change hints
 
-平台知道每个进行中的草稿在改什么，所以不必等合入才撞上：读文件、开草稿、扩草稿范围时，顺带告诉你「这几个文件别的草稿也在改」。**只提示，不拦人**：Lit 用的是硬锁（文件「租约」），agent 中途挂了锁就卡住别人；hum 只借它「提示带过期时间」这一点。
+The platform knows what every in-progress draft is changing, so you need not wait until merge to collide: when you read a file, open a draft, or widen a draft's scope, it also tells you "other drafts are changing these files too". **Hint only, never block**: Lit uses hard locks (file "leases"), and if an agent dies midway the lock blocks everyone else; hum borrows only its "hints expire" idea.
 
 ```
 GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
@@ -335,31 +335,31 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 }
 ```
 
-| 规则 | 说明 |
+| Rule | Description |
 |---|---|
-| 粒度 | 先做到文件级。每条带 `how`：`modified` 是对方草稿已经改了这个文件；`declared` 是对方只声明了包含它的路径（打算改、还没写），这时 `scope` 写着对方声明的那个前缀（见 D14）。行级要每次写入时算 diff，以后看值不值 |
-| 过期 | 每条提示带 `expires_at` = 那个草稿最后一次动静（`last_active_at`）+ 提示有效期（初值 2 小时，见 7.9）。过期的不再出现，草稿本身不受影响，接着写又会出现 |
-| 算哪些草稿 | 状态是打开、评审中、可合入、有冲突的，并且在提示有效期内有过动静 |
-| 不出现的 | 自己这个草稿（`exclude_draft`；开草稿、扩范围时自动排除）；已合入、已放弃、已过期的草稿；你没有读权限的路径（不暴露别人在改受限目录） |
-| 怎么用 | agent 看到提示可以先等对方合入再开工、改成叠在对方草稿上、或者直接改别的文件；人可以按 `owner`、`ticket` 去找对方商量 |
+| Granularity | File level first. Each item carries `how`: `modified` means the other draft has already changed this file; `declared` means the other draft has only declared a path containing it (intends to change it, has not written yet), in which case `scope` holds the prefix the other draft declared (see D14). Line level would require computing a diff on every write; we will see later whether it is worth it |
+| Expiry | Each hint carries `expires_at` = that draft's last activity (`last_active_at`) + the hint lifetime (initial value 2 hours, see 7.9). Expired hints stop appearing; the draft itself is unaffected, and writing again brings them back |
+| Which drafts count | State open, in review, mergeable or conflicted, and active within the hint lifetime |
+| What never appears | Your own draft (`exclude_draft`; excluded automatically when opening a draft or widening scope); merged, abandoned and expired drafts; paths you have no read permission for (never reveal that others are changing restricted directories) |
+| How to use it | On seeing a hint, an agent can wait for the other draft to merge before starting, stack on the other draft, or change other files instead; people can look up the other side by `owner` and `ticket` to talk it over |
 
-## 9.6 幂等
+## 9.6 Idempotency
 
-「幂等」指同一个请求重发多少次，效果都和发一次一样。
+"Idempotent" means that sending the same request any number of times has the same effect as sending it once.
 
-1. 写接口必须带 `Idempotency-Key` 头（最长 200 个字符）。不带 → 400 `IDEM_KEY_REQUIRED`；超过 200 个字符 → 400 `INVALID_ARGUMENT`，两种都不占用幂等键。`hum` 命令行和 `hum mcp` 自动生成：有会话时是 `<会话>:<轮次>:<第几次写>`，没有会话时是一个 ULID；重试时用同一个键。不用带的只有两类：只读的 POST（`POST /files:batchGet`、`POST /drafts/{id}/uploads:check`、`POST /audit:verify`），和按内容寻址的上传 `PUT /drafts/{id}/uploads/{sha256}`（同样内容再传一遍本来就只回 200）。
-2. 幂等记录的范围 = sha256(钥匙背后的人或程序 ‖ 方法 ‖ 路由 ‖ `Idempotency-Key`)，另存请求体的 sha256。这样同一个键用在不同接口上不会互相撞，不同的人用了同一个键也互不影响（见 D21）。
-3. 同一个键、同样的请求体 → 直接返回当时的结果（状态码和返回体都一样），响应头带 `Idempotent-Replayed: true`，不再执行一遍；同一个键、请求体不一样 → 422 `IDEM_KEY_REUSED`（这是客户端的 bug）。
-   - **例外：响应里带明文的两个创建接口**（`POST /keys` 的钥匙明文、`POST /webhooks` 的签名密钥）。明文只在第一次的响应里给，幂等记录里存的是去掉明文的结果，`idempotency_keys` 里永远没有能用的密钥（D4、D38 照样成立）。所以第一次已经成功、同一个键同样的请求体再来，不回当时的 201，回 409 `SECRET_NOT_REPLAYABLE`，`details` 是第一次建出来的那一个（`{key_id}` 或 `{webhook_id}`），响应头照样带 `Idempotent-Replayed: true`；调用方吊销那把钥匙（或删掉那个推送地址）再重新建。照样不会建出第二个。第一次没成功（比如 403）存的是错误本身，重放还是逐字节一样（见 D40）。
-4. 同一个键的第一次请求还在处理中，第二次到了 → 立刻回 409 `IDEM_IN_PROGRESS`，带 `Retry-After`；客户端等这么多秒后带同一个键再发。不挂住连接等第一次做完：挂着占连接，还让客户端分不清是不是真的服务不可用（见 D5）。
-5. 谁来写：接口层收到写请求先占一行（状态「处理中」，租约 60 秒）；核心层在业务的同一个数据库事务里写最终结果（提交事务前把结果编码成响应存进去）。结果和业务数据同一事务落库，进程在两者之间崩掉也不会出现「改了但没记」或「记了但没改」（见 D21）。
-6. 保留期：一律 14 天（`idempotency_keys.expires_at` = 创建时间 + 14 天，代码常量 `core.IdempotencyTTL`，见 D1）。过期以后重发也不会多生效，真正的第二道保险是状态检查：往草稿里写带 `expected_rev` 和 `base_blob`，合入带 `rev`；14 天后草稿要么已合入（重发得到 409 `DRAFT_CLOSED`，`details` 里有 `merged_seq`），要么已过期。
+1. Write endpoints must carry an `Idempotency-Key` header (up to 200 characters). Missing → 400 `IDEM_KEY_REQUIRED`; over 200 characters → 400 `INVALID_ARGUMENT`; neither consumes the Idempotency-Key. The `hum` CLI and `hum mcp` generate it automatically: `<session>:<turn>:<write number>` when there is a session, a ULID otherwise; retries reuse the same key. Only two kinds of request need none: read-only POSTs (`POST /files:batchGet`, `POST /drafts/{id}/uploads:check`, `POST /audit:verify`), and the content-addressed upload `PUT /drafts/{id}/uploads/{sha256}` (uploading the same content again already just returns 200).
+2. The scope of an idempotency record = sha256(the person or program behind the key ‖ method ‖ route ‖ `Idempotency-Key`), with the sha256 of the request body stored alongside. So the same key used on different endpoints never collides, and different principals using the same key do not affect each other (see D21).
+3. Same key, same request body → return the original result directly (same status code and body), with the response header `Idempotent-Replayed: true`, without executing again; same key, different request body → 422 `IDEM_KEY_REUSED` (this is a client bug).
+   - **Exception: the two create endpoints whose responses contain plaintext secrets** (the key plaintext from `POST /keys`, the signing secret from `POST /webhooks`). The plaintext is given only in the first response; the idempotency record stores the result with the plaintext removed, and `idempotency_keys` never holds a usable secret (D4 and D38 still hold). So when the first request succeeded and the same key arrives with the same body, it does not return the original 201 but 409 `SECRET_NOT_REPLAYABLE`, with `details` naming the one created the first time (`{key_id}` or `{webhook_id}`), and still with the `Idempotent-Replayed: true` response header; the caller revokes that key (or deletes that push URL) and creates it again. A second one is still never created. If the first request did not succeed (e.g. 403), what is stored is the error itself, and a replay is still byte-for-byte identical (see D40).
+4. If the first request with a key is still being processed when a second arrives → immediately return 409 `IDEM_IN_PROGRESS` with `Retry-After`; the client waits that many seconds and resends with the same key. The connection is not held open waiting for the first to finish: holding it ties up connections and leaves the client unable to tell whether the service is really unavailable (see D5).
+5. Who writes it: the API layer claims a row as soon as it receives a write request (state "in progress", 60-second lease); the core layer writes the final result in the same database transaction as the business write (encoding the result as a response and storing it before committing). Since the result lands in the same transaction as the business data, a process crash between the two can never produce "changed but not recorded" or "recorded but not changed" (see D21).
+6. Retention: always 14 days (`idempotency_keys.expires_at` = creation time + 14 days, code constant `core.IdempotencyTTL`, see D1). Resending after expiry still does not take effect twice; the real second safeguard is state checks: writes into a draft carry `expected_rev` and `base_blob`, merges carry `rev`; after 14 days the draft is either merged (a resend gets 409 `DRAFT_CLOSED`, with `merged_seq` in `details`) or expired.
 
-## 9.7 错误码
+## 9.7 Error codes
 
-**写法定成全大写加下划线**（比如 `MERGE_CONFLICT`），HTTP 状态码就是响应本身的状态，不在返回体里重复。理由：在 JSON 和日志里一眼能和字段名（全小写）分开、好搜；Lit 也这么写（见 D5）。
+**The format is all caps with underscores** (e.g. `MERGE_CONFLICT`); the HTTP status is the response's own status and is not repeated in the body. Reasons: in JSON and logs it stands out at a glance from field names (all lowercase) and is easy to search; Lit does the same (see D5).
 
-所有错误返回体都是同一个样子：
+Every error body has the same shape:
 
 ```
 {
@@ -375,146 +375,146 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 }
 ```
 
-| 字段 | 一定有吗 | 说明 |
+| Field | Always present? | Description |
 |---|---|---|
-| `code` | 有 | 错误码，发出去以后意思永远不改 |
-| `message` | 有 | 给人看的英文说明，会改，程序不要解析它 |
-| `next` | 有 | 能照抄的下一步命令（学 Lit：报错带固定错误码，再附「建议怎么办」），尖括号里的占位由服务端填成真值。agent 读到错误先看这一栏 |
-| `details` | 有 | 每个码自己的结构化信息，没有就是 `{}`；各码的形状见下表和 `api/openapi.yaml` |
-| `request_id` | 附加 | 和响应头 `X-Request-Id` 一样，报问题时带上 |
-| `retryable` | 附加 | `true` 表示原样重发（带同一个幂等键）是安全的 |
+| `code` | Yes | The error code; once shipped, its meaning never changes |
+| `message` | Yes | English description for people; may change; programs must not parse it |
+| `next` | Yes | Next commands you can copy (learned from Lit: errors carry a fixed error code plus a "suggested fix"); placeholders in angle brackets are filled with real values by the server. An agent reading an error looks here first |
+| `details` | Yes | Per-code structured info, `{}` if none; shapes per code in the table below and in `api/openapi.yaml` |
+| `request_id` | Extra | Same as the `X-Request-Id` response header; include it when reporting problems |
+| `retryable` | Extra | `true` means resending as-is (with the same Idempotency-Key) is safe |
 
-下表是全部错误码（32 个 v0.1 会返回的、1 个 v0.2 才返回的、8 个预留的），和 `docs/errors.md`、`internal/apierr` 是同一份。「退出码」是命令行 `hum` 遇到这个码时的退出码（9.10）。第 7.12 节早先用过的几个名字和这里的对照，见 `docs/errors.md` 第七节。
+The table below lists every error code (32 returned in v0.1, 1 returned only from v0.2, 8 reserved), and matches `docs/errors.md` and `internal/apierr`. "Exit code" is the `hum` CLI's exit code when it hits this code (9.10). For how a few names used earlier in section 7.12 map to these, see section 7 of `docs/errors.md`.
 
-| HTTP | 错误码 | 什么时候出 | 下一步命令（`next`） | 退出码 | v0.1 |
+| HTTP | Error code | When | Next command (`next`) | Exit code | v0.1 |
 |---|---|---|---|---|---|
-| 400 | `INVALID_ARGUMENT` | 参数缺了、格式不对、取值不认（比如 v0.1 不认的版本名 `main-green`）；合入的草稿里 `.hum/merge.yaml` 写错了（`details` 是 `file`、`line`、`field`、`reason`） | `hum <命令> --help` | 2 | 有 |
-| 400 | `INVALID_PATH` | 路径不合规：有 `..`、`.` 段、空段、控制字符、反斜杠，超长（整条 4,096 字节 / 每段 255 字节），落在保留路径（`.git/`、`.hum/local/`），不是绝对路径，或者不在任何仓下面。`details` 是 `path`、`reason` | `hum help paths`（路径规则见 10.4） | 2 | 有 |
-| 400 | `IDEM_KEY_REQUIRED` | 写接口没带 `Idempotency-Key` | 用 `hum` 命令行跑（会自动带） | 2 | 有 |
-| 401 | `UNAUTHENTICATED` | 没带钥匙、钥匙不对，或已被吊销 | `export HUM_KEY=<钥匙>`；`hum auth set --key-file <文件>` | 3 | 有 |
-| 401 | `KEY_EXPIRED` | 钥匙过期（会话钥匙最常见）。`details` 是 `key_id`、`expired_at` | 让发钥匙的人重签：`hum key create --paths <前缀> --ops <操作>`；会话钥匙由对接件重签 | 3 | 有 |
-| 403 | `PATH_FORBIDDEN` | 路径不在钥匙的路径范围里，或目录权限不给。`details` 是 `path`、`need`、`key_id`、`key_paths` | `hum key show` 看范围；找有权限的人签一把范围更大的 | 3 | 有 |
-| 403 | `OP_FORBIDDEN` | 钥匙没有这个操作（比如只读钥匙去写、普通钥匙去签发钥匙）；草稿改了保留策略那一段，合入的钥匙没有 `admin`（见 D30）。`details` 带 `need`、`key_ops` | `hum key show` | 3 | 有 |
-| 403 | `MERGE_NOT_ALLOWED` | 钥匙有 `write` 没有 `merge`，却去合入（签发时 `--can-merge=false`）。草稿状态不变 | 把草稿号交给有合入权限的人：`hum submit <草稿> --rev <修订>` | 3 | 有 |
-| 404 | `NOT_FOUND` | 路径、版本、草稿、变更集、钥匙、后台任务、仓不存在；受限目录里没权限的也回这个，不暴露存不存在 | `hum ls <上级目录>`；`hum draft list` | 5 | 有 |
-| 409 | `ALREADY_EXISTS` | 建仓重名；仓已经导入过 | `hum repo list` | 5 | 有 |
-| 409 | `BASE_MISMATCH` | 写入时某个文件的 `base_blob` 和草稿当前视图对不上（有人先改了，或者你手里是旧内容）。`details` 带每个路径的 `expected` 和 `actual` | `hum cat <路径> --ref draft/<草稿>` 重新读；`hum sync <草稿>` | 4 | 有 |
-| 409 | `BASE_TOO_OLD` | 草稿基线落后主线太多（门槛按版本数或天数配）：落后太多时三方合并慢、评审看的内容也已过时。v0.1 码先定义、默认不开（门槛 = 不限，见 D10）。读到按「只保留最近几版」回收掉的旧版本不回这个，回 410 `VERSION_PRUNED` | `hum sync <草稿>`，再 `hum submit <草稿>` | 4 | 有（默认关） |
-| 409 | `MERGE_CONFLICT` | 合入或同步时有文件三方合并合不上。`details` 是结构化冲突（9.4） | `hum conflicts <草稿>`；`hum sync <草稿>`；`hum resolve <草稿> <路径> --take draft\|target\|file` | 4 | 有 |
-| 409 | `CONFLICT_UNRESOLVED` | 草稿里还有没解决的冲突，又去写同一个文件（没带 `resolve: true`）或去合入。`details` 是 `paths` | `hum conflicts <草稿>`；`hum resolve …` | 4 | 有 |
-| 409 | `CASE_COLLISION` | 写入或合入后同一目录会有只差大小写的两个名字（比如 `Foo.ts` 和 `foo.ts`）。用 Unicode 大小写折叠判，不用 PG 的 `lower()`（它只管 ASCII）。`details` 是 `path`、`other_path` | `hum conflicts <草稿>`；`hum resolve <草稿> <路径> --take target`，或 `hum mv` 改名其中一个 | 4 | 有 |
-| 409 | `FILE_DIR_CONFLICT` | 同一路径一边是文件、一边是目录（一个加了 `bar`，一个加了 `bar/baz.ts`）。`details` 是 `path`、`other_path` | 同上 | 4 | 有 |
-| 409 | `REF_MOVED` | 合入时比较并交换重试 5 次（初值）都被别人抢先（主线非常忙）。`details` 是 `ref`、`attempts`、`head_seq` | 原命令再跑一次（幂等键不变）：`hum submit <草稿>` | 6 | 有 |
-| 409 | `DRAFT_CLOSED` | 草稿已合入、已放弃或已过期，不能再写、再合。`details` 是 `state`、`merged_seq`、`unchanged`、`restore_until` | `hum draft show <草稿>`；关闭 30 天内可 `hum draft restore <草稿>`；或 `hum draft new …` | 5 | 有 |
-| 409 | `STACK_NOT_READY` | 叠在下面的草稿还没合入，上面这个不能合入；或者下面的有更新，上面的还没跟上 | `hum draft show <下面的草稿>`；先合下面那个：`hum submit <下面的草稿>` | 7 | 有 |
-| 409 | `IDEM_IN_PROGRESS` | 同一个幂等键的上一个请求还在处理，响应头带 `Retry-After`（9.6） | 等 `Retry-After` 秒后原样重发 | 6 | 有 |
-| 409 | `SECRET_NOT_REPLAYABLE` | 建钥匙或建推送地址的请求已经成功过，又用同一个幂等键、同样的请求体重发；明文只给一次，重放拿不回来（9.6 第 3 条的例外，D40）。`details` 是 `key_id` 或 `webhook_id` | `hum key revoke <key_id>` 或 `hum webhook rm <webhook_id>`，再重新建 | 2 | 有（新加） |
-| 412 | `REV_MISMATCH` | `expected_rev` 不是草稿最新的修订号（别的进程刚往这个草稿里写过）。`details` 是 `expected`、`current` | `hum draft show <草稿>` 拿最新修订，再写 | 4 | 有 |
-| 413 | `TOO_LARGE` | 一次写入超过上限：内联内容超过 1 MB、单个上传超过 100 MB（v0.1 没有分片）、一批超过 1000 个文件（都是初值）。`details` 是 `limit`、`actual`。另外凡是读请求体的接口（所有写接口和只读的 POST），整个请求体超过服务端上限（humd 默认 32 MiB）也回这个码，这时 `details` 只有 `limit` | 拆小再写；以后走分片上传 | 2 | 有 |
-| 422 | `IDEM_KEY_REUSED` | 同一个幂等键、请求体不一样 | 换一个新键（这是客户端的 bug，报给 hum） | 2 | 有 |
-| 422 | `BLOB_MISSING` | 写入引用的内容还没上传到这个草稿。`details` 是 `missing[]` | 先上传再写；`hum write <路径> --draft <草稿>` 会自动补传 | 4 | 有 |
-| 422 | `HASH_MISMATCH` | 上传的内容算出来的 sha256 和地址里的对不上（多半是传输被截断）。`details` 是 `expected`、`actual` | 重新上传：`hum write <路径> --draft <草稿>` | 6 | 有 |
-| 422 | `NOT_TEXT` | 对二进制文件按行读、或要逐行 diff | `hum cat <路径>`（去掉 `--lines`，整份读） | 2 | 有 |
-| 422 | `OUT_OF_DRAFT_SCOPE` | 写的路径不在开草稿时声明的范围里。`details` 是 `paths`、`scope` | `hum draft scope <草稿> --add <路径>` | 3 | 有 |
-| 423 | `FROZEN` | 这条线被冻结（v0.1 只有导入期间会冻结 `legacy/<仓>`；以后还有切换窗口、事故处理）。`details` 是 `ref`、`reason` | 等解冻；`hum refs` 看状态 | 7 | 有 |
-| 429 | `RATE_LIMITED` | 超过限流（9.8）。响应头带 `Retry-After` 和 `RateLimit-*` | 按 `Retry-After` 秒数等，再带同一个幂等键重试 | 6 | 有 |
-| 500 | `INTERNAL` | 服务端 bug | 带 `request_id` 报 bug；写操作可以带同一个幂等键重试一次 | 1 | 有 |
-| 503 | `UNAVAILABLE` | 暂时不可用（PG 切主、对象存储出错） | 带同一个幂等键重试，指数退避 | 6 | 有 |
-| 410 | `VERSION_PRUNED` | 这个路径配了「只保留最近几版」，要读的版本已经被回收作业回收（6.13）。`details` 带 `path`、`version`、被回收的那一段 `pruned`（`from`、`to`、`changes`）、最早还能读的版本 `oldest_kept`、用的哪条策略 `rule`；批量读、列目录、看历史、比差异里只标在那几个路径上，不让整个请求失败（8.6） | `hum cat <路径> --ref <oldest_kept>`；`hum log <路径>` 看改动记录 | 5 | 后面（码先定，回收作业 v0.2 做） |
-| 409 | `REVIEW_REQUIRED` | 评审规则要求的批准没齐（第十四节）。`details` 写还差谁 | `hum review status <草稿>` | 7 | 预留 |
-| 409 | `CHECKS_REQUIRED` | 规则要求的检查没过，或者这个修订、这个基线上还没有验证证据 | `hum review status <草稿>` 看缺哪项，跑完检查再合 | 7 | 预留 |
-| 409 | `SECRET_BLOCKED` | 草稿里有疑似密钥的内容（能存进草稿，合不进任何线）；自动合并出的新内容也会重扫 | 去掉密钥后 `hum write`；确认是误报找管理员放行 | 4 | 预留 |
-| 409 | `CHILD_DRAFTS_OPEN` | 草稿还有没收回的子草稿（7.6） | 列出子草稿，先收回 | 7 | 预留 |
-| 409 | `USE_FOLD` | 子草稿要收回父草稿，不能直接合入主线（7.6） | 改用收回子草稿的命令 | 2 | 预留 |
-| 410 | `PURGED` | 这份内容已被彻底删除，只剩记录（第十三节） | 不重试 | 5 | 预留 |
-| 423 | `MOUNT_READ_ONLY` | 这个前缀还在影子运行，源头是别的 git 平台，hum 里只能读（第十二节） | 照旧在原平台改；切换后再用 hum | 7 | 预留 |
-| 429 | `SESSION_PAUSED` | 同一个会话一小时内超限 10 次，这个会话的写入被暂停，已通知钥匙主人 | 等主人处理：`hum key resume <钥匙>` | 7 | 预留 |
+| 400 | `INVALID_ARGUMENT` | A parameter is missing, malformed or has an unrecognized value (e.g. the version name `main-green`, not recognized in v0.1); the merged draft has a malformed `.hum/merge.yaml` (`details` is `file`, `line`, `field`, `reason`) | `hum <command> --help` | 2 | Yes |
+| 400 | `INVALID_PATH` | Invalid path: contains `..`, `.` segments, empty segments, control characters or backslashes; too long (4,096 bytes total / 255 bytes per segment); under a reserved path (`.git/`, `.hum/local/`); not absolute; or not under any repo. `details` is `path`, `reason` | `hum help paths` (path rules in 10.4) | 2 | Yes |
+| 400 | `IDEM_KEY_REQUIRED` | A write endpoint was called without `Idempotency-Key` | Run it through the `hum` CLI (which adds it automatically) | 2 | Yes |
+| 401 | `UNAUTHENTICATED` | No key, a wrong key, or a revoked key | `export HUM_KEY=<key>`; `hum auth set --key-file <file>` | 3 | Yes |
+| 401 | `KEY_EXPIRED` | The key has expired (most common with session keys). `details` is `key_id`, `expired_at` | Ask the issuer to sign a new one: `hum key create --paths <prefix> --ops <ops>`; session keys are re-signed by the adapter | 3 | Yes |
+| 403 | `PATH_FORBIDDEN` | The path is outside the key's path scope, or directory permissions deny it. `details` is `path`, `need`, `key_id`, `key_paths` | `hum key show` to see the scope; ask someone with permission to sign one with a wider scope | 3 | Yes |
+| 403 | `OP_FORBIDDEN` | The key lacks this op (e.g. a read-only key writing, an ordinary key issuing keys); the draft changes the retention section and the merging key lacks `admin` (see D30). `details` carries `need`, `key_ops` | `hum key show` | 3 | Yes |
+| 403 | `MERGE_NOT_ALLOWED` | The key has `write` but not `merge`, yet tried to merge (issued with `--can-merge=false`). Draft state unchanged | Hand the draft ID to someone who can merge: `hum submit <draft> --rev <rev>` | 3 | Yes |
+| 404 | `NOT_FOUND` | Path, version, draft, changeset, key, background job or repo does not exist; also returned for restricted directories without permission, revealing nothing about existence | `hum ls <parent dir>`; `hum draft list` | 5 | Yes |
+| 409 | `ALREADY_EXISTS` | Duplicate repo name; repo already imported | `hum repo list` | 5 | Yes |
+| 409 | `BASE_MISMATCH` | On write, a file's `base_blob` does not match the draft's current view (someone changed it first, or you hold stale content). `details` carries `expected` and `actual` per path | `hum cat <path> --ref draft/<draft>` to re-read; `hum sync <draft>` | 4 | Yes |
+| 409 | `BASE_TOO_OLD` | The draft's base lags the mainline too far (threshold configured in versions or days): far behind, three-way merges are slow and what reviewers see is stale. In v0.1 the code is defined but off by default (threshold = unlimited, see D10). Reading an old version pruned under "keep only the last N versions" does not return this; it returns 410 `VERSION_PRUNED` | `hum sync <draft>`, then `hum submit <draft>` | 4 | Yes (off by default) |
+| 409 | `MERGE_CONFLICT` | On merge or sync, some files do not three-way merge. `details` is the structured conflict (9.4) | `hum conflicts <draft>`; `hum sync <draft>`; `hum resolve <draft> <path> --take draft\|target\|file` | 4 | Yes |
+| 409 | `CONFLICT_UNRESOLVED` | The draft still has unresolved conflicts and you wrote the same file (without `resolve: true`) or tried to merge. `details` is `paths` | `hum conflicts <draft>`; `hum resolve …` | 4 | Yes |
+| 409 | `CASE_COLLISION` | After the write or merge, one directory would hold two names differing only in case (e.g. `Foo.ts` and `foo.ts`). Judged by Unicode case folding, not PG's `lower()` (which handles ASCII only). `details` is `path`, `other_path` | `hum conflicts <draft>`; `hum resolve <draft> <path> --take target`, or rename one with `hum mv` | 4 | Yes |
+| 409 | `FILE_DIR_CONFLICT` | The same path is a file on one side and a directory on the other (one added `bar`, one added `bar/baz.ts`). `details` is `path`, `other_path` | Same as above | 4 | Yes |
+| 409 | `REF_MOVED` | On merge, the compare-and-swap lost to others on all 5 retries (initial value) (the mainline is very busy). `details` is `ref`, `attempts`, `head_seq` | Run the same command again (same Idempotency-Key): `hum submit <draft>` | 6 | Yes |
+| 409 | `DRAFT_CLOSED` | The draft is merged, abandoned or expired, and cannot be written or merged again. `details` is `state`, `merged_seq`, `unchanged`, `restore_until` | `hum draft show <draft>`; within 30 days of closing, `hum draft restore <draft>`; or `hum draft new …` | 5 | Yes |
+| 409 | `STACK_NOT_READY` | The draft stacked underneath has not merged, so this one cannot; or the one underneath has updates this one has not caught up with | `hum draft show <lower draft>`; merge the lower one first: `hum submit <lower draft>` | 7 | Yes |
+| 409 | `IDEM_IN_PROGRESS` | The previous request with the same Idempotency-Key is still being processed; the response carries `Retry-After` (9.6) | Wait `Retry-After` seconds and resend as-is | 6 | Yes |
+| 409 | `SECRET_NOT_REPLAYABLE` | A create-key or create-webhook request already succeeded and was resent with the same Idempotency-Key and the same body; the plaintext is given only once and cannot be recovered by replay (the exception in item 3 of 9.6, D40). `details` is `key_id` or `webhook_id` | `hum key revoke <key_id>` or `hum webhook rm <webhook_id>`, then create again | 2 | Yes (new) |
+| 412 | `REV_MISMATCH` | `expected_rev` is not the draft's latest draft rev (another process just wrote into this draft). `details` is `expected`, `current` | `hum draft show <draft>` for the latest draft rev, then write | 4 | Yes |
+| 413 | `TOO_LARGE` | A write exceeds a limit: inline content over 1 MB, a single upload over 100 MB (v0.1 has no multipart), a batch over 1000 files (all initial values). `details` is `limit`, `actual`. Also, for every endpoint that reads a request body (all write endpoints and read-only POSTs), a whole body over the server limit (humd default 32 MiB) returns this code, with only `limit` in `details` | Split it and write again; use multipart upload later | 2 | Yes |
+| 422 | `IDEM_KEY_REUSED` | Same Idempotency-Key, different request body | Use a new key (this is a client bug; report it to hum) | 2 | Yes |
+| 422 | `BLOB_MISSING` | Content referenced by the write has not been uploaded to this draft. `details` is `missing[]` | Upload first, then write; `hum write <path> --draft <draft>` uploads missing content automatically | 4 | Yes |
+| 422 | `HASH_MISMATCH` | The sha256 computed from uploaded content does not match the one in the URL (usually a truncated transfer). `details` is `expected`, `actual` | Upload again: `hum write <path> --draft <draft>` | 6 | Yes |
+| 422 | `NOT_TEXT` | Reading a binary file by line, or asking for a line diff of one | `hum cat <path>` (drop `--lines`, read the whole file) | 2 | Yes |
+| 422 | `OUT_OF_DRAFT_SCOPE` | The written path is outside the scope declared when opening the draft. `details` is `paths`, `scope` | `hum draft scope <draft> --add <path>` | 3 | Yes |
+| 423 | `FROZEN` | This line is frozen (in v0.1 only `legacy/<repo>` is frozen, during import; later also cutover windows and incident handling). `details` is `ref`, `reason` | Wait for it to unfreeze; `hum refs` to see status | 7 | Yes |
+| 429 | `RATE_LIMITED` | Rate limit exceeded (9.8). Response headers carry `Retry-After` and `RateLimit-*` | Wait `Retry-After` seconds, then retry with the same Idempotency-Key | 6 | Yes |
+| 500 | `INTERNAL` | Server bug | Report a bug with `request_id`; write ops may retry once with the same Idempotency-Key | 1 | Yes |
+| 503 | `UNAVAILABLE` | Temporarily unavailable (PG failover, object storage errors) | Retry with the same Idempotency-Key, exponential backoff | 6 | Yes |
+| 410 | `VERSION_PRUNED` | This path is configured to "keep only the last N versions", and the requested version has been pruned by the prune job (6.13). `details` carries `path`, `version`, the pruned range `pruned` (`from`, `to`, `changes`), the oldest still-readable version `oldest_kept`, and which rule applied `rule`; in batch reads, directory listings, history and diffs, only the affected paths are marked, without failing the whole request (8.6) | `hum cat <path> --ref <oldest_kept>`; `hum log <path>` to see change records | 5 | Later (code defined now, prune job in v0.2) |
+| 409 | `REVIEW_REQUIRED` | Approvals required by review rules are incomplete (section 14). `details` says who is still needed | `hum review status <draft>` | 7 | Reserved |
+| 409 | `CHECKS_REQUIRED` | Checks required by rules have not passed, or this draft rev on this base has no attestation yet | `hum review status <draft>` to see what is missing; run the checks, then merge | 7 | Reserved |
+| 409 | `SECRET_BLOCKED` | The draft contains content that looks like a secret (it can be stored in the draft but cannot merge into any line); new content produced by automatic merges is rescanned too | Remove the secret, then `hum write`; if it is a false positive, ask an admin to allow it | 4 | Reserved |
+| 409 | `CHILD_DRAFTS_OPEN` | The draft still has child drafts not folded back (7.6) | List the child drafts and fold them first | 7 | Reserved |
+| 409 | `USE_FOLD` | A child draft must be folded into its parent and cannot merge directly into the mainline (7.6) | Use the fold-child-draft command instead | 2 | Reserved |
+| 410 | `PURGED` | This content has been purged; only the record remains (section 13) | Do not retry | 5 | Reserved |
+| 423 | `MOUNT_READ_ONLY` | This prefix is still in shadow run; the source of truth is another git platform, and it is read-only in hum (section 12) | Keep changing it on the original platform; use hum after cutover | 7 | Reserved |
+| 429 | `SESSION_PAUSED` | The same session exceeded the limit 10 times within an hour; its writes are paused and the key owner has been notified | Wait for the owner to handle it: `hum key resume <key>` | 7 | Reserved |
 
-几处说明：
+Some notes:
 
-- **路径撞名分两处报**：路径本身不合法，写入时就回 400 `INVALID_PATH`；和线上已有的名字只差大小写，要到写入或合入时才知道，回 409 `CASE_COLLISION`。
-- **为什么 `VERSION_PRUNED` 是 410 不是 404**：404 的意思是「这里没有」，agent 会以为路径写错了去别处找；410 的意思是「有过、但没了」，下一步命令直接让它去读最早还在的那一版。它和预留的 `PURGED`（也是 410）的区别：`PURGED` 是管理员手动彻底删除，`VERSION_PRUNED` 是规则自动回收；同一份内容两样都碰上时报 `PURGED`。两种都不该重试。
-- **合入时内容和主线完全一样不是错误**，回 200 带 `unchanged: true`（9.4）。
-- **部署没开的功能回 503 `UNAVAILABLE`**：事件（`GET /events`）、推送地址（`/webhooks`）、git 导入导出（`/imports`、`/exports`）不在核心里，由 humd 按部署配置接上（`internal/api` 里的 `Events`、`Webhooks`、`Jobs` 接口）。没接上时这些接口在验完钥匙和权限后回 503 `UNAVAILABLE`，`message` 写「<功能> is not enabled on this server」，`details` 为空，不占用幂等键。没有单独设「未实现」的码，免得多一个码；客户端照 503 退避，管理员从报错和服务端日志看出是配置没开。
-- **路径里的编号格式不对当作找不到**：`/imports/{job_id}`、`/exports/{job_id}`、`DELETE /webhooks/{hook_id}` 的编号不符合格式时直接回 404 `NOT_FOUND`，不调后端、不占用幂等键；`GET /imports/{job_id}` 查到的是导出任务（或反过来）也回 404。
-- **`DELETE /webhooks/{hook_id}` 回 204、没有返回体**；同一个幂等键重放也是 204 空体，幂等记录里的返回体存空。
-- **客户端对没见过的错误码按 HTTP 状态处理**：429 和 503 退避后用同一个幂等键重试；其它 4xx 不重试；5xx 当内部错误。所以 v1 里加新错误码不算破坏兼容。
+- **Path collisions are reported in two places**: if the path itself is invalid, the write returns 400 `INVALID_PATH` right away; a name that differs only in case from an existing name on the line is only known at write or merge time and returns 409 `CASE_COLLISION`.
+- **Why `VERSION_PRUNED` is 410 and not 404**: 404 means "nothing here", and an agent would assume the path is wrong and look elsewhere; 410 means "it existed but is gone", and the next command sends it straight to the oldest version still kept. The difference from the reserved `PURGED` (also 410): `PURGED` is a manual purge by an admin, `VERSION_PRUNED` is automatic pruning by rule; when the same content hits both, `PURGED` is reported. Neither should be retried.
+- **Merging content identical to the mainline is not an error**; it returns 200 with `unchanged: true` (9.4).
+- **Features not enabled in a deployment return 503 `UNAVAILABLE`**: events (`GET /events`), push URLs (`/webhooks`), and git import/export (`/imports`, `/exports`) are not in the core; humd wires them in from deployment config (the `Events`, `Webhooks` and `Jobs` interfaces in `internal/api`). When not wired in, these endpoints return 503 `UNAVAILABLE` after checking the key and permissions, with `message` "<feature> is not enabled on this server", empty `details`, and no Idempotency-Key consumed. There is no separate "not implemented" code, to avoid one more code; clients back off on 503 as usual, and admins see from the error and server logs that the config is off.
+- **A malformed ID in the path is treated as not found**: when the ID in `/imports/{job_id}`, `/exports/{job_id}` or `DELETE /webhooks/{hook_id}` does not match the format, return 404 `NOT_FOUND` directly, without calling the backend or consuming the Idempotency-Key; `GET /imports/{job_id}` finding an export job (or vice versa) also returns 404.
+- **`DELETE /webhooks/{hook_id}` returns 204 with no body**; replaying with the same Idempotency-Key also returns 204 with an empty body, and the idempotency record stores an empty body.
+- **Clients handle unknown error codes by HTTP status**: 429 and 503 back off and retry with the same Idempotency-Key; other 4xx are not retried; 5xx are treated as internal errors. So adding new error codes within v1 is not a breaking change.
 
-## 9.8 分页、限流、接口版本
+## 9.8 Pagination, rate limit, API versioning
 
-### 分页
+### Pagination
 
-- 会很长的列表（`/tree`、`/history`、`/drafts`、`/keys`）都用游标分页：参数 `limit`（默认 100、上限 1,000，初值）和 `cursor`；返回 `next_cursor`，为 `null` 表示到头了。不用页码：数据一直在变，页码翻着翻着会漏、会重。
-- 游标是不透明的字符串，客户端原样带回、不要解析。列目录的游标里记着版本号，所以第二页读的还是第一页那个版本，中途主线动了也不乱。
-- 事件和操作记录本来就有一直往上加的编号，直接按编号翻：参数 `after`（返回编号比它大的），返回里的 `next_after` 下次当 `after` 传。
-- 每个接口的排序固定：列目录按名字字节序；历史按版本号从新到旧；草稿按最后动静时间从新到旧、再按草稿号；事件和操作记录按编号从旧到新。
+- Lists that can get long (`/tree`, `/history`, `/drafts`, `/keys`) use cursor pagination: parameters `limit` (default 100, max 1,000, initial values) and `cursor`; the response returns `next_cursor`, with `null` meaning the end. No page numbers: data keeps changing, and paging by number skips and repeats items.
+- The cursor is an opaque string; clients pass it back as-is and must not parse it. Directory listing cursors record the seq, so page two reads the same version as page one even if the mainline moves in between.
+- Events and the audit log already have ever-increasing IDs, so they page by ID directly: parameter `after` (return IDs greater than it), and pass the returned `next_after` as `after` next time.
+- Each endpoint has a fixed sort order: directory listings by name byte order; history by seq, newest first; drafts by last activity time, newest first, then by draft ID; events and the audit log by ID, oldest first.
 
-### 限流（初值，上线后按实测调）
+### Rate limit (initial values, tuned by measurement after launch)
 
-| 谁 | 写请求 | 上传 | 读文件 |
+| Who | Write requests | Uploads | File reads |
 |---|---|---|---|
-| 每个短期会话钥匙（一个 agent 会话） | 每分钟 60 次 | 每小时 200 MB | 每分钟 3,000 个 |
-| 每个人（他名下所有钥匙合计） | 会话额度的 5 倍 | 会话额度的 5 倍 | 会话额度的 5 倍 |
-| 长期服务钥匙（后台程序） | 按钥匙单独配 | 按钥匙单独配 | 按钥匙单独配 |
+| Each short-lived session key (one agent session) | 60 per minute | 200 MB per hour | 3,000 per minute |
+| Each person (all keys under them combined) | 5x the session quota | 5x the session quota | 5x the session quota |
+| Long-lived service keys (background programs) | Configured per key | Configured per key | Configured per key |
 
-超限回 429 `RATE_LIMITED`，带 `Retry-After`；每个响应带 `RateLimit-Limit`、`RateLimit-Remaining`、`RateLimit-Reset` 头，客户端可以提前放慢。同一会话一小时内超限 10 次，暂停这个会话的写入并推一条事件通知钥匙主人（v0.1 只做到 429，暂停和 `SESSION_PAUSED` 后面做）。v0.1 按钥匙计数，计数放在单个 humd 进程的内存里；多实例以后改成放 PG 或 Redis，或按钥匙固定落到一个实例（待定，见 D26）。
+Exceeding the limit returns 429 `RATE_LIMITED` with `Retry-After`; every response carries `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset` headers so clients can slow down early. If the same session exceeds the limit 10 times within an hour, its writes are paused and an event is pushed to notify the key owner (v0.1 only goes as far as 429; pausing and `SESSION_PAUSED` come later). v0.1 counts per key, with counters in the memory of a single humd process; with multiple instances, later move them to PG or Redis, or pin each key to one instance (open, see D26).
 
-### 接口版本
+### API versioning
 
-- 大版本写在路径里（`/api/v1`）。v1 里只加不改：可以加接口、加可选参数、加返回字段、加错误码、加枚举值；不能改名、删字段、改字段意思。
-- 客户端必须容忍没见过的字段和没见过的枚举值（比如冲突种类多了一种，就当「别的冲突」处理），不能因为多一个值整个解析失败。
-- 真要不兼容的改动就开 `/api/v2`，v1 和 v2 并存一段时间（多久待定），响应头 `Deprecation` 告诉老客户端该升级了。
-- 服务端版本（`Hum-Server-Version`）和接口版本是两回事：humd 0.1、0.2、1.0 都可以只提供 `/api/v1`。
+- The major version is in the path (`/api/v1`). Within v1, only additions, no changes: you may add endpoints, optional parameters, response fields, error codes and enum values; you may not rename, remove fields or change a field's meaning.
+- Clients must tolerate unknown fields and unknown enum values (e.g. a new conflict kind is handled as "other conflict"), never failing to parse the whole response because of one extra value.
+- A truly incompatible change opens `/api/v2`; v1 and v2 coexist for a while (how long is open), and the `Deprecation` response header tells old clients to upgrade.
+- The server version (`Hum-Server-Version`) and the API version are separate: humd 0.1, 0.2 and 1.0 can all serve only `/api/v1`.
 
-## 9.9 MCP 工具清单
+## 9.9 MCP tool list
 
-`hum mcp` 是本机起的一个 MCP 服务（MCP：agent 调外部工具的通用协议），走标准输入输出，用官方 Go SDK 写（成熟度待确认）。它不自己做事，每个工具就是调一个或几个上面的接口，钥匙和幂等键由它填。怎么挂到 Claude Code、Codex 见 10.9。服务端直接提供 MCP（给云端沙箱这类连本机命令都没有的 agent）放后面。
+`hum mcp` is a local MCP server (MCP: the common protocol agents use to call external tools) over standard input/output, written with the official Go SDK (maturity to be confirmed). It does nothing on its own: each tool calls one or more of the endpoints above, filling in the key and Idempotency-Key. How to attach it to Claude Code or Codex is in 10.9. Server-side MCP (for agents without even local commands, such as those in cloud sandboxes) comes later.
 
-| 工具名 | 参数 | 做什么 | 对应接口 | v0.1 |
+| Tool | Parameters | What it does | Endpoint | v0.1 |
 |---|---|---|---|---|
-| hum_read | `path`，`ref`?，`lines`? | 读一个文件，可以只读几行；返回里带活跃改动提示 | `GET /files` | 有 |
-| hum_read_many | `paths[]`，`ref`? | 一次读多个文件 | `POST /files:batchGet` | 有 |
-| hum_list | `path`，`ref`?，`depth`? | 列目录 | `GET /tree` | 有 |
-| hum_log | `path`，`limit`? | 看一个文件的改动历史 | `GET /history` | 有 |
-| hum_diff | `from`，`to`，`prefix` | 两个版本之间的差异 | `GET /diff` | 有 |
-| hum_show | `changeset`（如 `main@1237`） | 看一个变更集 | `GET /changesets/{seq}?ref=…` | 有 |
-| hum_active | `paths[]` | 哪些草稿也在改这些路径 | `GET /active-changes` | 有 |
-| hum_draft_open | `title`，`paths[]`，`base`?，`stacked_on`?，`ticket`? | 开草稿 | `POST /drafts` | 有 |
-| hum_draft_status | `draft` | 看草稿状态、修订号、改了什么、有哪些冲突 | `GET /drafts/{id}` + `/diff` + `/conflicts` | 有 |
-| hum_write | `draft`，`path`，`content`，`base_blob`? | 写一个文件（不带 `base_blob` 时用它上次读到的哈希）。内容超过 1 MB 报错，让 agent 改用命令行 | `POST /drafts/{id}/changes` | 有 |
-| hum_delete | `draft`，`path` | 删一个文件 | `POST /drafts/{id}/changes` | 有 |
-| hum_submit | `draft`，`rev`? | 合入；合不上返回结构化冲突 | `POST /drafts/{id}/merge` | 有 |
-| hum_sync | `draft`，`to`? | 把草稿基线挪到最新，返回自动合了什么、还剩哪些冲突 | `POST /drafts/{id}/rebase` | 有 |
-| hum_resolve | `draft`，`path`，`take`（`draft` / `target` / `content`），`content`? | 解决一个冲突 | `POST /drafts/{id}/resolve` | 有 |
-| hum_abandon | `draft` | 放弃草稿 | `POST /drafts/{id}/abandon` | 有 |
-| hum_review_status | `draft` | 还差谁批、缺什么证据 | `GET /drafts/{id}/review-status` | 后面 |
+| hum_read | `path`, `ref`?, `lines`? | Read a file, optionally just some lines; the response includes active-change hints | `GET /files` | Yes |
+| hum_read_many | `paths[]`, `ref`? | Read several files at once | `POST /files:batchGet` | Yes |
+| hum_list | `path`, `ref`?, `depth`? | List a directory | `GET /tree` | Yes |
+| hum_log | `path`, `limit`? | View a file's change history | `GET /history` | Yes |
+| hum_diff | `from`, `to`, `prefix` | Differences between two versions | `GET /diff` | Yes |
+| hum_show | `changeset` (e.g. `main@1237`) | View a changeset | `GET /changesets/{seq}?ref=…` | Yes |
+| hum_active | `paths[]` | Which drafts are also changing these paths | `GET /active-changes` | Yes |
+| hum_draft_open | `title`, `paths[]`, `base`?, `stacked_on`?, `ticket`? | Open a draft | `POST /drafts` | Yes |
+| hum_draft_status | `draft` | View the draft's state, draft rev, what changed, and its conflicts | `GET /drafts/{id}` + `/diff` + `/conflicts` | Yes |
+| hum_write | `draft`, `path`, `content`, `base_blob`? | Write a file (without `base_blob`, it uses the hash it last read). Content over 1 MB is an error, telling the agent to use the CLI instead | `POST /drafts/{id}/changes` | Yes |
+| hum_delete | `draft`, `path` | Delete a file | `POST /drafts/{id}/changes` | Yes |
+| hum_submit | `draft`, `rev`? | Merge; on conflict, return a structured conflict | `POST /drafts/{id}/merge` | Yes |
+| hum_sync | `draft`, `to`? | Move the draft's base to the latest; return what was auto-merged and which conflicts remain | `POST /drafts/{id}/rebase` | Yes |
+| hum_resolve | `draft`, `path`, `take` (`draft` / `target` / `content`), `content`? | Resolve one conflict | `POST /drafts/{id}/resolve` | Yes |
+| hum_abandon | `draft` | Abandon a draft | `POST /drafts/{id}/abandon` | Yes |
+| hum_review_status | `draft` | Who still needs to approve, which attestations are missing | `GET /drafts/{id}/review-status` | Later |
 
-表里没列的几个可选参数：`hum_list`、`hum_log` 收 `cursor`（翻页），`hum_delete` 收 `base_blob`，`hum_abandon` 收 `reason`。成功时每个工具返回对应接口的返回体，原样不改；`hum_draft_status` 返回 `{"draft": …, "diff": …, "conflicts": …}`，三个值分别是三个接口的原样返回体。`hum_write`、`hum_resolve` 的 `content` 是文本，超过 1 MB 在本机就报 413 `TOO_LARGE`，不发到服务端。
+Optional parameters not in the table: `hum_list` and `hum_log` take `cursor` (paging), `hum_delete` takes `base_blob`, `hum_abandon` takes `reason`. On success each tool returns the matching endpoint's response body unchanged; `hum_draft_status` returns `{"draft": …, "diff": …, "conflicts": …}`, the three values being the unchanged response bodies of the three endpoints. The `content` of `hum_write` and `hum_resolve` is text; over 1 MB it fails locally with 413 `TOO_LARGE` and is never sent to the server.
 
-工具故意保持十来个：只放 agent 改代码、改文档要用的，管理类（发钥匙、建仓、导入导出、操作记录）不进 MCP，只能用命令行。原因：MCP 里的工具会被 agent 自己决定调用，管理操作不该让它自己去点。工具出错时返回的就是 9.7 那个错误对象，`next` 里的命令 agent 可以照着做。
+The tool list is deliberately kept to about a dozen: only what agents need to change code and docs; admin ops (issuing keys, creating repos, import/export, the audit log) are not in MCP and are CLI-only. Reason: agents decide on their own when to call MCP tools, and admin ops should not be something they click on their own. When a tool fails, it returns the error object from 9.7, and the agent can follow the commands in `next`.
 
-## 9.10 命令行输出约定
+## 9.10 CLI output conventions
 
-| 约定 | 说明 |
+| Convention | Description |
 |---|---|
-| 默认 JSON | 成功时标准输出是一个 JSON 对象（接口返回体原样，加 `"ok": true`）；失败时标准输出是 9.7 那个错误对象（加 `"ok": false`）。agent 不用猜格式，读一个对象就行 |
-| `-H` 给人看 | 表格、颜色、相对时间；`-H` 的格式不保证稳定，脚本别解析它 |
-| 标准错误输出 | 只放进度和调试信息（`-v` 打开），从不放结果 |
-| 从不弹交互 | 不问「确定吗」、不让输密码：钥匙从环境变量 `HUM_KEY` 或 `--key-file` 读；危险操作要显式加参数（比如 `--yes`）。学 Lit：agent 卡在一个等输入的提示上，整轮就废了 |
-| 长列表 | 加 `--jsonl` 时一行一个对象，边拿边输出（翻页由命令行自己做） |
-| 一次跑一批 | （后面）`hum batch` 从标准输入读，每行一条 JSON 命令，每行回一条结果，省掉反复起进程 |
+| JSON by default | On success, standard output is one JSON object (the API response body unchanged, plus `"ok": true`); on failure, standard output is the error object from 9.7 (plus `"ok": false`). Agents need not guess the format; they just read one object |
+| `-H` for people | Tables, colors, relative times; the `-H` format is not guaranteed stable, so scripts must not parse it |
+| Standard error | Only progress and debug info (enabled by `-v`), never results |
+| Never prompts | Never asks "are you sure" or for a password: the key is read from the `HUM_KEY` environment variable or `--key-file`; dangerous ops need an explicit flag (e.g. `--yes`). Learned from Lit: an agent stuck on a prompt waiting for input wastes the whole turn |
+| Long lists | With `--jsonl`, one object per line, streamed as fetched (the CLI does the paging itself) |
+| Batch runs | (Later) `hum batch` reads standard input, one JSON command per line, and returns one result per line, saving repeated process startups |
 
-退出码（和 `docs/errors.md` 第二节、`internal/apierr` 是同一份）：
+Exit codes (matching section 2 of `docs/errors.md` and `internal/apierr`):
 
-| 退出码 | 意思 | 对应的错误码 | 调用方怎么办 |
+| Exit code | Meaning | Error codes | What the caller does |
 |---|---|---|---|
-| 0 | 成功 | — | — |
-| 1 | 内部错误、没归类的错 | `INTERNAL`，以及没见过的 5xx 码 | 看错误对象，带 `request_id` 报问题 |
-| 2 | 参数不对，或者请求本身要改 | 参数解析失败、`INVALID_ARGUMENT`、`INVALID_PATH`、`IDEM_KEY_REQUIRED`、`TOO_LARGE`、`IDEM_KEY_REUSED`、`NOT_TEXT`；预留的 `USE_FOLD`；没见过的其它 4xx 码 | 改命令再试，别原样重发 |
-| 3 | 身份或权限 | `UNAUTHENTICATED`、`KEY_EXPIRED`、`PATH_FORBIDDEN`、`OP_FORBIDDEN`、`MERGE_NOT_ALLOWED`、`OUT_OF_DRAFT_SCOPE` | 不重试，找人发钥匙或改范围 |
-| 4 | 冲突、看到的内容过期 | `BASE_MISMATCH`、`BASE_TOO_OLD`、`MERGE_CONFLICT`、`CONFLICT_UNRESOLVED`、`CASE_COLLISION`、`FILE_DIR_CONFLICT`、`REV_MISMATCH`、`BLOB_MISSING`；预留的 `SECRET_BLOCKED` | 照 `next` 重新读、同步、解决冲突 |
-| 5 | 不存在或已关闭 | `NOT_FOUND`、`ALREADY_EXISTS`、`DRAFT_CLOSED`；v0.2 的 `VERSION_PRUNED`；预留的 `PURGED` | 换目标，或恢复草稿 |
-| 6 | 稍后原样重发 | `REF_MOVED`、`IDEM_IN_PROGRESS`、`HASH_MISMATCH`、`RATE_LIMITED`、`UNAVAILABLE`；没见过的 429、503 码 | 原样重跑（幂等键不变） |
-| 7 | 要等人或等状态 | `STACK_NOT_READY`、`FROZEN`；预留的 `REVIEW_REQUIRED`、`CHECKS_REQUIRED`、`MOUNT_READ_ONLY`、`SESSION_PAUSED`、`CHILD_DRAFTS_OPEN` | 别重试，等别人动作 |
+| 0 | Success | — | — |
+| 1 | Internal error, unclassified error | `INTERNAL`, and unknown 5xx codes | Look at the error object; report the problem with `request_id` |
+| 2 | Bad arguments, or the request itself must change | Argument parse failures, `INVALID_ARGUMENT`, `INVALID_PATH`, `IDEM_KEY_REQUIRED`, `TOO_LARGE`, `IDEM_KEY_REUSED`, `NOT_TEXT`; reserved `USE_FOLD`; other unknown 4xx codes | Change the command and try again; do not resend as-is |
+| 3 | Identity or permission | `UNAUTHENTICATED`, `KEY_EXPIRED`, `PATH_FORBIDDEN`, `OP_FORBIDDEN`, `MERGE_NOT_ALLOWED`, `OUT_OF_DRAFT_SCOPE` | Do not retry; ask someone to issue a key or change the scope |
+| 4 | Conflict, or stale view of content | `BASE_MISMATCH`, `BASE_TOO_OLD`, `MERGE_CONFLICT`, `CONFLICT_UNRESOLVED`, `CASE_COLLISION`, `FILE_DIR_CONFLICT`, `REV_MISMATCH`, `BLOB_MISSING`; reserved `SECRET_BLOCKED` | Follow `next` to re-read, sync, resolve |
+| 5 | Does not exist or is closed | `NOT_FOUND`, `ALREADY_EXISTS`, `DRAFT_CLOSED`; v0.2's `VERSION_PRUNED`; reserved `PURGED` | Change the target, or restore the draft |
+| 6 | Resend as-is later | `REF_MOVED`, `IDEM_IN_PROGRESS`, `HASH_MISMATCH`, `RATE_LIMITED`, `UNAVAILABLE`; unknown 429 and 503 codes | Rerun as-is (same Idempotency-Key) |
+| 7 | Waiting on a person or a state change | `STACK_NOT_READY`, `FROZEN`; reserved `REVIEW_REQUIRED`, `CHECKS_REQUIRED`, `MOUNT_READ_ONLY`, `SESSION_PAUSED`, `CHILD_DRAFTS_OPEN` | Do not retry; wait for someone else to act |
 
-命令行自己会对退出码 6 的情况先退避重试 3 次（初值，间隔周六一起定，见 D1）再报给调用方，所以 agent 看到 6 时已经是重试过的。
+The CLI itself first backs off and retries 3 times on exit code 6 (initial value; intervals settled together on Saturday, see D1) before reporting to the caller, so when an agent sees 6 the retries have already happened.

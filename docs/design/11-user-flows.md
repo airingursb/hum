@@ -1,330 +1,330 @@
-# 十一、用户动线
+# 11. User flows
 
-这一节按"一次改动从开工到上线"走一遍，看每个角色在每一步做什么、hum 平台在背后做什么。先是主泳道图（11.1），再是各种岔路（11.2），最后是一次真实改动的完整例子，带命令和返回（11.3）。
+This section walks through "one change from start to production" and shows what each role does at each step and what the hum platform does behind the scenes. First the main swimlane diagram (11.1), then the branches (11.2), and finally a full example of a real change with commands and responses (11.3).
 
-角色是通用的：
+The roles are generic:
 
-- **人**：在终端、编辑器里自己改代码，也评审、拍板。
-- **本机 agent**：Claude Code、Codex 这类，在人的电脑上跑，经 `hum` 命令行或 `hum mcp`（把 hum 的读写包成 MCP 工具给 agent 用）访问 hum。
-- **云端 agent**：在沙箱里跑，沙箱里不放钥匙，由接入方的对接件（接入方写的一小段胶水程序，负责换钥匙、订阅事件，见第十五节）替它和 hum 打交道。
-- **CI / 构建**：检查、构建、发布的流水线，订阅 hum 的事件。
-- **hum 平台**：服务端 humd，数据放 PG（PostgreSQL），文件内容放对象存储。
+- **Person**: edits code in a terminal or editor, and also reviews and makes the calls.
+- **Local agent**: Claude Code, Codex and the like, running on the person's computer and accessing hum through the `hum` CLI or `hum mcp` (which wraps hum reads and writes as MCP tools for agents).
+- **Cloud agent**: runs in a sandbox with no key inside; the adopter's adapter (a small piece of glue code the adopter writes that exchanges keys and subscribes to events, see section 15) talks to hum on its behalf.
+- **CI / build**: the pipelines for checks, builds and releases, subscribed to hum events.
+- **hum platform**: the server humd, with data in PG (PostgreSQL) and file content in object storage.
 
-接入方里这些角色具体是谁，写在下面的"接入方例子"里。
+Who these roles are at an adopter is written in the "adopter example" notes below.
 
-## 11.1 主泳道图
+## 11.1 Main swimlane diagram
 
-"绿线"（`main-green`）指最近一个通过检查的主线版本。标"后面"的是 v0.1 之后才有的（第十九、二十节）。
+"Green line" (`main-green`) means the latest mainline version that passed checks. Items marked "later" only exist after v0.1 (sections 19 and 20).
 
-### 本机 agent 的一次改动
+### One change by a local agent
 
-下图是最常见的路径：人给自己的 agent 签一把钥匙，agent 开草稿、读、改、写，合入后发事件。七步用横跨全图的注释分开。
+The diagram below is the most common path: a person issues a key for their own agent; the agent opens a draft, reads, edits and writes; after merge an event is sent. The seven steps are separated by notes spanning the whole diagram.
 
 ```mermaid
 sequenceDiagram
-    actor H as 人
-    participant A as 本机 agent
-    participant C as hum 命令行 / hum mcp
-    participant D as humd 服务端
+    actor H as Person
+    participant A as Local agent
+    participant C as hum CLI / hum mcp
+    participant D as humd server
     participant PG as PG
-    participant S3 as 对象存储
-    participant E as 事件订阅方（CI / 构建、对接件）
+    participant S3 as Object storage
+    participant E as Event subscribers (CI / build, adapter)
 
-    Note over H,E: 第 1 步 开工：开草稿、拿钥匙
-    H->>C: hum key create --paths … --can-merge=false（给自己的 agent 签一把只够用的钥匙）
+    Note over H,E: Step 1 Start: open a draft, get a key
+    H->>C: hum key create --paths … --can-merge=false (issue a just-enough key for your own agent)
     C->>D: POST /keys
-    D->>PG: 写 access_keys（只存钥匙的哈希）
-    A->>C: hum draft new --paths …（用这把会话钥匙）
+    D->>PG: Write access_keys (stores only the key hash)
+    A->>C: hum draft new --paths … (with this session key)
     C->>D: POST /drafts
-    D->>PG: 验钥匙、查路径范围的权限、记下基线（v0.1 默认主线最新版）
-    D-->>A: 草稿号 + 活跃改动提示 active_changes
-    Note over A: 决定等对方、叠在对方草稿上，还是先改别的文件
+    D->>PG: Verify key, check permissions on the path scope, record base (v0.1 defaults to latest mainline)
+    D-->>A: Draft id + active-change hints active_changes
+    Note over A: Decide whether to wait for the other side, stack on their draft, or edit other files first
 
-    Note over H,E: 第 2 步 读：按需拿文件
-    A->>C: hum_read 按行区间读，或 hum checkout --profile
-    C->>D: GET /files（按确定版本，可以只要几行）
-    D->>PG: 先判权限，再按版本查区间表
-    D->>S3: 大文件：签 5 分钟有效的下载地址
-    D-->>A: 内容 + 哈希，响应头 X-Hum-Seq，顺带提示哪些文件别的草稿也在改
-    Note over A: 记下读到的版本
+    Note over H,E: Step 2 Read: fetch files on demand
+    A->>C: hum_read by line range, or hum checkout --profile
+    C->>D: GET /files (at a fixed version, can ask for only some lines)
+    D->>PG: Check permission first, then look up the interval table by version
+    D->>S3: Large files: sign a download URL valid for 5 minutes
+    D-->>A: Content + hash, X-Hum-Seq response header, plus hints on which files other drafts are also changing
+    Note over A: Note the version read
 
-    Note over H,E: 第 3 步 改：本地改、跑测试
-    Note over A: 改文件、跑测试（人在编辑器里自己改也一样）
+    Note over H,E: Step 3 Edit: change locally, run tests
+    Note over A: Edit files, run tests (same if a person edits in their editor)
 
-    Note over H,E: 第 4 步 交：写进草稿，可以很多次
-    A->>C: hum write（每个文件带基线哈希 base_blob）
-    C->>D: POST /drafts/{id}/uploads:check，缺的内容再上传
-    D->>S3: 上传的内容放进这个草稿的暂存区
-    C->>D: POST /drafts/{id}/changes（带 expected_rev 和每个文件的 base_blob）
-    D->>PG: 查范围、修订号、基线哈希、路径规则，建新修订、记来源
-    alt 基线哈希对不上
-        D-->>A: 409 BASE_MISMATCH，重读再写
-    else 都对得上
-        D-->>A: 新修订号 rev
+    Note over H,E: Step 4 Write: write into the draft, any number of times
+    A->>C: hum write (each file carries its base hash base_blob)
+    C->>D: POST /drafts/{id}/uploads:check, then upload missing content
+    D->>S3: Uploaded content goes into this draft's staging area
+    C->>D: POST /drafts/{id}/changes (with expected_rev and each file's base_blob)
+    D->>PG: Check scope, rev, base hash and path rules; create a new rev, record provenance
+    alt Base hash does not match
+        D-->>A: 409 BASE_MISMATCH, read again and rewrite
+    else Everything matches
+        D-->>A: New rev
     end
 
-    Note over H,E: 第 5 步 合入前：评审和检查
-    opt 后面
-        E->>D: 用只读钥匙取这个修订的快照跑检查，结果作为验证证据挂回
-        H->>D: 按修订看 diff 和验证证据，批或要求修改
+    Note over H,E: Step 5 Before merge: review and checks
+    opt Later
+        E->>D: Use a read-only key to fetch this rev's snapshot and run checks; attach results as attestations
+        H->>D: Look at the diff and attestations per rev; approve or request changes
     end
-    Note over D: v0.1 只看钥匙能不能自己合入
+    Note over D: v0.1 only checks whether the key can merge on its own
 
-    Note over H,E: 第 6 步 合入：不排队、不锁仓
+    Note over H,E: Step 6 Merge: no queue, no repo lock
     A->>C: hum submit
     C->>D: POST /drafts/{id}/merge
-    alt 钥匙不能自己合入
+    alt Key cannot merge on its own
         D-->>A: 403 MERGE_NOT_ALLOWED
-        A->>H: 请有合入权限的人跑 hum submit 草稿 --rev 修订
-        H->>D: hum submit 草稿 --rev 修订
+        A->>H: Ask someone with merge permission to run hum submit draft --rev rev
+        H->>D: hum submit draft --rev rev
     end
-    D->>PG: 大小写撞名、文件目录冲突校验，逐文件三方合并或只追加
-    D->>PG: 同一个事务里比较并交换到 main@N+1，写变更集、操作记录、待发事件
-    alt 合不上
-        D-->>A: 409 MERGE_CONFLICT（结构化冲突）
-        Note over A: hum sync → hum resolve → 再 hum submit
-    else 合得上
-        D-->>A: 200，seq = N+1
+    D->>PG: Check case collisions and file/directory conflicts; three-way merge or append-only per file
+    D->>PG: In the same transaction, compare-and-swap to main@N+1; write changeset, audit record, pending event
+    alt Merge fails
+        D-->>A: 409 MERGE_CONFLICT (structured conflict)
+        Note over A: hum sync → hum resolve → hum submit again
+    else Merge succeeds
+        D-->>A: 200, seq = N+1
     end
 
-    Note over H,E: 第 7 步 合入后：检查、发布或回退
-    D->>E: 事件 changeset.merged（webhook 推送，或 GET /events 拉取）
-    opt 后面
-        E->>D: 用只读钥匙取 main@N 的快照构建、发布，结果回流
-        Note over D: 检查过了推进绿线；失败自动二分、按配置生成回滚草稿
-        D-->>A: 冲突、失败的事件推回原会话，接着修
-        D-->>H: 检查失败、回滚的通知
+    Note over H,E: Step 7 After merge: checks, release or roll back
+    D->>E: Event changeset.merged (pushed by webhook, or pulled with GET /events)
+    opt Later
+        E->>D: Use a read-only key to fetch the snapshot of main@N, build and release; results flow back
+        Note over D: Advance the green line when checks pass; on failure, auto-bisect and create a revert draft per config
+        D-->>A: Conflict and failure events go back to the original session to fix
+        D-->>H: Notifications of failed checks and reverts
     end
 ```
 
-### 云端 agent 的一次改动
+### One change by a cloud agent
 
-云端 agent 的沙箱里不放钥匙，开草稿、写、合入都由对接件以这个会话的名义代办。
+The cloud agent's sandbox holds no key. The adapter opens drafts, writes and merges in the name of this session.
 
 ```mermaid
 sequenceDiagram
-    participant CA as 云端 agent（沙箱里不放钥匙）
-    participant AD as 接入方对接件
-    participant D as humd 服务端
-    participant S3 as 对象存储
-    participant CI as CI / 构建
+    participant CA as Cloud agent (no key in the sandbox)
+    participant AD as Adopter's adapter
+    participant D as humd server
+    participant S3 as Object storage
+    participant CI as CI / build
 
-    Note over CA,CI: 第 1 步 开工
-    AD->>D: 以这个会话的名义开草稿（对接件拿着会话钥匙）
-    D-->>AD: 草稿号 + 活跃改动提示
-    Note over CA,CI: 第 2 步 读
-    D->>S3: 后面：按会话权限过滤，打一个快照包
-    AD->>CA: 交给它快照包，或经对接件代读
-    Note over CA,CI: 第 3 步 改
-    Note over CA: 改代码、跑构建和测试
-    Note over CA,CI: 第 4 步 交
-    CA-->>AD: 平台收回改动和测试结果
-    AD->>D: 以会话名义写进草稿
-    Note over CA,CI: 第 5 步 合入前
-    AD->>D: 后面：测试结果作为验证证据挂上
-    Note over CA,CI: 第 6 步 合入
-    AD->>D: 替它申请合入
-    D-->>AD: 冲突时发 draft.conflict
-    AD->>CA: 冲突消息续回原会话
-    Note over CA,CI: 第 7 步 合入后
-    D->>CI: changeset.merged，后面和本机 agent 一样
+    Note over CA,CI: Step 1 Start
+    AD->>D: Open a draft in the name of this session (the adapter holds the session key)
+    D-->>AD: Draft id + active-change hints
+    Note over CA,CI: Step 2 Read
+    D->>S3: Later: filter by session permissions, build a snapshot bundle
+    AD->>CA: Hand it the snapshot bundle, or read on its behalf through the adapter
+    Note over CA,CI: Step 3 Edit
+    Note over CA: Edit code, run builds and tests
+    Note over CA,CI: Step 4 Write
+    CA-->>AD: Platform collects the changes and test results
+    AD->>D: Write into the draft in the session's name
+    Note over CA,CI: Step 5 Before merge
+    AD->>D: Later: attach test results as attestations
+    Note over CA,CI: Step 6 Merge
+    AD->>D: Request the merge on its behalf
+    D-->>AD: Send draft.conflict on conflict
+    AD->>CA: Conflict message continues in the original session
+    Note over CA,CI: Step 7 After merge
+    D->>CI: changeset.merged, then the same as for a local agent
 ```
 
-### 每一步各角色做什么
+### What each role does at each step
 
-上面两张图的细节按步列在这里。没列到的角色就是这一步不用做事。
+The details of the two diagrams above are listed here step by step. A role not listed has nothing to do at that step.
 
-**第 1 步 开工：开草稿、拿钥匙**
+**Step 1 Start: open a draft, get a key**
 
-- 人：领活；给自己的 agent 签一把只够用的钥匙：`hum key create --paths … --can-merge=false`。自己改就 `hum draft new`。接入方例子：在接入方的任务系统里领一个任务，对接件替这个会话签钥匙。
-- 本机 agent：用会话钥匙 `hum draft new --paths …`；看活跃改动提示，决定等对方、叠在对方草稿上、还是先改别的文件。
-- 云端 agent：沙箱里不放钥匙；平台（或对接件）以这个会话的名义开草稿。接入方例子：接入方自己的自动开发流水线里起的沙箱会话。
-- hum 平台：验钥匙；记下基线（v0.1 默认用主线最新版，见 docs/DECISIONS.md 的 D3）；查路径范围的权限；返回活跃改动提示。
+- Person: takes the task; issues a just-enough key for their own agent: `hum key create --paths … --can-merge=false`. To edit personally, `hum draft new`. Adopter example: take a task in the adopter's task system, and the adapter issues a key for this session.
+- Local agent: `hum draft new --paths …` with the session key; reads the active-change hints and decides whether to wait for the other side, stack on their draft, or edit other files first.
+- Cloud agent: no key in the sandbox; the platform (or the adapter) opens a draft in the name of this session. Adopter example: a sandbox session started by the adopter's own automated development pipeline.
+- hum platform: verifies the key; records the base (v0.1 defaults to latest mainline, see D3 in docs/DECISIONS.md); checks permissions on the path scope; returns active-change hints.
 
-**第 2 步 读：按需拿文件**
+**Step 2 Read: fetch files on demand**
 
-- 人：`hum checkout --profile …` 检出要改的目录和依赖；编辑器打开。
-- 本机 agent：`hum_read` 按行区间读，或 `hum checkout --profile`；记下读到的版本。
-- 云端 agent：拿到平台交给它的快照包（按会话权限过滤，后面）；或经对接件代读。
-- hum 平台：先判权限再给内容；按确定版本读，响应带 `X-Hum-Seq`；顺带告诉你哪些文件别的草稿也在改。
+- Person: `hum checkout --profile …` checks out the directories to change and their dependencies; opens the editor.
+- Local agent: `hum_read` by line range, or `hum checkout --profile`; notes the version read.
+- Cloud agent: gets the snapshot bundle the platform hands it (filtered by session permissions, later); or reads through the adapter.
+- hum platform: checks permission before giving content; reads at a fixed version, with `X-Hum-Seq` in the response; also tells you which files other drafts are changing.
 
-**第 3 步 改：本地改、跑测试**
+**Step 3 Edit: change locally, run tests**
 
-- 人：编辑器里改、跑测试；有本地 git 外壳时 `git diff`、IDE 改动标记照常用（后面）。
-- 本机 agent：改文件、跑测试。
-- 云端 agent：改代码、跑构建和测试。
+- Person: edits in the editor, runs tests; with the local git shell, `git diff` and IDE change markers work as usual (later).
+- Local agent: edits files, runs tests.
+- Cloud agent: edits code, runs builds and tests.
 
-**第 4 步 交：写进草稿，可以很多次**
+**Step 4 Write: write into the draft, any number of times**
 
-- 人：`hum write -m "…"`；要改就改完再写，生成新修订。
-- 本机 agent：`hum write`，每个文件带基线哈希；`BASE_MISMATCH` 就重读再写。
-- 云端 agent：改完由平台收回改动，连同测试结果一起以会话名义写进草稿。
-- hum 平台：查范围、修订号、基线哈希、路径规则 → 建新修订、记来源；碰到的文件旧审批作废。
+- Person: `hum write -m "…"`; to change more, edit and write again, creating a new rev.
+- Local agent: `hum write`, each file with its base hash; on `BASE_MISMATCH`, read again and rewrite.
+- Cloud agent: when done, the platform collects the changes and writes them into the draft in the session's name, together with test results.
+- hum platform: checks scope, rev, base hash and path rules → creates a new rev, records provenance; old approvals on touched files are voided.
 
-**第 5 步 合入前：评审和检查**
+**Step 5 Before merge: review and checks**
 
-- 人：评审别人的草稿：按修订看 diff 和验证证据，批或要求修改（后面）。
-- 本机 agent：把本机跑过的检查结果作为验证证据挂到修订上（后面）。
-- 云端 agent：测试结果作为验证证据挂上（后面）。
-- CI / 构建：配了合入前检查的目录：用只读钥匙取这个修订的快照（或草稿预览分支，第十二节）跑检查，结果作为验证证据挂回来（后面）。
-- hum 平台：按 `review.yaml` 判要谁批；指令型注释不算"只改注释"（后面）。v0.1 只看钥匙能不能自己合入。
+- Person: reviews others' drafts: looks at the diff and attestations per rev, approves or requests changes (later).
+- Local agent: attaches results of checks run locally to the rev as attestations (later).
+- Cloud agent: attaches test results as attestations (later).
+- CI / build: for directories with pre-merge checks, uses a read-only key to fetch this rev's snapshot (or the draft preview branch, section 12), runs checks, and attaches the results as attestations (later).
+- hum platform: decides who must approve per `review.yaml`; directive comments do not count as "comment-only changes" (later). v0.1 only checks whether the key can merge on its own.
 
-**第 6 步 合入：不排队、不锁仓**
+**Step 6 Merge: no queue, no repo lock**
 
-- 人：`hum submit`。agent 的钥匙不能自己合入时，人替它合：`hum submit <草稿> --rev <修订>`。
-- 本机 agent：`hum submit`；`MERGE_CONFLICT` 就 `hum sync` → `hum resolve` → 再 `hum submit`。
-- 云端 agent：对接件替它申请合入；冲突消息续回原会话。
-- hum 平台：大小写撞名、文件目录冲突校验 → 逐文件三方合并或只追加 → 自动合出的内容重扫密钥、高危目录退回评审（后面）→ 比较并交换 → `main@N+1`；写操作记录。
+- Person: `hum submit`. When an agent's key cannot merge on its own, the person merges for it: `hum submit <draft> --rev <rev>`.
+- Local agent: `hum submit`; on `MERGE_CONFLICT`, `hum sync` → `hum resolve` → `hum submit` again.
+- Cloud agent: the adapter requests the merge on its behalf; conflict messages continue in the original session.
+- hum platform: case collision and file/directory conflict checks → three-way merge or append-only per file → rescan auto-merged content for secrets, send high-risk directories back to review (later) → compare-and-swap → `main@N+1`; write the audit record.
 
-**第 7 步 合入后：检查、发布或回退**
+**Step 7 After merge: checks, release or roll back**
 
-- 人：收到检查失败或回滚通知去修。
-- 本机 agent：冲突、失败的事件推回原会话，接着修。
-- 云端 agent：同本机 agent。
-- CI / 构建：订阅合入事件，用只读钥匙取 `main@N` 的快照构建、发布；结果回流给平台（后面）。接入方例子：接入方的构建发布流水线；它能不能从 git 以外的来源取代码要先确认（12.10）。
-- hum 平台：发事件（先写进待发事件表，再推 webhook、供 `/events` 拉取）；检查过了推进绿线；失败自动二分、按配置生成回滚草稿（后面）。
+- Person: gets notified of failed checks or reverts and fixes them.
+- Local agent: conflict and failure events go back to the original session to fix.
+- Cloud agent: same as the local agent.
+- CI / build: subscribes to merge events, uses a read-only key to fetch the snapshot of `main@N`, builds and releases; results flow back to the platform (later). Adopter example: the adopter's build and release pipeline; whether it can fetch code from a source other than git must be confirmed first (12.10).
+- hum platform: sends events (written to the pending events table first, then pushed by webhook and available to pull from `/events`); advances the green line when checks pass; on failure auto-bisects and creates a revert draft per config (later).
 
-> v0.1 能走通的是第 1、2、3、4、6 步和第 7 步的"发事件"：开草稿（带活跃改动提示）→ 读 → 写 → 合入（三方合并、只追加）→ 发事件、推 webhook。第 5 步的评审和检查、第 7 步的构建回流、绿线推进、自动二分和回滚、云端沙箱的快照包都在后面（第十九、二十节）。v0.1 里"要人审"的唯一形式是：钥匙签成不能自己合入，由有合入权限的人跑 `hum submit`。
+> What works end to end in v0.1 is steps 1, 2, 3, 4, 6 and the "send events" part of step 7: open a draft (with active-change hints) → read → write → merge (three-way merge, append-only) → send events, push webhooks. Review and checks in step 5, build results flowing back in step 7, advancing the green line, auto-bisect and revert, and snapshot bundles for cloud sandboxes all come later (sections 19 and 20). In v0.1 the only form of "needs a person to review" is: issue the key so it cannot merge on its own, and have someone with merge permission run `hum submit`.
 
-## 11.2 岔路：各种情况怎么走
+## 11.2 Branches: how each case goes
 
-### 1. 冲突：写的时候、合的时候
+### 1. Conflicts: at write time and at merge time
 
-**写的时候**（`BASE_MISMATCH`）：agent 写一个文件时带的基线哈希，和草稿当前视图里的对不上（它手里是旧内容）。
+**At write time** (`BASE_MISMATCH`): the base hash an agent sends when writing a file does not match the one in the draft's current view (it holds stale content).
 
-1. 整批写入被拒，返回现在的哈希；不会只写进一半。
-2. agent `hum cat <路径> --ref draft/<草稿>` 重新读，基于新内容再改，再 `hum write`。
+1. The whole batch of writes is rejected and the current hashes are returned; nothing is half written.
+2. The agent reads again with `hum cat <path> --ref draft/<draft>`, edits based on the new content, and runs `hum write` again.
 
-**合的时候**（`MERGE_CONFLICT`）：别人先合入的改动和这个草稿改到了同一个文件的同一处。
+**At merge time** (`MERGE_CONFLICT`): a change someone else merged first touched the same spot in the same file as this draft.
 
-1. 草稿进"有冲突"，平台发 `draft.conflict` 事件，返回结构化冲突（哪个文件、哪几行、原来是什么、两边各改成什么、能选哪几种解法）和下一步命令。冲突不在服务端排队，退回写它的那个会话。
-2. 会话还在：agent 照着 `next` 做：`hum sync`（基线挪到最新，能合的合掉）→ `hum resolve`（逐个选 `--take draft`（留草稿的）/ `--take target`（留主线的），或 `--take file` 给解好的内容；三方的叫法见 docs/DECISIONS.md 的 D9）→ `hum submit`。
-3. 会话已经结束：对接件按事件处理。接入方例子：会话还在就往原会话续一条消息；会话已结束就在接入方的任务系统里建一个"修冲突"的任务给草稿作者。
-4. 开工时的活跃改动提示能提前避开一部分：看到别人在改同一个文件，先等它合入或叠在它上面。
+1. The draft goes into "conflicted", the platform sends a `draft.conflict` event and returns a structured conflict (which file, which lines, what it was, what each side changed it to, which resolutions are available) and the next command. Conflicts do not queue on the server; they go back to the session that wrote them.
+2. If the session is still alive: the agent follows `next`: `hum sync` (move the base to the latest, merge what can be merged) → `hum resolve` (pick `--take draft` (keep the draft's) / `--take target` (keep mainline's) for each, or `--take file` to give resolved content; for the names of the three sides see D9 in docs/DECISIONS.md) → `hum submit`.
+3. If the session has ended: the adapter handles it from the event. Adopter example: if the session is still alive, post a message continuing the original session; if it has ended, create a "fix conflict" task in the adopter's task system for the draft author.
+4. Active-change hints at start avoid some of this up front: if you see someone else changing the same file, wait for them to merge or stack on top of them.
 
-### 2. 权限不够
+### 2. Not enough permission
 
-1. **开草稿时**：声明的路径范围里有钥匙管不到的，直接 403 `PATH_FORBIDDEN`，`details` 写清是哪个路径、缺哪个操作、钥匙现在能管哪些路径。比写到一半才发现好。
-2. **写的时候**：写到草稿范围外，422 `OUT_OF_DRAFT_SCOPE`；在范围内但钥匙不给，403 `PATH_FORBIDDEN`。前者自己 `hum draft scope --add` 就行（会重新查权限），后者要找人。
-3. **合的时候**：钥匙不能自己合入，403 `MERGE_NOT_ALLOWED`，`next` 给出"请有合入权限的人跑 `hum submit <草稿> --rev <修订>`"。v0.1 草稿状态不变（见 docs/DECISIONS.md 的 D11）。
-4. **读的时候**：没权限的子目录在列目录时直接不出现；受限目录里的文件回 404，不暴露存不存在。
-5. 权限一律按**当前**规则判，不按草稿开的时候的规则：开完草稿后权限被收了，再写、再合都会被拒。
+1. **When opening a draft**: if the declared path scope includes paths the key does not cover, it fails at once with 403 `PATH_FORBIDDEN`, and `details` says which path, which op is missing, and which paths the key covers now. Better than finding out halfway through writing.
+2. **When writing**: writing outside the draft scope gives 422 `OUT_OF_DRAFT_SCOPE`; inside the scope but not allowed by the key gives 403 `PATH_FORBIDDEN`. For the former, `hum draft scope --add` yourself (it rechecks permissions); for the latter, ask someone.
+3. **When merging**: if the key cannot merge on its own, 403 `MERGE_NOT_ALLOWED`, and `next` says "ask someone with merge permission to run `hum submit <draft> --rev <rev>`". In v0.1 the draft state does not change (see D11 in docs/DECISIONS.md).
+4. **When reading**: subdirectories you have no permission for simply do not appear in listings; files in restricted directories return 404, without revealing whether they exist.
+5. Permissions are always judged by the **current** rules, not the rules when the draft was opened: if permissions are taken away after opening a draft, further writes and merges are rejected.
 
-### 3. 基线太旧
+### 3. Base too old
 
-1. 草稿开了很久，主线往前走了很多（上限按版本数或天数配），合入时回 409 `BASE_TOO_OLD`。理由：差太多时三方合并慢、自动合出的东西多，评审看的也已经不是要合进去的样子。v0.1 这个码先定义，门槛默认不限（等于关着），跑起来看实际落后多少再定（见 docs/DECISIONS.md 的 D10）。
-2. agent `hum sync`：基线挪到最新（或绿线），能合的合掉，合不上的变成冲突（走第 1 张卡）。
-3. sync 生成新修订，碰到的文件旧审批作废，要重新批（后面）。
-4. 再 `hum submit`。
+1. A draft has been open a long time and mainline has moved far ahead (the limit is configured by number of versions or days); merge returns 409 `BASE_TOO_OLD`. Reasons: with a large gap, three-way merge is slow, more content is auto-merged, and what the reviewer saw is no longer what will be merged. In v0.1 this code is defined first with no threshold by default (effectively off); the threshold is set after seeing how far behind drafts really get (see D10 in docs/DECISIONS.md).
+2. The agent runs `hum sync`: move the base to the latest (or the green line), merge what can be merged, and what cannot becomes a conflict (go to card 1).
+3. sync creates a new rev; old approvals on touched files are voided and must be approved again (later).
+4. Run `hum submit` again.
 
-### 4. 检查没过（后面）
+### 4. Checks failed (later)
 
-**合入前检查**：目录配了"合入前要跑检查"。
+**Pre-merge checks**: the directory is configured with "run checks before merge".
 
-1. CI 用只读钥匙取草稿当前修订的快照（或草稿预览分支）跑检查。
-2. 结果作为验证证据挂到（草稿、修订、基线版本）上。没过或缺证据时合入回 409 `CHECKS_REQUIRED`。
-3. agent 修完写新修订，旧证据不算数（绑的是旧修订），重新跑。
+1. CI uses a read-only key to fetch a snapshot of the draft's current rev (or the draft preview branch) and runs checks.
+2. Results are attached as attestations to (draft, rev, base version). If they failed or attestations are missing, merge returns 409 `CHECKS_REQUIRED`.
+3. The agent fixes it and writes a new rev; old attestations no longer count (they are bound to the old rev), and checks run again.
 
-**合入后检查**：主线在 `main@N` 上检查失败、上一次成功是 `main@M`。
+**Post-merge checks**: mainline fails checks at `main@N`; the last success was `main@M`.
 
-1. 绿线停在 M 不往前推，新开的草稿默认还基于 M，不被连累。
-2. 自动二分：只在 M 到 N 之间、碰到这个检查关心的路径的变更集上取中点跑，找出第一个坏的。
-3. 按目录配置：自动生成回滚草稿并合入（默认只对 agent 写的变更集开），或者只通知作者和原会话去修。
+1. The green line stays at M and does not advance; newly opened drafts are still based on M by default and are not affected.
+2. Auto-bisect: run at the midpoint only among changesets between M and N that touch paths this check cares about, and find the first bad one.
+3. Per directory config: automatically create a revert draft and merge it (on by default only for changesets written by agents), or just notify the author and the original session to fix it.
 
-### 5. 需要人审（后面；v0.1 见下）
+### 5. Needs review by a person (later; v0.1 below)
 
-1. 草稿改到的每个文件按 `review.yaml` 找规则，多条命中取最严。只改文档、只改注释的可以自动过；但 `//go:generate`、`@ts-ignore`、`eslint-disable` 这类指令型注释算改逻辑，不自动过。
-2. 没齐时合入回 409 `REVIEW_REQUIRED`，`hum review status` 看还差谁。
-3. 评审人按修订看 diff 和验证证据，`hum review approve --rev`。审批绑定修订和当时的文件哈希：之后再写，碰到的文件审批作废，不会"批完又偷偷改了"。
-4. 标了 `human_only` 的目录只认人的批；需要人审的目录和高风险目录，合入时只要发生了自动合并就退回评审。
-5. **v0.1**：没有评审接口。要人看的，就把 agent 的钥匙签成不能自己合入；人看过草稿（`hum diff <草稿>`）后自己 `hum submit`。
+1. Each file the draft touches looks up rules in `review.yaml`; when several match, the strictest wins. Doc-only and comment-only changes can pass automatically, but directive comments like `//go:generate`, `@ts-ignore` and `eslint-disable` count as logic changes and do not pass automatically.
+2. If approvals are incomplete, merge returns 409 `REVIEW_REQUIRED`; `hum review status` shows who is still missing.
+3. Reviewers look at the diff and attestations per rev and run `hum review approve --rev`. Approvals are bound to the rev and the file hashes at that time: any later write voids approvals on the files it touches, so nothing gets "approved and then quietly changed".
+4. Directories marked `human_only` accept only approvals from people. For directories that need review by a person and high-risk directories, if any auto-merge happens at merge time, the draft goes back to review.
+5. **v0.1**: there is no review API. For anything that needs a person's eyes, issue the agent's key so it cannot merge on its own; the person looks at the draft (`hum diff <draft>`) and runs `hum submit` themselves.
 
-### 6. 回退
+### 6. Rolling back
 
-1. **撤一次改动**（后面）：`hum revert main@N` 生成一个回滚草稿，内容是把 N 的改动反过来；照常合入，主线多一个变更集，历史不改。N 之后有人又改了同一处，回滚草稿会带冲突，照第 1 张卡处理。
-2. **自动回滚**（后面）：见第 4 张卡的合入后检查。
-3. **主线被写坏了、要停写**（后面）：管理员冻结这条线，写入一律回 423 `FROZEN`；处理完解冻。
-4. **整个仓从 hum 退回原来的平台**：只在切换后的回退窗口里能做，步骤见第十二节（12.9）。
-5. v0.1：没有 `hum revert`，手工开草稿把内容写回去再合入。
+1. **Undo one change** (later): `hum revert main@N` creates a revert draft whose content reverses N's changes. It merges as usual, mainline gets one more changeset, and history is not rewritten. If someone changed the same spot after N, the revert draft will have a conflict; handle it per card 1.
+2. **Automatic revert** (later): see the post-merge checks in card 4.
+3. **Mainline is broken and writes must stop** (later): an admin freezes the line, and all writes return 423 `FROZEN`; unfreeze when it is dealt with.
+4. **Move a whole repo back from hum to the original platform**: only possible in the rollback window after cutover; steps in section 12 (12.9).
+5. v0.1: there is no `hum revert`; open a draft by hand, write the content back, and merge.
 
-### 7. 大文件
+### 7. Large files
 
-1. 1 MB 以内：写入请求里直接带内容。
-2. 1 MB 到 100 MB：`hum write` 自动先问这个草稿的暂存区缺不缺这份内容（`POST /drafts/{id}/uploads:check`，上传挂在草稿下面，见 docs/DECISIONS.md 的 D12），缺就流式上传（服务端边收边算哈希、不整份进内存），再引用哈希写入。MCP 的 `hum_write` 超过 1 MB 会报错，让 agent 改用命令行。
-3. 100 MB 以上（后面）：平台签 5 分钟的分片直传地址，直传对象存储的暂存区，传完服务端读回校验。v0.1 回 413 `TOO_LARGE`。
-4. 单文件上限 2 GB。
-5. 读大文件：返回 5 分钟有效的下载地址，不直接塞进返回体；本机缓存里已有这个哈希就不下载。
-6. 二进制文件两边都改了一律算冲突，不尝试合并。
+1. Up to 1 MB: content goes directly in the write request.
+2. 1 MB to 100 MB: `hum write` first asks whether this draft's staging area is missing the content (`POST /drafts/{id}/uploads:check`, uploads hang off the draft, see D12 in docs/DECISIONS.md); if missing, it streams the upload (the server computes the hash as it receives, without holding the whole file in memory), then writes by referencing the hash. MCP's `hum_write` errors above 1 MB and tells the agent to use the CLI instead.
+3. Above 100 MB (later): the platform signs a 5-minute chunked direct-upload URL; the upload goes directly into the object storage staging area, and the server reads it back to verify when done. v0.1 returns 413 `TOO_LARGE`.
+4. 2 GB limit per file.
+5. Reading large files: returns a download URL valid for 5 minutes instead of putting it in the response body; if the hash is already in the local cache, nothing is downloaded.
+6. A binary file changed on both sides is always a conflict; no merge is attempted.
 
-### 8. agent 中途挂了
+### 8. The agent dies midway
 
-1. **挂在请求中间**：写入、合入都在一个事务里，要么成了要么没成，没有半截状态。agent（或重启后的它）带同一个幂等键重发，成了的直接拿回当时的结果，不会多出一个修订或一个版本。
-2. **挂在两次请求之间**：草稿在服务端，已经写进去的都在。草稿的主人是人：人用自己的钥匙 `hum draft show` 看做到哪、接着写或合入；或者由对接件把草稿交给新会话接着做（转交的接口待定）。
-3. **没人管了**：活跃改动提示过了有效期（初值 2 小时）就不再出现，不挡别人（hum 不用硬锁就是为了这个）。草稿最后一次改动后 14 天过期，过期 30 天内能恢复。
-4. **会话结束**：短期会话钥匙随会话吊销（第十三节），之后再用它回 401（吊销了是 `UNAUTHENTICATED`，到期了是 `KEY_EXPIRED`）。
+1. **Dies in the middle of a request**: writes and merges are each one transaction; they either happened or did not, with no half state. The agent (or its restarted self) resends with the same Idempotency-Key; if it succeeded, it gets the original result back, with no extra rev or version.
+2. **Dies between requests**: the draft is on the server, and everything already written is there. The draft's owner is a person: the person uses their own key with `hum draft show` to see how far it got, then keeps writing or merges; or the adapter hands the draft to a new session to continue (the handover API is open).
+3. **Nobody looks after it**: active-change hints stop appearing after they expire (initial value 2 hours) and do not block others (this is why hum uses no hard locks). A draft expires 14 days after its last change and can be restored within 30 days of expiring.
+4. **Session ends**: short-lived session keys are revoked with the session (section 13); using one after that returns 401 (`UNAUTHENTICATED` if revoked, `KEY_EXPIRED` if expired).
 
-### 9. 两个 agent 改同一处、拆活、试两种做法
+### 9. Two agents change the same spot, split work, try two approaches
 
-1. **同时改同一个文件**：后开草稿的那个在开的时候就看到提示（验收清单第 12 条）。不拦，两边都写，合入时能自动合就合（改的不是同一处、或者这个路径配了只追加），合不上的后合者处理。
-2. **叠草稿**：A 改接口定义；B 写后端、C 写前端，都 `--on` 叠在 A 上。A 写新修订 → B、C 的基线自动跟到 A 的最新修订，冲突照常退回。A 没合入，B、C 不能合入（409 `STACK_NOT_READY`）；A 放弃，B、C 改成基于主线。
-3. **拆给子 agent**（后面）：各开子草稿，做完 `hum submit` 合进父草稿，父草稿再整体合入。
-4. **试两种做法**（后面）：从某个修订 `hum draft fork` 出一个平行草稿，留一个、放弃一个。
+1. **Changing the same file at the same time**: whoever opens a draft later sees the hint when opening it (acceptance checklist item 12). Nothing is blocked; both write, and at merge time it auto-merges if it can (they did not change the same spot, or the path is configured append-only); if not, whoever merges later handles it.
+2. **Stacked drafts**: A changes the API definition; B writes the backend and C the frontend, both stacked on A with `--on`. A writes a new rev → B's and C's bases follow A's latest rev automatically, and conflicts go back as usual. Until A merges, B and C cannot merge (409 `STACK_NOT_READY`); if A is abandoned, B and C rebase onto mainline.
+3. **Split work among sub-agents** (later): each opens a child draft, and when done `hum submit` merges it into the parent draft; then the parent merges as a whole.
+4. **Try two approaches** (later): `hum draft fork` a parallel draft from some rev; keep one, abandon the other.
 
-### 10. 后台程序直接写（后面）
+### 10. Background programs write directly (later)
 
-1. 用长期服务钥匙调 `POST /commit`：服务端建临时草稿 → 写入 → 规则允许免评审就自动过 → 马上合入，一次请求完成。
-2. 前提：服务钥匙在权限规则里有这些路径的写权限，并且规则允许它免评审。
-3. 代人写的（比如评审结果回写），钥匙里记着代谁写，变更集的来源里两个都记。
-4. 接入方例子：一个由好几个后台程序和 agent 一起写的知识库仓。建档记录、方案登记、评审结果回写走这条；聊天摘要、时间线、会议纪要这类沉淀也走这条，留在 hum、完整保留历史；外部文档的快照、从别的系统同步来的字段这类别处有原件的副本和材料登记记录，建议放接入方自己的数据库，必须以文件给 agent 读的副本才走这条、配"只保留最近 1 版"（建议，待确认；分类见第 15.11 节和 docs/DECISIONS.md 的 D34）。
+1. Call `POST /commit` with a long-lived service key: the server creates a temporary draft → writes → auto-approves if rules allow skipping review → merges at once, all in one request.
+2. Precondition: the service key has write permission on these paths in the permission rules, and the rules allow it to skip review.
+3. For writes on behalf of someone (for example writing back review results), the key records who it writes for, and the changeset provenance records both.
+4. Adopter example: a knowledge-base repo written by several background programs and agents together. Filing records, design registration and review result write-backs go through this path; distilled content like chat summaries, timelines and meeting notes also goes through it and stays in hum with full history. Copies whose original lives elsewhere, like snapshots of external docs and fields synced from other systems, and material registry records are proposed to go into the adopter's own database; only copies that agents must read as files go through this path, configured with "keep only the latest 1 version" (proposal, to be confirmed; for the categories see section 15.11 and D34 in docs/DECISIONS.md).
 
-### 11. 还要读本地文件的服务（后面）
+### 11. Services that still read local files (later)
 
-1. 有些服务的代码直接读本地目录，一下子改不完。`hum follow <前缀> <目录>` 启动时按版本检出，之后按游标拉事件，只下载变了的文件；断线重连从上次的游标接着来。
-2. 跟随的目录只读，要写就开草稿。
-3. 接入方例子：常驻服务和后台任务原来每隔几分钟 `git pull` 一次知识库仓，换成跟随器。
+1. Some services' code reads a local directory directly and cannot be changed all at once. `hum follow <prefix> <dir>` checks out by version at start, then pulls events by cursor and downloads only changed files; after a disconnect it resumes from the last cursor.
+2. The followed directory is read-only; to write, open a draft.
+3. Adopter example: resident services and background jobs that used to `git pull` the knowledge-base repo every few minutes switch to the follower.
 
-### 12. 习惯 git 的人
+### 12. People used to git
 
-1. `hum checkout`，工作区里自带本地 git 外壳（后面）。
-2. 本地照常 `git commit`、建本地分支。
-3. `hum write`：把相对基线的累计改动写进草稿。
-4. `hum sync` 拿最新版本，本地 git 外壳的 HEAD 跟着挪。
-5. git 命令和 hum 命令的对照见 10.8。
+1. `hum checkout`, and the workspace comes with a local git shell (later).
+2. `git commit` and create local branches locally as usual.
+3. `hum write`: write the cumulative changes relative to the base into the draft.
+4. `hum sync` gets the latest version, and the local git shell's HEAD moves along.
+5. For the mapping between git commands and hum commands see 10.8.
 
-## 11.3 一次 agent 改动从开始到合入：完整例子
+## 11.3 One agent change from start to merge: full example
 
-场景：hum 托管它自己的代码（周日下午自举以后），Airing 让本机的 Claude Code 修一个三方合并的 bug：合并后文件末尾的换行丢了。同一时间，同伴一的 agent 在同一个目录里做"只追加"合并方式。Claude Code 挂着 `hum mcp`，钥匙只给了 `/hum/internal/merge/` 和 `/hum/testdata/` 的读写、不能自己合入。下面用命令行写法，MCP 工具一一对应（9.9）。
+Scenario: hum hosts its own code (after bootstrapping on Sunday afternoon). Airing asks the local Claude Code to fix a three-way merge bug: the trailing newline at the end of a file is lost after merge. Meanwhile, peer one's agent is building the "append-only" merge strategy in the same directory. Claude Code has `hum mcp` hooked up, with a key that only allows reading and writing `/hum/internal/merge/` and `/hum/testdata/` and cannot merge on its own. CLI syntax is used below; the MCP tools map one-to-one (9.9).
 
 ```mermaid
 flowchart TD
-    A["开草稿<br>声明路径范围；记下基于主线第 N 版；返回活跃改动提示"] --> B["按需读、改完写进草稿<br>只取要看的几行；每次写带基线哈希；平台记来源"]
-    B --> C["合入前<br>v0.1：钥匙不能自己合入就交给人<br>以后按目录规则判要谁批、有没有验证证据"]
-    C --> D{"合入<br>按文件判冲突；不排全局队，不锁仓"}
-    D -->|合得上| E["逐文件三方合并 → 比较并交换移动主线 → 写操作记录 → 发事件"]
-    D -->|合不上| F["先按路径配的方式合（只追加、重新生成）<br>还合不上就返回结构化冲突，退回 agent，不积压"]
-    E --> G["合入后（后面）<br>检查、推进绿线；出问题一键回滚、自动二分"]
+    A["Open a draft<br>Declare path scope; record based on mainline version N; return active-change hints"] --> B["Read on demand, write into the draft when done<br>Fetch only the lines needed; every write carries the base hash; the platform records provenance"]
+    B --> C["Before merge<br>v0.1: if the key cannot merge on its own, hand it to a person<br>Later: directory rules decide who must approve and whether attestations exist"]
+    C --> D{"Merge<br>Conflicts judged per file; no global queue, no repo lock"}
+    D -->|merges| E["Three-way merge per file → compare-and-swap moves mainline → write audit record → send event"]
+    D -->|conflicts| F["First merge with the per-path strategy (append-only, regenerate)<br>If it still fails, return a structured conflict to the agent; nothing piles up"]
+    E --> G["After merge (later)<br>Checks, advance the green line; one-click revert and auto-bisect when something breaks"]
 ```
 
-| # | 谁 | 做什么（命令） | 平台做了什么 | 结果 |
+| # | Who | Does what (command) | What the platform does | Result |
 |---|---|---|---|---|
-| 1 | Claude Code | `hum draft new "diff3: keep trailing newline" --paths /hum/internal/merge/ --paths /hum/testdata/golden/diff/` | 验钥匙：两个路径都在范围里；基线取主线最新版（v0.1 不认绿线，见 docs/DECISIONS.md 的 D3），记下 `base_seq=1234`；查进行中的草稿 | 草稿 `d_01JFR2`，`rev=0`。提示：同伴一的草稿 `d_01JFQ8`（"append-only strategy"）也在改 `diff3.go` |
-| 2 | Claude Code | 看到提示，判断两边改的是同一个文件的不同函数，不等，接着做 | —（只提示，不拦） | — |
-| 3 | Claude Code | `hum cat /hum/internal/merge/diff3.go --ref main@1234 --lines 1-80`，再读测试文件 | 先判权限再给内容；按确定版本读 | 拿到内容和哈希 `sha256:9f2c…`；响应头 `X-Hum-Seq: 1234` |
-| 4 | Claude Code | 本地改 `diff3.go`，加一组标准答案用例，跑 `go test ./internal/merge/...` | — | 本地测试通过 |
-| 5 | Claude Code | `hum write /hum/internal/merge/diff3.go --from ./diff3.go --draft d_01JFR2`，测试文件同样写入（一次请求两个文件） | 上传缺的内容；查范围、`expected_rev=0`、`base_blob=sha256:9f2c…` 都对得上；记来源（人 airing、会话、模型来自钥匙） | `rev=1` |
-| 6 | 同伴一的 agent | 这时 `hum submit d_01JFQ8`（改了 `diff3.go` 末尾另一个函数，加了 `CHANGELOG.md` 一行） | 合入 | 主线到 `main@1235` |
-| 7 | Claude Code | `hum submit d_01JFR2` | 钥匙没有 `merge` 操作 | 403 `MERGE_NOT_ALLOWED`，`next`：请有合入权限的人跑 `hum submit d_01JFR2 --rev 1`。agent 把这句告诉 Airing |
-| 8 | Airing | `hum diff d_01JFR2 -H` 看改动，没问题；`hum submit d_01JFR2 --rev 1` | 预检：`rev` 对；读主线头 1235、记下线的版本号；`diff3.go`：基线 1234 以后主线改过 → 三方合并（基线、主线、草稿），两边改的是不同的行 → 合得上；测试文件主线没动 → 直接用草稿的；大小写、文件目录校验通过；事务里比较并交换：主线还是 1235 → 写进 1236 | 200，`seq=1236`，`auto_merged` 里列着 `diff3.go`（和 1235 自动合的），`attempts=1` |
-| 9 | hum 平台 | — | 同一个事务里：写变更集（来源：人 airing、会话、模型、草稿 `d_01JFR2@r1`、合入人 airing）、关掉旧区间、写新区间、草稿改成"已合入"、写操作记录（带前一条的哈希）、写待发事件 `changeset.merged` | 事务提交后，事件推给注册的 webhook；推失败按退避重试 |
-| 10 | 导出（自举期间） | `hum export-git /hum/ --push git@github.com:airingursb/hum.git` | 把 1236 确定性导出成 git 提交（父提交是 1235 的导出）：作者 airing、时间是合入时间、尾注 `Hum-Changeset: main@1236`、`Hum-Draft: d_01JFR2@r1`；带"期望的旧头"推上去 | GitHub 上多一个提交；同一段历史再导一次，提交号完全一样（验收清单第 13 条） |
+| 1 | Claude Code | `hum draft new "diff3: keep trailing newline" --paths /hum/internal/merge/ --paths /hum/testdata/golden/diff/` | Verifies the key: both paths are in scope; takes latest mainline as the base (v0.1 ignores the green line, see D3 in docs/DECISIONS.md) and records `base_seq=1234`; looks up in-progress drafts | Draft `d_01JFR2`, `rev=0`. Hint: peer one's draft `d_01JFQ8` ("append-only strategy") is also changing `diff3.go` |
+| 2 | Claude Code | Sees the hint, judges that the two sides change different functions in the same file, does not wait, keeps going | — (hint only, no block) | — |
+| 3 | Claude Code | `hum cat /hum/internal/merge/diff3.go --ref main@1234 --lines 1-80`, then reads the test file | Checks permission before giving content; reads at a fixed version | Gets the content and hash `sha256:9f2c…`; response header `X-Hum-Seq: 1234` |
+| 4 | Claude Code | Edits `diff3.go` locally, adds a set of golden test cases, runs `go test ./internal/merge/...` | — | Local tests pass |
+| 5 | Claude Code | `hum write /hum/internal/merge/diff3.go --from ./diff3.go --draft d_01JFR2`, and writes the test file the same way (two files in one request) | Uploads missing content; scope, `expected_rev=0` and `base_blob=sha256:9f2c…` all match; records provenance (person airing, session and model from the key) | `rev=1` |
+| 6 | Peer one's agent | At this point runs `hum submit d_01JFQ8` (changed another function at the end of `diff3.go` and added one line to `CHANGELOG.md`) | Merges | Mainline reaches `main@1235` |
+| 7 | Claude Code | `hum submit d_01JFR2` | The key has no `merge` op | 403 `MERGE_NOT_ALLOWED`, `next`: ask someone with merge permission to run `hum submit d_01JFR2 --rev 1`. The agent tells Airing |
+| 8 | Airing | `hum diff d_01JFR2 -H` to look at the changes, all fine; `hum submit d_01JFR2 --rev 1` | Precheck: `rev` is correct; reads mainline head 1235 and records the line's version; `diff3.go`: mainline changed it after base 1234 → three-way merge (base, mainline, draft), the two sides changed different lines → merges; the test file is untouched on mainline → use the draft's directly; case and file/directory checks pass; compare-and-swap in the transaction: mainline is still 1235 → write 1236 | 200, `seq=1236`, `auto_merged` lists `diff3.go` (auto-merged with 1235), `attempts=1` |
+| 9 | hum platform | — | In the same transaction: write the changeset (provenance: person airing, session, model, draft `d_01JFR2@r1`, merged by airing), close old intervals, write new intervals, mark the draft "merged", write the audit record (with the previous record's hash), write the pending event `changeset.merged` | After the transaction commits, the event is pushed to registered webhooks; failed pushes retry with backoff |
+| 10 | Export (during bootstrap) | `hum export-git /hum/ --push git@github.com:airingursb/hum.git` | Deterministically exports 1236 as a git commit (parent is the export of 1235): author airing, time is the merge time, trailers `Hum-Changeset: main@1236` and `Hum-Draft: d_01JFR2@r1`; pushes with "expected old head" | One more commit on GitHub; exporting the same history again gives exactly the same commit ids (acceptance checklist item 13) |
 
-如果第 6 步同伴一改的是同一处（同一个函数的同几行），第 8 步就会是：
+If in step 6 peer one had changed the same spot (the same lines of the same function), step 8 would go like this:
 
-| # | 谁 | 做什么 | 结果 |
+| # | Who | Does what | Result |
 |---|---|---|---|
-| 8' | Airing | `hum submit d_01JFR2 --rev 1` | 409 `MERGE_CONFLICT`：`diff3.go` 第 31～33 行，基线（`base`）、草稿（`draft`）、主线（`target`，1235，同伴一的会话）三份内容，可选 `draft` / `target` / `content`（见 docs/DECISIONS.md 的 D9）；草稿进"有冲突"；`draft.conflict` 事件推回 Claude Code 的会话 |
-| 9' | Claude Code | `hum sync d_01JFR2` | 基线挪到 1235；测试文件没冲突，留着；`diff3.go` 在工作区写成冲突标记，草稿 `rev=2`、仍有一个未解决冲突 |
-| 10' | Claude Code | 读两边的改动，把两份逻辑都留下，跑测试；`hum resolve d_01JFR2 /hum/internal/merge/diff3.go --take file --from ./diff3.go`（用本地解好的内容，接口上是 `take: content`） | 冲突解决，`rev=3` |
-| 11' | Airing | `hum submit d_01JFR2 --rev 3` | 主线到 1236。整个过程主线没有被锁过，同伴一那边不受影响 |
+| 8' | Airing | `hum submit d_01JFR2 --rev 1` | 409 `MERGE_CONFLICT`: `diff3.go` lines 31 to 33, with three versions: base (`base`), draft (`draft`) and mainline (`target`, 1235, peer one's session); options `draft` / `target` / `content` (see D9 in docs/DECISIONS.md); the draft goes into "conflicted"; the `draft.conflict` event is pushed back to Claude Code's session |
+| 9' | Claude Code | `hum sync d_01JFR2` | Base moves to 1235; the test file has no conflict and is kept; `diff3.go` is written with conflict markers in the workspace; draft `rev=2`, still with one unresolved conflict |
+| 10' | Claude Code | Reads both sides' changes, keeps both pieces of logic, runs tests; `hum resolve d_01JFR2 /hum/internal/merge/diff3.go --take file --from ./diff3.go` (use the content resolved locally; in the API this is `take: content`) | Conflict resolved, `rev=3` |
+| 11' | Airing | `hum submit d_01JFR2 --rev 3` | Mainline reaches 1236. Mainline was never locked during the whole process, and peer one is unaffected |
 
-如果第 8 步的请求在网络上超时：命令行自己带同一个幂等键重发，服务端直接回第一次的结果（`seq=1236`），主线不会多出 1237（验收清单第 9 条）。就算 Airing 又手动跑了一次（新进程、新幂等键），草稿已经是"已合入"，回 409 `DRAFT_CLOSED` 并写明它在 `main@1236`（`details.merged_seq`），同样不会合两遍：合入本身也按草稿状态防重，不只靠幂等键。
+If the request in step 8 times out on the network: the CLI resends with the same Idempotency-Key itself, the server returns the first result directly (`seq=1236`), and mainline does not get an extra 1237 (acceptance checklist item 9). Even if Airing runs it again by hand (new process, new Idempotency-Key), the draft is already "merged", so it returns 409 `DRAFT_CLOSED` saying it is at `main@1236` (`details.merged_seq`), and it still does not merge twice: merge itself also guards against duplicates by draft state, not only by Idempotency-Key.

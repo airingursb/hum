@@ -1,12 +1,12 @@
-# hum 错误码表（v0.1 草稿）
+# hum error codes (v0.1 draft)
 
-这份是 hum 接口返回的全部错误码。代码里的真源是 `internal/apierr/codes.go`，`api/openapi.yaml` 的 `ErrorCode` 里也列了同一份，三处要保持一致（建议在 `internal/api` 里写一个测试，检查三处的码一个不差）。
+This is every error code the hum API returns. The source of truth in code is `internal/apierr/codes.go`; the `ErrorCode` schema in `api/openapi.yaml` lists the same set. Keep the three in sync (proposal: a test in `internal/api` checks that the codes match exactly).
 
-来源：方案第 7.12 节（写入那一节的错误表）和第 9.7 节（接口那一节的错误表）。两节的名字有几处不一样，这里按第 9 节的名字统一，对照表在最后，取舍理由见 `DECISIONS.md` 的 D5。
+Sources: design section 7.12 (the error table in the write section) and section 9.7 (the error table in the API section). The two use different names in a few places. This file uses the section 9 names; the mapping is at the end, and the reasons are in D5 of `DECISIONS.md`.
 
-## 一、错误长什么样
+## 1. What an error looks like
 
-所有错误都是同一个形状：
+Every error has the same shape:
 
 ```json
 {
@@ -21,110 +21,110 @@
 }
 ```
 
-- `code`：错误码，全大写加下划线（UPPER_SNAKE），发出去以后意思永远不改。
-- `message`：给人看的英文说明，会改，程序不要解析它。
-- `next`：下一步能照抄的命令，尖括号里的占位符服务端已经填好。agent 读到错误先看这一栏。
-- `details`：每个码自己的结构化信息，没有就是 `{}`。各码的形状见下表「details」一列，接口文件里有对应的 schema。
-- `request_id`：和响应头 `X-Request-Id` 一样，报问题时带上。
-- `retryable`：`true` 表示原样重发（带同一个幂等键）是安全的。
+- `code`: the error code, UPPER_SNAKE. Once shipped, its meaning never changes.
+- `message`: an English explanation for humans. It may change; programs must not parse it.
+- `next`: copyable next commands. The server has already filled the placeholders in angle brackets. An agent reading an error should look here first.
+- `details`: structured data specific to each code, `{}` when there is none. The shape for each code is in the "details" column below; the API file has a matching schema.
+- `request_id`: same as the `X-Request-Id` response header. Include it when reporting a problem.
+- `retryable`: `true` means resending as-is (with the same Idempotency-Key) is safe.
 
-这四个字段 `code`、`message`、`next`、`details` 一定有；`request_id`、`retryable` 是附加的，老客户端可以不认。
+The four fields `code`, `message`, `next`, `details` are always present. `request_id` and `retryable` are extras that old clients may ignore.
 
-**新码怎么处理**：v1 里会加新码。客户端遇到不认识的码，按 HTTP 状态处理：429 和 503 退避后用同一个幂等键重发；其它 4xx 不重发；5xx 当内部错误。
+**Handling new codes**: v1 will add codes. A client that sees a code it does not know handles it by HTTP status: on 429 and 503, back off and resend with the same Idempotency-Key; do not resend other 4xx; treat 5xx as an internal error.
 
-## 二、命令行退出码
+## 2. CLI exit codes
 
-`hum` 命令行把每个错误码映射成一个退出码，agent 只看退出码就知道该干什么（第 9.10 节）：
+The `hum` CLI maps every error code to an exit code, so an agent knows what to do from the exit code alone (section 9.10):
 
-| 退出码 | 意思 | 该怎么办 |
+| Exit code | Meaning | What to do |
 |---|---|---|
-| 0 | 成功 | |
-| 1 | 内部错误、没归类的错 | 带 request_id 报问题 |
-| 2 | 参数不对，或者请求本身要改 | 改命令再试，别原样重发 |
-| 3 | 身份或权限问题 | 别重试，找人发钥匙或改范围 |
-| 4 | 冲突、看到的内容过期 | 照 `next` 重新读、同步、解决冲突 |
-| 5 | 东西不存在或已关闭 | 换目标，或恢复草稿 |
-| 6 | 可以原样重发 | 命令行已经自动重试过 3 次（初值）；再跑同一条命令，幂等键不变 |
-| 7 | 在等人或等状态变化 | 别重试，等别人动作 |
+| 0 | Success | |
+| 1 | Internal error, or an unclassified error | Report it with the request_id |
+| 2 | Bad arguments, or the request itself must change | Fix the command and retry; do not resend as-is |
+| 3 | Identity or permission problem | Do not retry; ask someone for a key or a wider scope |
+| 4 | Conflict, or the content you saw is stale | Follow `next`: re-read, sync, resolve conflicts |
+| 5 | Target does not exist or is closed | Pick another target, or restore the draft |
+| 6 | Safe to resend as-is | The CLI has already retried 3 times (initial value); run the same command again, same Idempotency-Key |
+| 7 | Waiting on a person or a state change | Do not retry; wait for someone else to act |
 
-## 三、v0.1 会返回的码（32 个）
+## 3. Codes returned in v0.1 (32)
 
-另外提一句：**合入时内容和主线完全一样不是错误**。草稿里每个文件都和主线当前版本一样时，不出新版本，回 200，响应里 `unchanged: true`、`seq` 是当前版本号（方案第 7.14 节，见 DECISIONS D29）。
+Also note: **a merge whose content is identical to mainline is not an error**. When every file in the draft matches the current mainline version, no new version is created; the server returns 200 with `unchanged: true` and `seq` set to the current version (design section 7.14, see DECISIONS D29).
 
-「幂等键」指写请求头里的 `Idempotency-Key`，同一个键重发只生效一次（第 7.7 节）。「草稿」是一次改动的工作区，合入前别人看不到（第 7 节）。「基线」是草稿开始时对着的主线版本。
+"Idempotency-Key" means the `Idempotency-Key` header on write requests; resending with the same key takes effect only once (section 7.7). A "draft" is the workspace for one change; others cannot see it before it is merged (section 7). The "base" is the mainline version the draft started from.
 
-| 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
+| Code | HTTP | Exit code | When | Next commands (`next`) | details | v0.1 |
 |---|---|---|---|---|---|---|
-| `INVALID_ARGUMENT` | 400 | 2 | 参数缺了、格式不对、取值不认（比如 v0.1 不认的版本名 `main-green`）；合入的草稿里 `.hum/merge.yaml` 写错了（比如保留策略两个数都没写、数字小于 1、路径模式写错） | `hum <命令> --help` | `{}` 或 `{field}`；配置写错时是 `ConfigInvalidDetails`：`file`、`line`、`field`、`reason` | 是 |
-| `INVALID_PATH` | 400 | 2 | 路径不合规：有 `..`、`.`、空段、控制字符、反斜杠、超长、保留名，或者不在任何仓下面 | `hum help paths` | `InvalidPathDetails`：`path`、`reason` | 是 |
-| `IDEM_KEY_REQUIRED` | 400 | 2 | 写请求没带幂等键 | `hum <命令>`（命令行会自己带） | `{}` | 是 |
-| `UNAUTHENTICATED` | 401 | 3 | 没带钥匙、钥匙不对、已吊销 | `export HUM_KEY=<钥匙>`；`hum auth set --key-file <文件>` | `{}` | 是 |
-| `KEY_EXPIRED` | 401 | 3 | 钥匙过期（会话钥匙最常见） | 让发钥匙的人重新 `hum key create …` | `{key_id, expired_at}` | 是 |
-| `PATH_FORBIDDEN` | 403 | 3 | 钥匙的路径范围不包括这个路径。验收第 10 条要的就是它 | `hum key show` | `PathForbiddenDetails`：`path`、`need`、`key_id`、`key_paths` | 是 |
-| `OP_FORBIDDEN` | 403 | 3 | 钥匙没有这个操作（比如只有 read 去写）；v0.1 里改了 `.hum/merge.yaml` 保留策略那一段的草稿，合入要带 admin 的钥匙（见 DECISIONS D30） | `hum key show` | `PathForbiddenDetails`：`need`、`key_ops` | 是 |
-| `MERGE_NOT_ALLOWED` | 403 | 3 | 钥匙有 write 没有 merge，却去合入。草稿状态不变 | 让有 merge 的人跑 `hum submit <草稿> --rev <版本>` | `PathForbiddenDetails` | 是 |
-| `NOT_FOUND` | 404 | 5 | 路径、版本、草稿、变更、钥匙、任务、仓不存在 | `hum ls <上级目录>`；`hum draft list` | `{}` 或 `{kind, id}` | 是 |
-| `ALREADY_EXISTS` | 409 | 5 | 建仓重名；仓已经导入过 | `hum repo list` | `{kind, id}` | 是（新加） |
-| `BASE_MISMATCH` | 409 | 4 | 写入时带的 `base_blob` 和草稿里这个文件现在的内容不一样：你改的是旧内容 | `hum cat <路径> --ref draft/<草稿>`；`hum sync <草稿>` | `BaseMismatchDetails`：每个路径的 `expected`、`actual` | 是 |
-| `BASE_TOO_OLD` | 409 | 4 | 基线落后主线太多。门槛没定，v0.1 默认不开（见 D10） | `hum sync <草稿>`；`hum submit <草稿>` | `{base_seq, head_seq, limit}` | 是（默认关） |
-| `MERGE_CONFLICT` | 409 | 4 | 合入或同步时有文件三方合并合不上。验收第 7 条 | `hum conflicts <草稿>`；`hum sync <草稿>`；`hum resolve <草稿> <路径> --take draft\|target\|file` | `ConflictDetails`（见第五节） | 是 |
-| `CONFLICT_UNRESOLVED` | 409 | 4 | 草稿里还有没解决的冲突，又去写同一个文件或去合入 | `hum conflicts <草稿>`；`hum resolve …` | `{paths}` | 是 |
-| `CASE_COLLISION` | 409 | 4 | 两个路径只差大小写（或 Unicode 折叠后一样），在同一目录撞名 | `hum conflicts <草稿>`；`hum resolve <草稿> <路径> --take target` | `CollisionDetails`：`path`、`other_path`（写进草稿时；合入时放在 `ConflictDetails` 里） | 是 |
-| `FILE_DIR_CONFLICT` | 409 | 4 | 一边把 `a` 当文件，另一边把 `a/` 当目录 | 同上 | `CollisionDetails`：`path`、`other_path` | 是 |
-| `REF_MOVED` | 409 | 6 | 合入时主线被别人抢先推进，服务端自己重试 5 次（初值）还是没抢到 | `hum submit <草稿>`（同一个幂等键） | `RefMovedDetails`：`ref`、`attempts`、`head_seq` | 是 |
-| `DRAFT_CLOSED` | 409 | 5 | 草稿已合入、已放弃或已过期，不能再写 | `hum draft show <草稿>`；`hum draft restore <草稿>`；`hum draft new …` | `DraftClosedDetails`：`state`、`merged_seq`、`restore_until` | 是 |
-| `STACK_NOT_READY` | 409 | 7 | 叠在下面的草稿还没合入，上面的不能合；或下面的有更新还没跟上 | `hum draft show <下层草稿>`；`hum submit <下层草稿>` | `StackDetails`：`draft_id`、`stacked_on`（下层草稿）、`below`（下层草稿的状态） | 是 |
-| `IDEM_IN_PROGRESS` | 409 | 6 | 同一个幂等键的上一个请求还在处理，响应头带 `Retry-After` | 等 `Retry-After` 秒后原样重发 | `{}` | 是 |
-| `SECRET_NOT_REPLAYABLE` | 409 | 2 | 建钥匙（`POST /keys`）或建推送地址（`POST /webhooks`）的请求已经成功过一次，又用同一个幂等键、同样的请求体重发。明文（钥匙明文、签名密钥）只在第一次的响应里给，幂等记录里不存，重放拿不回来，所以不回当时的 201，回这个码；不会再建第二个（见 DECISIONS D40） | 钥匙：`hum key revoke <key_id>`；推送地址：`hum webhook rm <webhook_id>`；然后重新创建（命令行会换新的幂等键） | 钥匙：`{key_id}`；推送地址：`{webhook_id}`。是第一次建出来的那一个 | 是（新加） |
-| `REV_MISMATCH` | 412 | 4 | 请求里的 `expected_rev` 不是草稿当前版本：另一个进程先写了 | `hum draft show <草稿>` | `RevMismatchDetails`：`expected`、`current` | 是 |
-| `TOO_LARGE` | 413 | 2 | 一次写入超过上限：内联内容超 1 MB、单个上传超 100 MB、一批超 1000 个文件（都是初值）；整个请求体超过服务端上限（humd 默认 32 MiB）也是它 | 拆小再写 | `{limit, actual}`；请求体上限只有 `{limit}` | 是 |
-| `IDEM_KEY_REUSED` | 422 | 2 | 同一个幂等键配了不同的请求体，是客户端的毛病 | 换一个新键（并报问题） | `{}` | 是 |
-| `BLOB_MISSING` | 422 | 4 | 写入引用的内容没有上传到这个草稿 | `hum write <路径> --draft <草稿>`（会补传） | `BlobMissingDetails`：`missing[]` | 是 |
-| `HASH_MISMATCH` | 422 | 6 | 上传的内容算出来的哈希和地址里的不一样，传坏了 | 重新上传 | `HashMismatchDetails`：`expected`、`actual`、`size`（收到的字节数） | 是 |
-| `NOT_TEXT` | 422 | 2 | 对二进制文件按行读 | `hum cat <路径>`（不带 `--lines`） | `{path}` | 是 |
-| `OUT_OF_DRAFT_SCOPE` | 422 | 3 | 写的路径不在开草稿时声明的范围里 | `hum draft scope <草稿> --add <路径>` | `ScopeDetails`：`paths`、`scope` | 是 |
-| `FROZEN` | 423 | 7 | 线被冻结（v0.1 只有导入期间会冻结 `legacy/<仓>`） | `hum refs` | `{ref, reason}` | 是 |
-| `RATE_LIMITED` | 429 | 6 | 请求太快，响应头带 `Retry-After` 和 `RateLimit-*` | 等一会儿原样重发 | `{}` | 是 |
-| `INTERNAL` | 500 | 1 | 服务端出错 | 带 request_id 报问题；写请求可以用同一个幂等键重发一次 | `{}` | 是 |
-| `UNAVAILABLE` | 503 | 6 | 数据库切换、对象存储出错等临时问题；部署没开的功能（事件、推送地址、git 导入导出）也回它（09 9.7） | 退避后原样重发 | `{}` | 是 |
+| `INVALID_ARGUMENT` | 400 | 2 | A parameter is missing, malformed or has an unknown value (for example the version name `main-green`, which v0.1 does not know); the merged draft has a broken `.hum/merge.yaml` (for example a retention rule with neither number set, a number below 1, or a bad path pattern) | `hum <command> --help` | `{}` or `{field}`; for a broken config, `ConfigInvalidDetails`: `file`, `line`, `field`, `reason` | yes |
+| `INVALID_PATH` | 400 | 2 | The path is invalid: contains `..`, `.`, an empty segment, control characters, a backslash, is too long, uses a reserved name, or is not under any repo | `hum help paths` | `InvalidPathDetails`: `path`, `reason` | yes |
+| `IDEM_KEY_REQUIRED` | 400 | 2 | A write request has no Idempotency-Key | `hum <command>` (the CLI sets it itself) | `{}` | yes |
+| `UNAUTHENTICATED` | 401 | 3 | No key, a wrong key, or a revoked key | `export HUM_KEY=<key>`; `hum auth set --key-file <file>` | `{}` | yes |
+| `KEY_EXPIRED` | 401 | 3 | The key has expired (most common with session keys) | Ask the issuer to run `hum key create …` again | `{key_id, expired_at}` | yes |
+| `PATH_FORBIDDEN` | 403 | 3 | The key's path scope does not cover this path. Acceptance item 10 asks for exactly this | `hum key show` | `PathForbiddenDetails`: `path`, `need`, `key_id`, `key_paths` | yes |
+| `OP_FORBIDDEN` | 403 | 3 | The key lacks this op (for example writing with only read); in v0.1, merging a draft that changes the retention part of `.hum/merge.yaml` needs an admin key (see DECISIONS D30) | `hum key show` | `PathForbiddenDetails`: `need`, `key_ops` | yes |
+| `MERGE_NOT_ALLOWED` | 403 | 3 | The key has write but not merge, and tried to merge. The draft state is unchanged | Have someone with merge run `hum submit <draft> --rev <rev>` | `PathForbiddenDetails` | yes |
+| `NOT_FOUND` | 404 | 5 | The path, version, draft, change, key, job or repo does not exist | `hum ls <parent>`; `hum draft list` | `{}` or `{kind, id}` | yes |
+| `ALREADY_EXISTS` | 409 | 5 | A repo with that name already exists; the repo has already been imported | `hum repo list` | `{kind, id}` | yes (new) |
+| `BASE_MISMATCH` | 409 | 4 | The `base_blob` sent with a write differs from the file's current content in the draft: you edited stale content | `hum cat <path> --ref draft/<draft>`; `hum sync <draft>` | `BaseMismatchDetails`: `expected`, `actual` for each path | yes |
+| `BASE_TOO_OLD` | 409 | 4 | The base is too far behind mainline. The threshold is open; off by default in v0.1 (see D10) | `hum sync <draft>`; `hum submit <draft>` | `{base_seq, head_seq, limit}` | yes (off by default) |
+| `MERGE_CONFLICT` | 409 | 4 | A three-way merge of some file fails during merge or sync. Acceptance item 7 | `hum conflicts <draft>`; `hum sync <draft>`; `hum resolve <draft> <path> --take draft\|target\|file` | `ConflictDetails` (see part 6) | yes |
+| `CONFLICT_UNRESOLVED` | 409 | 4 | The draft still has unresolved conflicts, and the request writes the same file again or merges | `hum conflicts <draft>`; `hum resolve …` | `{paths}` | yes |
+| `CASE_COLLISION` | 409 | 4 | Two paths differ only in case (or are equal after Unicode folding) and collide in the same directory | `hum conflicts <draft>`; `hum resolve <draft> <path> --take target` | `CollisionDetails`: `path`, `other_path` (when writing into a draft; at merge time it goes inside `ConflictDetails`) | yes |
+| `FILE_DIR_CONFLICT` | 409 | 4 | One side treats `a` as a file, the other treats `a/` as a directory | Same as above | `CollisionDetails`: `path`, `other_path` | yes |
+| `REF_MOVED` | 409 | 6 | During a merge someone else advanced mainline first, and the server still lost after retrying 5 times (initial value) | `hum submit <draft>` (same Idempotency-Key) | `RefMovedDetails`: `ref`, `attempts`, `head_seq` | yes |
+| `DRAFT_CLOSED` | 409 | 5 | The draft is merged, abandoned or expired, and can no longer be written | `hum draft show <draft>`; `hum draft restore <draft>`; `hum draft new …` | `DraftClosedDetails`: `state`, `merged_seq`, `restore_until` | yes |
+| `STACK_NOT_READY` | 409 | 7 | The draft below in the stack is not merged yet, so the one above cannot merge; or the one below has updates not yet picked up | `hum draft show <below>`; `hum submit <below>` | `StackDetails`: `draft_id`, `stacked_on` (the draft below), `below` (state of the draft below) | yes |
+| `IDEM_IN_PROGRESS` | 409 | 6 | The previous request with the same Idempotency-Key is still being processed; the response carries a `Retry-After` header | Wait `Retry-After` seconds and resend as-is | `{}` | yes |
+| `SECRET_NOT_REPLAYABLE` | 409 | 2 | A key create (`POST /keys`) or webhook create (`POST /webhooks`) already succeeded once, and is resent with the same Idempotency-Key and the same body. The plaintext (key secret, signing secret) is only in the first response and is not stored in the idempotency record, so a replay cannot return it. The server answers with this code instead of the original 201, and does not create a second one (see DECISIONS D40) | Key: `hum key revoke <key_id>`; webhook: `hum webhook rm <webhook_id>`; then create it again (the CLI uses a new Idempotency-Key) | Key: `{key_id}`; webhook: `{webhook_id}`. This is the one the first request created | yes (new) |
+| `REV_MISMATCH` | 412 | 4 | The request's `expected_rev` is not the draft's current rev: another process wrote first | `hum draft show <draft>` | `RevMismatchDetails`: `expected`, `current` | yes |
+| `TOO_LARGE` | 413 | 2 | A write exceeds a limit: inline content over 1 MB, a single upload over 100 MB, a batch over 1000 files (all initial values); a request body over the server limit (humd default 32 MiB) also returns this | Split it and write in smaller pieces | `{limit, actual}`; for the request body limit only `{limit}` | yes |
+| `IDEM_KEY_REUSED` | 422 | 2 | The same Idempotency-Key was sent with a different body; this is a client bug | Use a new key (and report the problem) | `{}` | yes |
+| `BLOB_MISSING` | 422 | 4 | The write references content that was not uploaded to this draft | `hum write <path> --draft <draft>` (uploads the missing content) | `BlobMissingDetails`: `missing[]` | yes |
+| `HASH_MISMATCH` | 422 | 6 | The hash of the uploaded content differs from the one in the URL: the upload was corrupted | Upload again | `HashMismatchDetails`: `expected`, `actual`, `size` (bytes received) | yes |
+| `NOT_TEXT` | 422 | 2 | A line-based read of a binary file | `hum cat <path>` (without `--lines`) | `{path}` | yes |
+| `OUT_OF_DRAFT_SCOPE` | 422 | 3 | The written path is outside the scope declared when the draft was opened | `hum draft scope <draft> --add <path>` | `ScopeDetails`: `paths`, `scope` | yes |
+| `FROZEN` | 423 | 7 | The ref is frozen (in v0.1 only `legacy/<repo>` is frozen, during import) | `hum refs` | `{ref, reason}` | yes |
+| `RATE_LIMITED` | 429 | 6 | Requests are too fast; the response carries `Retry-After` and `RateLimit-*` headers | Wait a moment and resend as-is | `{}` | yes |
+| `INTERNAL` | 500 | 1 | Server error | Report it with the request_id; a write request may be resent once with the same Idempotency-Key | `{}` | yes |
+| `UNAVAILABLE` | 503 | 6 | Temporary problems such as a database failover or an object storage error; features the deployment has not enabled (events, webhooks, git import/export) also return it (09 9.7) | Back off and resend as-is | `{}` | yes |
 
-说明：
+Notes:
 
-- `hum resolve --take file` 是命令行的写法，意思是「用我本地这个文件的内容」，到接口上是 `take: content`。接口里冲突的三方一律叫 `base`（共同祖先）、`target`（要合进去的那一边）、`draft`（草稿自己），不用 ours/theirs，见 D9。
-- `RATE_LIMITED`、`UNAVAILABLE`、`REF_MOVED`、`IDEM_IN_PROGRESS`、`HASH_MISMATCH`、`INTERNAL` 标了可以原样重发；其中 `INTERNAL` 只建议重发一次。
-- `MERGE_NOT_ALLOWED` 在 v0.1 只是拒绝，草稿不变；第 7.1 节写的「转成待评审」要等 v0.2 做评审时再加，见 D11。
-- `SECRET_NOT_REPLAYABLE` 是「同一个键、同样的请求体回当时的结果」的例外（第 9.6 节）：响应里带明文的两个创建接口，幂等记录只存去掉明文的结果，重放回 409 和第一次建出来的编号，好让调用方吊销或删掉它再重新建。重放时响应头一样带 `Idempotent-Replayed: true`。
+- `hum resolve --take file` is the CLI form; it means "use the content of my local file", and is `take: content` in the API. The API always names the three sides of a conflict `base` (common ancestor), `target` (the side being merged into) and `draft` (the draft itself), never ours/theirs; see D9.
+- `RATE_LIMITED`, `UNAVAILABLE`, `REF_MOVED`, `IDEM_IN_PROGRESS`, `HASH_MISMATCH` and `INTERNAL` are marked safe to resend as-is; for `INTERNAL`, resending only once is recommended.
+- In v0.1 `MERGE_NOT_ALLOWED` only rejects, and the draft is unchanged. The "turn it into pending review" behavior in section 7.1 waits for v0.2, when review ships; see D11.
+- `SECRET_NOT_REPLAYABLE` is an exception to "same key, same body returns the original result" (section 9.6): for the two create endpoints whose responses carry plaintext, the idempotency record stores the result without the plaintext. A replay returns 409 with the id of what the first request created, so the caller can revoke or delete it and create it again. The replay response still carries the `Idempotent-Replayed: true` header.
 
-## 四、现在就定、v0.2 才会返回的码
+## 4. Codes defined now, returned from v0.2
 
-「保留策略」指在仓的 `.hum/merge.yaml` 里给某些路径配「只保留最近几版」，更早版本的内容会被后台作业回收（方案第 6.13 节）。v0.1 只做配置、建表、导出时跳过，回收作业在 v0.2，所以这个码 v0.1 不会出现；但它报出来的结构现在就定死，v0.2 加上时接口不用改。
+"Retention" means configuring "keep only the last N versions" for some paths in a repo's `.hum/merge.yaml`; content of older versions is reclaimed by a background job (design section 6.13). v0.1 only does the config, the tables, and skipping on export; the prune job ships in v0.2, so v0.1 never returns this code. But the shape it reports is fixed now, so the API does not change when v0.2 adds it.
 
-| 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
+| Code | HTTP | Exit code | When | Next commands (`next`) | details | v0.1 |
 |---|---|---|---|---|---|---|
-| `VERSION_PRUNED` | 410 | 5 | 读一个配了保留策略的路径的旧版本，而这一版已经被回收作业回收了（第 8.6 节）。批量读、列目录、看历史、比差异时不让整个请求失败，只在那几个文件上标出来 | `hum cat <路径> --ref <最早还能读的版本>`；`hum log <路径>` | `VersionPrunedDetails`：`path`、`version`、`pruned`（被回收的那一段 `from`、`to`、`changes`）、`oldest_kept`（最早还能读的版本）、`rule`（哪条策略） | 否（码先定，v0.2 发） |
+| `VERSION_PRUNED` | 410 | 5 | Reading an old version of a path under a retention rule, when that version has already been reclaimed by the prune job (section 8.6). Batch reads, directory listings, history and diffs do not fail the whole request; they only mark the affected files | `hum cat <path> --ref <oldest readable version>`; `hum log <path>` | `VersionPrunedDetails`: `path`, `version`, `pruned` (the pruned range `from`, `to`, `changes`), `oldest_kept` (the oldest version still readable), `rule` (which rule) | no (code defined now, sent from v0.2) |
 
-为什么是 410 不是 404：404 的意思是「这里没有」，agent 会以为路径写错了去别处找；410 的意思是「有过、但没了」，下一步命令直接让它去读最早还在的那一版。
+Why 410 and not 404: 404 means "nothing here", so an agent would assume the path is wrong and look elsewhere. 410 means "it existed, but is gone", and the next command sends it straight to the oldest version still available.
 
-和预留的 `PURGED`（也是 410）的区别：`PURGED` 是管理员手动彻底删除，带删除记录编号；`VERSION_PRUNED` 是规则自动回收，带最早还在的版本。同一份内容两样都碰上时报 `PURGED`。两种都不该重试。
+How it differs from the reserved `PURGED` (also 410): `PURGED` is a manual purge by an admin and carries the deletion record id; `VERSION_PRUNED` is automatic reclaim by a rule and carries the oldest version still kept. If the same content hits both, `PURGED` is reported. Neither should be retried.
 
-## 五、预留的码（v0.1 不会返回）
+## 5. Reserved codes (not returned in v0.1)
 
-先占住名字，免得以后被拿去表示别的意思。
+These names are taken now so they are not later used to mean something else.
 
-| 码 | HTTP | 退出码 | 以后什么时候出 | 来源 |
+| Code | HTTP | Exit code | When it will be returned | Source |
 |---|---|---|---|---|
-| `REVIEW_REQUIRED` | 409 | 7 | 合入规则要求评审，还没评 | 第 14 节（第 7 节写作 `NEEDS_REVIEW`） |
-| `CHECKS_REQUIRED` | 409 | 7 | 合入规则要求检查结果，还没有 | 第 7.10、14.8 节 |
-| `SECRET_BLOCKED` | 409 | 4 | 写入内容里扫出密钥 | 第 13.8 节 |
-| `PURGED` | 410 | 5 | 内容已被彻底删除 | 第 13.9 节 |
-| `MOUNT_READ_ONLY` | 423 | 7 | 仓还在影子运行期，只读 | 第 12.3 节 |
-| `SESSION_PAUSED` | 429 | 7 | agent 会话被暂停 | 第 9.8 节 |
-| `CHILD_DRAFTS_OPEN` | 409 | 7 | 草稿还有没收回的子草稿 | 第 7.6 节 |
-| `USE_FOLD` | 409 | 2 | 子草稿要用 fold 收回，不能直接合入主线 | 第 7.6 节 |
+| `REVIEW_REQUIRED` | 409 | 7 | Merge rules require a review that has not happened | Section 14 (section 7 calls it `NEEDS_REVIEW`) |
+| `CHECKS_REQUIRED` | 409 | 7 | Merge rules require check results that are not there yet | Sections 7.10, 14.8 |
+| `SECRET_BLOCKED` | 409 | 4 | A secret was found in the written content | Section 13.8 |
+| `PURGED` | 410 | 5 | The content has been purged | Section 13.9 |
+| `MOUNT_READ_ONLY` | 423 | 7 | The repo is still in its shadow-run period and read-only | Section 12.3 |
+| `SESSION_PAUSED` | 429 | 7 | The agent session is paused | Section 9.8 |
+| `CHILD_DRAFTS_OPEN` | 409 | 7 | The draft still has child drafts not folded back | Section 7.6 |
+| `USE_FOLD` | 409 | 2 | A child draft must be folded back with fold; it cannot merge straight into mainline | Section 7.6 |
 
-## 六、冲突的结构（`MERGE_CONFLICT` 的 details）
+## 6. Conflict shape (`MERGE_CONFLICT` details)
 
-验收第 7 条要求「返回错误码、文件、行号、两边内容、下一步命令」。形状（第 7.5 节）：
+Acceptance item 7 requires "the error code, file, line numbers, both sides' content and the next command". The shape (section 7.5):
 
 ```json
 {
@@ -147,22 +147,22 @@
 }
 ```
 
-`kind` 的取值：`both_modified`（两边改了同一处）、`modify_delete`（一边改一边删）、`add_add`（两边各自新建了同名文件、内容不同）、`binary`（二进制文件两边都改）、`mode`（权限位两边改得不一样）、`case_collision`、`file_dir`、`regenerate`（预留：生成文件要重新生成）、`stack_parent_gone`（下层草稿被放弃）。
+Values of `kind`: `both_modified` (both sides changed the same spot), `modify_delete` (one side changed, the other deleted), `add_add` (both sides created a file with the same name and different content), `binary` (both sides changed a binary file), `mode` (the two sides changed the permission bits differently), `case_collision`, `file_dir`, `regenerate` (reserved: a generated file must be regenerated), `stack_parent_gone` (the draft below was abandoned).
 
-`GET /drafts/{id}/conflicts` 返回的是同一个对象，事件 `draft.conflict` 里也是。
+`GET /drafts/{id}/conflicts` returns the same object, and so does the `draft.conflict` event.
 
-## 七、和第 7 节旧名字的对照
+## 7. Mapping from the old section 7 names
 
-| 第 7.12 节的名字 | 用的名字 | 为什么 |
+| Name in section 7.12 | Name used | Why |
 |---|---|---|
-| `PATH_INVALID` | `INVALID_PATH` | 第 9 节的写法，和 `INVALID_ARGUMENT` 对齐 |
-| `FILE_DIR_COLLISION` | `FILE_DIR_CONFLICT` | 第 9 节的写法 |
-| `STACK_PARENT_OPEN` | `STACK_NOT_READY` | 第 9 节的写法；还覆盖「下层有更新没跟上」 |
-| `REF_FROZEN` | `FROZEN` | 第 9 节的写法 |
-| `IDEMPOTENCY_KEY_REUSED` | `IDEM_KEY_REUSED` | 第 9 节的写法 |
-| `BLOB_NOT_UPLOADED` | `BLOB_MISSING` | 第 9 节的写法 |
-| `NEEDS_REVIEW` | `REVIEW_REQUIRED`（预留） | 第 9、14 节的写法 |
-| `CONFLICT_UNRESOLVED` | 保留 | 第 9 节没有，但写入流程要用 |
-| `IDEM_IN_PROGRESS`（409 + Retry-After） | 保留第 7 节的做法 | 第 9 节写的是「等 30 秒再回 503」，占着连接没好处 |
+| `PATH_INVALID` | `INVALID_PATH` | Section 9 spelling, lines up with `INVALID_ARGUMENT` |
+| `FILE_DIR_COLLISION` | `FILE_DIR_CONFLICT` | Section 9 spelling |
+| `STACK_PARENT_OPEN` | `STACK_NOT_READY` | Section 9 spelling; also covers "the draft below has updates not yet picked up" |
+| `REF_FROZEN` | `FROZEN` | Section 9 spelling |
+| `IDEMPOTENCY_KEY_REUSED` | `IDEM_KEY_REUSED` | Section 9 spelling |
+| `BLOB_NOT_UPLOADED` | `BLOB_MISSING` | Section 9 spelling |
+| `NEEDS_REVIEW` | `REVIEW_REQUIRED` (reserved) | Section 9 and 14 spelling |
+| `CONFLICT_UNRESOLVED` | Kept | Not in section 9, but the write flow needs it |
+| `IDEM_IN_PROGRESS` (409 + Retry-After) | Keep the section 7 behavior | Section 9 says "wait 30 seconds, then return 503"; holding the connection gains nothing |
 
-HTTP 状态按第 9 节：`OUT_OF_DRAFT_SCOPE`、`NOT_TEXT`、`HASH_MISMATCH` 都是 422。
+HTTP statuses follow section 9: `OUT_OF_DRAFT_SCOPE`, `NOT_TEXT` and `HASH_MISMATCH` are all 422.

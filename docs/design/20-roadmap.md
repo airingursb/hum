@@ -1,332 +1,332 @@
-# 二十、v0.1 之后的路线和接入方接入
+# 20. Roadmap after v0.1 and adopter onboarding
 
-> 公开版说明：原 20.4 节（接入方那边的工作量估算）只和原来的内部背景有关，公开版没有。
+> Note for the public edition: the original section 20.4 (effort estimates on the adopter's side) only related to the original internal context and is not in the public edition.
 
-这一节分两条线写，两条线的人、时间、代码都不混：
+This section is written as two tracks whose people, timelines and code never mix:
 
-- **hum 本体的版本路线**：Airing 的个人项目，周末用个人时间做。只写每一版做什么、怎么算做完，**不写人天和日期**。
-- **接入方接入的分期**：拿第 15.6 节那个虚构的接入方举例，写一个团队把自己的仓搬上 hum 要分几期、每期的前提和准出条件。**第一个、也是主要的目标是知识库这类仓**（第 2.7 节），代码仓放后面。搬仓、写对接件是接入方自己的事。
+- **The hum roadmap**: Airing's personal project, built on weekends in personal time. It only says what each version does and how to tell it is done, **with no person-days and no dates**.
+- **Adopter onboarding phases**: using the fictional adopter from section 15.6 as an example, how many phases a team needs to move its repos onto hum, with each phase's preconditions and exit criteria. **The first and main target is knowledge-base repos** (section 2.7); code repos come later. Moving repos and writing adapters is the adopter's own job.
 
-**结论**：先接知识库仓，所以 hum 的路线把知识库仓要的东西往前挪：v0.2 补齐多人日常用不出错的底子，同时做目录保密级别、跟随器 `hum follow`、保留策略回收作业；v0.3 补密钥扫描、彻底删除、垃圾回收、读审计、冲突退回；之后是快照包和构建钥匙（v0.4）、评审网页（v0.5）、git 兼容（v0.6）、发布线和 CI 衔接（v0.7）。接入方那边先问清构建、办权限、定级（0 期），再部署和影子运行（1 期），知识库仓先切（2 期，不依赖构建，要 hum v0.3），代码仓逐个切（3 期，依赖构建平台的答复），每个仓切完有一段回退窗口，全切完冻结原平台（4 期）。后台程序写的东西建议分三类处理（第 15.11 节）。
+**Conclusion**: knowledge-base repos come first, so hum's roadmap moves up what they need. v0.2 fills in the foundation so daily multi-person use does not break, and at the same time adds directory confidentiality levels, the follower `hum follow` and the retention prune job. v0.3 adds secret scanning, purge, garbage collection, read audit and sending conflicts back. After that come snapshot bundles and build keys (v0.4), the review web UI (v0.5), git compatibility (v0.6), and release lines and CI integration (v0.7). On the adopter side: first ask about builds, get permissions and set levels (phase 0), then deploy and run in shadow run (phase 1); knowledge-base repos switch first (phase 2, no dependency on builds, needs hum v0.3); code repos switch one at a time (phase 3, depends on the build platform's answer). Each repo has a rollback window after cutover, and once everything has switched the original platform is frozen (phase 4). Content written by background programs is proposed to be handled in three kinds (section 15.11).
 
-## 20.1 两条线怎么分
+## 20.1 How the two tracks are split
 
-| 线 | 谁做 | 代码放哪 | 节奏 |
+| Track | Who does it | Where the code lives | Pace |
 |---|---|---|---|
-| hum 本体 | Airing 和两位同伴 | `github.com/airingursb/hum`（私有，以后开源） | 不记人天，不排日期；每一版做完才往下走 |
-| 接入方对接件 | 接入方团队 | 接入方自己的仓 | 接入方自己排 |
-| 接入方迁移 | 接入方团队 | 接入方自己那一份 hum 部署 | 接入方自己排；接入方的数据只在它自己的部署里 |
+| hum itself | Airing and two peers | `github.com/airingursb/hum` (private, open source later) | No person-days, no dates; each version is finished before moving on |
+| Adopter adapter | The adopter's team | The adopter's own repo | Scheduled by the adopter |
+| Adopter migration | The adopter's team | The adopter's own hum deployment | Scheduled by the adopter; the adopter's data lives only in its own deployment |
 
-两条线只通过 hum 公开的东西连起来：HTTP 接口、事件推送（webhook）、MCP、命令行。接入方要 hum 加某个通用能力，就在 hum 的路线里排；hum 里不放任何接入方专用的代码，对接件也不改 hum 的代码。hum 的仓、测试和开发环境里**永远不出现任何接入方的代码和数据**，测试只用合成数据和公开仓。
+The two tracks connect only through what hum exposes publicly: the HTTP API, event push (webhooks), MCP and the CLI. If an adopter needs a general capability in hum, it goes on hum's roadmap. hum holds no adopter-specific code, and adapters do not change hum's code. hum's repo, tests and dev environment **never contain any adopter's code or data**; tests use only synthetic data and public repos.
 
-## 20.2 hum 本体：v0.1 之后每一版做什么
+## 20.2 hum itself: what each version after v0.1 does
 
-v0.1 是这个周末做的那一版（第十九节）：先做读、草稿、合入、三方合并和只追加、按路径权限、活跃改动提示、访问钥匙、幂等、事件推送、命令行、`hum mcp`、git 导入、确定性导出（含跳过"只保留最近几版"的路径）、保留策略的配置和表、操作记录哈希链、docker compose 部署，其余后面做。下面是 v0.1 没做的东西排进后面几版的顺序。
+v0.1 is the version built this weekend (section 19): reads, drafts, merge, three-way merge and append-only, per-path permissions, active-change hints, access keys, idempotency, event push, the CLI, `hum mcp`, git import, deterministic export (including skipping paths with "keep only the latest few versions"), retention config and tables, the audit hash chain, and docker compose deployment. The rest comes later. Below is the order in which what v0.1 did not do goes into later versions.
 
-**排序的三条理由**
+**Three reasons for the order**
 
-### 先补正确性
+### Correctness first
 
-合入写错了数据会进历史，以后很难改。所以 v0.2 先补合入事务里的漏洞、叠草稿、备份和校验，让 hum 托管它自己的代码时就是放心可用的。
+When merge writes wrong data, it goes into history and is hard to fix later. So v0.2 first closes the gaps in the merge transaction, adds stacked drafts, backup and verification, so that hum is safe to use when it hosts its own code.
 
-### 再按第一个接入方的先后
+### Then the first adopter's priorities
 
-第一个目标是知识库这类仓（第 2.7 节），它要的三样往前挪到 v0.2：**目录保密级别**（知识库仓里常有会议转写和群聊摘要，可能要按受限管；接入方影子导入时就要有）；**跟随器**（接入方的几个服务靠定时拉本地副本，切过来当天就要换掉）；**保留策略回收作业**（知识库仓里总有一部分程序生成、必须以文件给 agent 读的副本，比如按配置生成的 CLAUDE.md，建议配"只保留最近 1 版"；切过来以后它们的旧版本要有人收，不能先攒着）。代码仓后切，评审页、本地 git 外壳、快照包和发布线留在后面。
+The first target is knowledge-base repos (section 2.7), and the three things they need move up to v0.2: **directory confidentiality levels** (knowledge-base repos often hold meeting transcripts and group chat summaries and may need to be treated as restricted; the adopter needs this already for its shadow import); **the follower** (several of the adopter's services rely on scheduled pulls into local copies, which must be replaced on cutover day); **the retention prune job** (knowledge-base repos always have some program-generated copies that agents must read as files, such as a CLAUDE.md generated from config, proposed to use "keep only the latest 1 version"; once switched, their old versions need collecting and cannot pile up). Code repos switch later, so the review page, local git shell, snapshot bundles and release lines stay later.
 
-### 扩容等指标
+### Scaling waits for metrics
 
-多实例、分区、缓存层、按需检出这些，到了第十六节写的信号再做，不预先做。v0.1 的量级（每天几百次合入）单实例、单库够用。
+Multiple instances, partitioning, a cache layer and on-demand checkout are done only when the signals in section 16 show up, not in advance. At v0.1's scale (a few hundred merges a day), one instance and one database are enough.
 
-| 版本 | 主题 | 主要内容 |
+| Version | Theme | Main content |
 |---|---|---|
-| v0.1 | 这个周末 | 第十九节 |
-| v0.2 | 多人日常用不出错、能接知识库仓 | 合入补洞、叠草稿、绿线、会话钥匙、备份；目录保密级别、`hum follow`、保留策略回收 |
-| v0.3 | 能放受限内容 | 密钥扫描、彻底删除、垃圾回收、读审计、冲突退回、事件补齐 |
-| v0.4 | 快照包和构建钥匙 | 快照包、只读构建钥匙 |
-| v0.5 | 网页和评审 | 浏览、评审页、review.yaml、审批绑定修订、OIDC |
-| v0.6 | git 兼容 | 本地 git 外壳、只读 git clone、从别的平台搬、按依赖检出 |
-| v0.7 | 发布线和 CI 衔接 | 发布线、标签、合入前检查、自动二分、自动回滚 |
-| v0.8 | 语法树合并 | Go、TS 的追加类冲突 |
-| v1.0 | 接口定稿、可以公开 | 接口 v1 不再破坏、浸泡和压测过 |
-| 按指标再做 | 到了信号再做，不排版本 | 多实例扩容、按需检出、缓存层等 |
+| v0.1 | This weekend | Section 19 |
+| v0.2 | Daily multi-person use without breakage, ready for knowledge-base repos | Merge gap fixes, stacked drafts, green line, session keys, backup; directory confidentiality levels, `hum follow`, retention prune |
+| v0.3 | Ready for restricted content | Secret scanning, purge, garbage collection, read audit, sending conflicts back, complete events |
+| v0.4 | Snapshot bundles and build keys | Snapshot bundles, read-only build keys |
+| v0.5 | Web UI and review | Browsing, review page, review.yaml, approvals bound to revs, OIDC |
+| v0.6 | git compatibility | Local git shell, read-only git clone, moving from other platforms, checkout by dependencies |
+| v0.7 | Release lines and CI integration | Release lines, tags, pre-merge checks, auto-bisect, auto-revert |
+| v0.8 | Syntax-tree merge | Append-style conflicts in Go and TS |
+| v1.0 | API final, ready to go public | API v1 has no more breaking changes, soak-tested and load-tested |
+| Driven by metrics | Done when the signal shows up, not scheduled in a version | Multi-instance scaling, on-demand checkout, cache layer, etc. |
 
 ```mermaid
 flowchart LR
-  v01["v0.1 这个周末"] --> v02["v0.2 多人日常可用、能接知识库仓"]
-  v02 --> v03["v0.3 能放受限内容"]
-  v03 --> v04["v0.4 快照包和构建钥匙"]
-  v04 --> v05["v0.5 网页和评审"]
-  v05 --> v06["v0.6 git 兼容"]
-  v06 --> v07["v0.7 发布线和 CI 衔接"]
-  v07 --> v08["v0.8 语法树合并"]
-  v08 --> v10["v1.0 接口定稿、可以公开"]
-  v10 -.-> scale["按指标再做：多实例、按需检出、缓存层"]
+  v01["v0.1 this weekend"] --> v02["v0.2 daily multi-person use, ready for knowledge-base repos"]
+  v02 --> v03["v0.3 ready for restricted content"]
+  v03 --> v04["v0.4 snapshot bundles and build keys"]
+  v04 --> v05["v0.5 web UI and review"]
+  v05 --> v06["v0.6 git compatibility"]
+  v06 --> v07["v0.7 release lines and CI integration"]
+  v07 --> v08["v0.8 syntax-tree merge"]
+  v08 --> v10["v1.0 API final, ready to go public"]
+  v10 -.-> scale["Driven by metrics: multiple instances, on-demand checkout, cache layer"]
 ```
 
-**v0.2 · 多人日常用不出错、能接知识库仓**
+**v0.2 · Daily multi-person use without breakage, ready for knowledge-base repos**
 
-| 做什么 | 细节 | 为什么放这一版 | 详见 |
+| What | Details | Why this version | See |
 |---|---|---|---|
-| 合入事务补两条检查 | 同一目录下，文件名折叠大小写后不能同名（`Foo.ts` 和 `foo.ts`）；同一个名字不能一个当文件、一个当目录（`bar` 和 `bar/baz.ts`）。在应用里做 Unicode 大小写折叠，存成一列，再给「当前有效行」建唯一索引；不用 PG 的 `lower()`，它只管 ASCII。v0.1 如果已经做了，这一版只补测试用例 | 照现在的写法一定会合进去两份互相覆盖的文件（第二十二节硬伤 1），macOS 上检出时直接互相覆盖 | 第六、七节 |
-| 叠草稿做完整 | 在别人的草稿上叠一层；从某个草稿的某个修订分叉；子草稿合进父草稿，父草稿再合进主线。规则：子草稿的基线是父草稿的某个修订；父草稿交新修订后，子草稿收到提示、不自动跟 | 多个 agent 拆一件事时要用；v0.1 只做了最简单的叠法 | 第七节 |
-| 绿线 + 验证证据表 | 线的指针里加一种「绿线」`main-green`：最近一个通过检查的主线版本，检查通过的事件来了自动往前推。新表 `attestations` 记验证证据，绑在（草稿、修订号、基线编号）上：跑了什么检查、在哪个基线上、结果链接。外部 CI 经接口写进来。agent 默认基于绿线还是主线开工，待定（第二十三节） | 把「最新合入」和「验证过的版本」分开，主线打红时不连累别人；v0.5 的「有证据才自动过」要用这张表 | 第五、六、十四节 |
-| 短期会话钥匙 | 持长期服务钥匙的一方（比如接入方的对接件）替某个会话签发短期钥匙。钥匙里绑着人、会话、agent 种类、模型、外部工单引用；来源字段从钥匙里取，不信请求头；会话结束吊销，最长有效期建议 12 小时。能做的事：只建、改这个会话的草稿，上传内容，申请合入；不能批审批、改策略、彻底删除 | 接入方 2 期写入方改接要用；任何「平台替一群 agent 发钥匙」的部署都要用 | 第十三节 |
-| 按钥匙、按会话限流 | 读、写、合入分别计数；超限暂停这个会话的写入，并发一条事件通知钥匙主人 | 一个跑飞的 agent 就能拖慢整个平台 | 第十三、十六节 |
-| 大文件分片上传 | 100 MB 以内经接口流式上传；100 MB 以上签 5 分钟有效的分片上传地址，直传到这个草稿自己的暂存区，传完后台读回去校验。边收边算哈希、压缩，不整份进内存。单文件上限 2 GB | v0.1 整份读进内存，大文件会撑爆实例（硬伤 7） | 第九节 |
-| 后台程序直接提交 | `POST /commit`：服务端建一个临时草稿、按规则自动审批、马上合入，一次请求完成。前提是这把钥匙在策略里有这些路径的写权限、规则允许它免评审 | 知识库类仓大量写入来自后台程序，没有它要走三步 | 第七节 |
-| 第三种合并方式和按结构合 | 按路径配置的合并方式补上「重新生成」（锁文件、生成代码：合入时按规则重新生成）；JSON 文件按结构合（两边改不同的键都保留） | v0.1 只有三方合并和只追加 | 第七节 |
-| 目录保密级别 | 策略文件给目录标级别，默认三档（例：公开 / 内部 / 受限），档数和名字可配。内容按级别分前缀存，可以分桶、各用各的加密密钥；同一份内容在不同级别各存一份，不跨级别去重。快照包、本机缓存、派生数据都带级别，按请求方权限过滤 | 任何要存受限内容的部署都离不开；第一个目标知识库仓可能要按受限管，接入方 1 期影子导入它时就要有 | 第十三节 |
-| 遮蔽 | 没有读权限的人列目录、看历史、看 diff、收事件时，受限路径下的名字和内容都遮掉，只看到「这里有你看不到的改动」 | 只拦内容不拦名字，文件名本身就会漏信息 | 第十三节 |
-| 受限目录不做客户端可见的查重 | 客户端调 `POST /drafts/{id}/uploads:check` 问缺哪些内容时，受限目录永远回「请上传」；服务端内部照样去重，只是不告诉客户端。上传先进草稿暂存区，交改动把内容挂到路径上、知道了级别，再归档到对应级别的前缀 | 同级别但不同组的人能用哈希试探对方目录里有没有某段内容（硬伤 5）；上传时还不知道要挂到哪个目录 | 第九、十三节 |
-| 权限按当前规则判 | 读历史版本也按今天的规则判，不按当时的。目录级别上调时，后台把这个目录历史上的内容补存一份到新级别的前缀 | 硬伤 7：按历史规则判，权限收紧以后老版本还能读 | 第十三节 |
-| 跟随器 `hum follow` | `hum follow <前缀> <目录>` 启动时按版本检出，之后按游标拉事件，只下载变了的文件；断线重连从上次的游标接着来。跟随的目录只读，要写就交草稿 | 还要读本地文件的老服务一下子改不完；比定时 git pull 快，也不会在旧副本上改完推不上去。知识库仓先切，切换当天接入方几处定时拉的副本就要换掉，所以放在 v0.2 | 第八、十节 |
-| 保留策略回收作业 | 按 `.hum/merge.yaml` 的 `retention:` 段，把"只保留最近几版"路径上超出范围的旧版本回收：删区间行、写 `pruned_ranges`、过宽限期删内容；读到回 410 `VERSION_PRUNED`；列老版本目录、看历史时标"已回收"；`hum log` 把被回收的几次并成一条。开着的草稿的基线、绿线和标签指的版本、回退窗口里的仓不回收 | 知识库仓里有一部分是程序反复改写、别处有原件、又必须以文件给 agent 读的副本；v0.1 只记配置不回收，旧内容会一直攒；第一个用户先切的就是知识库仓。自部署的人也会有同类内容 | 6.13、7.13、8.6 |
-| 备份、校验、恢复演练 | 每天把变更日志（改动、改动里的文件、草稿、策略、审批）导成文件放对象存储；区间表和派生数据能重算，不导。每天随机读回 1% 的内容校验哈希，每月全量一遍；每周把每条线的哈希链从头重算一遍。恢复演练脚本：用逻辑导出重建一个库，重算树哈希，和导出的 git 提交比对。另加每天按仓打一份 git bundle（一个文件装下整个仓的 git 历史）放对象存储当冷备 | hum 从 v0.1 起托管自己的代码，数据丢不得；先有备份再放别人的内容进来 | 第十六节 |
+| Two more checks in the merge transaction | In the same directory, no two file names may be equal after case folding (`Foo.ts` and `foo.ts`); the same name cannot be a file on one side and a directory on the other (`bar` and `bar/baz.ts`). Do Unicode case folding in the application, store it in a column, and put a unique index on "currently valid rows"; do not use PG's `lower()`, which only handles ASCII. If v0.1 already did this, this version only adds test cases | As written now it will certainly merge two files that overwrite each other (section 22 critical flaw 1), and they overwrite each other on checkout on macOS | Sections 6 and 7 |
+| Complete stacked drafts | Stack on someone else's draft; fork from a rev of a draft; a child draft merges into its parent, and the parent then merges into mainline. Rules: a child draft's base is some rev of its parent; when the parent submits a new rev, the child gets a hint and does not follow automatically | Needed when several agents split one task; v0.1 only did the simplest stacking | Section 7 |
+| Green line + attestations table | Add a "green line" `main-green` to the line pointers: the latest mainline version that passed checks, advanced automatically when a checks-passed event arrives. A new table `attestations` records verification evidence, bound to (draft, rev, base seq): which checks ran, on which base, a link to results. External CI writes it through the API. Whether agents start from the green line or mainline by default is open (section 23) | Separates "latest merge" from "verified version", so a red mainline does not drag others down; v0.5's "auto-pass only with evidence" needs this table | Sections 5, 6, 14 |
+| Short-lived session keys | A party holding a long-lived service key (for example the adopter's adapter) issues short-lived keys for a session. The key binds the person, session, agent kind, model and external ticket reference; provenance fields come from the key, not trusted request headers; revoked when the session ends, max lifetime proposed at 12 hours. Allowed: create and edit only this session's drafts, upload content, request merge; not allowed: approve, change policy, purge | Needed when the adopter switches writers over in phase 2; needed for any deployment where "a platform issues keys for a swarm of agents" | Section 13 |
+| Rate limits per key and per session | Separate counters for read, write and merge; over the limit, pause this session's writes and send an event to the key owner | One runaway agent can slow down the whole platform | Sections 13 and 16 |
+| Chunked upload of large files | Up to 100 MB: streamed upload through the API; above 100 MB: sign a chunked upload URL valid for 5 minutes, upload directly to this draft's own staging area, and a background job reads it back to verify when done. Hash and compress while receiving, never the whole file in memory. 2 GB limit per file | v0.1 reads the whole thing into memory, so large files blow up the instance (critical flaw 7) | Section 9 |
+| Direct commits by background programs | `POST /commit`: the server creates a temporary draft, auto-approves by rules and merges at once, in one request. Precondition: the key has write permission on these paths in policy, and the rules allow it to skip review | Most writes to knowledge-base repos come from background programs; without this it takes three steps | Section 7 |
+| A third merge strategy and structural merge | Add "regenerate" to per-path merge strategies (lock files, generated code: regenerated by rule at merge); merge JSON files structurally (changes to different keys on both sides are both kept) | v0.1 has only three-way merge and append-only | Section 7 |
+| Directory confidentiality levels | The policy file labels directories with levels, three by default (e.g. public / internal / restricted); the number and names are configurable. Content is stored under per-level prefixes, which can be separate buckets with separate encryption keys; the same content is stored once per level, with no dedup across levels. Snapshot bundles, local caches and derived data all carry levels and are filtered by the requester's permissions | Any deployment storing restricted content needs it; the first target, knowledge-base repos, may need to be treated as restricted, and the adopter needs this already for the phase 1 shadow import | Section 13 |
+| Masking | When someone without read permission lists directories, views history or diffs, or receives events, names and content under restricted paths are masked; they only see "there are changes here you cannot see" | Blocking content but not names leaks information through file names | Section 13 |
+| No client-visible dedup in restricted directories | When a client calls `POST /drafts/{id}/uploads:check` to ask which content is missing, restricted directories always answer "please upload". The server still dedups internally, it just does not tell the client. Uploads go into the draft staging area first; when changes are submitted, content is attached to paths, its level becomes known, and it is archived under that level's prefix | People at the same level but in different groups could use hashes to probe whether content exists in each other's directories (critical flaw 5); at upload time it is not yet known which directory the content will attach to | Sections 9 and 13 |
+| Permissions judged by current rules | Reading historical versions is also judged by today's rules, not the rules at the time. When a directory's level goes up, a background job copies that directory's historical content into the new level's prefix | Critical flaw 7: if judged by historical rules, old versions stay readable after permissions tighten | Section 13 |
+| Follower `hum follow` | `hum follow <prefix> <dir>` checks out by version at start, then pulls events by cursor and downloads only changed files; after a disconnect it resumes from the last cursor. The followed directory is read-only; to write, submit a draft | Old services that still read local files cannot all change at once; it is faster than a scheduled git pull and never edits a stale copy that then fails to push. Knowledge-base repos switch first, and on cutover day several of the adopter's scheduled-pull copies must be replaced, so it is in v0.2 | Sections 8 and 10 |
+| Retention prune job | Per the `retention:` section of `.hum/merge.yaml`, prune old versions beyond range on paths with "keep only the latest few versions": delete interval rows, write `pruned_ranges`, delete content after the grace period; reads return 410 `VERSION_PRUNED`; listing old version directories and viewing history mark them "pruned"; `hum log` collapses pruned entries into one. Bases of open drafts, versions pointed to by the green line and tags, and repos in a rollback window are not pruned | Knowledge-base repos hold some copies that programs rewrite repeatedly, whose original lives elsewhere, and that agents must still read as files; v0.1 only records config without pruning, so old content keeps piling up; the first user switches knowledge-base repos first. Self-hosters will have similar content too | 6.13, 7.13, 8.6 |
+| Backup, verification, restore drills | Every day, dump the change log (changes, files in changes, drafts, policies, approvals) to files in object storage; the interval table and derived data can be recomputed and are not dumped. Every day read back a random 1% of content to verify hashes, and all of it once a month; every week recompute each line's hash chain from the start. Restore drill script: rebuild a database from the logical dump, recompute tree hashes, and compare with exported git commits. Also, every day write one git bundle per repo (a single file holding a repo's whole git history) to object storage as a cold backup | hum hosts its own code from v0.1, so its data must not be lost; have backups before putting others' content in | Section 16 |
 
-怎么算做完：
+How to tell it is done:
 
-- 硬伤 1 的两组用例：后交的那份草稿被拒，返回结构化冲突。
-- 三层叠草稿：子草稿合进父草稿，父草稿合进主线，结果和手算一致；从修订分叉以后，原草稿再改不影响分叉出来的那份。
-- 检查失败的主线版本不推进绿线；草稿交了新修订以后，旧修订上的验证证据不算数。
-- 会话钥匙过期或被吊销后，下一次请求被拒；在请求头里伪造来源，记下的来源不变。
-- 上传 2 GB 文件时 `humd` 内存峰值不随文件大小涨。
-- 合并的属性测试（随机生成 base / cur / mine，断言不丢改动、冲突时不静默覆盖）进 CI。
-- 在一台空机器上用恢复演练脚本从备份重建，树哈希和导出的提交全部对上。
-- 同级别不同组的两把钥匙：A 上传受限内容以后，B 查同一个哈希得到「请上传」；没权限的人列目录、看历史看不到受限路径的名字。
-- 跟随器断线 10 分钟后重连，只补拉缺的那些文件，目录树哈希和主线对得上。
-- 造数脚本按"只保留最近几版"写一批路径：回收作业跑完，每个路径只剩配置的版本数，读更早的版本回 410 `VERSION_PRUNED` 并带最早还在的版本；开着的草稿的基线版本还读得到；`hum audit verify` 照样通过；导出到 git 的提交号回收前后完全一样。
+- Both groups of cases for critical flaw 1: the later-submitted draft is rejected with a structured conflict.
+- Three levels of stacked drafts: the child merges into the parent, the parent merges into mainline, and the result matches the hand-computed one; after forking from a rev, further changes to the original draft do not affect the fork.
+- A mainline version that fails checks does not advance the green line; after a draft submits a new rev, attestations on the old rev no longer count.
+- After a session key expires or is revoked, the next request is rejected; forging provenance in request headers does not change the recorded provenance.
+- When uploading a 2 GB file, `humd`'s peak memory does not grow with file size.
+- Property tests for merge (randomly generate base / cur / mine, assert no change is lost and conflicts never silently overwrite) go into CI.
+- On an empty machine, the restore drill script rebuilds from backup, and tree hashes and exported commits all match.
+- Two keys at the same level in different groups: after A uploads restricted content, B asking about the same hash gets "please upload"; people without permission cannot see names of restricted paths when listing directories or viewing history.
+- After the follower is disconnected for 10 minutes and reconnects, it pulls only the missing files, and the directory tree hash matches mainline.
+- The data generation script writes a batch of paths with "keep only the latest few versions": after the prune job runs, each path keeps only the configured number of versions; reading an earlier version returns 410 `VERSION_PRUNED` with the earliest version still present; the base version of an open draft is still readable; `hum audit verify` still passes; commit ids exported to git are exactly the same before and after pruning.
 
-**v0.3 · 能放受限内容：扫描、删除、读审计、冲突退回**
+**v0.3 · Ready for restricted content: scanning, deletion, read audit, sending conflicts back**
 
-| 做什么 | 细节 | 为什么放这一版 | 详见 |
+| What | Details | Why this version | See |
 |---|---|---|---|
-| 密钥扫描 | 文本内容上传时同步扫：常见令牌格式、私钥头、高熵字符串、自定义规则。扫到的标成「疑似密钥」：可以留在草稿里让 agent 接着改，但合不进任何线；管理员确认是误报后放行。合入时自动合并出的新内容重新扫一遍。导入旧历史时也扫一遍，只出报告 | git 里一旦提交了密钥很难真删；自动合并出的内容没人看过（硬伤 2） | 第十三节 |
-| 彻底删除 | 管理员发起、写明原因（留审计）；找出引用这份内容的所有改动、草稿、快照包；删对象存储里的对象，内容表打上删除时间；变更日志本身不改（哈希链不断），读到时返回「已彻底删除」的占位；相关快照包、派生数据重做，广播事件让各实例和客户端缓存作废 | 误提交的密钥、个人信息要能抹掉，同时不破坏防篡改 | 第十三节 |
-| 垃圾回收 | 没挂上任何路径的内容、过期草稿的内容，由回收作业标记，过了宽限期（建议 7 天）再删；被任何有效改动、草稿、快照包引用的不删 | 不回收，暂存区和过期草稿会一直占存储 | 第十六节 |
-| 读审计 | 写和管理操作进 PG，长期保留；读明细（谁、哪个会话、哪个版本、哪些路径）每小时一个压缩的 JSONL 文件写对象存储，保留 180 天（可调）；读汇总按小时进 PG，保留 2 年。告警：同一身份一小时读的受限文件数超过它过去 14 天同时段的 3 倍，或者读了它从没碰过的受限顶层目录 | 读量大，明细全进 PG 一天就是几千万行；受限内容被批量读要能发现 | 第十三节 |
-| 冲突退回 agent | 合入时有文件合不上：草稿进「有冲突」，发 `draft.conflict` 事件，带冲突清单。`hum sync` 把草稿的基线挪到最新主线：能自动合的合掉，合不上的文本文件写成冲突标记，二进制两边都留，agent 改完再 `hum submit` | 订阅方（比如接入方的对接件）要靠这条事件把冲突送回原会话 | 第七、十五节 |
-| 事件补齐 | 除了合入，加上草稿冲突、检查结果、策略变更、彻底删除几类事件；订阅方按游标补拉，不丢 | v0.1 只推合入 | 第十五节 |
+| Secret scanning | Text content is scanned synchronously on upload: common token formats, private key headers, high-entropy strings, custom rules. Hits are marked "suspected secret": they can stay in the draft for the agent to keep editing, but cannot merge into any line; an admin releases them after confirming a false positive. New content produced by auto-merge at merge time is rescanned. Old history is also scanned on import, producing a report only | Once a secret is committed to git it is very hard to truly delete; auto-merged content was never seen by anyone (critical flaw 2) | Section 13 |
+| Purge | Started by an admin with a stated reason (kept for audit); find every change, draft and snapshot bundle that references this content; delete the objects in object storage and stamp a deletion time in the content table; the change log itself is not changed (the hash chain stays intact), and reads return a "purged" placeholder; related snapshot bundles and derived data are rebuilt, and an event is broadcast so every instance and client invalidates its cache | Mistakenly committed secrets and personal data must be erasable without breaking tamper evidence | Section 13 |
+| Garbage collection | Content not attached to any path and content of expired drafts is marked by the collection job and deleted after a grace period (proposed 7 days); anything referenced by any valid change, draft or snapshot bundle is not deleted | Without collection, staging areas and expired drafts keep taking storage | Section 16 |
+| Read audit | Writes and admin ops go into PG and are kept long-term; read details (who, which session, which version, which paths) go to object storage as one compressed JSONL file per hour, kept 180 days (adjustable); read summaries go into PG hourly, kept 2 years. Alerts: one identity reads more restricted files in an hour than 3 times its count for the same hour over the past 14 days, or reads a restricted top-level directory it has never touched | Read volume is large; putting all details into PG would be tens of millions of rows a day; bulk reads of restricted content must be detectable | Section 13 |
+| Sending conflicts back to the agent | When some file cannot merge at merge time: the draft goes into "conflicted" and a `draft.conflict` event is sent with the conflict list. `hum sync` moves the draft's base to the latest mainline: what can auto-merge is merged, text files that cannot are written with conflict markers, binaries keep both sides, and after the agent fixes them it runs `hum submit` again | Subscribers (for example the adopter's adapter) rely on this event to send conflicts back to the original session | Sections 7 and 15 |
+| Complete events | Besides merges, add events for draft conflicts, check results, policy changes and purges; subscribers catch up by cursor without loss | v0.1 only pushes merges | Section 15 |
 
-怎么算做完：
+How to tell it is done:
 
-- 安全测试四项过：猜哈希取内容；改路径绕权限；不带受限读权限的钥匙读受限目录；绕过密钥扫描。
-- 彻底删除以后：读历史返回占位，`hum audit verify` 哈希链不断，快照包里不再有这份内容。
-- 两份草稿自动合并出一段含密钥的内容，合入被拒。
-- 孤儿内容过宽限期被删，被引用的一份不少。
-- 人为造一次冲突：订阅方收到 `draft.conflict`，`hum sync` 后冲突标记出现在对的文件和行上。
+- Four security tests pass: guess a hash to get content; change a path to bypass permissions; read a restricted directory with a key lacking restricted read permission; bypass secret scanning.
+- After purge: reading history returns the placeholder, the `hum audit verify` hash chain is intact, and snapshot bundles no longer contain the content.
+- When two drafts auto-merge into content containing a secret, the merge is rejected.
+- Orphan content is deleted after the grace period, and no referenced content is lost.
+- Create a conflict on purpose: the subscriber receives `draft.conflict`, and after `hum sync` conflict markers appear in the right files and lines.
 
-**v0.4 · 快照包、构建钥匙**（跟随器、冲突退回、事件补齐已经放在 v0.2、v0.3）
+**v0.4 · Snapshot bundles, build keys** (the follower, sending conflicts back and complete events are already in v0.2 and v0.3)
 
-| 做什么 | 细节 | 为什么放这一版 | 详见 |
+| What | Details | Why this version | See |
 |---|---|---|---|
-| 快照包 | 某个版本下某个前缀的所有文件打成 `tar.zst` 放对象存储，沙箱下载最近的包，再用 `GET /diff` 补上之后的改动。打包时机：前缀有改动且距上次打包超过 10 分钟，或请求时没有足够新的包。打包按请求方权限过滤，包名带级别。快照包是派生数据，丢了能重做 | 沙箱装依赖、构建、测试要一次拿到整个目录，一个个文件取太慢 | 第八节 |
-| 只读构建钥匙 | 只能读指定前缀、指定版本（或某个草稿修订）的快照包，一次构建有效。由 CI 用自己的长期钥匙换，或者 hum 触发 CI 时签好带过去 | 构建和合入前检查从 hum 取代码要用；云端沙箱里也不用放长期钥匙 | 第十三、十四节 |
+| Snapshot bundles | All files under a prefix at a version are packed as `tar.zst` into object storage; a sandbox downloads the nearest bundle, then uses `GET /diff` to apply later changes. When to pack: the prefix has changes and more than 10 minutes have passed since the last pack, or no recent enough bundle exists at request time. Packing filters by the requester's permissions, and bundle names carry the level. Snapshot bundles are derived data; if lost they can be rebuilt | Sandboxes installing dependencies, building and testing need a whole directory at once; fetching files one by one is too slow | Section 8 |
+| Read-only build keys | Can only read snapshot bundles of a given prefix at a given version (or a draft rev), valid for one build. CI exchanges its own long-lived key for one, or hum signs one and passes it along when it triggers CI | Needed for builds and pre-merge checks to fetch code from hum; cloud sandboxes need no long-lived keys either | Sections 13 and 14 |
 
-怎么算做完：
+How to tell it is done:
 
-- 快照包 + diff 拼出来的目录，树哈希和直接按版本读的一致。
-- 构建钥匙读别的前缀、别的版本被拒；过期后被拒。
+- A directory assembled from a snapshot bundle + diff has the same tree hash as reading directly at that version.
+- A build key reading another prefix or another version is rejected; after expiry it is rejected.
 
-**v0.5 · 网页和评审**
+**v0.5 · Web UI and review**
 
-| 做什么 | 细节 | 为什么放这一版 | 详见 |
+| What | Details | Why this version | See |
 |---|---|---|---|
-| 网页：浏览 | 目录、文件、按版本读、历史、blame（每一行最后是哪次改动改的）；历史和 blame 里直接带出改动挂的会话号、外部工单引用（这两样就是改动的意图） | v0.1 没有网页，人只能用命令行看 | 第十一节 |
-| 网页：评审页 | 按草稿、按修订看 diff（按文件、按行）；行级评论；按目录指定审批人；显示验证证据和「这几个文件是规则自动放行的」；合入按钮 | 不借别的平台的合并请求，评审要自己做；接入方切代码仓（3 期）离不开 | 第十四节 |
-| 评审规则文件 | `.hum/review.yaml`：按目录配审批人、`human_only`（只认人批）、只改文档 / 只改注释能不能自动过、这个目录允不允许合入时自动合并、「有验证证据才能自动过」 | 判定要在 hum 里，不能交给界面 | 第十四节 |
-| 只改注释怎么认 | 用 tree-sitter（通用的语法解析库）把改前改后解析成语法树，去掉注释节点后比较，一样才算只改注释；解析失败当改了逻辑。指令型注释一律算改逻辑：`//go:`、`// +build`、`@ts-`、`eslint-`、`nolint`、sqlc 的 `-- name:`、各种代码生成标记；注释里出现大段自然语言指令也不自动过；高风险目录默认关掉这条规则 | 硬伤 6：`//go:generate`、`@ts-ignore` 会改变行为，注释还能藏提示词注入 | 第十四节 |
-| 审批绑定修订 | 审批记成（草稿、修订号、审批人、结论、批准时那些文件的内容哈希、时间）。新修订没碰到的文件，之前的审批继续有效；碰到的作废，要重新批。agent 也能当审批人，但 `human_only` 只认人 | 防止批完又偷偷改 | 第十四节 |
-| 自动合并退回评审 | `human_only` 和高风险目录，只要合入时发生了自动合并（合入的内容不是审批时看到的那份），就退回评审；配了合入前检查的目录，在合并结果上重跑检查 | 硬伤 2：自动合出的新内容没人审 | 第七、十四节 |
-| OIDC 单点登录 | 人在网页上用任意一家标准 OIDC 提供方登录（OIDC：通用的单点登录协议）；访问钥匙照样给 agent 和程序用；人可以在网页上给自己发钥匙 | 有了网页才需要人登录 | 第十三节 |
-| 改名识别 | 派生数据：从变更日志算出哪些「删 + 加」其实是改名，历史和 blame 跨改名接上；算法能改、能整个重算 | 浏览历史时要用 | 第六节 |
+| Web UI: browsing | Directories, files, reading by version, history, blame (which change last touched each line); history and blame show the session id and external ticket reference attached to each change (these two are the change's intent) | v0.1 has no web UI; people can only look through the CLI | Section 11 |
+| Web UI: review page | Diffs per draft and per rev (by file, by line); line-level comments; approvers assigned per directory; shows attestations and "these files were auto-approved by rules"; a merge button | We do not borrow another platform's merge requests, so review has to be built here; the adopter switching code repos (phase 3) depends on it | Section 14 |
+| Review rules file | `.hum/review.yaml`: approvers per directory, `human_only` (only people's approvals count), whether doc-only / comment-only changes can pass automatically, whether this directory allows auto-merge at merge time, "auto-pass only with attestations" | The decision must live in hum, not in the UI | Section 14 |
+| Recognizing comment-only changes | Use tree-sitter (a general syntax parsing library) to parse before and after into syntax trees, drop comment nodes and compare; only if equal is it a comment-only change; if parsing fails, treat it as a logic change. Directive comments always count as logic changes: `//go:`, `// +build`, `@ts-`, `eslint-`, `nolint`, sqlc's `-- name:`, and various codegen markers; large blocks of natural-language instructions in comments do not pass automatically either; high-risk directories turn this rule off by default | Critical flaw 6: `//go:generate` and `@ts-ignore` change behavior, and comments can hide prompt injection | Section 14 |
+| Approvals bound to revs | An approval records (draft, rev, approver, verdict, content hashes of the files at approval time, time). For files a new rev does not touch, earlier approvals stay valid; for touched ones they are voided and need approving again. Agents can be approvers too, but `human_only` accepts only people | Prevents quietly changing things after approval | Section 14 |
+| Auto-merge goes back to review | For `human_only` and high-risk directories, if any auto-merge happens at merge time (the merged content is not what was seen at approval), it goes back to review; for directories with pre-merge checks, checks rerun on the merge result | Critical flaw 2: newly auto-merged content was reviewed by nobody | Sections 7 and 14 |
+| OIDC single sign-on | People log in to the web UI with any standard OIDC provider (OIDC: a general single sign-on protocol); access keys are still used by agents and programs; people can issue keys for themselves in the web UI | Login for people is only needed once there is a web UI | Section 13 |
+| Rename detection | Derived data: compute from the change log which "delete + add" pairs are really renames, and join history and blame across renames; the algorithm can change and can be fully recomputed | Needed when browsing history | Section 6 |
 
-怎么算做完：
+How to tell it is done:
 
-- 只加一行 `//go:generate` 的草稿不被自动放行。
-- 批完以后交新修订，碰到已批文件的审批作废、没碰到的保留。
-- `human_only` 目录的草稿合入时发生了自动合并，被退回评审。
-- agent 钥匙去批 `human_only` 的规则，被拒。
-- 在一家公开的 OIDC 提供方上走通登录，网页上完成一次「看 diff → 行级评论 → 批 → 合入」。
+- A draft that only adds one `//go:generate` line is not auto-approved.
+- After approval, submitting a new rev voids approvals on touched approved files and keeps the untouched ones.
+- When a draft in a `human_only` directory auto-merges at merge time, it goes back to review.
+- An agent key trying to approve under a `human_only` rule is rejected.
+- Log in end to end with a public OIDC provider, and complete "view diff → line comment → approve → merge" in the web UI.
 
-**v0.6 · git 兼容**
+**v0.6 · git compatibility**
 
-| 做什么 | 细节 | 为什么放这一版 | 详见 |
+| What | Details | Why this version | See |
 |---|---|---|---|
-| 本地 git 外壳 | `hum checkout` 在工作区里建一个只在本机的 `.git`，HEAD 是基线版本的确定性导出，不连任何远端。`git rev-parse`、`git diff`、`vitest --changed`、IDE 的改动标记都能用。习惯 git 的人在外壳里照常提交，`hum submit` 把本地提交累计的改动交成一个草稿 | 大量工具和脚本认 `.git`；没有它，换到 hum 以后这些工具都要改 | 第十、十二节 |
-| 只读的 git clone | 别人能直接 `git clone` hum 上的仓（拉取协议），拿到的提交号和确定性导出的一样。建议只做读，写一律走草稿；要不要支持推送，待定 | v0.1 要先导出到 GitHub 再克隆 | 第十二节 |
-| 从别的平台搬过来 | `hum import-git <范围>` 变成纯本机操作；`hum import-mr <链接>` 把别的平台上没合的合并请求转成草稿（切换时用）；旧提交号经 `/resolve` 换成 hum 的版本，对照表永久保留 | 迁移任何一个仓都要用 | 第十二节 |
-| 按依赖一起检出 | 每个顶层目录放 `.hum/workspace.yaml`，写常用的检出组合（这个目录编译要带哪些依赖目录）；以后从 pnpm workspace、`go.mod` 自动推 | 按需检出时不知道要带哪些依赖才能编过 | 第十节 |
-| 客户端补齐 | 本机缓存按 sha256 存，默认上限 10 GB，最久没用的先删；路径统一成 Unicode NFC，拒绝 `..`、控制字符、超长路径；遵守 `.gitignore`，外加 `.humignore`；多人共用一个系统账号的机器上，缓存目录能指到个人目录 | v0.1 的客户端只够读写，长期在本机工作要这些 | 第十节 |
+| Local git shell | `hum checkout` creates a local-only `.git` in the workspace whose HEAD is the deterministic export of the base version, connected to no remote. `git rev-parse`, `git diff`, `vitest --changed` and IDE change markers all work. People used to git commit as usual inside the shell, and `hum submit` submits the cumulative changes of local commits as one draft | Many tools and scripts expect `.git`; without it, all of them would need changing after moving to hum | Sections 10 and 12 |
+| Read-only git clone | Others can `git clone` a repo on hum directly (fetch protocol) and get the same commit ids as the deterministic export. Proposal: reads only, all writes go through drafts; whether to support push is open | In v0.1 you must export to GitHub first and then clone | Section 12 |
+| Moving from other platforms | `hum import-git <scope>` becomes a purely local operation; `hum import-mr <link>` turns an unmerged merge request on another platform into a draft (used at cutover); old commit ids map to hum versions through `/resolve`, and the mapping table is kept forever | Needed to migrate any repo | Section 12 |
+| Checkout by dependencies | Each top-level directory has a `.hum/workspace.yaml` listing common checkout combinations (which dependency directories this directory needs to build); later inferred from pnpm workspace and `go.mod` automatically | With on-demand checkout you do not know which dependencies to bring for it to build | Section 10 |
+| Client completeness | Local cache stored by sha256, default limit 10 GB, least recently used evicted first; paths normalized to Unicode NFC, rejecting `..`, control characters and overlong paths; honor `.gitignore` plus `.humignore`; on machines where many people share one system account, the cache directory can point to a personal directory | v0.1's client only covers reads and writes; working locally for a long time needs these | Section 10 |
 
-怎么算做完：
+How to tell it is done:
 
-- 在本地 git 外壳里，`git diff` 的输出和 `hum diff` 一致；两次本地提交交成一个草稿。
-- `git clone` 得到的提交号和确定性导出的一模一样。
-- 用一个公开的 TS 多包仓做例子：按 `workspace.yaml` 检出一个子项目后，能装依赖、能编过。
-- 把一个公开仓上没合的合并请求转成草稿，内容和原合并请求的 diff 一致。
+- In the local git shell, `git diff` output matches `hum diff`; two local commits are submitted as one draft.
+- Commit ids from `git clone` are exactly the same as the deterministic export.
+- Using a public TS multi-package repo as the example: after checking out a subproject per `workspace.yaml`, dependencies install and it builds.
+- Turn an unmerged merge request on a public repo into a draft; its content matches the original merge request's diff.
 
-**v0.7 · 发布线和 CI 衔接**
+**v0.7 · Release lines and CI integration**
 
-| 做什么 | 细节 | 为什么放这一版 | 详见 |
+| What | Details | Why this version | See |
 |---|---|---|---|
-| 发布线 | `release/<名字>` 从主线某个版本分出，只存分出以后的改动。读一个文件：先查发布线，没有再查父线在分出那一刻的状态，是两次走索引的点查；列目录是两组结果合并。热修用拣选：把主线上某次改动作为新改动合进发布线 | 要长期维护老版本时才用；v0.1 只有主线 | 第六、十四节 |
-| 标签 | 记（标签名、线、版本号）；导出成 git 时打同名标签 | 发包、构建认标签 | 第十四节 |
-| 合入前检查 | 草稿申请合入时发事件；外部 CI 用只读构建钥匙取这个修订的快照包，跑完把结果写进验证证据表；review.yaml 要求的检查没过不合入 | 有了构建钥匙（v0.4）和证据表（v0.2）才做得了 | 第十四节 |
-| 合入后检查和自动二分 | 合入后检查结果记成（线、版本号、流水线、状态、链接）。某条流水线在主线第 N 版失败、上一次成功是第 M 版：只在 M 和 N 之间、碰到这条流水线关心的路径的改动里取中点跑，找出第一个失败的改动 | agent 多了以后，主线打红要能自动找到是哪次 | 第十四节 |
-| 自动回滚 | 按目录配：自动生成回滚草稿并合入（默认只对 agent 的改动开），或者只通知作者和原会话去修 | 同上 | 第十四节 |
+| Release lines | `release/<name>` branches off some mainline version and stores only changes after the branch point. Reading a file: check the release line first, and if absent, the parent line's state at the branch point, which is two indexed point lookups; listing a directory merges two result sets. Hotfixes use cherry-pick: merge a mainline change into the release line as a new change | Only needed when old versions are maintained long-term; v0.1 has only mainline | Sections 6 and 14 |
+| Tags | Record (tag name, line, seq); export to git creates a same-named tag | Packaging and builds rely on tags | Section 14 |
+| Pre-merge checks | Send an event when a draft requests merge; external CI uses a read-only build key to fetch this rev's snapshot bundle, runs, and writes results into the attestations table; checks required by review.yaml must pass before merge | Only possible once there are build keys (v0.4) and the attestations table (v0.2) | Section 14 |
+| Post-merge checks and auto-bisect | Post-merge check results are recorded as (line, seq, pipeline, status, link). If a pipeline fails at mainline version N and last succeeded at version M: run at the midpoint only among changes between M and N that touch paths this pipeline cares about, and find the first failing change | With more agents, a red mainline must be traced to its cause automatically | Section 14 |
+| Auto-revert | Configured per directory: automatically create a revert draft and merge it (on by default only for agent changes), or just notify the author and the original session to fix it | Same as above | Section 14 |
 
-怎么算做完：
+How to tell it is done:
 
-- 发布线上读一个分出后没改过的文件，等于父线分出那一刻的内容；拣选后导出的发布分支，git 树哈希对得上。
-- 人为造一个坏改动夹在十几个改动中间，自动二分找到它；回滚草稿合入后检查恢复通过。
-- 合入前检查没过的草稿合不进；检查过了以后交新修订，要重新跑。
+- Reading a file on a release line that was not changed after branching equals the parent line's content at the branch point; the exported release branch after cherry-pick has matching git tree hashes.
+- Plant a bad change among a dozen or so changes; auto-bisect finds it; after the revert draft merges, checks pass again.
+- A draft whose pre-merge checks failed cannot merge; after checks pass, submitting a new rev requires running them again.
 
-**v0.8 · 语法树合并**
+**v0.8 · Syntax-tree merge**
 
-做什么：Go、TS 的「各追加一段」类冲突按语法树合：import、独立函数、导出列表、路由表、单测。两份草稿都在同一个文件末尾各加一个函数，按行合会冲突，按语法树合就是两个都留。跨文件的语义冲突（改了函数签名、另一边按旧签名调用）合并算法解决不了，靠绿线和「在合并结果上跑合入前检查」。按符号建索引不在 hum 里做，交给外部的代码索引服务。
+What: merge Go and TS "each side appends a section" conflicts by syntax tree: imports, standalone functions, export lists, route tables, unit tests. When two drafts each add a function at the end of the same file, a line merge conflicts while a syntax-tree merge keeps both. Cross-file semantic conflicts (one side changes a function signature, the other calls it with the old one) cannot be solved by the merge algorithm; they rely on the green line and "run pre-merge checks on the merge result". Symbol indexing is not done in hum; it is left to an external code index service.
 
-怎么算做完：一组「两边各加一个 import / 函数 / 路由」的用例按行合冲突、按语法树合全过；改动落在同一个函数里时照样报冲突，不静默合。
+How to tell it is done: a set of "each side adds an import / function / route" cases all conflict with line merge and all pass with syntax-tree merge; when changes land in the same function, a conflict is still reported, never silently merged.
 
-**v1.0 · 接口定稿、可以公开**
+**v1.0 · API final, ready to go public**
 
-做什么：接口 v1 写成规格书，之后只加不改；写给外人看的部署和运维手册；故障浸泡和压测。
+What: write API v1 as a spec, after which it only grows and never changes; write deployment and operations manuals for outsiders; fault soak tests and load tests.
 
-怎么算做完：
+How to tell it is done:
 
-- 故障浸泡：持续合入 12 小时，中途随机杀进程十来次，回过成功的合入一条不丢、版本号连续。
-- 压测：模拟 1,000 个 agent 会话，每秒 10 次合入、500 次读文件，跑 1 小时；读文件 p99 小于 300 毫秒、合入 p99 小于 3 秒（这两个是技术方案里的初值，见第十六节）。
-- 访问次数门禁：一次合入、一次按路径读最多访问 PG、对象存储几次，在 CI 里断言，防止某个操作退化成和仓大小成正比。
-- 一个没参与过的人照部署文档，在空机器上起来并跑通验收脚本。
-- 公开的时机和做法见第十八节，公开前过一遍 18.6 的检查清单。
+- Fault soak: merge continuously for 12 hours, randomly killing processes ten or so times along the way; not one merge that returned success is lost, and seqs are contiguous.
+- Load test: simulate 1,000 agent sessions doing 10 merges and 500 file reads per second for 1 hour; file read p99 under 300 ms and merge p99 under 3 seconds (these two are initial values from the technical design, see section 16).
+- Access count gate: how many times one merge and one read by path may touch PG and object storage, asserted in CI, so no operation degrades into something proportional to repo size.
+- Someone who was not involved follows the deployment docs, brings it up on an empty machine, and runs the acceptance script end to end.
+- For when and how to go public see section 18; before going public, go through the checklist in 18.6.
 
-**按指标再做（不排版本）**
+**Driven by metrics (not scheduled in a version)**
 
-| 什么时候做（信号） | 做什么 |
+| When (signal) | What |
 |---|---|
-| 读文件峰值超过每秒 2,000，或对象存储读的费用明显上来 | 加区域缓存层，回答同一套接口，使用方感觉不到 |
-| 区间表 `path_versions` 超过 5 亿行 | 按 `path_id` 哈希分区 |
-| 合入重试率长期超过 30% | 批量合入：把同一时刻互不冲突的几个草稿放进一个事务里合，每个草稿还是各自一个改动；再往后才考虑单写入者排队（多实例下还要选主） |
-| 工作区超过 20 万文件，检出、扫改动明显变慢 | 常驻进程盯文件变化（macOS 用 FSEvents）；再往后做虚拟文件夹按需检出：把仓挂成一个文件夹，打开哪个文件才下载哪个。这部分重本机，可以单独用 Rust 写，和服务端只走 HTTP 接口 |
-| hum 的库超过 200 GB，或它的写入拖慢了同库别的服务 | 部署层面：换到单独的 PG 实例。hum 不建跨库外键、不跨 schema 查，挪的时候只换连接串 |
-| 接口服务一个实例撑不住 | 多实例：接口层无状态，水平加实例；合入靠主线那一行的比较并交换，多实例下本来就对；后台作业用 PG 咨询锁 + 租约表选一个实例跑 |
-| 有用户的 Go 代码按 hum 上的路径互相引用 | Go 模块代理的几个只读接口（按版本出 zip）。接入方有没有这种引用，在 0 期先查（20.3） |
-| 文件级的活跃改动提示不够用 | 行级提示：每次交改动时算 diff，告诉你别人改的是哪几行 |
+| Peak file reads exceed 2,000 per second, or object storage read costs climb noticeably | Add a regional cache layer that answers the same API, invisible to consumers |
+| The interval table `path_versions` exceeds 500 million rows | Hash partition by `path_id` |
+| Merge retry rate stays above 30% for a long time | Batched merge: merge several non-conflicting drafts at the same moment in one transaction, each draft still its own change; only after that consider a single-writer queue (which needs leader election with multiple instances) |
+| A workspace exceeds 200,000 files and checkout and change scanning get noticeably slow | A resident process watching file changes (FSEvents on macOS); later a virtual folder with on-demand checkout: mount the repo as a folder and download a file only when it is opened. This part is local-heavy and can be written separately in Rust, talking to the server only through the HTTP API |
+| hum's database exceeds 200 GB, or its writes slow down other services on the same database | At the deployment level: move to a dedicated PG instance. hum creates no cross-database foreign keys and makes no cross-schema queries, so moving only changes the connection string |
+| One API server instance cannot keep up | Multiple instances: the API layer is stateless and scales horizontally; merge relies on compare-and-swap on the mainline row, which is already correct with multiple instances; background jobs use PG advisory locks + a lease table to pick one instance to run |
+| A user's Go code imports across paths on hum | A few read-only endpoints of a Go module proxy (zip per version). Whether an adopter has such imports is checked in phase 0 (20.3) |
+| File-level active-change hints are not enough | Line-level hints: compute a diff on every change submitted and tell you which lines others changed |
 
-## 20.3 接入方接入的分期
+## 20.3 Adopter onboarding phases
 
-一个接入方把自己的仓搬到 hum 上，**第一个、也是主要的目标是知识库仓**（理由见第 2.7 节）。分 0～4 期：
+When an adopter moves its repos onto hum, **the first and main target is knowledge-base repos** (reasons in section 2.7). It goes in phases 0 to 4:
 
-- 原 git 托管平台（下面简称"原平台"）只在迁移期用三件事：导入旧历史；影子运行（原平台还是源头，hum 跟着导、只对账，第 12.3 节）；每个仓切换后的回退窗口里能把改动推回去。之后冻结成只读存档，不再写，也不当镜像。
-- 最大的未知是构建：接入方的构建平台如果只从原平台取代码，能不能改成从 hum 取，第一周就要问。
-- 知识库仓不走构建，所以它先切，不等构建平台的答复。它往往占接入方提交量的一大半，切完写入冲突、克隆、定时拉副本这几类问题大部分就没了。
-- 知识库仓里后台程序写的东西建议分三类处理（第 15.11 节）：第 1 类，别处已有原件的副本挪进接入方自己的数据库，必须以文件给 agent 读的才放 hum、配"只保留最近 1 版"；第 2 类，摘要、时间线、纪要本身就是 agent 要读的知识，留在 hum、完整保留历史、用"只追加"合并；第 3 类，登记记录进接入方自己的数据库，材料本身是文档的放 hum。
+- The original git hosting platform (the "original platform" below) is used for only three things during migration: importing old history; shadow run (the original platform is still the source, hum follows by importing and only reconciles, section 12.3); and pushing changes back during each repo's rollback window after cutover. After that it is frozen as a read-only archive, no longer written to and not used as a mirror.
+- The biggest unknown is builds: if the adopter's build platform only fetches code from the original platform, whether it can fetch from hum instead must be asked in the first week.
+- Knowledge-base repos do not go through builds, so they switch first without waiting for the build platform's answer. They are often most of the adopter's commit volume; once they switch, most of the problems with write conflicts, clones and scheduled-pull copies go away.
+- Content written by background programs in knowledge-base repos is proposed to be handled in three kinds (section 15.11): kind 1, copies whose original lives elsewhere move into the adopter's own database, and only those agents must read as files go in hum with "keep only the latest 1 version"; kind 2, summaries, timelines and notes are knowledge agents need to read, so they stay in hum with full history and "append-only" merge; kind 3, registry records go into the adopter's own database, and materials that are themselves docs go in hum.
 
 ```mermaid
 flowchart TB
-  p0["0 期：问清构建、办权限、定级<br>不依赖 hum 的事同时开工"]
-  p1["1 期：对接件 + 部署 + 影子运行<br>要 hum v0.3"]
-  p2["2 期：知识库仓先切（主要目标）<br>不依赖构建；要 hum v0.3"]
-  q{"构建平台能从别的来源取代码吗"}
-  p3a["3 期：代码仓逐个切<br>构建平台直接从 hum 取"]
-  p3b["3 期：代码仓逐个切<br>流水线加「从 hum 取代码」一步"]
-  p4["4 期：冻结原平台、按指标扩容<br>每个仓都过了回退窗口"]
+  p0["Phase 0: ask about builds, get permissions, set levels<br>start work that does not depend on hum in parallel"]
+  p1["Phase 1: adapter + deployment + shadow run<br>needs hum v0.3"]
+  p2["Phase 2: knowledge-base repos switch first (main target)<br>no dependency on builds; needs hum v0.3"]
+  q{"Can the build platform fetch code from another source?"}
+  p3a["Phase 3: code repos switch one at a time<br>build platform fetches directly from hum"]
+  p3b["Phase 3: code repos switch one at a time<br>pipeline adds a 'fetch code from hum' step"]
+  p4["Phase 4: freeze the original platform, scale by metrics<br>every repo is past its rollback window"]
   p0 --> p1 --> p2 --> q
-  q -- "能" --> p3a --> p4
-  q -- "不能" --> p3b --> p4
+  q -- "yes" --> p3a --> p4
+  q -- "no" --> p3b --> p4
 ```
 
-**每一期要 hum 到哪一版**
+**Which hum version each phase needs**
 
-| 接入方这一期 | 要 hum 的哪些能力 | 最低版本 |
+| Adopter phase | Which hum capabilities it needs | Minimum version |
 |---|---|---|
-| 0 期 | 不要求；可以用当时的版本在接入方自己的资源上做导入原型 | v0.1 |
-| 1 期 | 导入、确定性导出（v0.1）；目录保密级别、遮蔽、备份和校验（v0.2）；读审计、密钥扫描（导入时出报告）（v0.3） | v0.3 |
-| 2 期 | 短期会话钥匙、后台直接提交、限流、跟随器、保留策略回收作业（给必须是文件的副本用）（v0.2）；彻底删除、垃圾回收、冲突退回、事件补齐（v0.3）。云端沙箱整目录取内容先从跟随的目录打包，v0.4 的快照包出来再换 | v0.3 |
-| 3 期 | 评审页、review.yaml（v0.5）；本地 git 外壳、import-mr、按依赖检出（v0.6）；发布线、标签、合入前后检查（v0.7） | v0.7 |
-| 4 期 | 按指标提需求 | — |
+| Phase 0 | None required; an import prototype can use whatever version exists, on the adopter's own resources | v0.1 |
+| Phase 1 | Import, deterministic export (v0.1); directory confidentiality levels, masking, backup and verification (v0.2); read audit, secret scanning (report on import) (v0.3) | v0.3 |
+| Phase 2 | Short-lived session keys, direct commits from background programs, rate limits, the follower, the retention prune job (for copies that must be files) (v0.2); purge, garbage collection, sending conflicts back, complete events (v0.3). Cloud sandboxes fetching whole directories first pack from a followed directory, and switch once v0.4's snapshot bundles arrive | v0.3 |
+| Phase 3 | Review page, review.yaml (v0.5); local git shell, import-mr, checkout by dependencies (v0.6); release lines, tags, pre- and post-merge checks (v0.7) | v0.7 |
+| Phase 4 | Requests driven by metrics | — |
 
-> hum 的版本跟不上时，接入方那一期就等，不在接入方的仓里另写一份 hum 的功能。接入方的部署固定在某个版本号上，升级按自己的节奏。
+> When hum's version is not ready, the adopter's phase waits; nobody writes a separate copy of hum features in the adopter's repos. The adopter's deployment is pinned to a version number and upgrades at its own pace.
 
-**每一期做什么、前提、怎么算做完**
+**What each phase does, its preconditions, and how to tell it is done**
 
-**0 期 · 问清构建、办权限、定级**
+**Phase 0 · Ask about builds, get permissions, set levels**
 
-- 前提：无。
-- 做什么：
-  1. 第 1 周问清几件事：构建平台和流水线"能不能从原平台以外的来源取代码"；代码离开原平台以后，原平台上挂着的扫描（安全、开源合规）要不要接、怎么接；自查接入方的 Go 服务有没有按原平台路径互相引用。
-  2. 定接入方这边的负责人和人手；定对接件放哪个仓、服务名；这一份 hum 的 PG 放共用库还是独立实例。
-  3. 找原平台给一个应用凭据加全量读所有要搬的仓的权限（导入、影子运行用），按 IP 限读这类限流也要放行。
-  4. 写两份设计稿：对接件（身份换钥匙、会话钥匙签发、保密级别对应、事件订阅）、机器数据边界（按三类分：哪些路径属于哪类；第 1、3 类进数据库的表怎么建；第 1 类里哪些必须以文件给 agent 读、留在 hum 配"只保留最近 1 版"；第 15.11 节）；同时定知识库仓按什么级别管。
-  5. 不依赖 hum、同时开工：知识库仓第 1、3 类机器数据挪进自己的数据库；收掉直推知识库仓的那一路，后台统一走一个写入服务和应用身份（之后改接 hum 只用改一处）；清理长期没动的分支。
-  6. 盘点各仓脚本里调 git 的地方（比如发版时写提交号）；自查各仓实际有没有 LFS 对象。
-- 怎么算做完：构建、扫描有答复（能或不能都算）；PG 放哪定了；原平台读权限办下来；对接件设计稿定稿；机器数据三类怎么分定了、第 1、3 类搬迁已经开工；知识库仓的保密级别定了。
+- Preconditions: none.
+- What:
+  1. In week 1, ask a few things: whether the build platform and pipelines "can fetch code from a source other than the original platform"; once code leaves the original platform, whether and how to hook up the scans attached to it (security, open-source compliance); check whether the adopter's Go services import each other by original platform paths.
+  2. Decide the adopter's owner and staffing; decide which repo the adapter lives in and its service name; decide whether this hum deployment's PG goes in a shared database or a dedicated instance.
+  3. Get the original platform to grant an app credential full read on every repo to move (for import and shadow run), and exempt it from per-IP read limits too.
+  4. Write two design docs: the adapter (identity-for-key exchange, session key issuance, confidentiality level mapping, event subscriptions) and the machine data boundary (split into three kinds: which paths belong to which kind; how to build the database tables for kinds 1 and 3; which kind-1 items agents must read as files and stay in hum with "keep only the latest 1 version"; section 15.11); at the same time decide what level the knowledge-base repos are managed at.
+  5. Start in parallel, without depending on hum: move kind-1 and kind-3 machine data of the knowledge-base repos into the adopter's own database; shut down the direct-push path into the knowledge-base repos so background writes all go through one write service and app identity (so switching to hum later only changes one place); clean up branches untouched for a long time.
+  6. Inventory git calls in each repo's scripts (for example writing commit ids at release); check whether each repo actually has LFS objects.
+- How to tell it is done: builds and scans have answers (either yes or no counts); where PG lives is decided; original platform read permission is granted; the adapter design doc is final; the three-kind split of machine data is decided and moving kinds 1 and 3 has started; the knowledge-base repos' confidentiality level is decided.
 
-**1 期 · 对接件 + 部署 + 影子运行**
+**Phase 1 · Adapter + deployment + shadow run**
 
-- 前提：hum ≥ v0.3；0 期的 PG、原平台读权限都办下来。
-- 做什么：
-  1. 部署接入方这一份 hum：PG 用 0 期定的；对象存储用兼容 S3 接口的；指标经 OpenTelemetry 转成接入方自己的指标格式，告警走接入方自己的告警平台；只在接入方内网访问。
-  2. 对接件：用接入方登录票换 hum 访问钥匙；替会话签 hum 的短期会话钥匙（命令行用本人登录票带会话号来换，对接件到会话登记里核对会话属于本人、取账号类型；机器人、团队设备代起的会话由代起方替提问人签，照第 15.7 节的"每轮钥匙"做）；接入方的机器钥匙对上 hum 的长期服务钥匙；接入方的保密级别对上 hum 的目录保密级别；订阅 hum 的事件，转成接入方自己的通知；接入方命令行转调 `hum`，替它填好登录和来源字段。
-  3. 导入所有要搬的仓的全部历史，先导知识库仓，作者对上接入方的账号，提交号对照表永久保留。知识库仓导入时按 0 期定的级别归档；导入的旧历史线默认不回收（6.13）。
-  4. 影子运行：原平台还是源头，hum 跟着导（推送事件回调，或 1～2 分钟查一次默认分支头），逐个提交对树哈希。
-  5. agent 开始用读接口按需取文件（只读），不再整仓克隆。
-  6. 上线前安全清单逐项做齐、留记录：人走单点登录、后台走应用身份；目录级权限和保密级别，受限目录默认只给名单里的人和应用；读写都审计、能导出；存储加密、每日备份；写入扫密钥、能彻底删除。新开的写入口上线前找人过一遍安全。
-  7. 值守：至少 2 人轮值，手册覆盖第十六节每一种故障的处理和回退步骤。
-- 怎么算做完：影子运行连续 14 天零差异（初值）；这份部署的备份恢复演练通过；安全清单逐项有记录。
+- Preconditions: hum ≥ v0.3; phase 0's PG and original platform read permission are in place.
+- What:
+  1. Deploy the adopter's hum instance: PG as decided in phase 0; S3-compatible object storage; metrics converted through OpenTelemetry into the adopter's own metrics format, with alerts going to the adopter's own alerting platform; accessible only on the adopter's internal network.
+  2. Adapter: exchange the adopter's login tickets for hum access keys; issue hum short-lived session keys for sessions (the CLI exchanges the person's own login ticket plus a session id; the adapter checks in the session registry that the session belongs to that person and gets the account type; for sessions started on someone's behalf by bots or team devices, the starter signs for the person asking, following the "per-turn key" in section 15.7); map the adopter's machine keys to hum long-lived service keys; map the adopter's confidentiality levels to hum directory confidentiality levels; subscribe to hum events and turn them into the adopter's own notifications; the adopter's CLI forwards to `hum` and fills in login and provenance fields for it.
+  3. Import the full history of every repo to move, knowledge-base repos first, mapping authors to the adopter's accounts, and keep the commit id mapping table forever. Knowledge-base repos are archived at the level decided in phase 0 on import; imported old history lines are not pruned by default (6.13).
+  4. Shadow run: the original platform is still the source; hum follows by importing (push event callbacks, or polling the default branch head every 1 to 2 minutes) and compares tree hashes commit by commit.
+  5. Agents start using the read API to fetch files on demand (read-only), no longer cloning whole repos.
+  6. Complete the pre-launch security checklist item by item and keep records: people use single sign-on, background jobs use app identities; directory-level permissions and confidentiality levels, with restricted directories by default only for listed people and apps; reads and writes audited and exportable; storage encrypted with daily backups; writes scanned for secrets, with purge available. Have a security review of any new write entry point before launch.
+  7. On-call: at least 2 people rotating, with a runbook covering handling and rollback steps for every failure in section 16.
+- How to tell it is done: shadow run has zero differences for 14 consecutive days (initial value); this deployment's backup restore drill passes; every item on the security checklist has a record.
 
-**2 期 · 知识库仓先切**
+**Phase 2 · Knowledge-base repos switch first**
 
-- 前提：hum ≥ v0.3；1 期准出；第 1、3 类机器数据已经挪进接入方的数据库（否则它们会原样搬进 hum；没挪完的，至少给对应路径配好"只保留最近 1 版"）。
-- 做什么：
-  1. 写入方改接（第 15.11 节的表和先后顺序）：先是直推的机器人主程序和定时脚本：第 2 类（摘要、时间线、纪要）改用服务钥匙调 `POST /commit`，路径在 `.hum/merge.yaml` 里配"只追加"；第 1 类已经进数据库，只剩必须是文件的那几样走 `POST /commit`、配"只保留最近 1 版"。再是后台写入队列：材料登记的记录已经进数据库，其余的走 hum：建档、方案登记、评审回写改成服务间调 `POST /commit`，写入队列的写入号当幂等键，基线提交换成对应的 hum 版本，每个文件带基线内容哈希；会话取文件和交回的后端换成 hum，命令不变（hum 给每份内容也记了 git 的 sha1，清单格式不变，推的时候基线 sha1 对应基线内容、提交号对应幂等键）；云端沙箱直接交草稿（基线是打包时的版本），合不上回给原会话；各服务的本机副本改成 `hum follow` 或直接读。
-  2. 冲突回到 agent：对接件收到 `draft.conflict`，看草稿的来源会话，会话还在就往原会话里续一条消息让它 `hum sync` 处理完重交；会话已经结束就在接入方的任务系统里建一张修冲突的单，指给草稿作者。
-  3. 切换：切换前影子运行连续 14 天零差异；提前 1 天通知大家；切换窗口里最后一次同步 → hum 成为源头 → 打开写入方开关 → 原平台上的知识库仓冻结只读。
-  4. 观察一个回退窗口：冲突率、错误率、写入延迟。
-- 怎么算做完：连续 2 周零丢写、零差异；冲突能自动处理或退回给 agent，不再积压；配了保留策略的路径旧版本按配置回收；回退窗口里没有回退。
+- Preconditions: hum ≥ v0.3; phase 1 exit criteria met; kind-1 and kind-3 machine data already moved into the adopter's database (otherwise it gets carried into hum as is; for anything not yet moved, at least configure "keep only the latest 1 version" on those paths).
+- What:
+  1. Switch writers over (the table and order in section 15.11). First the bot main programs and scheduled scripts that push directly: kind 2 (summaries, timelines, notes) switches to calling `POST /commit` with a service key, with the paths configured "append-only" in `.hum/merge.yaml`; kind 1 is already in the database, and only the few items that must be files go through `POST /commit` with "keep only the latest 1 version". Then the background write queue: material registry records are already in the database, and the rest goes through hum: filing, design registration and review write-backs switch to service-to-service `POST /commit` calls, the write queue's write id becomes the Idempotency-Key, the base commit is replaced by the matching hum version, and each file carries its base content hash. The backend for sessions fetching and handing back files switches to hum with the commands unchanged (hum also records each content's git sha1, so the manifest format is unchanged; on push, the base sha1 maps to the base content and the commit id maps to the Idempotency-Key). Cloud sandboxes submit drafts directly (the base is the version at pack time), and failed merges go back to the original session. Each service's local copy switches to `hum follow` or direct reads.
+  2. Conflicts go back to agents: the adapter receives `draft.conflict` and looks at the draft's source session; if the session is still alive, it posts a message continuing the original session telling it to `hum sync`, finish, and resubmit; if the session has ended, it creates a fix-conflict ticket in the adopter's task system assigned to the draft author.
+  3. Cutover: before cutover, shadow run has zero differences for 14 consecutive days; announce it 1 day in advance; in the cutover window, last sync → hum becomes the source → turn on the writer switches → freeze the knowledge-base repos read-only on the original platform.
+  4. Watch through one rollback window: conflict rate, error rate, write latency.
+- How to tell it is done: 2 consecutive weeks with zero lost writes and zero differences; conflicts are handled automatically or sent back to agents and no longer pile up; old versions on paths with retention configured are pruned per config; no rollback in the rollback window.
 
-**3 期 · 代码仓逐个切**
+**Phase 3 · Code repos switch one at a time**
 
-- 前提：构建平台有答复；hum ≥ v0.7；2 期准出。
-- 做什么：
-  1. 构建取代码：构建平台能接别的来源，就直接从 hum 取；不能，就在流水线里加一步"用只读构建钥匙从 hum 下载这个版本、这个前缀的快照包"，之后照常构建、发布。合入前检查同理，取的是草稿那个修订。
-  2. 评审：人在 hum 的评审页上评；接入方的 AI 代码评审程序改成经接口读草稿 diff、写审批和验证证据。
-  3. 本地 git 外壳给大家用上；0 期盘点出的脚本里调 git 的地方逐个改好。
-  4. 挂在主仓下的子模块并进同一个命名空间，变成普通目录；发版程序不再提交"推进子模块"，只打标签、触发发布。
-  5. Go 模块引用：0 期查出有的话，要么等 hum 的 Go 模块代理，要么把依赖放进仓里。
-  6. 剩下的使用方改接：沙箱改用快照包 + 按路径读；知识沉淀合入改成交草稿；代码索引改成订阅合入事件增量更新；网页上的变更记录改调 hum 的历史接口。
-  7. 顺序：先切一个小仓，把"hum → 流水线 → 发布"整条走通；再逐个切；最后切主仓。每个仓都走一遍：影子 14 天零差异 → 切换窗口 → 回退窗口观察 → 冻结。原平台上没合的合并请求，切换前能合的先合，合不了的用 `hum import-mr` 转成草稿。
-- 怎么算做完：每个仓切完、回退窗口里没有回退，构建发布不受影响。
+- Preconditions: the build platform has answered; hum ≥ v0.7; phase 2 exit criteria met.
+- What:
+  1. Builds fetching code: if the build platform can take another source, fetch directly from hum; if not, add a step to the pipeline "use a read-only build key to download the snapshot bundle for this version and prefix from hum", then build and release as usual. Pre-merge checks work the same way, fetching the draft's rev.
+  2. Review: people review on hum's review page; the adopter's AI code review program switches to reading draft diffs and writing approvals and attestations through the API.
+  3. Roll out the local git shell to everyone; fix the git calls in scripts found by the phase 0 inventory one by one.
+  4. Submodules under the main repo are folded into the same namespace as ordinary directories; release programs no longer commit "bump submodule", and only tag and trigger releases.
+  5. Go module imports: if phase 0 found any, either wait for hum's Go module proxy or vendor the dependencies into the repo.
+  6. Switch the remaining consumers: sandboxes switch to snapshot bundles + read by path; knowledge distillation merges switch to submitting drafts; code indexing switches to subscribing to merge events for incremental updates; change logs on web pages switch to calling hum's history API.
+  7. Order: switch one small repo first and walk the whole "hum → pipeline → release" path end to end; then switch the rest one by one; the main repo last. Every repo goes through: 14 days of shadow run with zero differences → cutover window → watch through the rollback window → freeze. For unmerged merge requests on the original platform, merge what can be merged before cutover and turn the rest into drafts with `hum import-mr`.
+- How to tell it is done: every repo has switched with no rollback in its rollback window, and builds and releases are unaffected.
 
-**4 期 · 冻结原平台、按指标扩容**
+**Phase 4 · Freeze the original platform, scale by metrics**
 
-- 前提：所有仓都切完。
-- 做什么：
-  1. 每个仓过了回退窗口，原平台上的旧仓冻结成只读存档：旧链接还能打开，hum 的 `/resolve` 把旧提交号换成 hum 的版本。
-  2. 冷备：每天按仓打一份 git bundle 放对象存储；每月一次恢复演练。少了原平台这道留底，演练从"应该"变成"必须"。
-  3. 按第十六节和 20.2 末尾的信号向 hum 提扩容需求。
-- 怎么算做完：所有仓都过了回退窗口；原平台上全部只读；恢复演练按月在做。
+- Preconditions: all repos have switched.
+- What:
+  1. Once each repo is past its rollback window, the old repo on the original platform is frozen as a read-only archive: old links still open, and hum's `/resolve` maps old commit ids to hum versions.
+  2. Cold backup: one git bundle per repo per day into object storage; a restore drill once a month. Without the original platform as a fallback, drills go from "should" to "must".
+  3. Raise scaling requests to hum based on the signals in section 16 and at the end of 20.2.
+- How to tell it is done: every repo is past its rollback window; everything on the original platform is read-only; restore drills run monthly.
 
-**回退窗口**
+**Rollback window**
 
-不要镜像，回退只在每个仓切换后的一段窗口里有（初值 14 天）：
+No mirror. Rollback is only available in a window after each repo's cutover (initial value 14 days):
 
 ```mermaid
 flowchart TB
-  r1["发现问题，决定回退"]
-  r2["冻结 hum 上这个仓的线<br>不再接受合入"]
-  r3["把切换以后合入的改动一次导成 git 提交，推回原平台<br>只在这时要原平台的推送权限；只推回原来同级别的仓"]
-  r4["解冻原平台，写入方开关切回原平台"]
-  r5["进行中的草稿留在 hum，导成补丁交给作者<br>不搬进原平台"]
+  r1["Problem found, decide to roll back"]
+  r2["Freeze this repo's lines on hum<br>no more merges accepted"]
+  r3["Export changes merged since cutover as git commits in one go and push them back to the original platform<br>push permission on the original platform is needed only now; push back only to the original repo at the same level"]
+  r4["Unfreeze the original platform, switch writer switches back to the original platform"]
+  r5["In-progress drafts stay in hum, exported as patches to their authors<br>not moved into the original platform"]
   r1 --> r2 --> r3 --> r4 --> r5
 ```
 
-过了窗口只能靠 hum 自己的备份恢复，所以每个仓的观察期要盯紧三样：冲突率、构建成功率、错误率。为什么不保留镜像：持续镜像要一直写回原平台、要处理导出延迟和跨仓导出不原子、镜像还会把受限目录和彻底删除的内容带出去（第二十二节）。
+Past the window, recovery relies only on hum's own backups, so during each repo's watch period keep a close eye on three things: conflict rate, build success rate and error rate. Why no mirror: a continuous mirror has to keep writing back to the original platform, deal with export lag and non-atomic cross-repo export, and a mirror would also carry restricted directories and purged content out (section 22).
 
-## 20.5 接入方前几周做什么
+## 20.5 What the adopter does in the first few weeks
 
-| 时间 | 做什么 | 要不要等 hum |
+| When | What | Waits for hum? |
 |---|---|---|
-| 第 1 周 | 定负责人；问构建平台能不能从别的来源取代码；问清离开原平台后扫描怎么接；自查 Go 服务按路径互相引用几处、各仓 LFS 实际用量；找原平台给应用凭据加全量读；定对接件放哪、服务名、PG 放哪 | 不用 |
-| 第 1～3 周 | 写对接件设计稿（身份换钥匙、会话钥匙怎么签、保密级别怎么对、订阅哪些事件发什么通知）和机器数据边界设计稿（按三类分，第 15.11 节）；定知识库仓按什么级别管；写这一份部署的方案（服务、PG、对象存储、监控告警、值守）；对着 hum 的接口定义核对对接件要的能力，缺的提给 hum 的路线 | 不用，只读 hum 的接口定义 |
-| 第 2～4 周 | 知识库仓第 1、3 类机器数据进自己的数据库；收掉直推知识库仓那一路，改走统一的写入服务；清理长期没动的分支；盘点各仓脚本里的 git 调用 | 不用，都在现有系统里 |
-| 第 4 周起 | 在自己的资源上起一份只有几个人能访问的 hum 测试部署，用 hum 当时的版本导知识库仓的历史，验证导入速度、内存、逐提交树哈希校验；用 hum 的造数脚本按自己知识库仓的规模跑验收第 19、20 条（规模只作为参数传入）；不接任何写入方，不对外开放 | 要 hum v0.1；导代码仓要等原平台的读权限 |
+| Week 1 | Decide the owner; ask whether the build platform can fetch code from another source; find out how scans hook up after leaving the original platform; check how many places Go services import each other by path, and actual LFS usage per repo; get the original platform to grant an app credential full read; decide where the adapter lives, its service name, and where PG lives | No |
+| Weeks 1 to 3 | Write the adapter design doc (identity-for-key exchange, how session keys are issued, how confidentiality levels map, which events to subscribe to and what notifications to send) and the machine data boundary design doc (three kinds, section 15.11); decide what level the knowledge-base repos are managed at; write the plan for this deployment (services, PG, object storage, monitoring and alerts, on-call); check the capabilities the adapter needs against hum's API definition, and raise anything missing for hum's roadmap | No, only reads hum's API definition |
+| Weeks 2 to 4 | Move kind-1 and kind-3 machine data of the knowledge-base repos into the adopter's own database; shut down the direct-push path into the knowledge-base repos and route it through the unified write service; clean up branches untouched for a long time; inventory git calls in each repo's scripts | No, all within existing systems |
+| From week 4 | On its own resources, bring up a hum test deployment accessible to only a few people; import the knowledge-base repos' history with whatever hum version exists, verifying import speed, memory, and per-commit tree hash checks; use hum's data generation script at the scale of its own knowledge-base repos to run acceptance items 19 and 20 (scale passed only as a parameter); connect no writers and do not open it to others | Needs hum v0.1; importing code repos waits for original platform read permission |

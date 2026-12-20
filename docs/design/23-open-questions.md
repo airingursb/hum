@@ -1,58 +1,58 @@
-# 二十三、待定的问题
+# 23. Open questions
 
-> 公开版说明：原 23.1 节（第 1～3 行）和第 23 行只和原来的内部背景有关，公开版没有。为了和 docs/DECISIONS.md 等文件里「第二十三节第 x 行」的引用对得上，剩下各行保留原来的行号，不往前挪。
+> Note on the public version: the original section 23.1 (rows 1-3) and row 23 related only to the original internal background and are not in the public version. To keep references like "section 23, row x" in docs/DECISIONS.md and other files valid, the remaining rows keep their original numbers and are not renumbered.
 
-按「什么时候前要定」排得最紧的是：第 4～7 行和第 28、29 行（这个周末要用）、第 17 行（构建）。
+Most urgent by deadline: rows 4-7 and rows 28, 29 (needed this weekend), and row 17 (builds).
 
-**已经定了、或给了建议的**（不算在下面的编号里）：
+**Already decided, or with a proposal** (not counted in the numbering below):
 
-| 事 | 状态 | 定法 | 改在 |
+| Item | Status | Decision | Where |
 |---|---|---|---|
-| hum 的定位 | 已定 | "给 agent 用的版本化文件库，代码和文档都能放"；全名 Hosted Unified Mainline | 第一、三节，附录 A |
-| 第一个目标 | 已定 | 知识库这类多写入方的仓先接，代码仓放后面 | 第 2.7 节、第十五、二十节 |
-| 知识库仓里后台程序写的东西怎么放 | 建议，待确认 | 分三类：第 1 类，别处已有原件的副本（外部文档快照、从任务系统同步的负责人和范围、生成的 CLAUDE.md、待办回填）不进 hum，放接入方自己的数据库，必须以文件给 agent 读的才放 hum、配"只保留最近 1 版"；第 2 类，摘要、时间线、会议纪要留在 hum、完整保留历史、用"只追加"合并，不算要清理的机器数据；第 3 类，登记记录（材料登记）进接入方自己的数据库，材料本身是文档的放 hum | 第 15.11 节；第 2.3、6.13、二十节；docs/DECISIONS.md 的 D34 |
-| "只保留最近几版" | 已定做，细节是建议 | 作为 hum 的通用能力做：按路径配，旧版本内容回收，读到回 410 `VERSION_PRUNED`；v0.1 做配置、表和导出跳过，回收作业 v0.2 | 第 6.13、7.13、8.6、12.11、13.11 节 |
-| 内容没变的写入 | 建议 | 写入的内容和当前版本完全一样时不产生新版本，直接返回当前版本号 | 第 7.14 节；docs/DECISIONS.md 的 D29 |
+| hum's positioning | Decided | "A versioned file store for agents, for both code and docs"; full name Hosted Unified Mainline | Sections 1, 3, appendix A |
+| First target | Decided | Multi-writer repos like knowledge bases first, code repos later | Section 2.7, sections 15, 20 |
+| Where background programs in a knowledge-base repo write | Proposal, to be confirmed | Three classes. Class 1: copies of originals that exist elsewhere (external doc snapshots, owners and scope synced from the task system, generated CLAUDE.md, todo backfills) do not go into hum but into the adopter's own database; only those that must be files for agents to read go into hum, configured to "keep only the last 1 version". Class 2: summaries, timelines and meeting notes stay in hum with full history, use "append-only" merge, and do not count as machine data to clean up. Class 3: registry records (material registry) go into the adopter's own database; materials that are themselves documents go into hum | Section 15.11; sections 2.3, 6.13, 20; D34 in docs/DECISIONS.md |
+| "Keep only the last few versions" | Decided to build; details are proposals | Built as a generic hum capability: configured per path, old version content is pruned, reads return 410 `VERSION_PRUNED`; v0.1 does the config, tables and export skipping; the prune job is v0.2 | Sections 6.13, 7.13, 8.6, 12.11, 13.11 |
+| Writes whose content did not change | Proposal | When the written content is identical to the current version, no new version is created; the current seq is returned directly | Section 7.14; D29 in docs/DECISIONS.md |
 
-## 23.2 hum 本体
+## 23.2 hum core
 
-| # | 问题 | 为什么要定 | 选项 | 建议 | 谁来定 | 什么时候前要定 |
+| # | Question | Why it needs deciding | Options | Proposal | Who decides | Decide before |
 |---|---|---|---|---|---|---|
-| 4 | 两位同伴是谁、各接哪块 | 周末分工按「同伴一：接入层和客户端」「同伴二：git 桥、存储、部署、测试」写的 | — | 先按「同伴一 / 同伴二」写，换人只改名字 | Airing | 这个周六上午之前 |
-| 5 | 周六上午那 4 样要不要先起草 | 接口定义、表结构、错误码表、核心 Go 接口是三人同时开工的前提；从空白开始写要占掉大半个上午 | A. Airing 先起草成 markdown 和 yaml，周六上午三人改<br>B. 周六上午从空白一起写 | A；起草的文件放在 hum 仓里（已经起草：`api/openapi.yaml`、`migrations/0001_init.sql`、`docs/errors.md`、`docs/DECISIONS.md`） | Airing | 这个周六之前 |
-| 6 | MCP 官方 Go SDK 能不能用 | `hum mcp` 是 v0.1 验收第 15 条；SDK 不成熟，同伴一要临时改方案 | A. 用官方 Go SDK<br>B. 照 MCP 协议自己实现 v0.1 要的几个工具<br>C. 用社区实现 | 周六前花半小时试一下官方 SDK，能跑通读文件、开草稿、提交三个工具就用 A，否则 B | 同伴一 | 这个周六上午 |
-| 7 | 许可证 | 要复用 CarterT27/scion 的规格书和 90 组合并标准答案（它是 Apache-2.0）；Lit 是 AGPL-3.0，只能借思路 | Apache-2.0 / MIT / AGPL-3.0 | Apache-2.0：和 scion 一样，保留它的版权声明、在 NOTICE 文件里写明出处、改过的文件注明改动就行；它自带专利授权条款 | Airing | 第一次把 scion 的用例搬进仓之前（这个周六） |
-| 8 | 域名、商标 | 已经有同名的包：NuGet 的 hum、Rust 的 hum、npm 的 hum-cli 等；公开后被要求改名，命令行、文档、仓名都要改 | A. 现在就查<br>B. 公开前再查 | 现在查，成本低；命令行名字现在只在三人之间用，真要改也便宜 | Airing | hum 公开之前 |
-| 9 | agent 默认基于绿线还是主线开工 | 绿线（最近一个通过检查的主线版本）让主线打红时不连累别人；代价是基线更旧一点，合入时冲突略多 | A. 绿线<br>B. 主线<br>C. 按目录配，默认绿线 | C：配了检查的仓默认绿线，没配检查的（绿线不会往前走）退回主线；高风险目录合入前在合并结果上跑检查。v0.1 没有绿线，默认用主线最新版（docs/DECISIONS.md 的 D3） | Airing | v0.2 做绿线之前 |
-| 10 | 本地 git 外壳做不做 | IDE 的改动标记、`git diff`、`vitest --changed`、各种脚本都认 `.git`；没有它，换到 hum 以后这些都要改 | A. 做<br>B. 不做，让工具改用 hum 的接口 | A：客户端多一块，但用户少改很多工具 | Airing | v0.6 之前；接入方切代码仓（3 期）要用 |
-| 11 | `git clone` 直连做到哪一步 | v0.1 要先导出到 GitHub 再克隆；直连以后别人能直接拉。支持推送就等于开了一个绕过草稿的写入口 | A. 只读克隆<br>B. 克隆 + 推送（推送转成草稿） | A：写一律走草稿；推送以后有人要再看 | Airing | v0.6 之前 |
-| 12 | 目录保密级别默认几档、叫什么 | hum 本体要通用，不能写死某个组织的分级；接入方的对接件要把自己的级别对上去 | A. 固定三档：公开 / 内部 / 受限<br>B. 档数和名字由策略文件配，给默认三档 | B | Airing | v0.2 做保密级别之前 |
-| 13 | 什么时候从私有转公开 | 公开得早有人参与；公开得晚改接口不用顾忌外人 | A. v0.1 做完就公开<br>B. 第一个接入方切完知识库仓、跑稳以后公开<br>C. v1.0 接口定稿后公开 | 倾向 C，或者 B，取先到的那个；公开前过一遍第 18.6 节的检查清单 | Airing | v0.2 之后 |
+| 4 | Who the two partners are, and which part each takes | The weekend split is written as "teammate 1: access layer and client" and "teammate 2: git bridge, storage, deployment, testing" | — | Write "teammate 1 / teammate 2" for now; swapping people only changes names | Airing | Before this Saturday morning |
+| 5 | Whether to draft the 4 items for Saturday morning in advance | The API definition, schema, error code table and core Go interfaces are the precondition for three people starting at once; writing them from scratch takes most of the morning | A. Airing drafts them as markdown and yaml first, and the three revise them Saturday morning<br>B. Write them together from scratch Saturday morning | A; the drafts live in the hum repo (already drafted: `api/openapi.yaml`, `migrations/0001_init.sql`, `docs/errors.md`, `docs/DECISIONS.md`) | Airing | Before this Saturday |
+| 6 | Whether the official MCP Go SDK is usable | `hum mcp` is v0.1 acceptance item 15; if the SDK is immature, teammate 1 has to change plans on the fly | A. Use the official Go SDK<br>B. Implement the few tools v0.1 needs directly from the MCP protocol<br>C. Use a community implementation | Spend half an hour trying the official SDK before Saturday; if read file, open draft and submit all work, use A, otherwise B | Teammate 1 | This Saturday morning |
+| 7 | License | Need to reuse CarterT27/scion's spec and 90 merge golden answers (Apache-2.0); Lit is AGPL-3.0, ideas only | Apache-2.0 / MIT / AGPL-3.0 | Apache-2.0: same as scion; keep its copyright notice, credit it in the NOTICE file, mark changes in modified files; it includes a patent grant | Airing | Before scion's cases first move into the repo (this Saturday) |
+| 8 | Domain, trademark | Packages with the same name already exist: hum on NuGet, hum on Rust, hum-cli on npm, etc.; if asked to rename after going public, the CLI, docs and repo name all change | A. Check now<br>B. Check before going public | Check now, it is cheap; the CLI name is used only among three people now, so renaming is still cheap | Airing | Before hum goes public |
+| 9 | Whether agents start from the green line or mainline by default | The green line (latest mainline version that passed checks) keeps a red mainline from affecting others; the cost is a slightly older base and somewhat more conflicts at merge time | A. Green line<br>B. Mainline<br>C. Configured per directory, default green line | C: repos with checks default to the green line; those without checks (the green line never advances) fall back to mainline; high-risk directories run checks on the merged result before merge. v0.1 has no green line and defaults to the latest mainline version (D3 in docs/DECISIONS.md) | Airing | Before the green line is built in v0.2 |
+| 10 | Whether to build the local git shell | IDE change markers, `git diff`, `vitest --changed` and all kinds of scripts rely on `.git`; without it, all of these must change after moving to hum | A. Build it<br>B. Don't; make tools use the hum API | A: one more piece in the client, but users change far fewer tools | Airing | Before v0.6; needed when adopters cut over code repos (phase 3) |
+| 11 | How far direct `git clone` goes | v0.1 must export to GitHub before cloning; with direct access others can pull directly. Supporting push means opening a write path that bypasses drafts | A. Read-only clone<br>B. Clone + push (push turns into a draft) | A: all writes go through drafts; revisit push if someone needs it later | Airing | Before v0.6 |
+| 12 | How many directory confidentiality levels by default, and their names | hum core must be generic and cannot hard-code one organization's levels; adopters' adapters map their own levels onto them | A. Fixed three: public / internal / restricted<br>B. Number and names configured in the policy file, with three defaults | B | Airing | Before confidentiality levels are built in v0.2 |
+| 13 | When to go from private to public | Going public early brings participants; going public late means API changes need not consider outsiders | A. Go public as soon as v0.1 is done<br>B. Go public after the first adopter cuts over its knowledge-base repo and runs stably<br>C. Go public after the v1.0 API is final | Leaning C, or B, whichever comes first; run through the checklist in section 18.6 before going public | Airing | After v0.2 |
 
-## 23.3 接入方接入
+## 23.3 Adopter onboarding
 
-下面是一个接入方把仓搬上 hum 时，要在自己那边问清、定下来的事。
+These are the things an adopter needs to clarify and decide on its side when moving repos onto hum.
 
-| # | 问题 | 为什么要定 | 选项 | 建议 | 谁来定 | 什么时候前要定 |
+| # | Question | Why it needs deciding | Options | Proposal | Who decides | Decide before |
 |---|---|---|---|---|---|---|
-| 14 | 接入方负责人和人手 | 对接件、使用方改接、切换和值守都要人；值守至少 2 人轮值 | — | 至少 2 人懂对接件和部署 | 接入方 | 接入 0 期第 1 周 |
-| 15 | 接入方这一份 hum 的 PG 放哪 | 放在和别的服务共用的库里，别的服务一条长事务就会卡住 hum 主线指针那行的回收；独立实例更稳 | A. 共用库里单独一个 schema<br>B. 独立 PG 实例 | 倾向 B；选 A 的话共用库所有账号都要设空闲事务超时，并监控回收落后量 | 接入方 | 接入 1 期部署之前 |
-| 16 | 对接件放哪个仓、服务名、接口怎么登记 | 对接件是接入方的服务，要按接入方自己的规矩落位 | — | 对接件只对接入方内部开接口；hum 自己的接口定义在 hum 仓的 `api/openapi.yaml` 里，接入方的接口登记中心只登记对接件那几个 | 接入方 | 接入 0 期 |
-| 17 | 构建能不能从 hum 取代码 | 构建平台如果只从原平台取代码，这决定代码仓（3 期）能不能切；不影响知识库仓（2 期） | A. 构建平台直接接 hum 当来源<br>B. 流水线里加一步，用只读构建钥匙从 hum 下载快照包 | 第 1 周问：能 A 最好，不能就 B | 接入方的构建平台负责人 | 接入 0 期第 1 周问；3 期开工前要有答复 |
-| 18 | 代码离开原平台后，原平台上挂的扫描和管控怎么接 | 原平台上可能挂着安全扫描、开源合规扫描 | A. 不用接<br>B. 要接，hum 发事件、对接件转给扫描服务<br>C. 不让离开 | 第 1 周问清；B 的话，扫描接在对接件里，hum 只往外推事件 | 接入方的安全负责人 | 接入 0 期第 1 周 |
-| 19 | 原平台的权限 | 导入和影子运行要应用凭据全量读所有要搬的仓，来源机器校验、按 IP 限读这类限流也要放行；切换后要把仓设成只读，回退时要能解冻并推回去 | — | 第 1 周申请读权限；先申请知识库仓和几个小仓；推送权限只在真的回退时申请 | 原平台管理员 | 读权限：接入 1 期开工前；只读和解冻：2 期第一次切换前 |
-| 20 | Go 服务按原平台路径互相引用了几处 | 不留原平台，`go` 命令就取不到这些依赖 | A. hum 做 Go 模块代理的只读接口（按版本出 zip）<br>B. 把依赖放进仓里 | 先查数；少就 B，多再请 hum 排 A | 接入方自查 | 接入 0 期查；3 期开工前定 |
-| 21 | 会话登记里能不能拿到 agent 用的是哪种账号 | 对接件签会话钥匙时要按账号类型（准入 / 个人）决定能不能读受限目录 | A. 能拿到，按登记的值签<br>B. 拿不到，要先补登记 | 先查；拿不到就在会话上报里补这一项；补上之前按"未知"处理（第 15.7 节） | 接入方 | 接入 1 期对接件开工前 |
-| 22 | 接入方的保密级别怎么对到 hum 的级别，哪些目录该是哪级 | 知识库仓里有会议转写和群聊摘要，按「说不清就从高」可能应该是受限 | — | 内部 → 内部，秘密 → 受限；知识库仓里会议转写、群聊摘要所在的目录先按受限放（第 15.10 节） | 接入方的数据安全负责人 | 接入 0 期 |
-| 24 | PG 和对象存储的规格 | PG：规格、能不能按时间点恢复、只读副本、复制方式，决定恢复点和容量。对象存储：S3 兼容程度、加密方式、版本保留、费用，决定存储怎么配 | — | 部署方案里一并问 | 接入方 | 接入 1 期部署之前 |
-| 25 | 有没有统一的审计日志平台可以接 | hum 的读写审计要能导出给安全；有统一平台的话明细再转一份过去 | A. 接<br>B. 只从 hum 导出 | 有就由对接件订阅审计事件转过去，hum 里不写某个平台的接法 | 接入方的安全或平台负责人 | 接入 1 期上线前 |
-| 26 | 各仓实际有没有 LFS 对象 | 开了 LFS 不等于真有大文件；有的话导入要处理大文件 | — | 自查 | 接入方自查 | 接入 1 期导入之前 |
-| 27 | 第一个切的代码仓选哪个 | 要用它把「hum → 流水线 → 发布」整条走通 | 小仓 | 挑一个构建简单、改动不频繁的小仓；要看那时构建平台的答复和这个仓的构建方式 | 接入方负责人 | 接入 3 期开工前 |
+| 14 | Adopter owner and staffing | The adapter, migrating users, cutover and on-call all need people; on-call needs at least 2 people on rotation | — | At least 2 people who understand the adapter and deployment | Adopter | Phase 0, week 1 |
+| 15 | Where the adopter's hum PG lives | In a database shared with other services, one long transaction elsewhere blocks vacuum of hum's mainline pointer row; a dedicated instance is safer | A. A separate schema in a shared database<br>B. Dedicated PG instance | Leaning B; if A, every account on the shared database needs an idle-in-transaction timeout, and vacuum lag must be monitored | Adopter | Before phase 1 deployment |
+| 16 | Which repo the adapter lives in, service name, how its API is registered | The adapter is the adopter's service and should follow the adopter's own conventions | — | The adapter exposes its API only inside the adopter; hum's own API definition lives in `api/openapi.yaml` in the hum repo, and the adopter's API registry registers only the adapter's endpoints | Adopter | Phase 0 |
+| 17 | Whether builds can fetch code from hum | If the build platform only fetches from the original platform, this decides whether code repos (phase 3) can cut over; it does not affect knowledge-base repos (phase 2) | A. The build platform uses hum directly as a source<br>B. Add a pipeline step that downloads a snapshot bundle from hum with a read-only build key | Ask in week 1: A if possible, otherwise B | Adopter's build platform owner | Ask in phase 0, week 1; need an answer before phase 3 starts |
+| 18 | Once code leaves the original platform, how to hook up the scans and controls attached there | The original platform may have security scans and open-source compliance scans attached | A. No need to hook up<br>B. Hook up: hum sends events, the adapter forwards them to scan services<br>C. Don't let code leave | Clarify in week 1; if B, scanning hooks into the adapter and hum only pushes events out | Adopter's security owner | Phase 0, week 1 |
+| 19 | Permissions on the original platform | Import and shadow runs need app credentials with full read access to all repos being moved, and rate limits like source-machine checks and per-IP read limits must allow it; after cutover, repos must be set read-only, and on rollback they must be unfrozen and pushed back | — | Request read access in week 1; start with the knowledge-base repo and a few small repos; request push access only on an actual rollback | Original platform admin | Read access: before phase 1 starts; read-only and unfreeze: before the first cutover in phase 2 |
+| 20 | How many places Go services reference each other by original-platform paths | Without the original platform, the `go` command cannot fetch these dependencies | A. hum provides a read-only Go module proxy API (zip per version)<br>B. Vendor the dependencies into the repo | Count first; if few, B; if many, ask hum to schedule A | Adopter checks itself | Count in phase 0; decide before phase 3 starts |
+| 21 | Whether the session registry shows which kind of account an agent uses | When the adapter issues session keys, the account type (approved / personal) decides whether restricted directories can be read | A. Available; issue based on the registered value<br>B. Not available; add it to the registry first | Check first; if not available, add it to session reporting; until then treat it as "unknown" (section 15.7) | Adopter | Before adapter work starts in phase 1 |
+| 22 | How the adopter's confidentiality levels map to hum's, and which directories get which level | The knowledge-base repo holds meeting transcripts and group chat summaries; under "when unclear, go higher" they should probably be restricted | — | Internal → internal, secret → restricted; directories in the knowledge-base repo holding meeting transcripts and group chat summaries start as restricted (section 15.10) | Adopter's data security owner | Phase 0 |
+| 24 | PG and object storage specs | PG: size, point-in-time recovery, read replicas, replication mode decide recovery point and capacity. Object storage: S3 compatibility, encryption, versioning, cost decide how storage is configured | — | Ask together with the deployment plan | Adopter | Before phase 1 deployment |
+| 25 | Whether there is a unified audit log platform to hook into | hum's read and write audit must be exportable to security; if there is a unified platform, forward a copy of the details there | A. Hook in<br>B. Export from hum only | If there is one, the adapter subscribes to audit events and forwards them; hum does not encode any platform's integration | Adopter's security or platform owner | Before phase 1 goes live |
+| 26 | Whether repos actually contain LFS objects | LFS being enabled does not mean there are large files; if there are, import must handle them | — | Check internally | Adopter checks itself | Before phase 1 import |
+| 27 | Which code repo to cut over first | Use it to get the whole "hum → pipeline → release" path working | A small repo | Pick a small repo with a simple build and infrequent changes; depends on the build platform's answer at that time and this repo's build setup | Adopter owner | Before phase 3 starts |
 
-## 23.4 保留策略和后台写的数据
+## 23.4 Retention and data written by background programs
 
-| # | 问题 | 为什么要定 | 选项 | 建议 | 谁来定 | 什么时候前要定 |
+| # | Question | Why it needs deciding | Options | Proposal | Who decides | Decide before |
 |---|---|---|---|---|---|---|
-| 28 | "只保留最近几版"的默认值和下限 | 配置里只写 `keep_versions` 或只写 `keep_days` 时另一个怎么算；全局最短保留期多长；区间行删掉到内容删掉的宽限期多长。决定误配时能不能抢救、跟随器和事件订阅方会不会读不到 | A. 两个都必须写，没有默认<br>B. 默认保留最近 20 版、7 天<br>C. 默认只保留最近 1 版 | A：这个能力会让内容回不来，不给默认值，逼配的人想清楚；全局最短保留期 24 小时、宽限期 7 天（建议初值，部署配置可调）。第 1 类副本建议配 1 版（docs/DECISIONS.md 的 D27） | Airing | 这个周末定表结构时 |
-| 29 | 配了"只保留最近几版"的路径导不导出到 git | 导出要求"同样的历史每次导出哈希都一样"；内容回收以后就导不出一样的东西了（12.11） | A. 默认不导出，只改了这类路径的变更集不出 git 提交<br>B. 只导出最新内容 | A。B 会让同一个提交今天导和下个月导内容不同，确定性导出就没了；真要在 git 里看，以后另开一个只放这类内容的 git 仓每天快照一次（docs/DECISIONS.md 的 D28） | Airing | 这个周末（导出规则一用就冻结） |
-| 30 | 知识库仓后台写入三类怎么分，确认还是改 | 本节开头的表给的是建议：决定接入方 0 期要不要把第 1、3 类挪进自己的数据库、留在 hum 的写入方有哪些 | A. 按建议分三类<br>B. 全部留在 hum，配"只保留最近几版"<br>C. 全部进接入方的数据库 | A | Airing | 第一个接入方写机器数据边界设计稿之前 |
+| 28 | Defaults and floors for "keep only the last few versions" | If the config sets only `keep_versions` or only `keep_days`, how the other is computed; how long the global minimum retention is; how long the grace period is from deleting interval rows to deleting content. Decides whether a misconfiguration can be rescued, and whether followers and event subscribers might fail to read | A. Both required, no defaults<br>B. Default keep the last 20 versions, 7 days<br>C. Default keep only the last 1 version | A: this capability makes content unrecoverable, so no defaults, forcing whoever configures it to think it through; global minimum retention 24 hours, grace period 7 days (proposed starting values, adjustable in deployment config). Class 1 copies are proposed at 1 version (D27 in docs/DECISIONS.md) | Airing | When the schema is set this weekend |
+| 29 | Whether paths configured to "keep only the last few versions" are exported to git | Export requires "the same history exports to the same hashes every time"; once content is pruned, the same thing cannot be exported (12.11) | A. Not exported by default; changesets that only change such paths produce no git commit<br>B. Export only the latest content | A. B would make the same commit export with different content today and next month, losing deterministic export. If it must be seen in git, later open a separate git repo for this content only, snapshotted daily (D28 in docs/DECISIONS.md) | Airing | This weekend (export rules freeze once used) |
+| 30 | How the three classes of background writes in the knowledge-base repo are split: confirm or change | The table at the top of this section is a proposal: it decides whether the adopter moves classes 1 and 3 into its own database in phase 0, and which writers stay in hum | A. Three classes as proposed<br>B. Keep everything in hum, configured to "keep only the last few versions"<br>C. Put everything in the adopter's database | A | Airing | Before the first adopter writes the design doc for the machine data boundary |

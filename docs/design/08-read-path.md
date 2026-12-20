@@ -1,121 +1,121 @@
-# 八、读取与缓存
+# 8. Read path and caching
 
-读的原则只有三条：**按路径和版本读**，要多少拿多少，不用克隆整个仓；**按确定版本读的结果永远不变**，所以能放心缓存；**先判权限再给内容**，不能光凭哈希取内容。
+Reads follow just three principles: **read by path and version**, take only what you need, never clone a whole repo; **a read at a fixed version never changes**, so it is safe to cache; **check permission before returning content**, never fetch content by hash alone.
 
-## 8.1 读的几种方式
+## 8.1 Ways to read
 
-接口的完整参数和返回见第九节（接口路径都在 `/api/v1/` 下面，下文省略前缀）；这里写清每种读法查什么、走哪个索引。所有收版本的地方都认同一套写法，接口参数叫 `ref`，命令行参数叫 `--ref`（见 docs/DECISIONS.md 的 D35）：
+Full API parameters and responses are in section 9 (API paths are all under `/api/v1/`; the prefix is omitted below). This section says what each kind of read looks up and which index it uses. Every place that takes a version accepts the same syntax; the API parameter is `ref` and the CLI flag is `--ref` (see D35 in docs/DECISIONS.md):
 
-| 写法 | 意思 | 结果会不会变 | v0.1 |
+| Syntax | Meaning | Can the result change | v0.1 |
 |---|---|---|---|
-| `main` | 主线最新版（不写版本时的默认值） | 会变：服务端先解析成当时的头版本，响应头 `X-Hum-Seq` 带回实际读到的版本号 | 认 |
-| `main@1043` | 主线第 1043 版 | 永远不变 | 认 |
-| `legacy/<仓>`、`legacy/<仓>@N` | 从 git 导入的旧历史线（第 12.2 节） | 后者不变 | 认 |
-| `main-green` | 绿线指的版本（7.10）；还没有绿线时报错，不悄悄退回 main | 会变：同样带 `X-Hum-Seq` | 不认，回 400 `INVALID_ARGUMENT`（见 D3） |
-| `tag/v0.1` | 标签指的版本 | 不变（标签不能挪） | 不认（以后） |
-| `release/2026-12@17` | 发布线第 17 版 | 不变 | 不认（以后） |
-| `draft/d_01JF…` | 草稿的当前样子（只有主人和有评审权的人能读；v0.1 是主人和对草稿所有路径有 `merge` 的钥匙） | 会变：响应头 `X-Hum-Draft-Rev` 带回修订号 | 认 |
-| `draft/d_01JF…@r3` | 草稿第 3 个修订时的样子 | 不变（修订的内容不会再改） | 认 |
-| `git:<提交号>` | 按对照表 `git_map` 换成变更集（导入的旧历史、导出的提交都能用） | 不变 | 认 |
+| `main` | Latest mainline version (the default when no version is given) | Yes: the server first resolves it to the head version at that moment, and the `X-Hum-Seq` response header carries the seq actually read | Accepted |
+| `main@1043` | Mainline version 1043 | Never | Accepted |
+| `legacy/<repo>`, `legacy/<repo>@N` | Old history line imported from git (section 12.2) | The latter never changes | Accepted |
+| `main-green` | The version the green line points to (7.10); an error if there is no green line yet, never a silent fallback to main | Yes: also carries `X-Hum-Seq` | Not accepted, 400 `INVALID_ARGUMENT` (see D3) |
+| `tag/v0.1` | The version a tag points to | Never (tags cannot move) | Not accepted (later) |
+| `release/2026-12@17` | Release line version 17 | Never | Not accepted (later) |
+| `draft/d_01JF…` | The draft's current state (readable only by its owner and people with review rights; in v0.1, the owner and keys with `merge` on all of the draft's paths) | Yes: the `X-Hum-Draft-Rev` response header carries the draft rev | Accepted |
+| `draft/d_01JF…@r3` | The draft as of rev 3 | Never (a rev's content is never changed again) | Accepted |
+| `git:<commit>` | Mapped to a change set through the `git_map` table (works for imported old history and exported commits) | Never | Accepted |
 
-| 场景 | 接口 | 服务端怎么查 | v0.1 |
+| Scenario | API | How the server looks it up | v0.1 |
 |---|---|---|---|
-| 读一个文件 | `GET /files?path=&ref=&lines=`（`hum cat`） | 和下一行的批量读同一套查法，只是一个路径 | 做 |
-| 读几个文件 | `POST /files:batchGet {ref, files: [{path, lines}], hints}`（只读，不用带幂等键；一次最多 100 个文件，初值） | 一次批量查区间表（6.10 Q1 批量版），再按哈希从缓存或对象存储取内容。1 MB 以内直接放在响应里（文本在 `content`，二进制在 `content_b64`）；更大的返回 5 分钟有效的下载地址 `download_url`。`hints` 默认是 true，顺带返回活跃改动提示 `active_changes`（7.9）。不存在的文件标 `exists: false`；有一个路径超出钥匙范围，整个请求回 403 `PATH_FORBIDDEN` | 做 |
-| 按行区间读 | 同上两个接口，每个路径可以带 `lines: "10-40"`（可以给多段，逗号隔开）（`hum cat 路径 --lines 10-40`） | 见下面"按行区间读" | 做 |
-| 列目录 | `GET /tree?ref=&path=&depth=&cursor=&limit=`（`hum ls`） | 文件查 `path_versions`、子目录查 `dir_versions`，两组合起来按名字的 UTF-8 字节序排（6.10 Q2、Q3）。返回名字、类型（`file` / `dir` / `symlink` / `gitlink` 外部子模块）、内容哈希、大小、权限位。`depth` 大于 1 时逐层往下展开（最多 8 层）；一页默认 100 项、最多 1000 项（初值，见 docs/DECISIONS.md 的 D26），超出给翻页游标，游标里固定了版本。单个目录的设计上限是 1 万项 | 做 |
-| 按版本读 | 上面每个接口都收 `ref` | 先把写法解析成（线, 版本号）；草稿解析成"草稿视图"（6.10 草稿那两行） | 做（main、main@N、legacy、draft、git:） |
-| 按绿线读 | `ref=main-green` | 查 `pointers` 一行，换成 main@N 再读 | 以后 |
-| 一个文件或目录的历史 | `GET /history?path=&ref=&expand=&limit=&cursor=`（`hum log`） | 文件：`cf_path_hist` 索引倒序（6.10 Q4）；目录：先用 `paths` 的前缀索引找出目录下所有路径，再查 `changeset_files`，按版本号倒序合并。每条带来源：人、会话、模型、工单（变更集挂了会话号和工单号，会话记录和工单描述就是"为什么这么改"，不另造字段）。跨过导入快照那一版时自动接上旧历史线 `legacy/<仓>` | 做（单个文件、`main` 接 `legacy`） |
-| 一个变更集 | `GET /changesets/{seq}?ref=main`（`ref` 默认 `main`） | 主键查 `changesets` 和 `changeset_files`；钥匙读不了的文件不列出。线名里有斜杠（`legacy/hum`），所以放在查询参数里，不放进路径（见 docs/DECISIONS.md 的 D16） | 做 |
-| 两个版本之间的差异 | `GET /diff?from=&to=&prefix=&format=` | 取 (from, to] 之间、路径在前缀下的 `changeset_files`，每个路径只留"最早的改前内容"和"最后的改后内容"；只给哈希，内容按需再取；`format=unified` 时文本文件另给一段统一格式的逐行差异。草稿对它基线的差异用 `GET /drafts/{id}/diff`，直接读 `draft_files` | 做 |
-| 逐行来源（blame） | `GET /blame?path=&ref=` | 派生数据：后台算好按（文件, 版本）缓存，算法以后能改、能重算 | 以后 |
-| 整个目录拿来构建 | `GET /snapshots?ref=&prefix=` | 快照包（8.5）：下载一个包，再用 `/diff` 补上之后的改动 | 以后 |
-| 旧链接里的 git 提交号 | `GET /resolve?repo=&git=` | 查 `git_map`（提交号至少 7 位、在这个仓里要唯一） | 做 |
+| Read one file | `GET /files?path=&ref=&lines=` (`hum cat`) | Same lookup as the batch read on the next row, with one path | Yes |
+| Read several files | `POST /files:batchGet {ref, files: [{path, lines}], hints}` (read-only, no Idempotency-Key needed; at most 100 files per call, initial value) | One batch query on the interval table (batch version of 6.10 Q1), then fetch content by hash from cache or object storage. Up to 1 MB goes inline in the response (text in `content`, binary in `content_b64`); larger content returns a `download_url` valid for 5 minutes. `hints` defaults to true and also returns active-change hints `active_changes` (7.9). Missing files are marked `exists: false`; if any path is outside the key's scope, the whole request returns 403 `PATH_FORBIDDEN` | Yes |
+| Read by line range | Same two APIs; each path may carry `lines: "10-40"` (several ranges allowed, comma-separated) (`hum cat <path> --lines 10-40`) | See "Reading by line range" below | Yes |
+| List a directory | `GET /tree?ref=&path=&depth=&cursor=&limit=` (`hum ls`) | Files from `path_versions`, subdirectories from `dir_versions`, combined and sorted by the UTF-8 bytes of the name (6.10 Q2, Q3). Returns name, type (`file` / `dir` / `symlink` / `gitlink` external submodule), content hash, size, mode bits. With `depth` above 1, expands level by level (at most 8 levels); a page has 100 entries by default and at most 1000 (initial values, see D26 in docs/DECISIONS.md); beyond that a page cursor is returned, and the cursor pins the version. A single directory is designed for at most 10,000 entries | Yes |
+| Read at a version | Every API above takes `ref` | First resolve the syntax to (line, seq); a draft resolves to a "draft view" (the two draft rows in 6.10) | Yes (main, main@N, legacy, draft, git:) |
+| Read at the green line | `ref=main-green` | Look up one row in `pointers`, turn it into main@N, then read | Later |
+| History of a file or directory | `GET /history?path=&ref=&expand=&limit=&cursor=` (`hum log`) | File: the `cf_path_hist` index in reverse (6.10 Q4); directory: first find all paths under it with the prefix index on `paths`, then query `changeset_files` and merge in reverse seq order. Each entry carries its origin: person, session, model, ticket (change sets carry the session id and ticket id; the session log and ticket description are the "why", no extra field). Crossing the import snapshot version automatically continues into the old history line `legacy/<repo>` | Yes (single file, `main` continuing into `legacy`) |
+| One change set | `GET /changesets/{seq}?ref=main` (`ref` defaults to `main`) | Primary key lookup on `changesets` and `changeset_files`; files the key cannot read are not listed. Line names contain slashes (`legacy/hum`), so the line goes in a query parameter, not the path (see D16 in docs/DECISIONS.md) | Yes |
+| Diff between two versions | `GET /diff?from=&to=&prefix=&format=` | Take the `changeset_files` in (from, to] whose path is under the prefix, and keep only "the earliest before content" and "the last after content" per path; only hashes are returned, content is fetched on demand; with `format=unified`, text files also get a unified line diff. A draft's diff against its base uses `GET /drafts/{id}/diff`, which reads `draft_files` directly | Yes |
+| Line-by-line origin (blame) | `GET /blame?path=&ref=` | Derived data: computed in the background and cached by (file, version); the algorithm can change and be recomputed | Later |
+| Whole directory for a build | `GET /snapshots?ref=&prefix=` | Snapshot bundle (8.5): download one bundle, then fill in later changes with `/diff` | Later |
+| A git commit id from an old link | `GET /resolve?repo=&git=` | Look up `git_map` (commit id at least 7 characters, must be unique within the repo) | Yes |
 
-### 按行区间读
+### Reading by line range
 
-- 行号从 1 开始，`"10-40"` 两头都含；`"10-"` 表示到文件末尾；一个文件可以给多段（`"10-40,80-"`）。
-- 行按 `\n` 切，`\r` 原样留在行尾（内容按字节原样存，不做换行转换）。
-- 返回 `{path, blob, total_lines, ranges: [{from, to, text}], truncated}`，每段的 `to` 是实际返回到的那一行（见 docs/DECISIONS.md 的 D17）。`blob` 是整个文件的哈希，agent 拿它当之后交改动的 `base_blob`；只读了几行也能安全地改（7.3 第 7 步核对的是整个文件的哈希）。
-- 不是文本的文件 → 422 `NOT_TEXT`。超出总行数的部分不报错，只返回有的，`truncated: true`。
-- 实现：内容在实例内存缓存里就直接切；不在就从对象存储流式读，读到第 40 行就停（文件开头的区间不用读完整个文件）。`blobs.line_count` 第一次算出来后回填，之后返回总行数不用再读。（以后）大文件可以缓存一份"每隔一千行的字节位置"，读文件尾部时跳着读。
-- 为什么值得做：agent 读大文件常常只要一个函数，按行读很便宜，又省它的上下文。按符号读（"给我 Merge 这个函数"）要语法索引，交给外部的代码索引服务，hum 不做第二份。
+- Lines start at 1, and `"10-40"` includes both ends; `"10-"` means to end of file; a file may have several ranges (`"10-40,80-"`).
+- Lines are split on `\n`; `\r` stays at the end of the line as is (content is stored byte for byte, with no line ending conversion).
+- Returns `{path, blob, total_lines, ranges: [{from, to, text}], truncated}`; each range's `to` is the last line actually returned (see D17 in docs/DECISIONS.md). `blob` is the hash of the whole file; the agent uses it as the `base_blob` when it later submits changes. Reading only a few lines is still safe for editing (step 7 of 7.3 checks the hash of the whole file).
+- A file that is not text → 422 `NOT_TEXT`. Ranges past the total line count are not an error; only what exists is returned, with `truncated: true`.
+- Implementation: if the content is in the instance memory cache, slice it directly; otherwise stream it from object storage and stop at line 40 (a range at the start of a file does not need the whole file). `blobs.line_count` is backfilled the first time it is computed, so later responses can return the total line count without reading again. (Later) large files can cache "byte offsets every thousand lines" to skip ahead when reading the tail.
+- Why it is worth doing: an agent reading a large file often needs just one function. Reading by line is cheap and saves the agent's context. Reading by symbol ("give me the Merge function") needs a syntax index; that is left to an external code index service, and hum does not build a second one.
 
-### 发布线怎么读（以后）
+### Reading a release line (later)
 
-发布线只存分出以后的改动。读发布线上的一个文件：先在发布线上按 6.10 Q1 查；查到了（包括"被删掉了"）就用它，没查到再去父线查分出那一刻（`fork_seq`）的内容。两次点查都走索引。列目录是两组结果合并：父线 `fork_seq` 时的目录，加上发布线上的改动覆盖上去。
+A release line stores only the changes made after it forked. To read a file on a release line: first look it up on the release line per 6.10 Q1; if found (including "deleted"), use it; otherwise read the parent line's content at the fork point (`fork_seq`). Both point lookups use an index. Listing a directory merges two result sets: the parent line's directory at `fork_seq`, overlaid with the release line's changes.
 
-## 8.2 一致性
+## 8.2 Consistency
 
-| 规则 | 说明 |
+| Rule | Notes |
 |---|---|
-| 确定版本的结果不变 | 按 `main@N`、`draft/…@r3`、标签、`git:` 读，结果永远一样，客户端和服务端都可以一直缓存。**一个例外**：配了"只保留最近几版"的路径（6.13），旧版本过了保留期，同一个 `main@N` 读出来从内容变成 410 `VERSION_PRUNED`（8.6）。读到过的内容可以照旧缓存，只是服务端不再给 |
-| 一次任务看同一个版本 | 读 `main` 时服务端先解析成当时的头版本，响应头 `X-Hum-Seq` 带回来（响应体里的 `seq` 也是）；客户端接下来的读都用 `main@这个号`。hum 命令行在一个工作区里会记住基线版本，自动这么做 |
-| 读到自己刚写的 | 合入成功返回新版本号；客户端之后按这个号读，一定能读到（见下一行） |
-| 只读副本 | 按确定版本读可以走 PG 只读副本；副本还没追到这个版本（查副本上 `refs.head_seq` 发现小于 N）就回主库读。读 `main` 的"解析头版本"那一步一律查主库 |
-| 草稿视图 | 草稿当前样子随交改动变化；同一个修订号下不变。读草稿时响应带修订号，交改动用它当 `expected_rev` |
+| Results at a fixed version never change | Reads at `main@N`, `draft/…@r3`, a tag, or `git:` always return the same result; both client and server can cache them indefinitely. **One exception**: for a path configured with "keep only the last few versions" (6.13), once an old version passes retention, the same `main@N` read goes from content to 410 `VERSION_PRUNED` (8.6). Content already read can still be cached; the server just no longer serves it |
+| One task sees one version | When reading `main`, the server first resolves it to the head version at that moment and returns it in the `X-Hum-Seq` response header (also `seq` in the body); the client uses `main@<that seq>` for the rest of its reads. The hum CLI remembers the base version within a workspace and does this automatically |
+| Read your own writes | A successful merge returns the new seq; a client that then reads at that seq always sees its write (see next row) |
+| Read replicas | Reads at a fixed version may go to a PG read replica; if the replica has not caught up to that version (its `refs.head_seq` is below N), fall back to the primary. The "resolve head version" step for reading `main` always queries the primary |
+| Draft view | A draft's current state changes as changes are submitted; it does not change within one draft rev. Draft reads return the draft rev, which is used as `expected_rev` when submitting changes |
 
-## 8.3 内容先授权、再给
+## 8.3 Authorize content before returning it
 
-内容按哈希存。如果谁都能按哈希取内容，就等于绕过了目录权限：只要知道（或猜到）哈希，就能拿到你没权限看的文件。所以：
+Content is stored by hash. If anyone could fetch content by hash, that would bypass directory permissions: knowing (or guessing) a hash would get you a file you have no right to see. So:
 
-1. **没有"按哈希取内容"的接口**。内容只能通过"路径 + 版本"拿：服务端先确认调用方对这个路径有读权限，再确认这个路径在这个版本确实是这个哈希，才返回内容，或签一个 5 分钟有效的下载地址。
-2. **权限永远按当前规则判，不按历史规则**。读 `main@100` 的某个文件，看的是现在的权限规则，不是第 100 版时的规则。目录从"内部"调成"受限"以后，它的旧版本也只有现在有受限权限的人能读。（以后）级别上调后，后台把这个目录历史上的内容补存一份到新级别的位置。
-3. **没权限和不存在返回一样的结果**。读一个没权限的路径，不管它存不存在，都回同一个 403 `PATH_FORBIDDEN`，不泄露"这里有个文件"。列目录时没权限的子目录直接不出现（不是报错），不泄露目录名。
-4. **目录清单里的哈希也是授权后才给的**。客户端本机缓存里已经有的内容，拿到清单里的哈希就能直接用、不用再下载；但清单本身只对有读权限的人给。
-5. **上传那一侧也不能试探**。受限级别的目录不给客户端看去重结果：问"缺不缺"一律回"请上传"，交改动时也不能引用"库里已有"的受限内容（7.3）。同一份内容在不同级别下各存一份，不跨级别去重。
-6. **下载地址**：地址里带着对象的位置（含哈希），5 分钟内谁拿到地址都能下载。这是"签名地址"本身的取舍：签之前已经判过权限，5 分钟窗口可以接受；要更严的部署可以把大文件也改成经 humd 转发（待确认）。
+1. **There is no "fetch content by hash" API**. Content is only available through "path + version": the server first confirms the caller can read the path, then confirms the path really has this hash at this version, and only then returns the content or signs a download URL valid for 5 minutes.
+2. **Permission is always judged by current rules, not historical ones**. Reading a file at `main@100` uses today's permission rules, not those in force at version 100. Once a directory moves from "internal" to "restricted", its old versions are readable only by people who have restricted access now. (Later) after a level is raised, a background job copies the directory's historical content to the location for the new level.
+3. **No permission and does not exist return the same result**. Reading a path without permission returns the same 403 `PATH_FORBIDDEN` whether or not it exists, so it does not leak "there is a file here". When listing a directory, subdirectories without permission are simply left out (not an error), so directory names do not leak.
+4. **Hashes in directory listings are also only given after authorization**. Content already in the client's local cache can be used directly once the listing gives its hash, with no download; but the listing itself is given only to those with read permission.
+5. **The upload side cannot be probed either**. For restricted directories, the client never sees dedup results: asking "is this missing" always answers "please upload", and a submit cannot reference restricted content "already in the store" (7.3). The same content is stored once per level, with no dedup across levels.
+6. **Download URLs**: the URL carries the object's location (including the hash), and anyone holding it can download for 5 minutes. That is the trade-off of a "signed URL" itself: permission was checked before signing, and a 5 minute window is acceptable. Deployments that want it stricter can route large files through humd as well (to be confirmed).
 
-更细的读权限（比如"同一个人的个人钥匙能读受限目录，但他让 AI 用的会话钥匙不能"）由钥匙的 `max_level`（能读的最高保密级别）和签发方写的规则管：签发规则在第十三节，接入方怎么把自己的身份和要求映射成钥匙在第 15.7、15.10 节。
+Finer read permissions (for example "a person's own person key can read restricted directories, but the session key they hand to an AI cannot") are governed by the key's `max_level` (the highest confidentiality level it can read) and the rules the issuer writes: issuing rules are in section 13, and how an adopter maps its identities and requirements to keys is in sections 15.7 and 15.10.
 
-## 8.4 缓存分层
+## 8.4 Cache tiers
 
-| 层 | 放什么 | 什么时候失效 | v0.1 |
+| Tier | What it holds | When it is invalidated | v0.1 |
 |---|---|---|---|
-| 客户端本机 | 内容按 sha256 存（默认上限 10 GB，最久没用的先删）；目录清单按（版本, 路径）存。多人共用一台机器时，缓存放在自己的目录里（第十节） | 内容永不失效（哈希就是内容）；按确定版本存的清单也不失效。（以后）彻底删除时，服务端发事件，客户端删掉对应内容 | 做（只缓存内容） |
-| humd 实例内存 | 热内容（按哈希）；热目录清单（按线、版本号、目录）；"main 现在是第几版"；编译好的合并方式、权限规则 | 内容和按确定版本的清单不失效，只按内存上限淘汰。主线头、规则：收到 `pg_notify`（`changeset.merged`、`policy.changed`）马上刷新。钥匙不缓存，每个请求按主键查一次库，吊销下一个请求就生效（见 docs/DECISIONS.md 的 D4） | 做 |
-| 对象存储 | 内容本身、快照包 | — | 做 |
-| 区域缓存 | 同一套接口，放在离使用方近的地方 | 同实例内存 | 到量再加 |
+| Client machine | Content by sha256 (default cap 10 GB, least recently used evicted first); directory listings by (version, path). When several people share a machine, each has the cache in their own directory (section 10) | Content never goes stale (the hash is the content); listings stored at a fixed version never go stale either. (Later) on a purge, the server sends an event and the client deletes the matching content | Yes (content only) |
+| humd instance memory | Hot content (by hash); hot directory listings (by line, seq, directory); "which version is main at now"; compiled merge modes and permission rules | Content and listings at a fixed version never go stale, only evicted by the memory cap. Mainline head and rules: refreshed immediately on `pg_notify` (`changeset.merged`, `policy.changed`). Keys are not cached; each request looks one up in the database by primary key, so a revocation takes effect on the next request (see D4 in docs/DECISIONS.md) | Yes |
+| Object storage | The content itself, snapshot bundles | — | Yes |
+| Regional cache | The same API, placed close to users | Same as instance memory | When volume calls for it |
 
-两个要注意的地方：
+Two things to note:
 
-- **缓存不按人分，权限在取出来以后再判**。目录清单缓存的是"完整清单"，返回前按调用方的权限把没权限的项去掉；不然同一个目录要按人缓存好几份，还容易把有权限的人看到的那份发给没权限的人。
-- **多实例怎么知道要刷新**：写 `outbox` 的同一个事务里 `pg_notify('hum_events', …)`，每个实例开一个连接 `LISTEN`。连接断了重连后，按事件编号补读漏掉的事件，再清一遍主线头缓存。
+- **The cache is not per person; permission is checked after fetching**. The directory listing cache holds the "full listing", and entries the caller cannot see are removed before returning. Otherwise one directory would be cached several times, once per person, and the copy for someone with permission could easily be sent to someone without it.
+- **How multiple instances know to refresh**: in the same transaction that writes `outbox`, call `pg_notify('hum_events', …)`; each instance keeps one connection on `LISTEN`. After the connection drops and reconnects, it reads the missed events by event id, then clears the mainline head cache once more.
 
-扩容信号（初值，按第 1.4 节的设计目标估的）：读文件峰值超过每秒 2,000，或对象存储读的费用明显上来，再加区域缓存层。
+Scaling signal (initial value, estimated from the design targets in section 1.4): add the regional cache tier once peak file reads exceed 2,000 per second, or object storage read costs rise noticeably.
 
-## 8.5 快照包（以后做）
+## 8.5 Snapshot bundles (later)
 
-构建、测试、云端沙箱这类场景要一次拿到整个目录（去掉 `node_modules` 这类大目录）。一个一个文件取太慢，所以后台定期给常用前缀打"快照包"：某个版本下这个前缀的所有文件打成一个 tar.zst（tar 打包再用 zstd 压缩）放对象存储。用的人下载最近的包，再用 `GET /diff` 补上之后的改动。快照包是派生数据，丢了能重做，不是真源。`snapshots` 表 v0.1 不建（见 docs/DECISIONS.md 的 D25）。
+Build, test and cloud sandbox scenarios need a whole directory at once (minus large directories like `node_modules`). Fetching files one by one is too slow, so a background job periodically builds "snapshot bundles" for common prefixes: all files under the prefix at a given version, packed into one tar.zst (tar, then zstd compression) in object storage. Users download the latest bundle, then fill in later changes with `GET /diff`. Snapshot bundles are derived data that can be rebuilt if lost; they are not the source of truth. The `snapshots` table is not created in v0.1 (see D25 in docs/DECISIONS.md).
 
-| 项 | 做法 |
+| Item | Approach |
 |---|---|
-| 给谁用 | **构建和合入前检查**：流水线拿只读构建钥匙（只能读指定前缀、指定版本或草稿修订，第十三节），下载这个版本的包。<br>**云端沙箱**：沙箱里不放钥匙，由 hum 按会话的权限和工作区配置挑好包交给沙箱；改完由 hum 收回、以这个会话的名义交草稿。<br>**按需检出**：`hum checkout` 按 `.hum/workspace.yaml`（改某个目录要一起检出哪些依赖）算出要哪几个前缀，有包就先下包，再逐个补文件。以后的"虚拟文件夹"（打开哪个文件才下载哪个）也拿包当初始内容 |
-| 包里有什么 | 按路径字节序排好的文件；固定的修改时间、属主（0）、权限位只有 0644 / 0755；软链照存。打包结果确定：同一个版本、同一个前缀，打出来的包一模一样。包里另有 `.hum-snapshot.json`：版本、前缀、排除了哪些、每个文件的路径和 sha256。下载的人用它逐个核对 |
-| 放哪、怎么登记 | `snapshots/{线}/{前缀的哈希}/{版本号}-{排除规则的哈希}-l{级别上限}.tar.zst`，登记在 `snapshots` 表（6.8） |
-| 什么时候打 | 前缀有改动、且距上次打包超过 10 分钟；或者有人要包时没有足够新的包（"足够新"落后多少个版本，待定）。每个前缀只留最近几份（份数待定） |
-| 权限 | 包按（前缀, 版本, 排除规则, 级别上限）打。只有对这个前缀下每一处都有读权限、级别够的人才能拿这个包；做不到的（比如前缀下有一个子目录没权限），要么当场按他的权限打一个专用包（不缓存给别人），要么退回逐个取文件 |
-| 草稿修订的包 | 合入前检查要的是"草稿某个修订"或"合并结果"的样子：主线最近的包 + 补上 main 的改动 + 盖上草稿的文件，当场打，按（草稿, 修订）缓存 |
-| 和 Anthropic 的 seeds 比 | Anthropic 公开文章里说他们试过把仓库快照放进对象存储（叫 seeds），是同一个思路。区别是 hum 的快照包只是加速手段，不是真源：丢了从区间表重打 |
+| Who uses it | **Build and pre-merge checks**: the pipeline takes a read-only build key (can only read given prefixes at a given version or draft rev, section 13) and downloads the bundle for that version.<br>**Cloud sandboxes**: no key goes into the sandbox; hum picks the bundle based on the session's permissions and workspace config and hands it to the sandbox; after edits, hum collects the result and submits a draft on behalf of that session.<br>**On-demand checkout**: `hum checkout` works out which prefixes are needed from `.hum/workspace.yaml` (which dependencies must be checked out along with a given directory), downloads bundles first where they exist, then fills in files one by one. A later "virtual folder" (download a file only when it is opened) also uses a bundle as its initial content |
+| What is in a bundle | Files sorted by path bytes; fixed mtime, owner (0), mode bits only 0644 / 0755; symlinks stored as is. Packing is deterministic: the same version and prefix always produce an identical bundle. The bundle also has `.hum-snapshot.json`: version, prefix, what was excluded, and each file's path and sha256. Downloaders verify each file against it |
+| Where it lives, how it is registered | `snapshots/{line}/{prefix-hash}/{seq}-{exclude-hash}-l{max-level}.tar.zst`, registered in the `snapshots` table (6.8) |
+| When it is built | When the prefix has changes and more than 10 minutes have passed since the last bundle; or when someone asks for a bundle and none is recent enough (how many versions behind counts as "recent enough" is open). Only the last few bundles per prefix are kept (how many is open) |
+| Permissions | Bundles are built per (prefix, version, exclude rules, max level). Only someone with read permission and a high enough level for everything under the prefix can get the bundle; if not (for example one subdirectory under the prefix is off-limits), either build a dedicated bundle on the spot with their permissions (not cached for others), or fall back to fetching files one by one |
+| Bundles for draft revs | Pre-merge checks need the state of "a draft rev" or "the merge result": the latest mainline bundle + main's later changes + the draft's files on top, built on the spot and cached by (draft, rev) |
+| Compared with Anthropic's seeds | Anthropic's public article says they tried putting repo snapshots in object storage (called seeds), the same idea. The difference: hum's snapshot bundles are only an accelerator, not the source of truth; if lost, they are rebuilt from the interval table |
 
-例子：一个接入方的沙箱要一次拿到整个 `/app/`（去掉大目录）来装依赖、构建、测试，原来是整仓克隆；改成下载快照包再补改动。接入方现有的构建流水线能不能从 hum 取代码（而不是只认某个 git 托管平台），是各家接入时最大的未知，要在接入前先确认，见第二十节。
+Example: an adopter's sandbox needs the whole `/app/` at once (minus large directories) to install dependencies, build and test; it used to clone the whole repo, and now it downloads a snapshot bundle and fills in changes. Whether an adopter's existing build pipeline can fetch code from hum (instead of only knowing one git hosting platform) is the biggest unknown for each adopter, and must be confirmed before adopting; see section 20.
 
-## 8.6 读到被回收的版本
+## 8.6 Reading a pruned version
 
-配了"只保留最近几版"的路径（6.13），更早版本的内容会被回收作业回收（v0.2）。读到这些版本时，hum 要明确告诉调用方"这里有过、但内容已经回收了"，而不是装作不存在，也不是 500。v0.1 没有回收作业，不会出现这些情况，但返回的结构现在就定死，v0.2 加上时接口不用改（见 docs/DECISIONS.md 的 D32）。
+For paths configured with "keep only the last few versions" (6.13), content of older versions is reclaimed by the prune job (v0.2). When a read hits those versions, hum must tell the caller clearly "this existed, but its content has been reclaimed", rather than pretending it does not exist or returning 500. v0.1 has no prune job, so none of this happens yet, but the response shape is fixed now so the API does not change when v0.2 adds it (see D32 in docs/DECISIONS.md).
 
-| 场景 | 返回什么 | 服务端怎么判 |
+| Scenario | What is returned | How the server decides |
 |---|---|---|
-| 读一个文件的某个旧版本（`hum cat 路径 --ref main@N`） | 410 `VERSION_PRUNED`。`details` 带：路径、要的版本、被回收的那一段（`from` 到 `to`，`to` 不含）、这一段有过几次改动、这个路径最早还能读的版本 `oldest_kept`、用的是哪条策略 | 按 6.10 Q1 查区间表没查到行；再按（线, 路径）查 `pruned_ranges` 里 `from_seq <= N < to_seq` 的那一行，查到就是被回收，查不到才是 404 `NOT_FOUND`。两次都是主键点查 |
-| 批量读里有几个被回收 | 整个请求照样 200；那几个路径单独标 `"error": "VERSION_PRUNED"` 和上面的 `details`（放在 `pruned` 字段，`exists` 仍是 true），别的照常返回 | 同上，批量查 |
-| 列某个旧版本的目录（`hum ls --ref main@N`） | 这类文件照样列出来（那时它确实在），标 `"pruned": true`，不给内容哈希和大小 | 6.10 Q3 之外，再按（线, 目录）查 `pruned_ranges` 的 `pr_dir` 索引，把 `from_seq <= N < to_seq` 的补进去 |
-| 看一个文件的历史（`hum log 路径`） | 默认把连续被回收的几次并成一条：`{"kind":"pruned","pruned":{"from":"main@a","to":"main@b","changes":K,"first_at":…,"last_at":…}}`；加 `--expand`（接口 `expand=true`）逐条列出这几次改动是谁、什么时候改的（变更记录都在），只是不给内容 | 历史照旧从 `changeset_files` 读（6.10 Q4），落在 `pruned_ranges` 里的那几条合并 |
-| 两个版本之间的差异（`GET /diff`） | 文件清单照常给（哈希都在）；要逐行 diff 而某一头的内容被回收了，这个文件标 `"pruned": true`、不给逐行差异，别的照常 | — |
-| 草稿视图 | 不会碰到：还开着的草稿的基线版本上的那一版不回收（6.13 回收第 2 步） | — |
-| 按内容哈希核对的客户端缓存 | 本机缓存里已有的旧内容照样能用，hum 不追着删（这和彻底删除不同，见 13.11） | — |
+| Read an old version of a file (`hum cat <path> --ref main@N`) | 410 `VERSION_PRUNED`. `details` carries: the path, the requested version, the pruned range (`from` to `to`, `to` exclusive), how many changes that range had, the oldest version of this path still readable `oldest_kept`, and which rule applied | The interval table lookup per 6.10 Q1 finds no row; then look up the row in `pruned_ranges` for (line, path) with `from_seq <= N < to_seq`. If found, it was pruned; only if not is it 404 `NOT_FOUND`. Both are primary key point lookups |
+| Some items in a batch read are pruned | The whole request is still 200; those paths are marked individually with `"error": "VERSION_PRUNED"` and the `details` above (in the `pruned` field, `exists` still true), the rest return as usual | Same as above, batched |
+| List a directory at an old version (`hum ls --ref main@N`) | Such files are still listed (they really were there then), marked `"pruned": true`, with no content hash or size | Beyond 6.10 Q3, also look up the `pr_dir` index on `pruned_ranges` by (line, directory) and add the rows with `from_seq <= N < to_seq` |
+| A file's history (`hum log <path>`) | By default, consecutive pruned changes are merged into one entry: `{"kind":"pruned","pruned":{"from":"main@a","to":"main@b","changes":K,"first_at":…,"last_at":…}}`; with `--expand` (API `expand=true`) each change is listed with who made it and when (the change records are all kept), just without content | History is still read from `changeset_files` (6.10 Q4); entries falling inside `pruned_ranges` are merged |
+| Diff between two versions (`GET /diff`) | The file list is returned as usual (hashes are all there); if a line diff is needed and one side's content was pruned, that file is marked `"pruned": true` with no line diff; the rest as usual | — |
+| Draft view | Cannot happen: the version on the base of a still-open draft is not pruned (step 2 of pruning in 6.13) | — |
+| Client cache verified by content hash | Old content already in the local cache stays usable; hum does not chase it down to delete it (unlike a purge, see 13.11) | — |
 
-为什么用 410 而不是 404：404 的意思是"这里没有"，agent 会以为路径写错了、去别处找；410 的意思是"有过、但没了"，下一步命令直接告诉它去读最早还在的那一版：
+Why 410 instead of 404: 404 means "nothing here", so an agent would assume the path is wrong and look elsewhere. 410 means "it existed, but is gone", and the next command tells it straight away to read the oldest version still available:
 
 ```
 HTTP/1.1 410 Gone
@@ -134,8 +134,8 @@ HTTP/1.1 410 Gone
 }
 ```
 
-错误体不带 `http` 字段（和 HTTP 状态重复，见 docs/DECISIONS.md 的 D5）。
+The error body has no `http` field (it would duplicate the HTTP status; see D5 in docs/DECISIONS.md).
 
-和彻底删除的区别：彻底删除回 410 `PURGED`（预留码；管理员删的、带删除记录编号）；保留策略回收回 410 `VERSION_PRUNED`（规则自动回收的、带最早还在的版本）。同一份内容两样都碰上时报 `PURGED`。两种都不建议重试。
+How this differs from a purge: a purge returns 410 `PURGED` (a reserved code; deleted by an admin, carries the deletion record id); a retention prune returns 410 `VERSION_PRUNED` (reclaimed automatically by a rule, carries the oldest version still available). If the same content hits both, `PURGED` is reported. Retrying is not recommended for either.
 
-想先知道一个路径会不会被回收、保留多久：`GET /retention?path=…&ref=…`（`hum retention show 路径`），返回它匹配的策略、最早还能读的版本、被回收过几段（第九节）。没匹配任何策略时返回 `{"keep": "all"}`；钥匙读不了这个路径时回 404，不泄露这个路径存不存在。
+To find out in advance whether a path will be pruned and how long it is kept: `GET /retention?path=…&ref=…` (`hum retention show <path>`) returns the rule it matches, the oldest version still readable, and how many ranges have been pruned (section 9). If no rule matches, it returns `{"keep": "all"}`; if the key cannot read the path, it returns 404, without leaking whether the path exists.

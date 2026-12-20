@@ -1,92 +1,92 @@
-# 五、核心概念和命名空间
+# 5. Core concepts and namespace
 
-## 5.1 几个词
+## 5.1 Terms
 
-后面各节都用这些词。每个词一句大白话，再对上 git 里最接近的东西；“不一样在哪”一列是最容易用 git 的习惯想错的地方。
+Every later section uses these terms. Each gets one plain sentence and the closest thing in git. The "How it differs" column is where git habits most often mislead.
 
-| 词 | 意思 | git 里最接近的 | 不一样在哪 |
+| Term | Meaning | Closest in git | How it differs |
 |---|---|---|---|
-| 树（统一命名空间） | 一份 hum 部署里所有仓挂在同一棵目录树上，路径从 `/` 开始 | 没有直接对应；像把几个仓合成一个大单仓（monorepo） | 跨仓改动可以一次合入；不用子模块 |
-| 仓 / 挂载（mount） | 树上的一个顶层目录 `/<名字>/`，在 `repos` 表里登记，对应一个能单独导入、导出的 git 仓，比如 `/hum/` ↔ `github.com/airingursb/hum`。导入、导出、影子运行都按仓做；所有写入的路径都必须落在某个登记过的仓下面，否则回 `INVALID_PATH`（见 docs/DECISIONS.md 的 D2） | 一个 git 仓；嵌在别的仓里时像子模块 | 仓只是树上的一段，不是一份独立的副本。以后挂载可以嵌套（原来的子模块就是嵌在里面的挂载）；v0.1 只允许顶层一层 |
-| 路径（path） | 树上的绝对路径，比如 `/kb/projects/<项目>/owners.json`；每个路径（包括目录）在库里登记一个编号 | 工作区里的文件路径 | 只差大小写的两个文件名不能共存；同一路径不能一个当文件、一个当目录（合入时检查） |
-| 内容对象（blob） | 一个文件的内容，用 sha256 当地址，同样的内容只存一份；同时记下 git 的 blob sha1，导出 git 时不用重读内容 | blob 对象 | 只能按“路径 + 版本”取，不能光凭哈希取，否则能绕过目录权限 |
-| 线（ref） | 一条一直往后接的版本序列。线上没有合并提交，只有一个接一个的改动 | 分支 | 只有少数几条，不随便建：主线、发布线、旧历史线、绿线 |
-| 主线 main | 大家往里合的那条线，整份部署只有一条 | 默认分支 main | 所有仓共用一条主线、一个版本号序列（5.2） |
-| 发布线 `release/<名字>` | 从主线某个版本分出来的线，给发版用（以后做） | 发布分支 | 热修用“拣选”：把主线上某个改动作为一个新改动合进发布线 |
-| 旧历史线 `legacy/<仓名>` | 导入时把一个 git 仓的旧历史放进这条只读的线，原来的提交号一个不变 | 导入前的 git 历史 | 只读；主线从导入那一刻起算，看历史、看逐行来源时自动跨过导入点接上 |
-| 绿线 | 最近一个通过检查的主线版本（以后做）。agent 默认基于它开工，别人把主线打红了也不连累你（是否默认：待定） | 没有；有的团队手工打一个“最后一次 CI 通过”的标签 | 由后台作业自动往前挪，不用人维护 |
-| 改动（变更集，changeset） | 一次原子改动：改了哪些文件、改之前和改之后的内容哈希、谁改的、为了哪张单。每条线内连续编号 | 提交（commit） | 只有一个“前一个”，没有合并提交；不存目录树；带链式哈希（见本节末尾） |
-| 版本号（seq） | 线内的连续编号，写作 `main@123456`，一直往上加 | 40 位提交哈希 | 一眼看出新旧；git 的提交号只在导出时才算 |
-| 草稿（draft） | 服务端上一份“进行中的改动”：基于某条线的某个版本，内容是一组“路径 → 新内容”。开草稿时先声明要改哪些路径。会过期，用完不用删 | 本地分支 + 合并请求 | 放在服务端，别人看得见；不用推送；叠在别的草稿上、子草稿合进父草稿都是服务端的操作 |
-| 修订（revision） | 往草稿里每交一次改动就生成一个修订：r1、r2……评审按修订看 diff，审批、验证证据绑在修订上 | 合并请求里每推一次的那一版（Gerrit 叫 patchset） | 改到的文件旧审批作废，没改到的保留 |
-| 基线（base） | 草稿“基于主线第几版”开工；交改动时每个文件还带“我改之前看到的内容哈希”（基线哈希） | 分支的起点、合并基点（merge-base） | 基线哈希对不上就拒（`BASE_MISMATCH`），所以不会盖掉没看过的内容 |
-| 合入（merge / submit） | 把草稿变成主线上的一个新改动：事务外按文件判冲突、合并，事务里对主线那一行做 CAS（比较并交换：编号没被别人抢先才写入） | 合并到 main，或推送到 main | 不加全局锁；被抢先就重读最新再试；冲突退回写它的会话 |
-| 冲突对象 | 合不上时返回的结构化数据：哪个文件、哪几行、原来是什么（`base`）、主线改成了什么（`target`）、草稿改成了什么（`draft`）、下一步命令（三方的叫法见 docs/DECISIONS.md 的 D9） | 文件里的 `<<<<<<<` 冲突标记 | 给程序读的，agent 照着解决后调“按某种方式解决”的接口 |
-| 合并方式 | 按路径配：三方合并（默认）、只往后追加（比如 CHANGELOG.md）；以后加重新生成、按结构合、语法树合并 | `.gitattributes` 里配的合并驱动 | 配置在仓里，服务端合入时生效，不用每台机器自己配 |
-| 保留策略 / 只保留最近几版 | 按路径配一个文件的旧版本留多久：默认全部保留；配成“只保留最近几版”（最近 N 版，或最近 N 天）的路径，更早版本的内容由后台作业回收，只留一条“这里有过 K 次改动”的记录。读被回收的版本回 410 `VERSION_PRUNED`。给后台程序反复改写的状态文件用（第 6.13 节） | 没有；git 要瘦身只能改写历史（比如 `git filter-repo`），所有克隆都得重做 | 不改写历史：变更记录和它的哈希链都在，只是旧内容没了；这类路径默认不导出到 git |
-| 活跃改动提示 | 开草稿时告诉你“这几个文件别的草稿也在改”；只提示不拦人，提示带过期时间 | 没有，合并时才撞上 | 只有服务端知道所有进行中的工作才做得到 |
-| 幂等键 | 写请求头 `Idempotency-Key` 里带的一个字符串；按（人、方法、路由、这个键）认同一个请求，同样的请求体重放只生效一次，换了请求体回 422 `IDEM_KEY_REUSED`；记录保留 14 天（见 docs/DECISIONS.md 的 D1、D21） | 没有 | agent 超时重试不会多出一样的改动 |
-| 访问钥匙 | 带路径范围、能做的操作、能不能自己合入、过期时间的一串钥匙，像一张角色卡；还有长期服务钥匙、短期会话钥匙 | 托管平台的个人访问令牌、部署钥匙 | 按路径给，不是按仓给；来源（人、会话、模型）从钥匙里取 |
-| 操作记录 | 每个写操作一条，每条带前一条的哈希，串成链 | 本机的 reflog、托管平台的审计日志 | 改了中间某条能查出来（`hum audit verify`） |
-| 验证证据（attestation） | 一次检查的结果，绑定（草稿、修订、基线版本）（以后做） | 提交上的 CI 状态 | 绑在修订和基线上，换了基线或改了文件就不再算数 |
-| 工作区 | 本机检出的那部分文件 + 一份记着基线版本和内容哈希的元数据；按 `.hum/workspace.yaml` 把依赖一起检出（以后做） | 工作副本（working tree） | 只是缓存，丢了从服务端重拿 |
-| 本地 git 外壳 | 工作区里一个只在本机的 `.git`，HEAD 是基线版本的确定性导出，不连任何远端（以后做） | `.git` 目录 | 只为让认 `.git` 的工具能用，不是真源 |
+| Tree (unified namespace) | All repos in one hum deployment hang off one directory tree; paths start at `/` | No direct match; like merging several repos into one monorepo | A cross-repo change can merge in one go; no submodules |
+| Repo / mount | A top-level directory `/<name>/` in the tree, registered in the `repos` table. It maps to a git repo that can be imported and exported on its own, e.g. `/hum/` ↔ `github.com/airingursb/hum`. Import, export and shadow runs work per repo. Every written path must fall under some registered repo, or the server returns `INVALID_PATH` (see D2 in docs/DECISIONS.md) | A git repo; like a submodule when nested in another repo | A repo is just a part of the tree, not a separate copy. Later, mounts can nest (an old submodule becomes a nested mount); v0.1 allows only one top level |
+| Path | An absolute path in the tree, e.g. `/kb/projects/<project>/owners.json`. Every path (directories included) gets an ID in the database | A file path in the working tree | Two file names that differ only in case cannot coexist; the same path cannot be both a file and a directory (checked at merge) |
+| Content object (blob) | The content of one file, addressed by sha256; identical content is stored once. The git blob sha1 is stored too, so git export needs no re-read of the content | Blob object | Read only by "path + version", never by hash alone, or directory permissions could be bypassed |
+| Line (ref) | A sequence of versions that only grows forward. A line has no merge commits, just one change after another | Branch | Only a few, not created casually: mainline, release lines, legacy lines, the green line |
+| Mainline `main` | The line everyone merges into; one per deployment | Default branch `main` | All repos share one mainline and one seq sequence (5.2) |
+| Release line `release/<name>` | A line cut from some mainline version, for releases (later) | Release branch | Hotfixes use cherry-pick: a mainline change merges into the release line as a new change |
+| Legacy line `legacy/<repo>` | On import, a git repo's old history goes into this read-only line, with every original commit hash unchanged | Git history before import | Read-only. Mainline starts at the import point; history and blame cross the import point automatically |
+| Green line | The latest mainline version that passed checks (later). Agents start from it by default, so someone else breaking mainline does not drag you down (whether it is the default: open) | None; some teams hand-tag a "last CI pass" | A background job moves it forward; no one maintains it by hand |
+| Change (changeset) | One atomic change: which files changed, content hashes before and after, who made it, for which ticket. Numbered contiguously within each line | Commit | Only one "previous", no merge commits; stores no directory tree; carries a chained hash (see end of this section) |
+| Version number (seq) | The contiguous number within a line, written `main@123456`, always increasing | 40-character commit hash | Order is obvious at a glance; git commit hashes are computed only on export |
+| Draft | A "change in progress" on the server: based on some version of some line, its content is a set of "path → new content". You declare which paths you will change when you open it. It expires; no need to delete it when done | Local branch + merge request | Lives on the server, visible to others; no push needed; stacking on other drafts and folding a child into a parent are server operations |
+| Revision | Each submission of changes to a draft creates a revision: r1, r2… Review looks at diffs per revision; approvals and attestations bind to a revision | Each pushed version in a merge request (Gerrit calls it a patchset) | Old approvals on touched files are void; untouched ones stay |
+| Base | Which mainline version the draft started from. When submitting changes, each file also carries "the content hash I saw before editing" (the base hash) | Branch point, merge-base | A base hash mismatch is rejected (`BASE_MISMATCH`), so unseen content is never overwritten |
+| Merge (merge / submit) | Turn a draft into a new change on mainline: outside the transaction, decide conflicts and merge per file; inside the transaction, do one CAS on the mainline row (compare-and-swap: write only if no one took the number first) | Merge into main, or push to main | No global lock; if beaten, re-read the latest and retry; conflicts go back to the session that wrote them |
+| Conflict object | Structured data returned when a merge fails: which file, which lines, the original (`base`), what mainline changed it to (`target`), what the draft changed it to (`draft`), the next command (for the three-side naming see D9 in docs/DECISIONS.md) | `<<<<<<<` conflict markers in the file | Meant for programs; the agent follows it, then calls the "resolve this way" endpoint |
+| Merge strategy | Configured per path: three-way merge (default), append-only (e.g. CHANGELOG.md); later regenerate, structured merge, AST merge | Merge drivers in `.gitattributes` | Configured in the repo and applied by the server at merge; no per-machine setup |
+| Retention / keep only the last few versions | Configured per path: how long to keep a file's old versions. Default keeps everything. For paths set to "keep only the last few" (last N versions, or last N days), a background job reclaims older content and keeps only a record that "K changes happened here". Reading a pruned version returns 410 `VERSION_PRUNED`. Meant for state files that background programs rewrite over and over (section 6.13) | None; slimming git means rewriting history (e.g. `git filter-repo`), and every clone must be redone | History is not rewritten: the change records and their hash chain remain, only old content is gone. These paths are not exported to git by default |
+| Active-change hints | When you open a draft, tells you "other drafts are also changing these files". Hints only, never blocks; hints expire | None; you collide only at merge | Possible only because the server knows all work in progress |
+| Idempotency-Key | A string in the `Idempotency-Key` header of a write request. A request is identified by (person, method, route, key); replaying the same body takes effect once, a different body returns 422 `IDEM_KEY_REUSED`; records are kept 14 days (see D1 and D21 in docs/DECISIONS.md) | None | Agent timeout retries do not create duplicate changes |
+| Access key | A key with path scope, allowed ops, whether it can merge on its own, and an expiry; like a role card. There are also long-lived service keys and short-lived session keys | Personal access tokens and deploy keys on hosting platforms | Granted per path, not per repo; provenance (person, session, model) comes from the key |
+| Audit log | One entry per write op; each entry carries the previous entry's hash, forming a chain | Local reflog, hosting platform audit log | Tampering with an entry in the middle is detectable (`hum audit verify`) |
+| Attestation | The result of one check, bound to (draft, revision, base version) (later) | CI status on a commit | Bound to revision and base; no longer counts once the base changes or files change |
+| Workspace | The files checked out locally + metadata recording the base version and content hashes. Dependencies are checked out together per `.hum/workspace.yaml` (later) | Working tree | Just a cache; if lost, fetch again from the server |
+| Local git shell | A local-only `.git` in the workspace; HEAD is a deterministic export of the base version, connected to no remote (later) | `.git` directory | Exists only so tools that expect `.git` work; not the source of truth |
 
-**版本的写法**：接口里凡是收版本的地方都认下面几种；读 `main` 这类会动的名字时，响应头 `X-Hum-Seq` 带上实际读到的版本号，下一步就按 `main@<这个号>` 接着读，保证一次任务里看到的是同一个版本。
+**Version syntax**: every API that takes a version accepts the forms below. When reading a moving name like `main`, the response header `X-Hum-Seq` carries the seq actually read; continue with `main@<that seq>` so one task sees one version.
 
-| 写法 | 意思 |
+| Syntax | Meaning |
 |---|---|
-| `main` | 主线最新 |
-| `main@123456` | 主线第 123456 版；结果永远不变，可以放心缓存 |
-| `release/2026-12@17` | 发布线 2026-12 的第 17 版（以后；v0.1 传了回 `INVALID_ARGUMENT`） |
-| `legacy/<仓名>`、`legacy/<仓名>@N` | 某个仓旧历史线的最新版、第 N 版 |
-| `draft/d_01JF…`、`draft/d_01JF…@r3` | 某个草稿的最新修订、第 3 个修订 |
-| `git:<提交号>` | 按对照表把 git 提交号换成 hum 的改动 |
-| 绿线的写法 | 待定（早一版写 `main-green`）；v0.1 没有绿线，传 `main-green` 回 `INVALID_ARGUMENT`（见 docs/DECISIONS.md 的 D3） |
+| `main` | Mainline latest |
+| `main@123456` | Mainline version 123456; the result never changes, safe to cache |
+| `release/2026-12@17` | Version 17 of release line 2026-12 (later; v0.1 returns `INVALID_ARGUMENT`) |
+| `legacy/<repo>`, `legacy/<repo>@N` | Latest, or version N, of a repo's legacy line |
+| `draft/d_01JF…`, `draft/d_01JF…@r3` | A draft's latest revision, or its revision 3 |
+| `git:<commit hash>` | Maps a git commit hash to a hum change via the mapping table |
+| Green line syntax | Open (an earlier draft wrote `main-green`); v0.1 has no green line, and `main-green` returns `INVALID_ARGUMENT` (see D3 in docs/DECISIONS.md) |
 
-**链式哈希**：每个改动带 `hash = sha256(上一个改动的 hash ‖ 本次改动和元数据的规范编码)`。改了中间某个改动，后面所有哈希都对不上，事后能查出来。操作记录也用同样的串法。
+**Chained hash**: each change carries `hash = sha256(previous change's hash ‖ canonical encoding of this change and its metadata)`. Change one in the middle and every later hash breaks, so tampering is detectable. The audit log chains the same way.
 
-## 5.2 命名空间怎么排
+## 5.2 How the namespace is laid out
 
-规则是通用的，任何部署都这样排；5.3 用一个虚构团队当例子。
+The rules are generic; every deployment follows them. 5.3 uses a fictional team as an example.
 
-| # | 规则 | 为什么 |
+| # | Rule | Why |
 |---|---|---|
-| 1 | 一份部署一棵树，一条主线 | 跨仓改动一次原子合入；不再有“推进子模块指针”的提交；权限按目录给。代价：不同保密级别的内容在一棵树里，目录级权限（以后还有目录保密级别）要先做好 |
-| 2 | 每个仓挂在顶层，用仓名当目录名 | 按大家熟悉的目录结构排，路径一看就知道是哪个仓 |
-| 3 | 原来的子模块变成所在仓下面的普通目录 | 一棵树里本来就是普通目录，不需要指针。它仍然登记成一个嵌套的挂载，能单独导出成自己的 git 仓（嵌套挂载在 v0.1 以后才有，v0.1 只允许顶层一层，见 docs/DECISIONS.md 的 D2） |
-| 4 | 每个仓的旧历史进它自己的旧历史线，主线从导入那一刻起算 | 不把几个仓的历史按时间交错拼成一条主线：拼出来的先后是人为定的，没有意义；而且原来的提交号必须保持不变，旧历史本来就不该“重新生成”。看历史、看逐行来源时自动跨过导入点接上 |
-| 5 | 所有仓共用一个版本号序列 | 一个改动可以同时改几个仓。单看某一个仓，它的版本号会跳号（中间那些改动没碰它）；导出成 git 时每个仓只导出改到它的那些改动 |
-| 6 | 仓的配置放在仓里的 `.hum/` 目录 | 比如 `.hum/workspace.yaml`（改某个目录要一起检出哪些依赖）、`.hum/merge.yaml`（按路径配的合并方式和保留策略）、评审规则、权限规则。配置跟着代码一起改、一起评审、一起有历史；具体有哪些文件、长什么样见第七、十、十三、十四节 |
-| 7 | 目录规模有上限提醒 | 单目录最多 1 万项，超过要告警、建议分目录（容量目标见第一节 1.4） |
-| 8 | 不要的仓不导入，只在对照表里登记 | 旧链接还能跳回原来的托管平台 |
+| 1 | One tree and one mainline per deployment | Cross-repo changes merge atomically in one go; no more "bump the submodule pointer" commits; permissions are per directory. Cost: content of different confidentiality levels shares one tree, so directory permissions (and later directory confidentiality levels) must be done first |
+| 2 | Each repo mounts at the top level, named after the repo | A familiar directory layout; the path tells you the repo at a glance |
+| 3 | Old submodules become plain directories under their repo | In one tree they are just directories; no pointer needed. Each is still registered as a nested mount and can be exported as its own git repo (nested mounts come after v0.1; v0.1 allows only one top level, see D2 in docs/DECISIONS.md) |
+| 4 | Each repo's old history goes into its own legacy line; mainline starts at import | We do not interleave several repos' histories by time into one mainline: the resulting order would be artificial and meaningless. Also, original commit hashes must stay unchanged; old history should never be "regenerated". History and blame cross the import point automatically |
+| 5 | All repos share one seq sequence | One change can touch several repos. Seen from one repo, its seqs skip (the changes in between did not touch it); on git export each repo gets only the changes that touched it |
+| 6 | Repo config lives in the repo's `.hum/` directory | E.g. `.hum/workspace.yaml` (which dependencies to check out with a directory), `.hum/merge.yaml` (per-path merge strategies and retention), review rules, permission rules. Config changes with the code, gets reviewed with it, and has history. The exact files and their formats are in design sections 7, 10, 13 and 14 |
+| 7 | Directory size has a warning limit | At most 10,000 entries per directory; above that, warn and suggest splitting (capacity targets in section 1.4) |
+| 8 | Repos no longer needed are not imported, only registered in the mapping table | Old links still redirect to the original hosting platform |
 
-**待确认：**
+**To be confirmed:**
 
-1. 嵌套挂载导出成 git 时，默认导出成普通目录，还是还原成子模块指针。要还原的场景：从某个 git 托管平台迁过来，切换后一段时间内还要把改动回推到原平台、原平台上那边还是子模块的结构（第 12.5 节）。
-2. 一份部署里要不要支持多个互不相干的团队（多租户）：早一版每张表带 `workspace_id` 当租户列；现在的表结构（`migrations/0001_init.sql`）不带租户列，一份部署就是一棵树、一个租户（第 6.2 节）。以后要不要加，再定。
+1. When a nested mount is exported to git, does it export as a plain directory by default, or as a restored submodule pointer? Restoring matters when migrating from a git hosting platform where, for a while after the switch, changes must be pushed back to the original platform and that side still uses submodules (section 12.5).
+2. Should one deployment support several unrelated teams (multi-tenancy)? An earlier draft gave every table a `workspace_id` tenant column; the current schema (`migrations/0001_init.sql`) has no tenant column: one deployment is one tree and one tenant (section 6.2). Whether to add it later is open.
 
-## 5.3 例子：一个团队的几个仓怎么排
+## 5.3 Example: laying out a team's repos
 
-一个虚构的团队，原来在某个 git 托管平台（比如 GitLab、GitHub）上有这些仓：
+A fictional team had these repos on a git hosting platform (e.g. GitLab, GitHub):
 
-- `team-kb`：团队知识库，多个后台程序和 agent 一起写，写入量最大；
-- `app`：主应用仓，带两个子模块 `app-web`（网页前端）和 `app-cli`（命令行工具）；
-- `api-server`、`worker`：两个独立的服务端代码仓；
-- `docs-site`：对外的文档站；
-- `old-prototype`：早就不用的原型仓。
+- `team-kb`: the team knowledge base, written by several background programs and agents together; the heaviest writer;
+- `app`: the main app repo, with two submodules `app-web` (web frontend) and `app-cli` (CLI tool);
+- `api-server`, `worker`: two independent server code repos;
+- `docs-site`: the public docs site;
+- `old-prototype`: a prototype repo long out of use.
 
-搬上 hum 后这样排（完整的挂载表在接入的第一阶段定稿）：
+On hum they are laid out like this (the full mount table is finalized in the first onboarding phase):
 
-| hum 上的前缀 | 原来的仓 | 说明 |
+| Prefix on hum | Original repo | Notes |
 |---|---|---|
-| `/kb/` | team-kb | 知识库仓；后台程序反复改写的状态文件按路径配“只保留最近几版”（第 6.13 节） |
-| `/app/` | app | 主应用仓。导出时可以去掉下面两个子模块目录、换成子模块指针，只在切换后还要回推原平台时可能用到（见 5.2 待确认第 1 条） |
-| `/app/web/` | app-web | 主应用仓原来的子模块，在 hum 上就是 `/app/` 下的普通目录，各自是一个嵌套挂载（以后才有，v0.1 只允许顶层一层） |
-| `/app/cli/` | app-cli | 同上 |
-| `/api-server/`、`/worker/` | 同名仓 | 其余代码仓 |
-| `/docs-site/` | docs-site | 文档站 |
+| `/kb/` | team-kb | Knowledge base repo; state files that background programs keep rewriting are set per path to "keep only the last few versions" (section 6.13) |
+| `/app/` | app | Main app repo. On export, the two submodule directories below can be removed and replaced with submodule pointers; only needed if changes must be pushed back to the original platform after the switch (see item 1 of "To be confirmed" in 5.2) |
+| `/app/web/` | app-web | A former submodule of the main app repo; on hum just a plain directory under `/app/`, each a nested mount (later; v0.1 allows only one top level) |
+| `/app/cli/` | app-cli | Same as above |
+| `/api-server/`, `/worker/` | Repos of the same name | The remaining code repos |
+| `/docs-site/` | docs-site | Docs site |
 
-- 不再用的仓（`old-prototype`）不导入，只在对照表里登记，旧链接还能跳回原平台。
-- 仓里有受限内容的（比如某个放客户资料的目录），放进一棵树之前，要先把它对到 hum 的目录保密级别上（第 13.4 节）。
-- 切换顺序：先切知识库仓（它不走构建，写入方最多，hum 省下的冲突和克隆也最多），再切小的代码仓，最后切主应用仓（第二十节）。
+- The unused repo (`old-prototype`) is not imported, only registered in the mapping table; old links still redirect to the original platform.
+- For repos with restricted content (e.g. a directory of customer data), map it to a hum directory confidentiality level before putting it in the tree (section 13.4).
+- Switch order: knowledge base repo first (no builds, the most writers, so hum saves the most conflicts and clones), then the small code repos, and the main app repo last (design section 20).
