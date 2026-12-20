@@ -83,8 +83,11 @@ func (s *FSStore) mpDir(key, id string) (string, error) {
 	return dir, nil
 }
 
-// CreateMultipart starts an upload for key.
+// CreateMultipart starts an upload for key, which must be a staging key.
 func (s *FSStore) CreateMultipart(ctx context.Context, key string) (string, error) {
+	if err := checkStagingKey(key); err != nil {
+		return "", err
+	}
 	if _, err := s.file(key); err != nil {
 		return "", err
 	}
@@ -110,12 +113,16 @@ func (s *FSStore) CreateMultipart(ctx context.Context, key string) (string, erro
 // SignPart returns BaseURL/<key>?uploadId=&partNumber=&len=&exp=&sig= for
 // Handler. The signature binds method, key, upload, part number, length and
 // expiry under its own domain, so a download signature cannot be used to
-// write.
-func (s *FSStore) SignPart(ctx context.Context, key, id string, partNumber int, size int64, ttl time.Duration) (SignedPart, error) {
+// write. Key, plan and ttl are checked as MultipartStore describes.
+func (s *FSStore) SignPart(ctx context.Context, key, id string, plan PartPlan, partNumber int, size int64, ttl time.Duration) (SignedPart, error) {
 	if s.sign == nil {
 		return SignedPart{}, ErrSignUnsupported
 	}
-	if err := checkPartArgs(partNumber, size, ttl); err != nil {
+	if err := checkStagingKey(key); err != nil {
+		return SignedPart{}, err
+	}
+	ttl, err := checkPartArgs(plan, partNumber, size, ttl)
+	if err != nil {
 		return SignedPart{}, err
 	}
 	if _, err := s.mpDir(key, id); err != nil {
@@ -132,19 +139,6 @@ func (s *FSStore) SignPart(ctx context.Context, key, id string, partNumber int, 
 		Header:     http.Header{"Content-Length": {ln}},
 		Expires:    time.Unix(expires.Unix(), 0),
 	}, nil
-}
-
-func checkPartArgs(partNumber int, size int64, ttl time.Duration) error {
-	if partNumber < 1 || partNumber > MaxParts {
-		return fmt.Errorf("%w: part number %d outside 1..%d", ErrBadParts, partNumber, MaxParts)
-	}
-	if size < 0 || size > MaxPartSize {
-		return fmt.Errorf("%w: part size %d outside 0..%d", ErrBadParts, size, MaxPartSize)
-	}
-	if ttl < time.Second || ttl > MaxSignTTL {
-		return fmt.Errorf("store: sign ttl %s out of range", ttl)
-	}
-	return nil
 }
 
 func (s *FSStore) partMAC(key, id, n, ln, exp string) string {

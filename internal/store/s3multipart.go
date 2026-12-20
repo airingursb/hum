@@ -42,9 +42,9 @@ func decodeXML(resp *http.Response, v any, op, key string) error {
 	return nil
 }
 
-// CreateMultipart starts an upload for key.
+// CreateMultipart starts an upload for key, which must be a staging key.
 func (s *S3Store) CreateMultipart(ctx context.Context, key string) (string, error) {
-	if err := checkKey(key); err != nil {
+	if err := checkStagingKey(key); err != nil {
 		return "", err
 	}
 	hdr := http.Header{"Content-Type": {"application/octet-stream"}}
@@ -70,15 +70,18 @@ func (s *S3Store) CreateMultipart(ctx context.Context, key string) (string, erro
 
 // SignPart presigns PUT ?partNumber=&uploadId= on PublicEndpoint with
 // host and content-length signed, so the URL takes exactly size bytes for
-// exactly that part of that upload. It does not contact the server.
-func (s *S3Store) SignPart(ctx context.Context, key, id string, partNumber int, size int64, ttl time.Duration) (SignedPart, error) {
-	if err := checkKey(key); err != nil {
+// exactly that part of that upload. It does not contact the server, so it
+// cannot tell whether id is open; the checks against plan and the ttl cap
+// (MultipartStore) are what bound the URL.
+func (s *S3Store) SignPart(ctx context.Context, key, id string, plan PartPlan, partNumber int, size int64, ttl time.Duration) (SignedPart, error) {
+	if err := checkStagingKey(key); err != nil {
 		return SignedPart{}, err
 	}
 	if id == "" {
 		return SignedPart{}, fmt.Errorf("%w: empty id", ErrNoSuchUpload)
 	}
-	if err := checkPartArgs(partNumber, size, ttl); err != nil {
+	ttl, err := checkPartArgs(plan, partNumber, size, ttl)
+	if err != nil {
 		return SignedPart{}, err
 	}
 	u := s.objectURL(s.public, key)

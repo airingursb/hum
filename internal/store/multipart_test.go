@@ -19,9 +19,9 @@ import (
 	"github.com/airingursb/hum/internal/core"
 )
 
-func mustSign(t *testing.T, ms MultipartStore, key, id string, n int, size int64) SignedPart {
+func mustSign(t *testing.T, ms MultipartStore, key, id string, plan PartPlan, n int, size int64) SignedPart {
 	t.Helper()
-	sp, err := ms.SignPart(context.Background(), key, id, n, size, PartURLLifetime)
+	sp, err := ms.SignPart(context.Background(), key, id, plan, n, size, PartURLLifetime)
 	if err != nil {
 		t.Fatalf("sign part %d: %v", n, err)
 	}
@@ -99,9 +99,42 @@ func multipartContract(t *testing.T, st mpStore, advance func(time.Duration)) {
 		t.Fatalf("create = %q, %v", id, err)
 	}
 
+	// The 7.3 limits are the store's, not only the caller's: staging keys
+	// only, the plan within 2 GiB and MaxParts, each part its planned size.
+	if _, err := st.CreateMultipart(ctx, "blobs/l1/aa/bb/aabb"); !errors.Is(err, ErrBadKey) {
+		t.Fatalf("create outside staging = %v", err)
+	}
+	if _, err := st.SignPart(ctx, "blobs/l1/aa/bb/aabb", id, plan, 1, 7, PartURLLifetime); !errors.Is(err, ErrBadKey) {
+		t.Fatalf("sign outside staging = %v", err)
+	}
+	for _, c := range []struct {
+		name string
+		plan PartPlan
+		n    int
+		size int64
+		want error
+	}{
+		{"short part", plan, 1, 6, ErrBadParts},
+		{"long part", plan, 1, 8, ErrBadParts},
+		{"last part signed full size", plan, 3, 7, ErrBadParts},
+		{"part zero", plan, 0, 7, ErrBadParts},
+		{"part beyond the plan", plan, 4, 7, ErrBadParts},
+		{"plan over 2 GiB", PartPlan{Size: MaxMultipartSize + 1, PartSize: 1 << 30, Count: 3, Last: 1}, 1, 1 << 30, ErrTooLarge},
+		{"plan over MaxParts", PartPlan{Size: MaxParts + 1, PartSize: 1, Count: MaxParts + 1, Last: 1}, 1, 1, ErrTooLarge},
+		{"plan that does not add up", PartPlan{Size: 100, PartSize: 7, Count: 3, Last: 3}, 1, 7, ErrBadParts},
+		{"empty plan", PartPlan{}, 1, 0, ErrBadParts},
+	} {
+		if _, err := st.SignPart(ctx, key, id, c.plan, c.n, c.size, PartURLLifetime); !errors.Is(err, c.want) {
+			t.Errorf("sign %s = %v, want %v", c.name, err, c.want)
+		}
+	}
+	if _, err := st.SignPart(ctx, key, id, plan, 1, 7, 0); err == nil {
+		t.Error("signed with a zero ttl")
+	}
+
 	// Parts 3 and 2 arrive (out of order), part 1 is missing.
 	for _, n := range []int{3, 2} {
-		if s := putPart(t, mustSign(t, st, key, id, n, plan.PartLen(n)), strings.NewReader(parts[n-1])); s != 200 {
+		if s := putPart(t, mustSign(t, st, key, id, plan, n, plan.PartLen(n)), strings.NewReader(parts[n-1])); s != 200 {
 			t.Fatalf("put part %d = %d", n, s)
 		}
 	}
@@ -119,7 +152,7 @@ func multipartContract(t *testing.T, st mpStore, advance func(time.Duration)) {
 	}
 
 	// A part URL takes exactly the signed length.
-	sp1 := mustSign(t, st, key, id, 1, 7)
+	sp1 := mustSign(t, st, key, id, plan, 1, 7)
 	if s := putPartLen(t, sp1, strings.NewReader("abcdef"), 6); s/100 == 2 {
 		t.Fatalf("short part accepted: %d", s)
 	}
@@ -144,10 +177,21 @@ func multipartContract(t *testing.T, st mpStore, advance func(time.Duration)) {
 	if s := putPart(t, SignedPart{Method: http.MethodPut, URL: u.String(), Header: http.Header{"Content-Length": {"7"}}}, strings.NewReader("XXXXXXX")); s/100 == 2 {
 		t.Fatalf("download URL accepted a part: %d", s)
 	}
-	// ... and only until it expires.
+	// ... and only until it expires: a caller asking for an hour still
+	// gets PartURLLifetime.
+	spLong, err := st.SignPart(ctx, key, id, plan, 1, 7, time.Hour)
+	if err != nil {
+		t.Fatalf("sign with a 1 h ttl = %v", err)
+	}
+	if !spLong.Expires.Equal(sp1.Expires) {
+		t.Fatalf("1 h ttl expires %s, %s ttl expires %s", spLong.Expires, PartURLLifetime, sp1.Expires)
+	}
 	advance(PartURLLifetime + time.Second)
 	if s := putPart(t, sp1, strings.NewReader(parts[0])); s != http.StatusForbidden {
 		t.Fatalf("expired part URL = %d", s)
+	}
+	if s := putPart(t, spLong, strings.NewReader(parts[0])); s != http.StatusForbidden {
+		t.Fatalf("part URL signed for 1 h still works after %s: %d", PartURLLifetime+time.Second, s)
 	}
 	got, _ = ListAllParts(ctx, st, key, id, 10)
 	if len(got) != 2 {
@@ -155,11 +199,11 @@ func multipartContract(t *testing.T, st mpStore, advance func(time.Duration)) {
 	}
 
 	// Re-signed after expiry; a resent part replaces the first copy.
-	if s := putPart(t, mustSign(t, st, key, id, 1, 7), strings.NewReader("ZZZZZZZ")); s != 200 {
+	if s := putPart(t, mustSign(t, st, key, id, plan, 1, 7), strings.NewReader("ZZZZZZZ")); s != 200 {
 		t.Fatalf("put part 1 = %d", s)
 	}
 	first, _ := ListAllParts(ctx, st, key, id, 10)
-	if s := putPart(t, mustSign(t, st, key, id, 1, 7), strings.NewReader(parts[0])); s != 200 {
+	if s := putPart(t, mustSign(t, st, key, id, plan, 1, 7), strings.NewReader(parts[0])); s != 200 {
 		t.Fatalf("resend part 1 = %d", s)
 	}
 	got, _ = ListAllParts(ctx, st, key, id, 10)
@@ -212,11 +256,12 @@ func multipartContract(t *testing.T, st mpStore, advance func(time.Duration)) {
 
 	// Abort drops an open upload and its parts.
 	k2 := "staging/d_mp/u_2"
+	plan2 := PartPlan{Size: 3, PartSize: 3, Count: 1, Last: 3}
 	id2, err := st.CreateMultipart(ctx, k2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := putPart(t, mustSign(t, st, k2, id2, 1, 3), strings.NewReader("xyz")); s != 200 {
+	if s := putPart(t, mustSign(t, st, k2, id2, plan2, 1, 3), strings.NewReader("xyz")); s != 200 {
 		t.Fatalf("put = %d", s)
 	}
 	if err := st.AbortMultipart(ctx, k2, id2); err != nil {
@@ -227,7 +272,7 @@ func multipartContract(t *testing.T, st mpStore, advance func(time.Duration)) {
 	}
 	// FSStore refuses to sign for an aborted upload, S3 signs offline;
 	// either way no PUT lands.
-	if sp, err := st.SignPart(ctx, k2, id2, 1, 3, PartURLLifetime); err == nil {
+	if sp, err := st.SignPart(ctx, k2, id2, plan2, 1, 3, PartURLLifetime); err == nil {
 		if s := putPart(t, sp, strings.NewReader("xyz")); s/100 == 2 {
 			t.Fatal("part accepted after abort")
 		}
@@ -319,10 +364,11 @@ func TestFSStoreMultipartNoSigning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.SignPart(ctx, "staging/d_1/u_1", id, 1, 10, PartURLLifetime); !errors.Is(err, ErrSignUnsupported) {
+	plan := PartPlan{Size: 10, PartSize: 10, Count: 1, Last: 10}
+	if _, err := s.SignPart(ctx, "staging/d_1/u_1", id, plan, 1, 10, PartURLLifetime); !errors.Is(err, ErrSignUnsupported) {
 		t.Fatalf("sign without config = %v", err)
 	}
-	if _, err := s.SignPart(ctx, "staging/d_1/u_1", "not-an-id", 1, 10, PartURLLifetime); err == nil {
+	if _, err := s.SignPart(ctx, "staging/d_1/u_1", "not-an-id", plan, 1, 10, PartURLLifetime); err == nil {
 		t.Fatal("signed for a bad id")
 	}
 }
@@ -577,11 +623,54 @@ func TestReaper(t *testing.T) {
 		t.Run(name, func(t *testing.T) { reaperContract(t, st) })
 	}
 
-	if _, err := (&Reaper{Store: s, TTL: time.Minute}).Run(ctx); err == nil {
+	if _, err := (&Reaper{Store: s, TTL: time.Minute, Live: notLive}).Run(ctx); err == nil {
 		t.Fatal("TTL shorter than a part URL accepted")
 	}
-	if _, err := (&Reaper{Store: s, TTL: time.Hour, Prefix: "blobs/"}).Run(ctx); !errors.Is(err, ErrBadKey) {
+	if _, err := (&Reaper{Store: s, TTL: time.Hour, Live: notLive, Prefix: "blobs/"}).Run(ctx); !errors.Is(err, ErrBadKey) {
 		t.Fatalf("reaper outside staging = %v", err)
+	}
+}
+
+func notLive(context.Context, string) (bool, error) { return false, nil }
+
+// Without Live the Reaper refuses to run, and touches nothing: on S3 a
+// completed object carries its upload's initiation time, so by age alone a
+// slow upload just completed (or one waiting for VerifyStaged) is already
+// "old" and would be deleted.
+func TestReaperRequiresLive(t *testing.T) {
+	ctx := context.Background()
+	f, srv := newFakeS3(t)
+	clock := time.Now()
+	f.now = func() time.Time { return clock }
+	s3 := newFakeS3Store(t, f, srv)
+	s3.now = f.now
+	fsst, _ := newSignedFS(t, time.Now)
+	for name, st := range map[string]mpStore{"fs": fsst, "s3": s3} {
+		t.Run(name, func(t *testing.T) {
+			key := "staging/d_nolive/u_done"
+			if err := st.Put(ctx, key, 1, strings.NewReader("x")); err != nil {
+				t.Fatal(err)
+			}
+			open := "staging/d_nolive/u_open"
+			id, err := st.CreateMultipart(ctx, open)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &Reaper{Store: st, TTL: time.Hour, Now: func() time.Time { return time.Now().Add(48 * time.Hour) }}
+			stats, err := r.Run(ctx)
+			if err == nil || !strings.Contains(err.Error(), "Live") {
+				t.Fatalf("run without Live = %+v, %v; want an error", stats, err)
+			}
+			if stats.Aborted+stats.Deleted != 0 {
+				t.Fatalf("run without Live touched %+v", stats)
+			}
+			if ok, _ := st.Exists(ctx, key); !ok {
+				t.Fatal("object deleted by a reaper without Live")
+			}
+			if _, err := st.ListParts(ctx, open, id, 0); err != nil {
+				t.Fatalf("upload aborted by a reaper without Live: %v", err)
+			}
+		})
 	}
 }
 

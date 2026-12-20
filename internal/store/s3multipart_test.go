@@ -215,16 +215,17 @@ func TestS3StoreMultipartQuirks(t *testing.T) {
 	// not a transient failure.
 	f.minPart = 4
 	key := "staging/d_q/u_small"
+	small := PartPlan{Size: 3, PartSize: 2, Count: 2, Last: 1}
 	id, err := s.CreateMultipart(ctx, key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for n, body := range []string{"ab", "c"} {
-		if st := putPart(t, mustSign(t, s, key, id, n+1, int64(len(body))), strings.NewReader(body)); st != 200 {
+		if st := putPart(t, mustSign(t, s, key, id, small, n+1, int64(len(body))), strings.NewReader(body)); st != 200 {
 			t.Fatalf("part %d = %d", n+1, st)
 		}
 	}
-	err = FinishMultipart(ctx, s, key, id, PartPlan{Size: 3, PartSize: 2, Count: 2, Last: 1})
+	err = FinishMultipart(ctx, s, key, id, small)
 	if !errors.Is(err, ErrBadParts) {
 		t.Fatalf("EntityTooSmall = %v, want ErrBadParts", err)
 	}
@@ -235,7 +236,8 @@ func TestS3StoreMultipartQuirks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp, err := pub.SignPart(ctx, "staging/d_1/u_1", "up1", 3, 1234, PartURLLifetime)
+	three := PartPlan{Size: 2*MinPartSize + 1234, PartSize: MinPartSize, Count: 3, Last: 1234}
+	sp, err := pub.SignPart(ctx, "staging/d_1/u_1", "up1", three, 3, 1234, PartURLLifetime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,11 +247,32 @@ func TestS3StoreMultipartQuirks(t *testing.T) {
 		!strings.Contains(sp.URL, "X-Amz-Expires=300") || sp.Header.Get("Content-Length") != "1234" {
 		t.Fatalf("signed part = %+v", sp)
 	}
-	if _, err := pub.SignPart(ctx, "staging/d_1/u_1", "up1", 0, 1, PartURLLifetime); !errors.Is(err, ErrBadParts) {
+	if _, err := pub.SignPart(ctx, "staging/d_1/u_1", "up1", three, 0, MinPartSize, PartURLLifetime); !errors.Is(err, ErrBadParts) {
 		t.Fatalf("part 0 = %v", err)
 	}
-	if _, err := pub.SignPart(ctx, "staging/d_1/u_1", "up1", MaxParts+1, 1, PartURLLifetime); !errors.Is(err, ErrBadParts) {
-		t.Fatalf("part 10001 = %v", err)
+	if _, err := pub.SignPart(ctx, "staging/d_1/u_1", "up1", three, 4, 1, PartURLLifetime); !errors.Is(err, ErrBadParts) {
+		t.Fatalf("part beyond the plan = %v", err)
+	}
+	// An hour asked for is signed as PartURLLifetime (X-Amz-Expires=300).
+	long, err := pub.SignPart(ctx, "staging/d_1/u_1", "up1", three, 3, 1234, time.Hour)
+	if err != nil || !strings.Contains(long.URL, "X-Amz-Expires=300") || !long.Expires.Equal(sp.Expires) {
+		t.Fatalf("1 h ttl = %+v, %v", long, err)
+	}
+	// The largest plan PlanParts makes (2 GiB) signs; one byte more does not.
+	big, err := PlanParts(MaxMultipartSize, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pub.SignPart(ctx, "staging/d_1/u_1", "up1", big, big.Count, big.Last, PartURLLifetime); err != nil {
+		t.Fatalf("last part of a 2 GiB plan = %v", err)
+	}
+	big.Size, big.Last = big.Size+1, 1
+	big.Count++
+	if _, err := pub.SignPart(ctx, "staging/d_1/u_1", "up1", big, 1, big.PartSize, PartURLLifetime); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("plan of 2 GiB + 1 = %v", err)
+	}
+	if _, err := pub.SignPart(ctx, "blobs/l1/aa/bb/aabb", "up1", three, 3, 1234, PartURLLifetime); !errors.Is(err, ErrBadKey) {
+		t.Fatalf("sign outside staging = %v", err)
 	}
 
 	// Complete answering 200 with an <Error> body is a failure.
@@ -293,13 +316,13 @@ func TestS3StoreMultipartLive(t *testing.T) {
 	var off int64
 	for n := 1; n <= plan.Count; n++ {
 		ln := plan.PartLen(n)
-		if st := putPart(t, mustSign(t, s, key, id, n, ln), &patternReader{off: off, n: ln}); st != 200 {
+		if st := putPart(t, mustSign(t, s, key, id, plan, n, ln), &patternReader{off: off, n: ln}); st != 200 {
 			t.Fatalf("part %d = %d", n, st)
 		}
 		off += ln
 	}
 	// A part URL refuses another length (content-length is signed).
-	if st := putPartLen(t, mustSign(t, s, key, id, 2, 1), strings.NewReader("ab"), 2); st/100 == 2 {
+	if st := putPartLen(t, mustSign(t, s, key, id, plan, 2, 1), strings.NewReader("ab"), 2); st/100 == 2 {
 		t.Fatalf("part of the wrong length accepted: %d", st)
 	}
 	if err := FinishMultipart(ctx, s, key, id, plan); err != nil {
@@ -312,7 +335,7 @@ func TestS3StoreMultipartLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &Reaper{Store: s, TTL: time.Hour, Prefix: prefix, Now: func() time.Time { return time.Now().Add(2 * time.Hour) }}
+	r := &Reaper{Store: s, TTL: time.Hour, Prefix: prefix, Live: notLive, Now: func() time.Time { return time.Now().Add(2 * time.Hour) }}
 	stats, err := r.Run(ctx)
 	if err != nil || stats.Aborted != 1 || stats.Deleted != 1 {
 		t.Fatalf("reaper = %+v, %v", stats, err)

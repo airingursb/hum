@@ -72,10 +72,18 @@ type Reaper struct {
 	// candidates. Must be longer than the upload session (at least
 	// PartURLLifetime) so an upload still being sent is left alone.
 	TTL time.Duration
-	// Live, when set, is asked about every candidate key; true keeps it.
-	// humd should answer true for keys whose uploads row is in state 1-4
-	// and not past expires_at, so verified uploads of an open draft and
-	// content not yet archived survive. Nil means only age counts.
+	// Live is asked about every candidate key; true keeps it. humd should
+	// answer true for keys whose uploads row is in state 1-4 and not past
+	// expires_at, so verified uploads of an open draft and content not yet
+	// archived survive.
+	//
+	// It is required: Run refuses to start without it. Age alone cannot
+	// tell a leftover from an upload in use, because S3 stamps the object
+	// that CompleteMultipartUpload makes with the time the multipart upload
+	// was initiated, not when it was completed. A slow upload that took
+	// longer than TTL to send, or an object completed and still waiting for
+	// VerifyStaged, already looks older than TTL the moment it exists, and
+	// an age-only pass would delete it.
 	Live func(ctx context.Context, key string) (bool, error)
 	// Prefix limits the scan; default StagingPrefix. Must be a staging
 	// prefix.
@@ -104,6 +112,11 @@ func (r *Reaper) Run(ctx context.Context) (ReapStats, error) {
 	if r.Store == nil {
 		return stats, errors.New("store: reaper has no store")
 	}
+	if r.Live == nil {
+		// See Reaper.Live: by age alone a just-completed S3 object looks
+		// as old as its multipart upload.
+		return stats, errors.New("store: reaper has no Live check; age alone would delete uploads still in use")
+	}
 	if r.TTL < PartURLLifetime {
 		return stats, fmt.Errorf("store: reaper TTL %s shorter than a part URL (%s)", r.TTL, PartURLLifetime)
 	}
@@ -125,12 +138,7 @@ func (r *Reaper) Run(ctx context.Context) (ReapStats, error) {
 	cutoff := now().Add(-r.TTL)
 	budget := func() bool { return stats.Aborted+stats.Deleted < limit }
 
-	keep := func(key string) (bool, error) {
-		if r.Live == nil {
-			return false, nil
-		}
-		return r.Live(ctx, key)
-	}
+	keep := func(key string) (bool, error) { return r.Live(ctx, key) }
 
 	var km, im string
 	for budget() {
