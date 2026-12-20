@@ -393,9 +393,19 @@ func resolvesInside(rel, target string, lookup func(p string) (string, bool, err
 	return true, nil
 }
 
+// followReadlink reads a link; tests replace it to make it fail.
+var followReadlink = os.Readlink
+
 // checkLinks resolves every link of final through the links of final
 // (targets for the ones being written, the disk for the others) and refuses
 // the tree if any of them leaves the directory (proposal 4.3).
+//
+// A name on the way that folds (case and Unicode normalization, foldName)
+// to the name of a link is taken as that link even when the bytes differ:
+// on a file system that folds names, D/x is d/x. This holds whatever the
+// probe of dir said, since folding can be set per directory (ext4 casefold)
+// and dir's own answer does not cover its subdirectories; the cost is
+// refusing a rare tree with a link and a directory one fold apart.
 func (f *follower) checkLinks(final map[string]followFile, targets map[string]string) error {
 	links := map[string]string{}
 	for rel, ff := range final {
@@ -409,13 +419,47 @@ func (f *follower) checkLinks(final map[string]followFile, targets map[string]st
 		if ok, err := checkParents(f.dir, rel); err != nil || !ok {
 			continue // not placed (yet): resolution does not go through it
 		}
-		if t, err := os.Readlink(filepath.Join(f.dir, filepath.FromSlash(rel))); err == nil {
-			links[rel] = t
+		p := filepath.Join(f.dir, filepath.FromSlash(rel))
+		fi, err := os.Lstat(p)
+		switch {
+		case errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR):
+			continue // not placed (skipped)
+		case err != nil:
+			return localError(apierr.Internal, err.Error())
+		case fi.Mode()&os.ModeSymlink == 0:
+			continue // something else in the way; apply decides about it
 		}
+		t, err := followReadlink(p)
+		if err != nil {
+			// a link that cannot be read cannot be checked: refuse, as if
+			// it left the directory
+			return localError(apierr.InvalidPath,
+				fmt.Sprintf("%s: reading the link: %v; hum follow cannot check where the links of main resolve and does not place them", rel, err))
+		}
+		links[rel] = t
+	}
+	caser := cases.Fold()
+	folded := map[string][]string{} // folded name -> links with it
+	for rel := range links {
+		k := foldName(caser, rel)
+		folded[k] = append(folded[k], rel)
 	}
 	lookup := func(p string) (string, bool, error) {
-		t, ok := links[p]
-		return t, ok, nil
+		if t, ok := links[p]; ok {
+			return t, true, nil
+		}
+		same := folded[foldName(caser, p)]
+		if len(same) == 0 {
+			return "", false, nil
+		}
+		t := links[same[0]]
+		for _, o := range same[1:] {
+			if links[o] != t {
+				sort.Strings(same)
+				return "", false, fmt.Errorf("%s may be any of the links %s, which differ", p, strings.Join(same, ", "))
+			}
+		}
+		return t, true, nil
 	}
 	rels := make([]string, 0, len(links))
 	for rel := range links {
@@ -423,11 +467,15 @@ func (f *follower) checkLinks(final map[string]followFile, targets map[string]st
 	}
 	sort.Strings(rels)
 	for _, rel := range rels {
-		ok, _ := resolvesInside(rel, links[rel], lookup)
+		ok, err := resolvesInside(rel, links[rel], lookup)
 		if !ok {
+			why := ""
+			if err != nil {
+				why = ": " + err.Error()
+			}
 			return localError(apierr.InvalidPath,
-				fmt.Sprintf("%s is a link to %q, which resolves outside the followed directory %s (through the links of main); hum follow does not place it",
-					rel, links[rel], f.dir))
+				fmt.Sprintf("%s is a link to %q, which resolves outside the followed directory %s (through the links of main, names compared as a case- and normalization-insensitive file system would)%s; hum follow does not place it",
+					rel, links[rel], f.dir, why))
 		}
 	}
 	return nil
@@ -446,9 +494,9 @@ func (f *follower) linkInsideOnDisk(rel, target string) (bool, error) {
 		case fi.Mode()&os.ModeSymlink == 0:
 			return "", false, nil
 		}
-		t, err := os.Readlink(filepath.Join(f.dir, filepath.FromSlash(p)))
+		t, err := followReadlink(filepath.Join(f.dir, filepath.FromSlash(p)))
 		if err != nil {
-			return "", false, localError(apierr.Internal, err.Error())
+			return "", false, localError(apierr.InvalidPath, fmt.Sprintf("%s: reading the link: %v", p, err))
 		}
 		return t, true, nil
 	})
@@ -558,14 +606,6 @@ func (f *follower) apply(ctx context.Context, target int64, final, want map[stri
 		return err
 	}
 
-	// Remember the batch (and the token of temporary names) before the
-	// first write.
-	f.st.Pending = &followPending{Target: target, Paths: plan}
-	f.recordToken()
-	if err := f.save(); err != nil {
-		return err
-	}
-
 	// Bytes already on disk that the writes can reuse: files that stay,
 	// checked again when copied. Files about to go are moved aside first.
 	writeSet := map[string]bool{}
@@ -600,6 +640,15 @@ func (f *follower) apply(ctx context.Context, target int64, final, want map[stri
 		return err
 	}
 	if err := f.checkLinks(final, targets); err != nil {
+		return err
+	}
+
+	// Remember the batch (and the token of temporary names) before the
+	// first write, and only then: a batch refused above wrote nothing, and
+	// its paths must not count as hum's at the next start.
+	f.st.Pending = &followPending{Target: target, Paths: plan}
+	f.recordToken()
+	if err := f.save(); err != nil {
 		return err
 	}
 
@@ -689,16 +738,102 @@ func (f *follower) apply(ctx context.Context, target int64, final, want map[stri
 	}
 
 	// Then the links, all checked above and each checked again on disk.
+	// One placed early can resolve differently once a later one is there
+	// (on a file system that folds names, D/x is the later d/x), so when
+	// they are all placed every link is resolved by the file system itself.
+	var placed []string
+	var placeErr error
 	for _, rel := range linkWrites {
 		t, ok := targets[rel]
 		if !ok {
 			continue // skipped
 		}
-		if err := f.place(rel, want[rel], strings.NewReader(t), -1); err != nil {
-			return err
+		if placeErr = f.place(rel, want[rel], strings.NewReader(t), -1); placeErr != nil {
+			break
+		}
+		placed = append(placed, rel)
+	}
+	if err := f.verifyLinks(final, placed); err != nil {
+		return err
+	}
+	return placeErr
+}
+
+// verifyLinks resolves every link of final now on disk with the file
+// system (filepath.EvalSymlinks) once the links of a batch are placed, and
+// requires each to stay inside dir. If one does not, the links placed in
+// this batch (placed) are removed again and the update stops. A link that
+// does not resolve yet (its target is missing) is walked through the links
+// on disk instead.
+func (f *follower) verifyLinks(final map[string]followFile, placed []string) error {
+	if len(placed) == 0 {
+		return nil
+	}
+	root, err := filepath.EvalSymlinks(f.dir)
+	if err != nil {
+		return f.rollbackLinks(placed, localError(apierr.Internal, err.Error()))
+	}
+	rels := make([]string, 0, len(final))
+	for rel, ff := range final {
+		if ff.Type == "symlink" {
+			rels = append(rels, rel)
+		}
+	}
+	sort.Strings(rels)
+	for _, rel := range rels {
+		if ok, err := checkParents(f.dir, rel); err != nil {
+			return f.rollbackLinks(placed, err)
+		} else if !ok {
+			continue
+		}
+		p := filepath.Join(f.dir, filepath.FromSlash(rel))
+		fi, err := os.Lstat(p)
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			continue // not placed (skipped)
+		}
+		target, err := followReadlink(p)
+		if err != nil {
+			return f.rollbackLinks(placed, localError(apierr.InvalidPath,
+				fmt.Sprintf("%s: reading the link: %v; hum follow does not place links it cannot check", rel, err)))
+		}
+		res, err := filepath.EvalSymlinks(p)
+		in := err == nil && inside(root, res)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			// dangling: nothing to resolve past the missing name yet
+			if in, err = f.linkInsideOnDisk(rel, target); err != nil {
+				return f.rollbackLinks(placed, err)
+			}
+			res = "dangling"
+		}
+		if !in {
+			if err != nil {
+				res = err.Error()
+			}
+			return f.rollbackLinks(placed, localError(apierr.InvalidPath,
+				fmt.Sprintf("%s is a link to %q, which the file system of %s resolves outside it (%s); the links of this update are removed again",
+					rel, target, f.dir, res)))
 		}
 	}
 	return nil
+}
+
+// rollbackLinks removes the links placed in this batch and returns cause.
+func (f *follower) rollbackLinks(placed []string, cause error) error {
+	for _, rel := range placed {
+		if ok, err := checkParents(f.dir, rel); err != nil || !ok {
+			continue
+		}
+		p := filepath.Join(f.dir, filepath.FromSlash(rel))
+		if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		if err := os.Remove(p); err != nil {
+			f.warn("%s: could not remove the link again: %v", rel, err)
+			continue
+		}
+		f.removeEmptyParents(rel)
+	}
+	return cause
 }
 
 func groupByBlob(rels []string, want map[string]followFile) (map[string][]string, []string) {
