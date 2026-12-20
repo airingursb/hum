@@ -1,6 +1,7 @@
 package api
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/airingursb/hum/internal/apierr"
@@ -121,4 +122,51 @@ func TestDiffUnified(t *testing.T) {
 		t.Fatalf("GET /diff unified: %d %s", r.status, r.body)
 	}
 	h.do("GET", "/api/v1/drafts/"+draftID+"/diff?format=patch", secretReadOnly, "", nil).errObj(t, 400, apierr.InvalidArgument)
+}
+
+// Unified text stops at MaxUnifiedBytes, and a file core calls text but
+// that isn't valid UTF-8 gets none (#60).
+func TestDiffUnifiedLimits(t *testing.T) {
+	h := newHarness(t)
+	big := strings.Repeat("x\n", MaxUnifiedBytes/9) // each renders as a bit over a third of the bound
+	var entries []core.DiffEntry
+	newSide := map[string]core.FileResult{}
+	for i, p := range []string{"/hum/1.txt", "/hum/2.txt", "/hum/3.txt", "/hum/4.txt"} {
+		b := hashOf(byte(10 + i))
+		entries = append(entries, core.DiffEntry{Path: p, Op: core.OpAdd, NewBlob: &b, NewMode: core.ModeFile})
+		newSide[p] = core.FileResult{Exists: true, IsText: true, Content: []byte(big)}
+	}
+	latin1 := hashOf(20)
+	entries = append(entries, core.DiffEntry{Path: "/hum/latin1.txt", Op: core.OpAdd, NewBlob: &latin1, NewMode: core.ModeFile})
+	newSide["/hum/latin1.txt"] = core.FileResult{Exists: true, IsText: true, Content: []byte("caf\xe9\n")}
+	h.core.draftDiff = func(c core.Caller, req core.DraftDiffRequest) (core.DiffResult, error) {
+		return core.DiffResult{From: core.ResolvedVersion{Ref: "main", Seq: 1}, To: core.ResolvedVersion{DraftID: draftID, DraftRev: 1}, Entries: entries}, nil
+	}
+	h.core.readFiles = func(c core.Caller, req core.ReadFilesRequest) (core.ReadFilesResult, error) {
+		var out core.ReadFilesResult
+		for _, f := range req.Files {
+			r := newSide[f.Path]
+			r.Path, r.Size = f.Path, int64(len(r.Content))
+			out.Files = append(out.Files, r)
+		}
+		return out, nil
+	}
+	r := h.do("GET", "/api/v1/drafts/"+draftID+"/diff?format=unified", secretReadOnly, "", nil)
+	if r.status != 200 {
+		t.Fatalf("diff: %d %.300s", r.status, r.body)
+	}
+	total, with := 0, []string{}
+	for _, e := range r.json(t)["entries"].([]any) {
+		e := e.(map[string]any)
+		if u, ok := e["unified"].(string); ok {
+			total += len(u)
+			with = append(with, e["path"].(string))
+		}
+	}
+	if total > MaxUnifiedBytes {
+		t.Errorf("unified text %d bytes, over %d", total, MaxUnifiedBytes)
+	}
+	if strings.Join(with, ",") != "/hum/1.txt,/hum/2.txt" {
+		t.Errorf("entries with unified text: %v, want the first two only", with)
+	}
 }

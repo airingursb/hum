@@ -1,10 +1,13 @@
 package main
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/client/clienttest"
@@ -98,6 +101,48 @@ func TestKeyCreateUsage(t *testing.T) {
 	r := run(t, srv, nil, "", "key", "create", "--paths", "/elsewhere/")
 	if r.code != apierr.ExitAuth || r.errCode(t) != "PATH_FORBIDDEN" {
 		t.Fatalf("forbidden: exit %d: %s", r.code, r.stdout)
+	}
+}
+
+// --ttl is capped at 36500 days, the server's expires_in cap, so a large
+// day count cannot overflow time.Duration into a short TTL (issue #150).
+func TestKeyCreateTTLCap(t *testing.T) {
+	srv := clienttest.New(nil)
+	defer srv.Close()
+
+	// Exactly the cap, in days and in hours: sent as 3153600000 seconds.
+	for _, ttl := range []string{"36500d", "876000h"} {
+		r := run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--ttl", ttl)
+		if r.code != 0 {
+			t.Fatalf("--ttl %s: exit %d: %s", ttl, r.code, r.stdout)
+		}
+		if body := srv.Requests()[len(srv.Requests())-1].Body; !strings.Contains(body, `"expires_in":3153600000`) {
+			t.Fatalf("--ttl %s: body %s", ttl, body)
+		}
+	}
+
+	// One past the cap, the first day count that overflowed before
+	// (106752d), and MaxInt64 days: usage errors, nothing sent.
+	n := len(srv.Requests())
+	for _, ttl := range []string{"36501d", "876001h", "106752d", strconv.Itoa(math.MaxInt64) + "d", "2562047h"} {
+		r := run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--ttl", ttl)
+		if r.code != apierr.ExitUsage || r.errCode(t) != "INVALID_ARGUMENT" {
+			t.Fatalf("--ttl %s: exit %d: %s", ttl, r.code, r.stdout)
+		}
+	}
+	if len(srv.Requests()) != n {
+		t.Fatalf("over-cap --ttl reached the server: %+v", srv.Requests()[n:])
+	}
+}
+
+func TestParseTTLNoOverflow(t *testing.T) {
+	if d, err := parseTTL("36500d"); err != nil || d != 36500*24*time.Hour {
+		t.Fatalf("36500d: %v %v", d, err)
+	}
+	for _, s := range []string{"36501d", "106752d", strconv.Itoa(math.MaxInt64) + "d"} {
+		if d, err := parseTTL(s); err == nil {
+			t.Fatalf("%s: got %v, want an error", s, d)
+		}
 	}
 }
 
