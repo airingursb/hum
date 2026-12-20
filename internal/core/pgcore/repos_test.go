@@ -74,6 +74,10 @@ func TestCreateRepoExportRemote(t *testing.T) {
 		"bad-scheme":  "http://host/x.git#secret",
 		"dotdot":      "/srv/git/../secret",
 		"newline":     "https://host/x.git\nsecret",
+		"ssh-query":   "ssh://git@host/x.git?token=secret",
+		"scp-query":   "git@host:x.git?token=secret",
+		"ssh-frag":    "ssh://git@host/x.git#secret",
+		"https-frag":  "https://host/x.git#secret",
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := e.svc.CreateRepo(e.ctx, e.admin, core.CreateRepoRequest{Name: name, ExportRemote: remote})

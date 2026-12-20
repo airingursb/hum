@@ -50,6 +50,15 @@ func Validate(remote string, allowSSH bool) error {
 	if strings.HasPrefix(remote, "-") || strings.ContainsAny(remote, "\x00\n\r\t ") {
 		return bad("contains forbidden characters")
 	}
+	// A query or fragment often carries a token, and the address ends up in
+	// import logs, errors and repos.export_remote / remote_url (issues #120,
+	// #155). Refused in every form: server path, user@host:path, https and
+	// ssh URLs. ContainsAny also catches a bare trailing "?" or "#", which
+	// url.Parse leaves no trace of. A URL that also has user info is left to
+	// the scheme checks below, so it still gets the credentials message.
+	if strings.ContainsAny(remote, "?#") && !hasUserInfo(remote) {
+		return errQueryOrFragment()
+	}
 	if strings.HasPrefix(remote, "/") {
 		for _, seg := range strings.Split(remote, "/") {
 			if seg == ".." {
@@ -73,14 +82,9 @@ func Validate(remote string, allowSSH bool) error {
 		if u.User != nil {
 			return bad("must not carry credentials; configure them on the server")
 		}
-		// A query or fragment often carries a token, and the address ends up
-		// in import logs, errors and repos.remote_url (issue #120). The
-		// message never repeats the address. ContainsAny also catches a bare
-		// trailing "#", which url.Parse leaves no trace of.
 		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" ||
 			strings.ContainsAny(remote, "?#") {
-			return &core.Error{Code: apierr.InvalidArgument,
-				Message: "remote URL must not have a query string or fragment"}
+			return errQueryOrFragment()
 		}
 	case "ssh":
 		if !allowSSH {
@@ -89,8 +93,25 @@ func Validate(remote string, allowSSH bool) error {
 		if _, hasPw := u.User.Password(); hasPw {
 			return bad("must not carry credentials; configure them on the server")
 		}
+		if strings.ContainsAny(remote, "?#") {
+			return errQueryOrFragment()
+		}
 	default:
 		return bad("scheme " + strconv.Quote(u.Scheme) + " is not allowed")
 	}
 	return nil
+}
+
+// errQueryOrFragment never repeats the address: the query or fragment is the
+// part likely to hold a secret.
+func errQueryOrFragment() error {
+	return &core.Error{Code: apierr.InvalidArgument,
+		Message: "remote URL must not have a query string or fragment"}
+}
+
+// hasUserInfo reports whether remote parses as a URL with a host and user
+// info, such as https://user@host/x or ssh://git@host/x.
+func hasUserInfo(remote string) bool {
+	u, err := url.Parse(remote)
+	return err == nil && u.Host != "" && u.User != nil
 }
