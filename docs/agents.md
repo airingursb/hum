@@ -67,6 +67,20 @@ scripts/hum-write-changed.sh --prefix /hum/ && hum submit
 
 `hum write` 能写 100 MB 以内的文件（#93），1 MB 以上的会先上传再写进草稿。
 
+### 后台程序一次写完（`hum commit`，v0.2）
+
+不想管草稿的程序（定时建档、回写结果）用一条命令写完并合入，服务端建临时草稿、写、合一次做完（`POST /commit`，设计稿 7.8，D45）：
+
+```sh
+hum commit -m "kb: register design doc for HUM-12" --idempotency-key "kb-indexer:wq_88213" \
+  /kb/topics/foo/owners.json=./owners.json --rm /kb/topics/foo/old.md
+```
+
+- 同一件事重试用同一个 `--idempotency-key`：服务端在写和合之间重启过也只合一次。
+- 每个文件不超过 1 MB（内容内联发出去）；更大的走开草稿、`hum write`、`hum submit`。
+- 合不上默认留下临时草稿，`hum draft list --kind commit` 能看到，照常 `hum conflicts`、`hum resolve`、`hum submit`；加 `--abandon-on-conflict` 就直接放弃。
+- 内容没变时返回 `unchanged: true`，主线不动。
+
 ## 四、常见错误怎么处理
 
 | 错误码 | 什么意思 | 怎么办 |

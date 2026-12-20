@@ -35,7 +35,8 @@ func (d *dropComplete) Complete(ctx context.Context, scope []byte, lease time.Ti
 // A retry with the same Idempotency-Key after that crash replays the first
 // reply byte for byte, and the write happened once: for POST /webhooks,
 // /imports and /exports (stored by internal/store) as for POST /repos
-// (stored by core). POST /keys (core) and POST /webhooks (store) carry a
+// (stored by core), and for POST /commit (core, in the merge's
+// transaction). POST /keys (core) and POST /webhooks (store) carry a
 // secret: their record holds the reply without it, so the retry answers
 // 409 SECRET_NOT_REPLAYABLE with the id the first request created (D40).
 func TestReplayAfterCrashBeforeReply(t *testing.T) {
@@ -97,6 +98,9 @@ func TestReplayAfterCrashBeforeReply(t *testing.T) {
 			obj:  "key", id: "key_id", detail: "key_id"},
 		{path: "/imports", table: "bridge_jobs", status: http.StatusAccepted, body: map[string]any{"repo": "kb", "remote_url": src}},
 		{path: "/exports", table: "bridge_jobs", status: http.StatusAccepted, body: map[string]any{"repo": "kb", "remote": remote}},
+		// POST /commit (D45): core stores the reply in the merge's transaction
+		{path: "/commit", table: "changesets", status: http.StatusOK,
+			body: map[string]any{"message": "kb: crash window", "changes": []map[string]any{{"path": "/kb/crash.md", "op": "add", "content_b64": "eAo="}}}},
 	} {
 		before := count(c.table)
 		key := "crash" + c.path

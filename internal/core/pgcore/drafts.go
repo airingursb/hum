@@ -652,7 +652,7 @@ func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, hs [
 // ---------- write changes ----------
 
 func (s *Service) WriteChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest) (core.WriteChangesResult, error) {
-	r, err := s.writeChanges(ctx, c, req)
+	r, err := s.writeChanges(ctx, c, req, false)
 	if err != nil {
 		s.auditDenied(ctx, c, "draft.changes", "draft/"+req.DraftID, req.Idem, err)
 	}
@@ -665,7 +665,10 @@ type pendingFile struct {
 	resolve bool
 }
 
-func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest) (core.WriteChangesResult, error) {
+// writeChanges with quiet set is the write step of POST /commit (D45): no
+// draft.revised or draft.state_changed and no audit row of its own; the
+// merge that follows records "commit".
+func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.WriteChangesRequest, quiet bool) (core.WriteChangesResult, error) {
 	var res core.WriteChangesResult
 	if len(req.Changes) == 0 {
 		return res, cerr(apierr.InvalidArgument, "no changes")
@@ -883,6 +886,9 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 			return err
 		}
 		res = core.WriteChangesResult{DraftID: d.id, Rev: rev, State: state, Changed: changed, Active: active, AutoMerged: fr.auto}
+		if quiet {
+			return saveIdem(ctx, tx, req.Idem, res, nil)
+		}
 		if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftRevised, refID: d.refID, draftID: d.id, paths: paths,
 			payload: map[string]any{"draft_id": d.id, "rev": rev, "kind": wRevKind(core.RevChanges), "paths": paths}}); err != nil {
 			return err

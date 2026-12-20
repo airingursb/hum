@@ -51,6 +51,7 @@ type fakeCore struct {
 	openDraft    func(core.Caller, core.OpenDraftRequest) (core.OpenDraftResult, error)
 	writeChanges func(core.Caller, core.WriteChangesRequest) (core.WriteChangesResult, error)
 	merge        func(core.Caller, core.MergeRequest) (core.MergeResult, error)
+	commit       func(core.Caller, core.CommitRequest) (core.CommitResult, error)
 	readFiles    func(core.Caller, core.ReadFilesRequest) (core.ReadFilesResult, error)
 	getDraft     func(core.Caller, string) (core.Draft, error)
 	createRepo   func(core.Caller, core.CreateRepoRequest) (core.Repo, error)
@@ -135,6 +136,11 @@ func (f *fakeCore) WriteChanges(_ context.Context, c core.Caller, req core.Write
 func (f *fakeCore) Merge(_ context.Context, c core.Caller, req core.MergeRequest) (core.MergeResult, error) {
 	f.record("Merge", req.Idem)
 	return f.merge(c, req)
+}
+
+func (f *fakeCore) Commit(_ context.Context, c core.Caller, req core.CommitRequest) (core.CommitResult, error) {
+	f.record("Commit", req.Idem)
+	return f.commit(c, req)
 }
 
 func (f *fakeCore) ReadFiles(_ context.Context, c core.Caller, req core.ReadFilesRequest) (core.ReadFilesResult, error) {

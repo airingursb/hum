@@ -63,6 +63,7 @@ type draft struct {
 	// closed is when the draft was abandoned, "" while live.
 	closed    string
 	mergedSeq int64
+	kind      string // "commit" for POST /commit's temporary drafts, "" = draft
 }
 
 // live reports whether the draft can still be written to.
@@ -369,6 +370,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.issueKey(w, body)
 	case (r.Method == "GET" || r.Method == "DELETE") && (path == "/keys" || strings.HasPrefix(path, "/keys/")):
 		s.keysRoute(w, r, path)
+	case r.Method == "POST" && path == "/commit":
+		s.commit(w, body)
 	case r.Method == "POST" && path == "/drafts":
 		s.openDraft(w, body)
 	case r.Method == "GET" && path == "/drafts":
@@ -629,7 +632,11 @@ func (s *Server) draftListJSON(d *draft) map[string]any {
 	if d.state == "merged" {
 		merged = d.mergedSeq
 	}
-	return map[string]any{"draft_id": d.id, "ref": "main", "state": d.state, "rev": d.rev,
+	kind := d.kind
+	if kind == "" {
+		kind = "draft"
+	}
+	return map[string]any{"draft_id": d.id, "kind": kind, "ref": "main", "state": d.state, "rev": d.rev,
 		"base":  map[string]any{"ref": "main", "seq": d.baseSeq, "requested": "main", "stacked_on": nil, "stacked_on_rev": nil},
 		"title": d.title, "ticket": nil, "owner": "user:tester", "by": provenance(), "paths": d.paths,
 		"conflicts": len(d.conflicts), "merged_seq": merged, "merged_unchanged": false,

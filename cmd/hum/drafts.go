@@ -19,6 +19,7 @@ func (a *app) draftList(ctx context.Context, cmd string, args []string) error {
 	fs.Var(&states, "state", "states to list, comma separated (open, conflicted, merged, abandoned, expired); default the live ones")
 	owner := fs.String("owner", "", "principal whose drafts to list, like user:alice; default your own")
 	prefix := fs.String("prefix", "", "only drafts whose paths touch this path or prefix")
+	kind := fs.String("kind", "", "draft or commit (temporary drafts of hum commit); default drafts plus unfinished temporary ones")
 	limit := fs.Int("limit", 0, "drafts per page (server default 100)")
 	cursor := fs.String("cursor", "", "cursor from next_cursor")
 	jsonl := fs.Bool("jsonl", false, "one draft per line, following every page")
@@ -34,11 +35,14 @@ func (a *app) draftList(ctx context.Context, cmd string, args []string) error {
 			return err
 		}
 	}
+	if *kind != "" && *kind != "draft" && *kind != "commit" {
+		return usagef(cmd, "--kind is draft or commit")
+	}
 	c, err := a.client(g)
 	if err != nil {
 		return err
 	}
-	req := client.ListDraftsRequest{Owner: *owner, States: states, Prefix: *prefix, Limit: *limit, Cursor: *cursor}
+	req := client.ListDraftsRequest{Owner: *owner, States: states, Prefix: *prefix, Kind: *kind, Limit: *limit, Cursor: *cursor}
 	if *jsonl {
 		for {
 			page, err := c.ListDrafts(ctx, req)

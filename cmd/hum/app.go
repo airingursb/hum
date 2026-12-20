@@ -29,7 +29,7 @@ Usage:
   hum retention show <path> [--ref R]
   hum resolve-git [<repo>] <git sha> [--repo R]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
-  hum draft list [--state S,...] [--owner P] [--prefix P] [--limit N] [--cursor C] [--jsonl]
+  hum draft list [--state S,...] [--owner P] [--prefix P] [--kind draft|commit] [--limit N] [--cursor C] [--jsonl]
   hum draft show [<draft>]
   hum draft scope [<draft>] [--add <p>,...] [--remove <p>,...] [--rev N]
   hum draft abandon [<draft>] [--reason R]     (also: hum abandon)
@@ -41,6 +41,8 @@ Usage:
   hum sync [<draft>] [--to main@N] [--rev N]   (no workspace: moves the draft's base)
   hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
   hum submit [<draft>] [--rev N]
+  hum commit -m msg <path>=<file>... [--rm <path>]... [--base main@N] [--ticket T] [--abandon-on-conflict]
+                                               (open, write and merge in one request; files up to 1 MB)
   hum auth set [--server URL] [--key-file FILE] [--output json|human]
   hum auth status                              (also: hum whoami)
   hum key create --paths <p>[,<p>...] [--ops read,write,...|--can-merge=false] [--ttl 12h]
@@ -169,6 +171,7 @@ var commands = map[string]command{
 	"abandon":       {"abandon", (*app).abandon},
 	"write":         {"write", (*app).write},
 	"submit":        {"submit", (*app).submit},
+	"commit":        {"commit", (*app).commit},
 	"sync":          {"sync", (*app).sync},
 	"resolve":       {"resolve", (*app).resolve},
 	"rm":            {"rm", (*app).rm},
@@ -209,7 +212,7 @@ var commands = map[string]command{
 // write may post its changes a second time, under client.RetryKey of the
 // key, after uploading content the server said was missing.)
 var writeCommands = map[string]bool{
-	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true,
+	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true, "commit": true,
 	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,
 	"draft scope": true, "draft restore": true, "mv": true, "repo create": true,
 	"import-git": true, "export-git": true, "webhook add": true, "webhook rm": true,

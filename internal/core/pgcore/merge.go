@@ -270,17 +270,42 @@ type mergeInput struct {
 	configs  map[int16]*core.HumConfig // repos whose .hum/merge.yaml the draft changes (nil = deleted)
 	message  string
 	frozenOK bool
+	commit   *commitMode // POST /commit merging its temporary draft; nil otherwise
+}
+
+// commitMode changes what a merge of POST /commit's temporary draft leaves
+// behind (D45): the result also carries the draft id, the audit action is
+// "commit", draft.state_changed is not sent on success, and a conflict
+// either keeps the draft (draft.conflict only) or abandons it.
+type commitMode struct {
+	abandon bool   // on_conflict: abandon
+	message string // the request's message, used for the changeset
+}
+
+// reply is what the idempotency record stores for a successful merge.
+func (in *mergeInput) reply(r core.MergeResult) any {
+	if in.commit != nil {
+		return core.CommitResult{MergeResult: r, DraftID: in.d.id}
+	}
+	return r
+}
+
+func (in *mergeInput) auditAction() string {
+	if in.commit != nil {
+		return "commit"
+	}
+	return "draft.merge"
 }
 
 func (s *Service) Merge(ctx context.Context, c core.Caller, req core.MergeRequest) (core.MergeResult, error) {
-	r, err := s.merge(ctx, c, req)
+	r, err := s.merge(ctx, c, req, nil)
 	if err != nil {
 		s.auditDenied(ctx, c, "draft.merge", "draft/"+req.DraftID, req.Idem, err)
 	}
 	return r, err
 }
 
-func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeRequest) (core.MergeResult, error) {
+func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeRequest, cm *commitMode) (core.MergeResult, error) {
 	var res core.MergeResult
 	if !hasOp(c, core.OpMerge) {
 		d := auth.CheckOp(scopeOf(c), auth.OpMerge)
@@ -334,7 +359,7 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	if head.Frozen {
 		return res, cerrf(apierr.Frozen, "main is frozen: %s", head.Reason)
 	}
-	in := mergeInput{d: d, overlay: ov}
+	in := mergeInput{d: d, overlay: ov, commit: cm}
 	if in.repos, err = s.loadRepos(ctx, s.pool); err != nil {
 		return res, err
 	}
@@ -353,6 +378,9 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 		var m *string
 		_ = s.pool.QueryRow(ctx, `SELECT message FROM draft_revisions WHERE draft_id = $1 AND message IS NOT NULL AND message <> '' ORDER BY rev DESC LIMIT 1`, d.id).Scan(&m)
 		in.message = normMessage(strOr(m))
+	}
+	if cm != nil && normMessage(cm.message) != "" {
+		in.message = normMessage(cm.message)
 	}
 	if in.message == "" {
 		in.message = "merge draft " + d.id
@@ -542,6 +570,14 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 	now := s.now()
 	det := &core.ConflictDetails{DraftID: in.d.id, Rev: in.d.rev, BaseSeq: in.d.baseSeq, Against: "main@" + strconv.FormatInt(h, 10), Conflicts: cs}
 	next := []string{"hum conflicts " + in.d.id, "hum sync " + in.d.id}
+	abandon := in.commit != nil && in.commit.abandon
+	newState := core.DraftConflicted
+	if abandon {
+		newState, next = core.DraftAbandoned, nil
+	}
+	if in.commit != nil {
+		det.DraftState = newState
+	}
 	cerrv := withDetails(cerrf(apierr.MergeConflict, "%d file(s) conflict with main@%d", len(cs), h), det)
 	cerrv.Next = next
 	ids := map[string]int64{}
@@ -551,7 +587,11 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 		paths = append(paths, x.Path)
 	}
 	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
-		tag, err := tx.Exec(ctx, `UPDATE drafts SET state = 4, updated_at = $3 WHERE draft_id = $1 AND rev = $2 AND state IN (1, 4)`, in.d.id, in.d.rev, now)
+		sql := `UPDATE drafts SET state = 4, updated_at = $3 WHERE draft_id = $1 AND rev = $2 AND state IN (1, 4)`
+		if abandon {
+			sql = `UPDATE drafts SET state = 6, closed_at = $3, updated_at = $3 WHERE draft_id = $1 AND rev = $2 AND state = 1`
+		}
+		tag, err := tx.Exec(ctx, sql, in.d.id, in.d.rev, now)
 		if err != nil {
 			return internal(err, "mark draft conflicted")
 		}
@@ -561,20 +601,24 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 		if err := writeConflicts(ctx, tx, in.d.id, in.d.rev, det.Against, cs, ids, targetModes, now); err != nil {
 			return err
 		}
-		if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftConflict, refID: mainRefID, seq: h, draftID: in.d.id, paths: paths,
-			payload: map[string]any{"conflict": wConflicts(*det), "next": next}}); err != nil {
-			return err
+		// D45: a kept temporary draft announces only the conflict, an
+		// abandoned one only its state.
+		if !abandon {
+			if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftConflict, refID: mainRefID, seq: h, draftID: in.d.id, paths: paths,
+				payload: map[string]any{"conflict": wConflicts(*det), "next": next}}); err != nil {
+				return err
+			}
 		}
-		if in.d.state != core.DraftConflicted {
+		if in.d.state != newState && (in.commit == nil || abandon) {
 			if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftStateChanged, refID: mainRefID, draftID: in.d.id, paths: paths,
-				payload: draftStatePayload(in.d.id, in.d.state, core.DraftConflicted, 0, false)}); err != nil {
+				payload: draftStatePayload(in.d.id, in.d.state, newState, 0, false)}); err != nil {
 				return err
 			}
 		}
 		if err := saveIdem(ctx, tx, req.Idem, nil, cerrv); err != nil {
 			return err
 		}
-		a := auditFor(c, now, "draft.merge", "draft/"+in.d.id, req.Idem)
+		a := auditFor(c, now, in.auditAction(), "draft/"+in.d.id, req.Idem)
 		a.Result, a.ErrorCode = core.AuditDenied, string(apierr.MergeConflict)
 		a.Detail = map[string]any{"against": det.Against, "conflicts": len(cs)}
 		_, err = appendAudit(ctx, tx, a)
@@ -604,10 +648,10 @@ func (s *Service) closeUnchanged(ctx context.Context, c core.Caller, req core.Me
 			payload: draftStatePayload(in.d.id, in.d.state, core.DraftMerged, h, true)}); err != nil {
 			return err
 		}
-		if err := saveIdem(ctx, tx, req.Idem, res, nil); err != nil {
+		if err := saveIdem(ctx, tx, req.Idem, in.reply(res), nil); err != nil {
 			return err
 		}
-		a := auditFor(c, now, "draft.merge", "main@"+strconv.FormatInt(h, 10), req.Idem)
+		a := auditFor(c, now, in.auditAction(), "main@"+strconv.FormatInt(h, 10), req.Idem)
 		a.Result = core.AuditUnchanged
 		a.Detail = map[string]any{"draft": in.d.id, "rev": in.d.rev, "unchanged": true}
 		_, err = appendAudit(ctx, tx, a)
@@ -700,14 +744,16 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 				"files": wChangesetFiles(evFiles), "files_truncated": trunc, "auto_merged": wAutoMergedList(auto)}}); err != nil {
 			return err
 		}
-		if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftStateChanged, refID: mainRefID, seq: seq, draftID: in.d.id, paths: paths,
-			payload: draftStatePayload(in.d.id, in.d.state, core.DraftMerged, seq, false)}); err != nil {
+		if in.commit == nil { // D45: POST /commit announces only changeset.merged
+			if err := s.emit(ctx, tx, st, c, now, outboxEvent{typ: core.EventDraftStateChanged, refID: mainRefID, seq: seq, draftID: in.d.id, paths: paths,
+				payload: draftStatePayload(in.d.id, in.d.state, core.DraftMerged, seq, false)}); err != nil {
+				return err
+			}
+		}
+		if err := saveIdem(ctx, tx, req.Idem, in.reply(*res), nil); err != nil {
 			return err
 		}
-		if err := saveIdem(ctx, tx, req.Idem, *res, nil); err != nil {
-			return err
-		}
-		a := auditFor(c, now, "draft.merge", "main@"+strconv.FormatInt(seq, 10), req.Idem)
+		a := auditFor(c, now, in.auditAction(), "main@"+strconv.FormatInt(seq, 10), req.Idem)
 		a.Detail = map[string]any{"draft": in.d.id, "rev": in.d.rev, "files": len(files), "hash": wHash(cs.Hash)}
 		_, err = appendAudit(ctx, tx, a)
 		return err
