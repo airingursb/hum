@@ -47,6 +47,9 @@ func TestNewBlobNeedsAnUploadToThisDraft(t *testing.T) {
 	if det := ce.Details.(*core.BlobMissingDetails); len(det.Missing) != 1 || det.Missing[0].Path != "/kb/docs/leak.md" || det.Missing[0].SHA256 != sum {
 		t.Fatalf("details %+v", det)
 	}
+	if rev := e.draftRev(docs, d.Draft.ID); rev != 0 {
+		t.Fatalf("rev %d after BLOB_MISSING, want 0", rev)
+	}
 
 	// the same for take=content with new_blob when resolving a conflict
 	other := e.agent("/kb/docs/")
@@ -58,6 +61,9 @@ func TestNewBlobNeedsAnUploadToThisDraft(t *testing.T) {
 	_, err = e.svc.Resolve(e.ctx, docs, core.ResolveRequest{DraftID: dc.Draft.ID, ExpectedRev: wc.Rev,
 		Resolutions: []core.Resolution{{Path: "/kb/docs/x.md", Take: core.TakeContent, NewBlob: &sum}}})
 	wantCode(t, err, apierr.BlobMissing)
+	if rev := e.draftRev(docs, dc.Draft.ID); rev != wc.Rev {
+		t.Fatalf("rev %d after BLOB_MISSING, want %d", rev, wc.Rev)
+	}
 
 	// uploaded once to this draft, the write goes through, and archiving
 	// dedups: no second blob object, only the staged upload
@@ -112,10 +118,16 @@ func TestNewBlobUploadIsPerDraft(t *testing.T) {
 	_, err = e.svc.WriteChanges(e.ctx, a, core.WriteChangesRequest{DraftID: d2.Draft.ID, Changes: []core.Change{
 		{Path: "/kb/two.md", Op: core.OpAdd, NewBlob: &sum}}})
 	wantCode(t, err, apierr.BlobMissing)
+	if rev := e.draftRev(a, d2.Draft.ID); rev != 0 {
+		t.Fatalf("rev %d after BLOB_MISSING, want 0", rev)
+	}
 
 	// still not after the first draft attached it (archived now)
 	e.write(a, d1.Draft.ID, 0, core.Change{Path: "/kb/one.md", Op: core.OpAdd, NewBlob: &sum})
 	_, err = e.svc.WriteChanges(e.ctx, a, core.WriteChangesRequest{DraftID: d2.Draft.ID, Changes: []core.Change{
 		{Path: "/kb/two.md", Op: core.OpAdd, NewBlob: &sum}}})
 	wantCode(t, err, apierr.BlobMissing)
+	if rev := e.draftRev(a, d2.Draft.ID); rev != 0 {
+		t.Fatalf("rev %d after BLOB_MISSING, want 0", rev)
+	}
 }
