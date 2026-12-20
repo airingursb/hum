@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -10,15 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"hash"
-	"io"
 	"io/fs"
 	"net/http"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
@@ -35,21 +31,27 @@ import (
 //     compared with what is on disk; only missing content is fetched.
 //   - Then events: a changeset.merged under the prefix newer than N makes
 //     hum read the head M again and apply the net diff main@N..main@M;
-//     only changed content is fetched. Each apply ends with the listing of
-//     main@M and a tree hash of both sides (followTreeHash); a difference is
-//     repaired with a warning.
+//     only changed content is fetched. Each apply ends with a check of the
+//     paths it touched (proposal 4.4); a difference is repaired with a
+//     warning. The whole listing and tree hash (followTreeHash) are compared
+//     on start, on reconnect and every --verify-every.
 //   - A cursor the server answers 410 for (cleaned-up events) falls back to
 //     the whole listing.
 //   - Files are written to a temporary name next to their place, checked
 //     against their blob hash, made read-only (0444, or 0555 for exec) and
 //     renamed into place. A local change to a file hum wrote is reported and
 //     replaced by main's; a file hum did not write stops the run.
+//   - Links are placed only when they resolve inside dir through the links
+//     of main (4.3); paths that are one name on a case- or
+//     normalization-insensitive file system stop the run (5).
+//   - A file the server cannot give now (VERSION_PRUNED and the like) is
+//     skipped and reported; no key or no access stops the run.
 func (a *app) follow(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
 	statePath := fs.String("state", "", "state file (default: follow/<hash of dir>.json next to the config file); must be outside dir")
 	once := fs.Bool("once", false, "bring dir up to the head of main, print one summary and exit")
 	wait := fs.Int("wait", 30, "seconds each GET /events waits for news (1-60)")
-	verifyEvery := fs.Duration("verify-every", 10*time.Minute, "also compare the whole listing this often (0: only on start and after updates)")
+	verifyEvery := fs.Duration("verify-every", 10*time.Minute, "also compare the whole listing this often (0: only on start and reconnect); updates check only the paths they touch")
 	pos, err := parse(fs, cmd, args)
 	if err != nil {
 		return err
@@ -66,6 +68,9 @@ func (a *app) follow(ctx context.Context, cmd string, args []string) error {
 	}
 	if prefix == "/" {
 		return usagef(cmd, "follow one repo or a directory in it, like /<repo>/ or /<repo>/docs/, not /")
+	}
+	if *verifyEvery < 0 {
+		return usagef(cmd, "--verify-every must not be negative")
 	}
 	if *wait < 1 || *wait > 60 {
 		return usagef(cmd, "--wait is 1 to 60 seconds")
@@ -98,7 +103,8 @@ func (a *app) follow(ctx context.Context, cmd string, args []string) error {
 	defer unlock()
 
 	f := &follower{a: a, c: c, human: g.human, prefix: prefix, dir: dir, statePath: *statePath,
-		wait: *wait, verifyEvery: *verifyEvery, once: *once}
+		wait: *wait, verifyEvery: *verifyEvery, once: *once, token: randHex(),
+		sizes: map[string]int64{}, skipped: map[string]string{}}
 	if err := f.load(c.Server); err != nil {
 		return err
 	}
@@ -131,6 +137,9 @@ type followState struct {
 	TreeHash string                `json:"tree_hash,omitempty"`
 	Files    map[string]followFile `json:"files"` // relative path -> what hum wrote
 	Pending  *followPending        `json:"pending,omitempty"`
+	// TempTokens are the tokens of temporary names runs may have left
+	// (tempPrefix); recorded before the first temporary file of a run.
+	TempTokens []string `json:"temp_tokens,omitempty"`
 }
 
 type follower struct {
@@ -149,6 +158,15 @@ type follower struct {
 	startSeq int64
 	// stats counts one update while following, the whole run with --once.
 	stats followStats
+
+	// token is in the names of this run's temporary files.
+	token string
+	// folds caches whether dir's file system folds names (probeFolding).
+	folds *bool
+	// sizes holds the sizes listings gave per blob, to limit downloads.
+	sizes map[string]int64
+	// skipped holds the paths left out of the current update, and why.
+	skipped map[string]string
 }
 
 // resetStats starts the counts of a new update.
@@ -156,6 +174,7 @@ func (f *follower) resetStats() {
 	if !f.once {
 		f.stats = followStats{}
 	}
+	f.skipped = map[string]string{}
 }
 
 type followStats struct {
@@ -164,6 +183,7 @@ type followStats struct {
 	Removed    int      `json:"removed"`
 	Chmod      int      `json:"chmod"`
 	Repaired   int      `json:"repaired"` // paths fixed by the check after a diff
+	Skipped    []string `json:"skipped"`  // paths the server could not give now; tried again later
 	Warnings   []string `json:"warnings"`
 }
 
@@ -359,15 +379,21 @@ func (f *follower) run(ctx context.Context, once bool) error {
 // drainOnce, for --once, moves the cursor past the events the catch-up
 // already covered, applying any newer head on the way, then prints.
 func (f *follower) drainOnce(ctx context.Context) error {
+	expiredAt := int64(-1) // the cursor of the last 410, if the last answer was one
 	for {
 		page, err := f.c.ListEvents(ctx, client.EventQuery{After: f.st.Cursor, Types: []string{"changeset.merged"}, Prefix: f.prefix})
 		if err != nil {
 			if cursorExpired(err) {
+				if expiredAt == f.st.Cursor {
+					return localError(apierr.Internal, fmt.Sprintf("GET /events answers 410 for cursor %d twice in a row; not looping", f.st.Cursor))
+				}
+				expiredAt = f.st.Cursor
 				f.st.Cursor = restartCursor(err)
 				continue
 			}
 			return err
 		}
+		expiredAt = -1
 		if f.newer(page) {
 			if err := f.update(ctx); err != nil {
 				return err
@@ -422,7 +448,7 @@ func (f *follower) catchUp(ctx context.Context) error {
 		return localError(apierr.Internal, fmt.Sprintf("main is at %d, behind main@%d already applied to %s; not updating", head, f.st.Applied, f.dir))
 	}
 	from := f.st.Applied
-	if err := f.settle(ctx, head, false); err != nil {
+	if err := f.settle(ctx, head); err != nil {
 		return err
 	}
 	if page.NextAfter > f.st.Cursor {
@@ -456,7 +482,7 @@ func (f *follower) update(ctx context.Context) error {
 		if e, ok := client.AsError(err); ok && e.Status == http.StatusGone {
 			// main@N was reclaimed: compare the whole listing instead
 			f.warn("main@%d is no longer kept; checking the whole listing", from)
-			if err := f.settle(ctx, head, false); err != nil {
+			if err := f.settle(ctx, head); err != nil {
 				return err
 			}
 			if err := f.save(); err != nil {
@@ -491,44 +517,150 @@ func (f *follower) update(ctx context.Context) error {
 		}
 		want[rel] = ff
 	}
-	local := map[string]localEntry{}
-	for rel := range want {
-		if le, ok, err := statLocal(f.dir, rel); err != nil {
-			return err
-		} else if ok {
-			local[rel] = le
-		}
-	}
-	for _, rel := range drop {
-		if le, ok, err := statLocal(f.dir, rel); err != nil {
-			return err
-		} else if ok {
-			local[rel] = le
-		}
-	}
-	if err := f.apply(ctx, head, want, drop, local); err != nil {
-		return err
+	final := make(map[string]followFile, len(f.st.Files)+len(want))
+	for rel, ff := range f.st.Files {
+		final[rel] = ff
 	}
 	for rel, ff := range want {
-		f.st.Files[rel] = ff
+		final[rel] = ff
 	}
 	for _, rel := range drop {
-		delete(f.st.Files, rel)
+		delete(final, rel)
 	}
-	if err := f.settle(ctx, head, true); err != nil {
+	if err := f.applyPaths(ctx, head, final, want, drop); err != nil {
 		return err
 	}
+	f.recordFiles(final)
+	if err := f.checkTouched(ctx, head, final, want, drop); err != nil {
+		return err
+	}
+	f.recordFiles(final)
+	f.st.Applied, f.st.TreeHash, f.st.Pending = head, followTreeHash(final), nil
 	if err := f.save(); err != nil {
 		return err
 	}
 	return f.emitUpdate("update", from)
 }
 
+// applyPaths reads what is on disk at the paths of want and drop and
+// applies them. A parent swapped for a link stops a removal; for a write,
+// makeParents decides (a link hum placed is replaced, another stops).
+func (f *follower) applyPaths(ctx context.Context, target int64, final, want map[string]followFile, drop []string) error {
+	local := map[string]localEntry{}
+	var pl *errParentLink
+	for rel := range want {
+		le, ok, err := statLocal(f.dir, rel)
+		switch {
+		case errors.As(err, &pl):
+		case err != nil:
+			return err
+		case ok:
+			local[rel] = le
+		}
+	}
+	for _, rel := range drop {
+		le, ok, err := statLocal(f.dir, rel)
+		switch {
+		case errors.As(err, &pl):
+			return localError(apierr.InvalidArgument, "removing "+err.Error())
+		case err != nil:
+			return err
+		case ok:
+			local[rel] = le
+		}
+	}
+	return f.apply(ctx, target, final, want, drop, local)
+}
+
+// checkTouched is the check after a diff (proposal 4.4): only the paths
+// the diff wrote or removed are read again; one that differs from main is
+// repaired with a warning. The rest of dir waits for the next full check.
+func (f *follower) checkTouched(ctx context.Context, target int64, final, want map[string]followFile, drop []string) error {
+	for attempt := 0; ; attempt++ {
+		var diffs []string
+		w2 := map[string]followFile{}
+		var d2 []string
+		for rel, ff := range want {
+			if _, skipped := f.skipped[rel]; skipped {
+				continue
+			}
+			le, ok, err := statLocal(f.dir, rel)
+			if err != nil {
+				return err
+			}
+			switch {
+			case !ok:
+				diffs = append(diffs, rel+" (missing)")
+			case le.file() != ff:
+				diffs = append(diffs, rel+" (changed)")
+			default:
+				continue
+			}
+			w2[rel] = ff
+		}
+		for _, rel := range drop {
+			if _, ok, err := statLocal(f.dir, rel); err != nil {
+				return err
+			} else if ok {
+				diffs = append(diffs, rel+" (extra)")
+				d2 = append(d2, rel)
+			}
+		}
+		if len(diffs) == 0 {
+			return nil
+		}
+		sort.Strings(diffs)
+		if attempt == 2 {
+			return localError(apierr.HashMismatch, fmt.Sprintf("%s still differs from main@%d after repair: %s",
+				f.dir, target, strings.Join(diffs, ", ")))
+		}
+		f.warn("%s differs from main@%d after the diff at %s; repairing", f.dir, target, strings.Join(diffs, ", "))
+		f.stats.Repaired += len(diffs)
+		if err := f.applyPaths(ctx, target, final, w2, d2); err != nil {
+			return err
+		}
+	}
+}
+
+// recordFiles makes m the record of what hum wrote, except that a path
+// skipped in this update keeps its old record (or none): the next full
+// check fetches it again.
+func (f *follower) recordFiles(m map[string]followFile) {
+	files := make(map[string]followFile, len(m))
+	for rel, ff := range m {
+		files[rel] = ff
+	}
+	for rel := range f.skipped {
+		if old, ok := f.st.Files[rel]; ok {
+			files[rel] = old
+		} else {
+			delete(files, rel)
+		}
+	}
+	f.st.Files = files
+}
+
+// withoutSkipped is m without the paths skipped in this update.
+func (f *follower) withoutSkipped(m map[string]followFile) map[string]followFile {
+	if len(f.skipped) == 0 {
+		return m
+	}
+	out := make(map[string]followFile, len(m))
+	for rel, ff := range m {
+		if _, ok := f.skipped[rel]; !ok {
+			out[rel] = ff
+		}
+	}
+	return out
+}
+
 // settle lists main@target, compares it with dir by tree hash and, when
-// they differ, makes dir match (warning when afterDiff: a diff was just
-// applied and should have been enough). It ends with the tree hashes equal
-// or an error, and records target as applied.
-func (f *follower) settle(ctx context.Context, target int64, afterDiff bool) error {
+// they differ, makes dir match (warning when a first repair was not
+// enough). It ends with the tree hashes equal
+// (leaving out files skipped in this update) or an error, and records
+// target as applied. This is the full check of start, reconnect and
+// --verify-every.
+func (f *follower) settle(ctx context.Context, target int64) error {
 	m, err := f.manifest(ctx, target)
 	if err != nil {
 		return err
@@ -539,19 +671,25 @@ func (f *follower) settle(ctx context.Context, target int64, afterDiff bool) err
 		if err != nil {
 			return err
 		}
-		lh := followTreeHash(localFiles(local))
-		if lh == remote {
+		mm := f.withoutSkipped(m)
+		lm := localFiles(local)
+		for rel := range f.skipped {
+			delete(lm, rel)
+		}
+		lh := followTreeHash(lm)
+		if lh == followTreeHash(mm) {
 			f.fixPerms(local)
-			f.st.Files, f.st.Applied, f.st.TreeHash, f.st.Pending = m, target, remote, nil
+			f.recordFiles(m)
+			f.st.Applied, f.st.TreeHash, f.st.Pending = target, remote, nil
 			f.lastVerify = f.a.now()
 			return nil
 		}
-		diffs := treeDiff(m, local)
+		diffs := treeDiff(mm, local)
 		if attempt == 2 {
 			return localError(apierr.HashMismatch, fmt.Sprintf("%s still differs from main@%d after repair (local %s, main %s): %s",
 				f.dir, target, lh, remote, strings.Join(diffs, ", ")))
 		}
-		if afterDiff || attempt > 0 {
+		if attempt > 0 {
 			f.warn("tree hash of %s differs from main@%d at %s; repairing", f.dir, target, strings.Join(diffs, ", "))
 			f.stats.Repaired += len(diffs)
 		}
@@ -562,11 +700,41 @@ func (f *follower) settle(ctx context.Context, target int64, afterDiff bool) err
 			}
 		}
 		sort.Strings(drop)
-		if err := f.apply(ctx, target, m, drop, local); err != nil {
+		if err := f.apply(ctx, target, m, mm, drop, local); err != nil {
 			return err
 		}
-		f.st.Files = m
+		f.recordFiles(m)
 	}
+}
+
+// followTreeHash is the tree hash of proposal #180 section 4.4 / 8: the
+// visible files and links only (no empty directories), sorted by the UTF-8
+// bytes of their path relative to the prefix; per entry the path, type
+// (file|symlink), mode (file|exec|symlink) and content hash
+// ("sha256:<hex>"; for a link, of its target), each written as an 8-byte
+// big-endian length and the bytes; SHA-256 of it all. The local read-only
+// bits do not count; any x bit makes a file exec.
+func followTreeHash(files map[string]followFile) string {
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys) // byte order
+	h := sha256.New()
+	for _, k := range keys {
+		e := files[k]
+		for _, field := range []string{k, e.Type, e.Mode, e.Blob} {
+			writeField(h, field)
+		}
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+func writeField(h hash.Hash, s string) {
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], uint64(len(s)))
+	h.Write(n[:])
+	h.Write([]byte(s))
 }
 
 // fixPerms makes managed files read-only again if someone loosened them.
@@ -625,6 +793,9 @@ func (f *follower) manifest(ctx context.Context, seq int64) (map[string]followFi
 					continue
 				}
 				out[rel] = ff
+				if e.Size > 0 {
+					f.sizes[e.Blob] = e.Size
+				}
 			}
 			if tr.NextCursor == nil || *tr.NextCursor == "" {
 				break
@@ -660,592 +831,6 @@ func checkRel(rel string) error {
 		}
 	}
 	return nil
-}
-
-// ---------- local side ----------
-
-// tempPrefix starts the names of files hum follow is still writing; they
-// never stay after a run and are removed at start (a crash's leftovers).
-const tempPrefix = ".hum-tmp-"
-
-// localEntry is a path in dir as found on disk.
-type localEntry struct {
-	typ  string // file, symlink or other
-	mode string // file, exec or symlink; "" for other
-	blob string // sha256 of the content, or of a symlink's target
-	perm os.FileMode
-}
-
-func (l localEntry) file() followFile { return followFile{Type: l.typ, Mode: l.mode, Blob: l.blob} }
-
-// scanLocal reads every file and link under dir (not following links).
-func scanLocal(dir string) (map[string]localEntry, error) {
-	out := map[string]localEntry{}
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if p == dir || d.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil {
-			return err
-		}
-		le, _, err := statLocal(dir, filepath.ToSlash(rel))
-		if err != nil {
-			return err
-		}
-		out[filepath.ToSlash(rel)] = le
-		return nil
-	})
-	if err != nil {
-		return nil, localError(apierr.Internal, "reading "+dir+": "+err.Error())
-	}
-	return out, nil
-}
-
-// statLocal reads one path; ok is false when nothing is there. A directory
-// counts as "other".
-func statLocal(dir, rel string) (localEntry, bool, error) {
-	p := filepath.Join(dir, filepath.FromSlash(rel))
-	fi, err := os.Lstat(p)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-		return localEntry{}, false, nil
-	}
-	if err != nil {
-		return localEntry{}, false, localError(apierr.Internal, err.Error())
-	}
-	switch {
-	case fi.IsDir():
-		// not a file; place removes it if it is empty, scanLocal skips it
-		return localEntry{}, false, nil
-	case fi.Mode().IsRegular():
-		h, err := hashFile(p)
-		if err != nil {
-			return localEntry{}, false, localError(apierr.Internal, err.Error())
-		}
-		mode := "file"
-		if fi.Mode().Perm()&0o111 != 0 {
-			mode = "exec"
-		}
-		return localEntry{typ: "file", mode: mode, blob: h, perm: fi.Mode().Perm()}, true, nil
-	case fi.Mode()&os.ModeSymlink != 0:
-		target, err := os.Readlink(p)
-		if err != nil {
-			return localEntry{}, false, localError(apierr.Internal, err.Error())
-		}
-		return localEntry{typ: "symlink", mode: "symlink", blob: blobOf([]byte(target))}, true, nil
-	}
-	return localEntry{typ: "other"}, true, nil
-}
-
-func hashFile(p string) (string, error) {
-	fh, err := os.Open(p)
-	if err != nil {
-		return "", err
-	}
-	defer fh.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, fh); err != nil {
-		return "", err
-	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func blobOf(b []byte) string {
-	s := sha256.Sum256(b)
-	return "sha256:" + hex.EncodeToString(s[:])
-}
-
-func localFiles(local map[string]localEntry) map[string]followFile {
-	out := make(map[string]followFile, len(local))
-	for rel, le := range local {
-		out[rel] = le.file()
-	}
-	return out
-}
-
-// followTreeHash is the tree hash of proposal #180 section 4.4 / 8: the
-// visible files and links only (no empty directories), sorted by the UTF-8
-// bytes of their path relative to the prefix; per entry the path, type
-// (file|symlink), mode (file|exec|symlink) and content hash
-// ("sha256:<hex>"; for a link, of its target), each written as an 8-byte
-// big-endian length and the bytes; SHA-256 of it all. The local read-only
-// bits do not count; any x bit makes a file exec.
-func followTreeHash(files map[string]followFile) string {
-	keys := make([]string, 0, len(files))
-	for k := range files {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys) // byte order
-	h := sha256.New()
-	for _, k := range keys {
-		e := files[k]
-		for _, field := range []string{k, e.Type, e.Mode, e.Blob} {
-			writeField(h, field)
-		}
-	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil))
-}
-
-func writeField(h hash.Hash, s string) {
-	var n [8]byte
-	binary.BigEndian.PutUint64(n[:], uint64(len(s)))
-	h.Write(n[:])
-	h.Write([]byte(s))
-}
-
-// treeDiff names the paths where dir and the listing differ.
-func treeDiff(m map[string]followFile, local map[string]localEntry) []string {
-	var out []string
-	for rel, want := range m {
-		le, ok := local[rel]
-		switch {
-		case !ok:
-			out = append(out, rel+" (missing)")
-		case le.file() != want:
-			out = append(out, rel+" (changed)")
-		}
-	}
-	for rel := range local {
-		if _, ok := m[rel]; !ok {
-			out = append(out, rel+" (extra)")
-		}
-	}
-	sort.Strings(out)
-	if len(out) > 20 {
-		out = append(out[:20], fmt.Sprintf("and %d more", len(out)-20))
-	}
-	return out
-}
-
-// cleanTemps removes leftovers of an interrupted write.
-func (f *follower) cleanTemps() error {
-	err := filepath.WalkDir(f.dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !d.IsDir() && strings.HasPrefix(d.Name(), tempPrefix) {
-			return os.Remove(p)
-		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return localError(apierr.Internal, "cleaning "+f.dir+": "+err.Error())
-	}
-	return nil
-}
-
-// ---------- applying ----------
-
-// apply makes each path of want hold its file and removes the paths of
-// drop. local is what is on disk now for those paths. Nothing is changed
-// when a path hum did not write is in the way.
-func (f *follower) apply(ctx context.Context, target int64, want map[string]followFile, drop []string, local map[string]localEntry) error {
-	pending := map[string]bool{}
-	if f.st.Pending != nil {
-		for _, p := range f.st.Pending.Paths {
-			pending[p] = true
-		}
-	}
-	managed := func(rel string) bool {
-		_, ok := f.st.Files[rel]
-		return ok || pending[rel]
-	}
-
-	var conflicts []string
-	var writes, chmods []string
-	dropSet := map[string]bool{}
-	for _, rel := range drop {
-		dropSet[rel] = true
-	}
-	for rel, w := range want {
-		le, ok := local[rel]
-		if ok && le.typ == w.Type && le.blob == w.Blob {
-			if le.mode != w.Mode {
-				if rec, had := f.st.Files[rel]; had && rec != le.file() {
-					f.warn("%s was changed locally (mode %s); reset to %s as on main@%d", rel, le.mode, w.Mode, target)
-				}
-				chmods = append(chmods, rel)
-			}
-			continue
-		}
-		if ok && !managed(rel) {
-			conflicts = append(conflicts, rel)
-			continue
-		}
-		if ok {
-			if rec, had := f.st.Files[rel]; had && rec != le.file() {
-				f.warn("%s was changed locally; replaced with main@%d", rel, target)
-			}
-		}
-		writes = append(writes, rel)
-	}
-	for _, rel := range drop {
-		le, ok := local[rel]
-		if !ok {
-			continue
-		}
-		if !managed(rel) {
-			conflicts = append(conflicts, rel)
-			continue
-		}
-		if rec, had := f.st.Files[rel]; had && rec != le.file() {
-			f.warn("%s was changed locally; removed, as on main@%d", rel, target)
-		}
-	}
-	if len(conflicts) > 0 {
-		sort.Strings(conflicts)
-		return localError(apierr.InvalidArgument,
-			fmt.Sprintf("%s has paths hum follow did not write, in the way of main@%d: %s; move them out of the directory",
-				f.dir, target, strings.Join(conflicts, ", ")))
-	}
-	sort.Strings(writes)
-	sort.Strings(chmods)
-
-	// Remember the batch before the first write.
-	plan := append(append(append([]string(nil), writes...), chmods...), drop...)
-	if len(plan) == 0 {
-		return nil
-	}
-	f.st.Pending = &followPending{Target: target, Paths: plan}
-	if err := f.save(); err != nil {
-		return err
-	}
-
-	// Bytes already on disk that the writes can reuse: files that stay,
-	// checked again when copied. Files about to go are moved aside first.
-	writeSet := map[string]bool{}
-	for _, rel := range writes {
-		writeSet[rel] = true
-	}
-	sources := map[string]string{} // blob -> absolute path
-	addSource := func(rel, blob string) {
-		if _, ok := sources[blob]; !ok && !writeSet[rel] && !dropSet[rel] {
-			sources[blob] = filepath.Join(f.dir, filepath.FromSlash(rel))
-		}
-	}
-	for rel, le := range local {
-		addSource(rel, le.blob)
-	}
-	for rel, rec := range f.st.Files {
-		addSource(rel, rec.Blob)
-	}
-	needed := map[string]bool{}
-	for _, rel := range writes {
-		needed[want[rel].Blob] = true
-	}
-	var stashes []string
-	defer func() {
-		for _, s := range stashes {
-			_ = os.Remove(s)
-		}
-	}()
-	for _, rel := range drop {
-		le, ok := local[rel]
-		if !ok || le.typ != "file" || !needed[le.blob] || sources[le.blob] != "" {
-			continue
-		}
-		stash := filepath.Join(f.dir, tempPrefix+"keep-"+randHex())
-		if err := os.Rename(filepath.Join(f.dir, filepath.FromSlash(rel)), stash); err == nil {
-			stashes = append(stashes, stash)
-			sources[le.blob] = stash
-		}
-	}
-
-	for _, rel := range drop {
-		if _, ok := local[rel]; !ok {
-			continue
-		}
-		p := filepath.Join(f.dir, filepath.FromSlash(rel))
-		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return localError(apierr.Internal, err.Error())
-		}
-		f.stats.Removed++
-		f.removeEmptyParents(rel)
-	}
-
-	for _, rel := range chmods {
-		if err := os.Chmod(filepath.Join(f.dir, filepath.FromSlash(rel)), permFor(want[rel].Mode)); err != nil {
-			return localError(apierr.Internal, err.Error())
-		}
-		f.stats.Chmod++
-	}
-
-	// Group the writes by blob: each missing blob is fetched once.
-	byBlob := map[string][]string{}
-	var blobs []string
-	for _, rel := range writes {
-		b := want[rel].Blob
-		if _, ok := byBlob[b]; !ok {
-			blobs = append(blobs, b)
-		}
-		byBlob[b] = append(byBlob[b], rel)
-	}
-	var fetch []string // blobs to download, by their first path
-	for _, b := range blobs {
-		rels := byBlob[b]
-		if src := sources[b]; src != "" {
-			if err := f.copyLocal(src, rels[0], want[rels[0]]); err == nil {
-				f.stats.Reused++
-				if err := f.fanOut(rels, want); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-		fetch = append(fetch, b)
-	}
-	for i := 0; i < len(fetch); i += 100 {
-		batch := fetch[i:min(i+100, len(fetch))]
-		if err := f.download(ctx, target, batch, byBlob, want); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// fanOut copies the first written path of rels to the others.
-func (f *follower) fanOut(rels []string, want map[string]followFile) error {
-	first := filepath.Join(f.dir, filepath.FromSlash(rels[0]))
-	for _, rel := range rels[1:] {
-		if err := f.copyLocal(first, rel, want[rel]); err != nil {
-			return err
-		}
-		f.stats.Reused++
-	}
-	return nil
-}
-
-// copyLocal places want at rel from the bytes of src, checking their hash.
-func (f *follower) copyLocal(src, rel string, want followFile) error {
-	if want.Type == "symlink" {
-		fi, err := os.Lstat(src)
-		if err != nil {
-			return err
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(src)
-			if err != nil {
-				return err
-			}
-			return f.place(rel, want, strings.NewReader(target))
-		}
-	}
-	if fi, err := os.Lstat(src); err != nil || !fi.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", src)
-	}
-	fh, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer fh.Close()
-	return f.place(rel, want, fh)
-}
-
-// download fetches blobs (by their first path) at main@target in one batch
-// read and places every path of each.
-func (f *follower) download(ctx context.Context, target int64, blobs []string, byBlob map[string][]string, want map[string]followFile) error {
-	ref := fmt.Sprintf("main@%d", target)
-	hints := false
-	req := client.BatchGetRequest{Ref: ref, Hints: &hints}
-	for _, b := range blobs {
-		req.Files = append(req.Files, client.BatchFile{Path: f.prefix + byBlob[b][0]})
-	}
-	res, err := f.c.BatchGetFiles(ctx, req)
-	if err != nil {
-		return err
-	}
-	if len(res.Files) != len(blobs) {
-		return localError(apierr.Internal, fmt.Sprintf("batch read of %d files returned %d", len(blobs), len(res.Files)))
-	}
-	for i, fr := range res.Files {
-		b := blobs[i]
-		rels := byBlob[b]
-		if err := f.fetchOne(ctx, ref, fr, rels[0], want[rels[0]]); err != nil {
-			return err
-		}
-		f.stats.Downloaded++
-		if err := f.fanOut(rels, want); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// fetchOne places one file read in a batch: inline bytes, or its signed
-// URL, asking again for a fresh URL when one has expired.
-func (f *follower) fetchOne(ctx context.Context, ref string, fr client.FileResult, rel string, want followFile) error {
-	for attempt := 0; ; attempt++ {
-		switch {
-		case !fr.Exists:
-			return localError(apierr.NotFound, fmt.Sprintf("%s is listed at %s but reads as missing", fr.Path, ref))
-		case fr.Error != "":
-			return localError(apierr.Code(fr.Error), fmt.Sprintf("%s at %s: %s", fr.Path, ref, fr.Error))
-		case fr.Blob != "" && fr.Blob != want.Blob:
-			return localError(apierr.HashMismatch, fmt.Sprintf("%s at %s is %s, the listing said %s", fr.Path, ref, fr.Blob, want.Blob))
-		}
-		if data, ok, err := client.FileBytes(fr); err != nil {
-			return localError(apierr.Internal, err.Error())
-		} else if ok {
-			return f.place(rel, want, strings.NewReader(string(data)))
-		}
-		if fr.DownloadURL == "" {
-			return localError(apierr.Internal, fmt.Sprintf("%s at %s came back with neither content nor download_url", fr.Path, ref))
-		}
-		body, err := f.c.OpenDownload(ctx, fr.DownloadURL)
-		if err == nil {
-			err = f.place(rel, want, body)
-			body.Close()
-			if err == nil {
-				return nil
-			}
-		}
-		if attempt >= 2 || ctx.Err() != nil {
-			return err
-		}
-		// most likely the 5-minute URL expired: ask for this file again
-		hints := false
-		res, rerr := f.c.BatchGetFiles(ctx, client.BatchGetRequest{Ref: ref, Hints: &hints,
-			Files: []client.BatchFile{{Path: fr.Path}}})
-		if rerr != nil {
-			return rerr
-		}
-		if len(res.Files) != 1 {
-			return localError(apierr.Internal, "batch read of 1 file returned "+fmt.Sprint(len(res.Files)))
-		}
-		fr = res.Files[0]
-	}
-}
-
-// place writes rel from r: a temporary name in the same directory, hash
-// checked, read-only, then renamed over whatever hum had there.
-func (f *follower) place(rel string, want followFile, r io.Reader) error {
-	p := filepath.Join(f.dir, filepath.FromSlash(rel))
-	if err := f.makeParents(rel); err != nil {
-		return err
-	}
-	tmp := filepath.Join(filepath.Dir(p), tempPrefix+randHex())
-	if want.Type == "symlink" {
-		b, err := io.ReadAll(io.LimitReader(r, 4097))
-		if err != nil {
-			return err
-		}
-		if got := blobOf(b); got != want.Blob {
-			return localError(apierr.HashMismatch, fmt.Sprintf("%s: link target hashes to %s, want %s", rel, got, want.Blob))
-		}
-		target := string(b)
-		if !linkStaysInside(rel, target) {
-			return localError(apierr.InvalidPath,
-				fmt.Sprintf("%s is a link to %q, outside the followed directory; hum follow does not place it", rel, target))
-		}
-		if err := os.Symlink(target, tmp); err != nil {
-			return localError(apierr.Internal, err.Error())
-		}
-	} else {
-		fh, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			return localError(apierr.Internal, err.Error())
-		}
-		h := sha256.New()
-		_, err = io.Copy(io.MultiWriter(fh, h), r)
-		if err == nil {
-			err = fh.Sync()
-		}
-		if cerr := fh.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			os.Remove(tmp)
-			return err
-		}
-		if got := "sha256:" + hex.EncodeToString(h.Sum(nil)); got != want.Blob {
-			os.Remove(tmp)
-			return localError(apierr.HashMismatch, fmt.Sprintf("%s: content hashes to %s, want %s", rel, got, want.Blob))
-		}
-		if err := os.Chmod(tmp, permFor(want.Mode)); err != nil {
-			os.Remove(tmp)
-			return localError(apierr.Internal, err.Error())
-		}
-	}
-	// an empty directory left where a file now goes (dir -> file)
-	if fi, err := os.Lstat(p); err == nil && fi.IsDir() {
-		if err := os.Remove(p); err != nil {
-			os.Remove(tmp)
-			return localError(apierr.InvalidArgument, fmt.Sprintf("%s is a directory with other files in it; main@ has a file there", rel))
-		}
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		os.Remove(tmp)
-		return localError(apierr.Internal, err.Error())
-	}
-	return nil
-}
-
-// makeParents creates rel's parent directories, refusing to go through a
-// link or a file (a stale file of hum's in the way is removed).
-func (f *follower) makeParents(rel string) error {
-	segs := strings.Split(rel, "/")
-	cur := f.dir
-	for i, seg := range segs[:len(segs)-1] {
-		cur = filepath.Join(cur, seg)
-		fi, err := os.Lstat(cur)
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			if err := os.Mkdir(cur, 0o755); err != nil {
-				return localError(apierr.Internal, err.Error())
-			}
-			continue
-		case err != nil:
-			return localError(apierr.Internal, err.Error())
-		case fi.IsDir():
-			continue
-		}
-		sub := strings.Join(segs[:i+1], "/")
-		if _, ok := f.st.Files[sub]; !ok {
-			return localError(apierr.InvalidArgument, fmt.Sprintf("%s is in the way of %s and hum follow did not write it", sub, rel))
-		}
-		if err := os.Remove(cur); err != nil {
-			return localError(apierr.Internal, err.Error())
-		}
-		if err := os.Mkdir(cur, 0o755); err != nil {
-			return localError(apierr.Internal, err.Error())
-		}
-	}
-	return nil
-}
-
-// removeEmptyParents removes rel's parent directories that became empty.
-func (f *follower) removeEmptyParents(rel string) {
-	for d := path.Dir(rel); d != "." && d != "/"; d = path.Dir(d) {
-		if os.Remove(filepath.Join(f.dir, filepath.FromSlash(d))) != nil {
-			return
-		}
-	}
-}
-
-// linkStaysInside reports whether a link at rel to target resolves inside
-// the followed directory.
-func linkStaysInside(rel, target string) bool {
-	if target == "" || strings.HasPrefix(target, "/") {
-		return false
-	}
-	j := path.Join(path.Dir(rel), target)
-	return j != ".." && !strings.HasPrefix(j, "../")
-}
-
-func permFor(mode string) os.FileMode {
-	if mode == "exec" {
-		return 0o555
-	}
-	return 0o444
-}
-
-func randHex() string {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
 }
 
 // ---------- errors and output ----------
@@ -1305,6 +890,9 @@ func (f *follower) report(event string, from int64) followReport {
 	st := f.stats
 	if st.Warnings == nil {
 		st.Warnings = []string{}
+	}
+	if st.Skipped == nil {
+		st.Skipped = []string{}
 	}
 	return followReport{Event: event, Prefix: f.prefix, Dir: f.dir, From: from, Applied: f.st.Applied,
 		Cursor: f.st.Cursor, TreeHash: f.st.TreeHash, Files: len(f.st.Files), followStats: st}

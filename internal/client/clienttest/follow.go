@@ -90,6 +90,22 @@ func (s *Server) FailDownloads(n int) {
 	s.failObjects += n
 }
 
+// FailFile makes batch reads of path answer the per-file error code (as a
+// file whose content was reclaimed answers VERSION_PRUNED) until
+// FailFile(path, "") clears it.
+func (s *Server) FailFile(path string, code apierr.Code) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fileErrors == nil {
+		s.fileErrors = map[string]apierr.Code{}
+	}
+	if code == "" {
+		delete(s.fileErrors, path)
+		return
+	}
+	s.fileErrors[path] = code
+}
+
 // snapshotModes records the modes of main as those of version s.seq.
 func (s *Server) snapshotModes() {
 	m := map[string]string{}

@@ -51,7 +51,8 @@ func FileBytes(f FileResult) (data []byte, ok bool, err error) {
 
 // OpenDownload starts a GET of a FileResult.DownloadURL, which is signed and
 // valid for 5 minutes. It sends no key: the URL carries its own grant and
-// may point at another host. A relative URL is taken against Server. The
+// may point at another host. A relative URL is taken against Server; only
+// http and https are fetched (file:, ftp: and the like are refused). The
 // call is not retried; an expired URL comes back as an *Error with the HTTP
 // status (403 or 410 usually), and the caller asks for a fresh one.
 func (c *Client) OpenDownload(ctx context.Context, rawURL string) (io.ReadCloser, error) {
@@ -65,6 +66,10 @@ func (c *Client) OpenDownload(ctx context.Context, rawURL string) (io.ReadCloser
 			return nil, &Error{Code: apierr.InvalidArgument, Local: true, Message: "bad server address: " + err.Error()}
 		}
 		u = base.ResolveReference(u)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, &Error{Code: apierr.InvalidArgument, Local: true,
+			Message: fmt.Sprintf("download_url has scheme %q; only http and https are followed", u.Scheme)}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {

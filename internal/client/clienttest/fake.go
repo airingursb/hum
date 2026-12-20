@@ -143,9 +143,10 @@ type Server struct {
 	// InlineLimit, when > 0, makes batch reads of larger files return a
 	// download_url (served under /_objects/) instead of the content.
 	InlineLimit int
-	objects     map[string]string // object name -> content
-	failObjects int               // next downloads that answer 403
-	eventFloor  int64             // events up to this id are cleaned up
+	objects     map[string]string      // object name -> content
+	failObjects int                    // next downloads that answer 403
+	eventFloor  int64                  // events up to this id are cleaned up
+	fileErrors  map[string]apierr.Code // path -> per-file error of batch reads (FailFile)
 }
 
 // New starts a fake humd with the given files on main at seq 1.
@@ -537,6 +538,10 @@ func (s *Server) batchGet(w http.ResponseWriter, body []byte) {
 	}
 	files := []any{}
 	for _, f := range req.Files {
+		if code, ok := s.fileErrors[f.Path]; ok {
+			files = append(files, map[string]any{"path": f.Path, "exists": true, "error": string(code)})
+			continue
+		}
 		files = append(files, s.withMode(req.Ref, s.fileResult(view, f.Path)))
 	}
 	writeJSON(w, 200, map[string]any{"ref": refName(req.Ref), "seq": s.seq, "draft_rev": nil,

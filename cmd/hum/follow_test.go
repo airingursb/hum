@@ -256,7 +256,9 @@ func TestFollowRefusesForeignDirAndSecondProcess(t *testing.T) {
 
 // TestFollowLiveUpdate follows main and checks that a merge under the
 // prefix fetches only the changed files, through GET /diff, while a merge
-// outside it fetches nothing.
+// outside it fetches nothing. The check after the diff reads only the paths
+// it touched (proposal 4.4): a local edit elsewhere waits for the full
+// check (TestFollowPeriodicVerify).
 func TestFollowLiveUpdate(t *testing.T) {
 	fx := newFollowFixture(t, kbFiles())
 	ctx, cancel := context.WithCancel(context.Background())
@@ -297,7 +299,7 @@ func TestFollowLiveUpdate(t *testing.T) {
 	wg.Wait()
 
 	paths, _ := fetched(t, fx.srv, n)
-	want := []string{"/hum/kb/a.md", "/hum/kb/new.md", "/hum/kb/sub/deep/c.md"} // c.md: the repair
+	want := []string{"/hum/kb/a.md", "/hum/kb/new.md"}
 	if !reflect.DeepEqual(paths, want) {
 		t.Errorf("fetched %v, want %v", paths, want)
 	}
@@ -313,9 +315,16 @@ func TestFollowLiveUpdate(t *testing.T) {
 	if diffs != 1 {
 		t.Errorf("%d diff calls", diffs)
 	}
-	if readLocal(t, fx.dir, "a.md") != "alpha 2\n" || readLocal(t, fx.dir, "copy.md") != "bravo\n" ||
-		readLocal(t, fx.dir, "sub/deep/c.md") != "charlie\n" {
+	if readLocal(t, fx.dir, "a.md") != "alpha 2\n" || readLocal(t, fx.dir, "copy.md") != "bravo\n" {
 		t.Error("contents wrong after update")
+	}
+	if readLocal(t, fx.dir, "sub/deep/c.md") != "tampered\n" {
+		t.Error("the update read a path it did not touch")
+	}
+	for _, r := range fx.srv.Requests()[n:] {
+		if r.Path == "/tree" {
+			t.Errorf("the update listed the whole tree: %s", r.Query)
+		}
 	}
 	if _, err := os.Lstat(filepath.Join(fx.dir, "sub", "b.md")); err == nil {
 		t.Error("sub/b.md not removed")
@@ -323,8 +332,8 @@ func TestFollowLiveUpdate(t *testing.T) {
 	if p := perm(t, fx.dir, "sub/same-as-a.md"); p != 0o555 {
 		t.Errorf("chmod not applied: %o", p)
 	}
-	if !strings.Contains(res.stderr, "tree hash") || !strings.Contains(res.stderr, "sub/deep/c.md") {
-		t.Errorf("no repair warning: %s", res.stderr)
+	if strings.Contains(res.stderr, "repairing") {
+		t.Errorf("repair warning after a clean diff: %s", res.stderr)
 	}
 	// one JSON line per update
 	lines := strings.Split(strings.TrimSpace(res.stdout), "\n")
@@ -336,7 +345,7 @@ func TestFollowLiveUpdate(t *testing.T) {
 	files["/hum/kb/a.md"], files["/hum/kb/new.md"], files["/hum/kb/copy.md"] = "alpha 2\n", "new\n", "bravo\n"
 	delete(files, "/hum/kb/sub/b.md")
 	if last["event"] != "update" || last["tree_hash"] != expectedHash(files, map[string]string{"/hum/kb/sub/same-as-a.md": "exec"}) ||
-		last["repaired"] != float64(1) || last["reused"] != float64(1) {
+		last["repaired"] != float64(0) || last["reused"] != float64(1) {
 		t.Errorf("last line %v", last)
 	}
 }
@@ -524,7 +533,10 @@ func TestFollowCrashMidWrite(t *testing.T) {
 	if len(ents) != 150 {
 		t.Fatalf("%d files written before the failure", len(ents))
 	}
-	half := filepath.Join(fx.dir, "many", tempPrefix+"half")
+	if len(st.TempTokens) != 1 {
+		t.Fatalf("temp tokens %v", st.TempTokens)
+	}
+	half := filepath.Join(fx.dir, "many", tempPrefix+st.TempTokens[0]+"-half")
 	if err := os.WriteFile(half, []byte("fil"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -537,6 +549,10 @@ func TestFollowCrashMidWrite(t *testing.T) {
 	}
 	if _, err := os.Stat(half); err == nil {
 		t.Error("half-written temporary file left")
+	}
+	// the crashed run's token is cleaned and dropped; only this run's stays
+	if st2 := fx.readState(t); len(st2.TempTokens) != 1 || st2.TempTokens[0] == st.TempTokens[0] {
+		t.Errorf("temp tokens after restart %v (crashed run %v)", st2.TempTokens, st.TempTokens)
 	}
 	if readLocal(t, fx.dir, "zz-big.bin") != big {
 		t.Error("big file wrong")
