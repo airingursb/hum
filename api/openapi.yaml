@@ -1397,7 +1397,9 @@ paths:
       summary: Stop pruning and reclaiming a repo until a time (hum retention hold)
       description: |
         Sets the repo's hold until `until`, which must be later than now
-        (otherwise 400 INVALID_ARGUMENT). Used for a migration rollback
+        and at most HUM_RETENTION_MAX_HOLD ahead (default 30 days), otherwise
+        400 INVALID_ARGUMENT: one held repo pauses content deletion for the
+        whole deployment, so a hold cannot be open-ended. Used for a migration rollback
         window and while a wrong retention rule is fixed (6.13, D42). Holding
         a held repo replaces `until` and `reason`. The reply comes once no
         prune or reclaim transaction is in flight: after it, no version of

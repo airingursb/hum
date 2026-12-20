@@ -360,18 +360,21 @@
 - **Q6 规则配错后的恢复**：v0.2 只做暂停接口、宽限期和运维 SQL 手册；恢复接口 `POST /admin/retention:restore` 放到 v0.3。
 - **Q7 回退窗口存在哪**：`repos.retention_hold_until`、`retention_hold_reason`，和管理员手动暂停共用。管理接口 `GET /admin/retention`、`POST /admin/retention:hold`、`POST /admin/retention:release`，权限照 `POST /exports`、`POST /imports`：钥匙要带 admin（否则 403 `OP_FORBIDDEN`），钥匙的 paths 要盖住整个仓前缀 `/<仓>/`（否则 403 `PATH_FORBIDDEN`）。hold 的 `until` 必须晚于现在，否则 400 `INVALID_ARGUMENT`；hold、release 的 `x-hum-errors` 按现有写接口带上 `TOO_LARGE`、`UNAVAILABLE`（siyao），`GET /admin/retention` 照 `GET /exports/{id}` 带 `UNAVAILABLE`。
   - hold 的副作用：只要有一个仓在暂停，整个部署都不删对象（Q15，状态里 `reclaim_held` 为真），不只是这个仓。停删只推迟删除，不丢数据；没有仓在暂停后照常删。
-  - 待 Airing 确认：hold 是否要求钥匙覆盖 `/`。当前写法是覆盖该仓前缀即可（停删只推迟删除、不丢数据）。
+  - hold 只要求钥匙覆盖该仓前缀（Airing 在 #135 确认）。`until` 最多比现在晚 `HUM_RETENTION_MAX_HOLD`（部署配置，默认 30 天），超过回 400 `INVALID_ARGUMENT`：一把只管一个仓的 admin 钥匙不能把整个部署的删除无限期停下。
 - **Q8 旧历史线 `legacy/*`**：不回收。
 - **Q9 草稿的哪些基线受保护**：开着的草稿当前的 `base_seq`，叠草稿沿链取到底；历史修订的基线不算。
 - **Q10 默认开不开**：默认关，部署配置 `HUM_RETENTION=on` 才跑；不加「马上跑一轮」的接口。`GET /admin/retention` 的结果带 `enabled`（作业开没开）和 `reclaim_held`（因为某个仓在暂停，删内容整步跳过）（siyao）。
   - 结果里队列、`last_seq`、`pruned_ranges`、`pruned_changes` 是这个仓的；`reclaim_pending`、`reclaim_pending_bytes`、`reclaimed` 是**所有仓合计**，每个仓查到的都一样。原因：`blobs` 不记仓，`pruned_ranges` 没有内容哈希列，同一份内容还可能被几个仓共用，按仓分不出来（和 Q15 整步跳过是同一个原因）。
-- **Q11 删对象在事务里还是事务外**：在事务里，拿着 `blobs` 行锁删。写入方复用 `reclaim_after` 或 `reclaimed_at` 不为空的内容时，按哈希顺序加行锁、重新写对象、清空这两列。
+- **Q11 删对象在事务里还是事务外**：在事务里，拿着 `blobs` 行锁删。写入方复用已有内容分两种情况（#162 审查）：
+  - 复用已打标记的行（`reclaim_after` 或 `reclaimed_at` 不为空）：按哈希顺序加 `blobs` 行锁，在锁下重新写对象、清空这两列。回收作业取行用 `FOR UPDATE SKIP LOCKED`，两边拿同一把行锁，互斥。`copy_from` 复制的内容在 `blobs` 里已打标记时，也走这条加锁的路径，不直接复用（#162 评审）。
+  - 复用未打标记的行（`reclaim_after` 为空）：不加锁。前提是写入事务在宽限期内提交。回收作业只处理 `reclaim_after <= 当前时间` 的行，`reclaim_after` 至少比打标记的时间晚一个宽限期；写入方读到「未打标记」之后，这一行最早也要过一个宽限期才会被回收作业取到，那时写入事务已经提交，回收作业核引用时能看到它写下的引用，不删。宽限期默认 7 天，远大于任何写入事务的时长。
+  - 回收作业和写入方的事务都显式用 READ COMMITTED：回收作业拿到行锁后核引用的语句，看得到在它之前提交的写入。
 - **Q12 `retention.pruned` 带不带路径**：带。`data` 是 `{repo, rule_set_seq, path_count, version_count, bytes, from_seq, to_seq, files, files_truncated}`：数量字段不叫 `paths`（别的事件里 `paths` 都是路径数组）；路径清单照 `changeset.merged` 叫 `files`，最多 200 个，`files_truncated` 必填；版本范围用整数 `from_seq`、`to_seq`。按钥匙过滤（D38）时只删 `files` 里看不到的路径，数量和范围是整批的（siyao）。
 - **Q13 `oldest_kept` 的意思**：这个路径在主线区间表里最早那一行的版本，和 `GET /retention`、8.6 的例子一致（siyao）。
 - **Q14 对象存储旧版本**：部署文档要求给旧版本对象配生命周期规则，建议保留 30 天后清除，怎么配见部署手册（#134，`deploy/retention.md`，还没合）。
 - **Q15 有仓暂停时删内容**：v0.2 整步跳过；prune 照常。
 - **规则匹配**（#131）：一个路径匹配多条规则时取 `Ord` 最小的那条；结尾的 `**` 匹配一段或多段，不匹配零段（`docs/**` 不匹配名叫 `docs` 的文件）。回收作业、`GET /retention`、git 导出统一用 `merge.RetentionMatcher`，三处对同一个路径判出同一条规则。
-- **全扫游标**（#132）：规则集变化后的全扫按路径分批，游标记在 `retention_progress`。游标比较和排序都用 `COLLATE "C"`（按字节序），或者改用 `path_id` 当游标；不能用库的默认排序规则，否则排序和比较不一致时会漏路径或重复扫。
+- **全扫游标**（#132）：规则集变化后的全扫按路径分批，游标记在 `retention_progress.sweep_after_id`，存 `path_id`，按主键顺序扫。全扫只要求每个路径覆盖一次，顺序没有语义；按路径文本排序时，库的默认排序规则下排序和比较可能对不上，会漏路径或重复扫，`COLLATE "C"` 又用不上索引（#144 审查），所以用 `path_id`。游标之后插入、`path_id` 更小的路径由增量那一路覆盖。
 - **审计和事件**：`PruneBatch` 删了区间行（`Rows > 0`）才写一条 `retention.prune` 操作记录和一条 `retention.pruned` 事件；一行没删的批次两样都不写。作业没有钥匙，这两条的操作人都写系统身份 `principal=app:humd`（合 `Principal` 的格式 `app:<名字>`），事件 `actor` 的其它字段为空。
 - Go 接口：占位的 `core.RetentionAdmin` 改名 `core.RetentionJobs`（`EnqueueRetention`、`PruneBatch`、`ReclaimBlobs`、`RetentionRepos`，都带 `RetentionRun{Holder, Now, LeaseTTL}`），只有 humd 调；另加 `core.RetentionAdmin`（`RetentionStatus`、`HoldRetention`、`ReleaseRetention`）给接入层。作业里和当前时间比较的 SQL 都用 `RetentionRun.Now`。每个作业事务开头续租并核对 `retention-prune` 租约，核不上回 `core.ErrRetentionLeaseLost`。`ErrRetentionLeaseLost` 是普通的哨兵错误，不是 `*core.Error`，只在 humd 的循环里用 `errors.Is` 判，不会传到 API。
 - **为什么两个接口都不嵌进 `core.Service`**（和 #119 提案 3a 不同，3a 是嵌进去）：`core.Service` 是 pgcore 对外的整体接口，`var _ core.Service = (*Service)(nil)` 要求 pgcore 全部实现；接入层的 `api.Core`、git 桥都从它取一部分用。`RetentionJobs` 没有 `Caller`、不判权限、每个事务要续租，只该 humd 的后台循环调，放进 `core.Service` 就成了拿到服务的谁都能调的入口，所以 humd 用 pgcore 的具体类型调它。`RetentionAdmin` 只有接入层用；嵌进 `core.Service` 的话，这份只有接口的 contract 一合，pgcore 就编不过（实现在后面几步才写），所以也不嵌。`api.Core` 加嵌 `core.RetentionAdmin` 放在 R7，和三个管理接口的处理函数、pgcore 的实现一起到位。
