@@ -601,7 +601,7 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 			putErr = errUploadTooLong
 		}
 	}
-	if putErr != nil || src.check(sum) != nil {
+	if putErr != nil || src.readErr != nil || src.check(sum) != nil {
 		_ = s.objects.Delete(context.WithoutCancel(ctx), key) // the object, if any, promises nothing
 		switch {
 		case src.readErr != nil:

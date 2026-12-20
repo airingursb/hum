@@ -30,6 +30,17 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// errAtEnd yields its content, then an error instead of io.EOF.
+type errAtEnd struct{ r io.Reader }
+
+func (e *errAtEnd) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err == io.EOF {
+		return n, errors.New("connection reset")
+	}
+	return n, err
+}
+
 // spyStore records how much of the body had been read when Put started.
 type spyStore struct {
 	*memStore
@@ -96,6 +107,7 @@ func TestUploadStreamMismatch(t *testing.T) {
 		{"short", sum, strings.NewReader(body[:100]), apierr.HashMismatch},
 		{"long", sum, strings.NewReader(body + "more"), apierr.HashMismatch},
 		{"read error", sum, &countingReader{r: strings.NewReader(body), failAfter: 4096}, apierr.InvalidArgument},
+		{"error after the content", sum, &errAtEnd{r: strings.NewReader(body)}, apierr.InvalidArgument},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,5 +129,40 @@ func TestUploadStreamMismatch(t *testing.T) {
 	det := wantCode(t, err, apierr.HashMismatch).Details.(*core.HashMismatchDetails)
 	if det.Size != 100 || det.Actual != h(body[:100]) || det.Declared != sum {
 		t.Fatalf("details %+v", det)
+	}
+}
+
+// exactStore reads exactly size bytes, as a store that trusts the declared
+// length does, so Upload's probe after Put is what sees the rest.
+type exactStore struct{ *memStore }
+
+func (s exactStore) Put(ctx context.Context, key string, size int64, body io.Reader) error {
+	return s.memStore.Put(ctx, key, size, io.LimitReader(body, size))
+}
+
+func TestUploadProbeAfterExactPut(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	svc, err := New(Config{Pool: e.pool, Objects: exactStore{e.obj}, Merger: &testMerger{}})
+	must(t, err)
+	d := e.open(a, "exact")
+	body := strings.Repeat("content\n", 100)
+	sum, size := h(body), int64(len(body))
+	for name, tc := range map[string]struct {
+		r    io.Reader
+		code apierr.Code
+	}{
+		"longer body":             {strings.NewReader(body + "x"), apierr.HashMismatch},
+		"error after the content": {&errAtEnd{r: strings.NewReader(body)}, apierr.InvalidArgument},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := e.obj.count()
+			_, err := svc.Upload(e.ctx, a, d.Draft.ID, sum, size, tc.r)
+			wantCode(t, err, tc.code)
+			if n := e.obj.count(); n != before {
+				t.Fatalf("objects %d -> %d", before, n)
+			}
+		})
 	}
 }
