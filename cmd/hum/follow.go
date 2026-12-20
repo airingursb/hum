@@ -17,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/client"
 )
@@ -707,34 +709,84 @@ func (f *follower) settle(ctx context.Context, target int64) error {
 	}
 }
 
-// followTreeHash is the tree hash of proposal #180 section 4.4 / 8: the
-// visible files and links only (no empty directories), sorted by the UTF-8
-// bytes of their path relative to the prefix; per entry the path, type
-// (file|symlink), mode (file|exec|symlink) and content hash
-// ("sha256:<hex>"; for a link, of its target), each written as an 8-byte
-// big-endian length and the bytes; SHA-256 of it all. The local read-only
-// bits do not count; any x bit makes a file exec.
+// treeHashV1 is the version marker that starts every hum-tree-v1 tree hash.
+// A change to anything below (fields, their encoding, the order) gets a new
+// marker, so hashes of different versions never compare equal.
+const treeHashV1 = "hum-tree-v1"
+
+// Type codes of hum-tree-v1, the second field of an entry. Only these three
+// exist: the local read-only bits are not part of the type, and any x bit
+// makes a file exec. The strings are the API's mode names.
+const (
+	treeTypeFile    = "file"    // regular file without an x bit
+	treeTypeExec    = "exec"    // regular file with an x bit
+	treeTypeSymlink = "symlink" // symbolic link; its content is the target string
+)
+
+// followTreeHash is the tree hash of proposal #180 section 4.4 / 8, format
+// hum-tree-v1 (agreed in #180; testdata/treehash-v1.json pins it):
+//
+//  1. Write the marker "hum-tree-v1" as a field.
+//  2. Each visible file and link (no empty directories; entries skipped as
+//     pruned or otherwise unavailable are left out by the caller) is three
+//     fields: its path relative to the prefix in Unicode NFC, its type code
+//     (treeTypeFile, treeTypeExec or treeTypeSymlink) and the 32 raw bytes
+//     of the SHA-256 of its content (for a link, of the target string).
+//  3. Entries go in the order of the UTF-8 bytes of their NFC path.
+//
+// A field is an 8-byte big-endian length followed by the bytes. The result
+// is "sha256:" and the hex SHA-256 of all of it.
 func followTreeHash(files map[string]followFile) string {
-	keys := make([]string, 0, len(files))
+	type entry struct{ path, key string }
+	entries := make([]entry, 0, len(files))
 	for k := range files {
-		keys = append(keys, k)
+		entries = append(entries, entry{norm.NFC.String(k), k})
 	}
-	sort.Strings(keys) // byte order
-	h := sha256.New()
-	for _, k := range keys {
-		e := files[k]
-		for _, field := range []string{k, e.Type, e.Mode, e.Blob} {
-			writeField(h, field)
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].path != entries[j].path {
+			return entries[i].path < entries[j].path // byte order
 		}
+		return entries[i].key < entries[j].key // two spellings of one name: keep it deterministic
+	})
+	h := sha256.New()
+	writeField(h, []byte(treeHashV1))
+	for _, e := range entries {
+		ff := files[e.key]
+		writeField(h, []byte(e.path))
+		writeField(h, []byte(treeType(ff)))
+		writeField(h, blobDigest(ff.Blob))
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
-func writeField(h hash.Hash, s string) {
+// treeType is the hum-tree-v1 type code of f.
+func treeType(f followFile) string {
+	switch {
+	case f.Type == "symlink" || f.Mode == "symlink":
+		return treeTypeSymlink
+	case f.Mode == "exec":
+		return treeTypeExec
+	}
+	return treeTypeFile
+}
+
+// blobDigest is the raw SHA-256 in a "sha256:<hex>" blob id. An id that is
+// not one is written as its own bytes, so it still changes the hash (and
+// never equals a well-formed digest of the same content).
+func blobDigest(blob string) []byte {
+	if s, ok := strings.CutPrefix(blob, "sha256:"); ok && len(s) == 2*sha256.Size && strings.ToLower(s) == s {
+		if b, err := hex.DecodeString(s); err == nil {
+			return b
+		}
+	}
+	return []byte(blob)
+}
+
+func writeField(h hash.Hash, b []byte) {
 	var n [8]byte
-	binary.BigEndian.PutUint64(n[:], uint64(len(s)))
+	binary.BigEndian.PutUint64(n[:], uint64(len(b)))
 	h.Write(n[:])
-	h.Write([]byte(s))
+	h.Write(b)
 }
 
 // fixPerms makes managed files read-only again if someone loosened them.

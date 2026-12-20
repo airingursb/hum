@@ -627,9 +627,8 @@ func TestFollowTreeHash(t *testing.T) {
 		"extra":   func(m map[string]followFile) { m["d"] = base["a"] },
 		"missing": func(m map[string]followFile) { delete(m, "l") },
 		"renamed": func(m map[string]followFile) { m["a2"] = m["a"]; delete(m, "a") },
-		// length prefixes keep "ab"+"c" apart from "a"+"bc"
-		"boundary": func(m map[string]followFile) {
-			m["b/c"] = followFile{Type: "fil", Mode: "eexec", Blob: clienttest.Blob("c")}
+		"link to file": func(m map[string]followFile) {
+			m["l"] = followFile{Type: "file", Mode: "file", Blob: clienttest.Blob("a")}
 		},
 	} {
 		if change(f) == h {
@@ -638,5 +637,72 @@ func TestFollowTreeHash(t *testing.T) {
 	}
 	if followTreeHash(map[string]followFile{}) == h {
 		t.Error("empty tree hashes the same")
+	}
+}
+
+// TestFollowTreeHashV1Vectors checks followTreeHash against the hum-tree-v1
+// vectors agreed in #180 (testdata/treehash-v1.json), case by case.
+func TestFollowTreeHashV1Vectors(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "treehash-v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vec struct {
+		Format string `json:"format"`
+		Cases  []struct {
+			Note    string `json:"note"`
+			Entries []struct {
+				Path    string `json:"path"`
+				Type    string `json:"type"`
+				Content string `json:"content"`
+			} `json:"entries"`
+			Want string `json:"want"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &vec); err != nil {
+		t.Fatal(err)
+	}
+	if vec.Format != treeHashV1 {
+		t.Fatalf("vectors are for %q, the hash is %q", vec.Format, treeHashV1)
+	}
+	if len(vec.Cases) < 6 {
+		t.Fatalf("%d cases, want at least 6", len(vec.Cases))
+	}
+	for i, c := range vec.Cases {
+		if c.Note == "" || c.Want == "" {
+			t.Errorf("case %d: note or want missing", i)
+		}
+		m := map[string]followFile{}
+		for _, e := range c.Entries {
+			var ff followFile
+			switch e.Type {
+			case treeTypeFile, treeTypeExec:
+				ff = followFile{Type: "file", Mode: e.Type, Blob: clienttest.Blob(e.Content)}
+			case treeTypeSymlink:
+				ff = followFile{Type: "symlink", Mode: "symlink", Blob: clienttest.Blob(e.Content)}
+			default:
+				t.Fatalf("case %d (%s): unknown type %q", i, c.Note, e.Type)
+			}
+			m[e.Path] = ff
+		}
+		if got := followTreeHash(m); got != c.Want {
+			t.Errorf("case %d (%s): got %s, want %s", i, c.Note, got, c.Want)
+		}
+	}
+}
+
+// TestFollowTreeHashLocalForm: a name the local file system gives back in
+// NFD and a link recorded only by its Type hash as the server's view.
+func TestFollowTreeHashLocalForm(t *testing.T) {
+	server := map[string]followFile{
+		"x":     {Type: "file", Mode: "exec", Blob: clienttest.Blob("x")},
+		"cafés": {Type: "symlink", Mode: "symlink", Blob: clienttest.Blob("x")},
+	}
+	local := map[string]followFile{
+		"x":      {Type: "file", Mode: "exec", Blob: clienttest.Blob("x")},
+		"cafés": {Type: "symlink", Mode: "", Blob: clienttest.Blob("x")},
+	}
+	if followTreeHash(server) != followTreeHash(local) {
+		t.Error("NFD name or a link without mode hashes differently")
 	}
 }
