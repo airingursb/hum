@@ -25,7 +25,10 @@
 | 按行区间读 | 同上两个接口，每个路径可以带 `lines: "10-40"`（可以给多段，逗号隔开）（`hum cat 路径 --lines 10-40`） | 见下面"按行区间读" | 做 |
 | 列目录 | `GET /tree?ref=&path=&depth=&cursor=&limit=`（`hum ls`） | 文件查 `path_versions`、子目录查 `dir_versions`，两组合起来按名字的 UTF-8 字节序排（6.10 Q2、Q3）。返回名字、类型（`file` / `dir` / `symlink` / `gitlink` 外部子模块）、内容哈希、大小、权限位。`depth` 大于 1 时逐层往下展开（最多 8 层）；一页默认 100 项、最多 1000 项（初值，见 docs/DECISIONS.md 的 D26），超出给翻页游标，游标里固定了版本。单个目录的设计上限是 1 万项 | 做 |
 | 按版本读 | 上面每个接口都收 `ref` | 先把写法解析成（线, 版本号）；草稿解析成"草稿视图"（6.10 草稿那两行） | 做（main、main@N、legacy、draft、git:） |
-| 按绿线读 | `ref=main-green` | 查 `pointers` 一行，换成 main@N 再读 | 以后 |
+| 按绿线读 | `ref=main-green` | 取 `pointers` 中 `main-green` 的 `seq`，按对应的 `main@N` 读取。尚无该行时返回 404 `NOT_FOUND`，不改读主线头 | v0.2（[D44](../DECISIONS.md#d44-绿线与验证证据v02)） |
+| 查绿线和推进依据 | `GET /pointers` | 首次推进前，列表里没有 `main-green`。推进后可查目标版本和本次所用的证据编号 | v0.2 |
+| 查草稿证据 | `GET /drafts/{draft_id}/attestations` | 能读草稿就能查。默认只列当前修订，`rev` 指定修订，`all=true` 列全部修订并忽略 `rev`。按时间从新到旧排列，旧修订或已关闭草稿的记录标为 `current: false` | v0.2 |
+| 查主线证据 | `GET /attestations?version=main@N` | 可用 `check` 限定检查名。只列钥匙能读全 `watch` 中各项的记录，按时间从新到旧排列。`current` 始终为 `true`，能否推进绿线另按 7.10 判断 | v0.2 |
 | 一个文件或目录的历史 | `GET /history?path=&ref=&expand=&limit=&cursor=`（`hum log`） | 文件：`cf_path_hist` 索引倒序（6.10 Q4）；目录：先用 `paths` 的前缀索引找出目录下所有路径，再查 `changeset_files`，按版本号倒序合并。每条带来源：人、会话、模型、工单（变更集挂了会话号和工单号，会话记录和工单描述就是"为什么这么改"，不另造字段）。跨过导入快照那一版时自动接上旧历史线 `legacy/<仓>` | 做（单个文件、`main` 接 `legacy`） |
 | 一个变更集 | `GET /changesets/{seq}?ref=main`（`ref` 默认 `main`） | 主键查 `changesets` 和 `changeset_files`；钥匙读不了的文件不列出。线名里有斜杠（`legacy/hum`），所以放在查询参数里，不放进路径（见 docs/DECISIONS.md 的 D16） | 做 |
 | 两个版本之间的差异 | `GET /diff?from=&to=&prefix=&format=` | 取 (from, to] 之间、路径在前缀下的 `changeset_files`，每个路径只留"最早的改前内容"和"最后的改后内容"；只给哈希，内容按需再取；`format=unified` 时文本文件另给一段统一格式的逐行差异。草稿对它基线的差异用 `GET /drafts/{id}/diff`，直接读 `draft_files` | 做 |
