@@ -475,7 +475,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 - 签发链上的钥匙或管理员跑 `hum key resume <钥匙>`（`POST /keys/{id}/resume`）解除，写一条 `key.resume` 操作记录和一条 `session.resumed` 事件。不会自动解除。
 - 不顺着签发链连带：人的钥匙和服务钥匙只限流、不暂停，所以不会出现「父钥匙被暂停」。
 - 已经在暂停的会话再被要求暂停，什么都不做。
-- `session.*` 事件推给谁还没定（D47 待定）：这两种事件不带路径，按路径过滤（D38）决定不了。
+- `session.*` 事件只推给被暂停钥匙签发链上的钥匙和管理员（D47 第 3 条）：这两种事件不带路径，按路径过滤（D38）决定不了，投递时按 `key_id` 沿签发关系往上找。
 
 怎么计（每个接口算哪一类）：
 

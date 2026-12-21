@@ -422,7 +422,7 @@
 - 编号：D41 在 #108 的分支上还没进 `main`，D42 是回收作业（#129），这条从 D43 编。
 - 影响：0004 迁移、openapi、`docs/errors.md`、`internal/core` 的类型和接口在 #130 C-0 里一起改；pgcore 的实现（K-0～K-5）、接入层（I-6、I-7）、存储（S-1～S-5）各自开 issue。设计稿 6.1、6.5、6.8、7.3、8.1、8.3、9.2、9.3、9.7、9.8、13.2、13.3、13.4、13.5、15.2、22 节随这一条改了。
 
-### D47. 限流多次后暂停会话写入、`hum key resume`（#83，Airing 定，第 3 条待 sosonawang）
+### D47. 限流多次后暂停会话写入、`hum key resume`（#83，Airing 定，第 3 条 sosonawang 提、Airing 定）
 
 - 背景：#83 是 siyao 的 v0.2 限流方案。计数和中间件（方案第 1、2 节）在 #92 里已经合进 `main`（只是 Refs，#83 不关），超限回 `RATE_LIMITED`，暂停先用接入层内存里的 `Pauser` 顶着。这一条是第 3 节「暂停和恢复」要的 contract：接口、错误码、核心接口、迁移文件的形状。siyao 休假，Airing 接手，在 #83 评论里回了方案「要谁点头」那几条。
 - **决定：**
@@ -444,7 +444,7 @@
   - **一个主体一行**：解除过又被暂停就覆盖那一行，历史看操作记录；主键 `subject` 同时就是 `Authenticate` 查暂停用的索引，不另建索引。
   - **不加 `access_keys.rate_limits`**：方案里给服务钥匙单独配额度的列，contract 现在用不上（没有设置的入口，`Caller` 里也不用带），以后要加就另开一个迁移。在那之前所有服务钥匙都用默认的 5 倍。
   - **`GET /keys` 不加 `paused` 参数**：`Key` 里已经有 `writes_paused_at`，`hum key list --paused` 可以在客户端筛。要服务端筛再加可选参数，不算不兼容。
-- **待定（等 sosonawang）**：**第 3 条，`session.*` 事件谁能收到**。这两种事件不带路径，照现在 `internal/store/eventsapi.go` 的 `KeyAccess.Visible` / `visibleTo`，只有路径范围盖住 `/` 的钥匙收得到。两个方案：（a）改成「被暂停钥匙签发链上的钥匙和管理员」能收到；（b）事件带上被暂停钥匙的路径前缀，能读这些路径的订阅都收到（同目录的同事会看到谁被停了）。这是存储那边的可见性规则，不改接口形状，contract 不做；选（b）的话 `SessionPausedData` 要加一个路径前缀字段（加字段不算不兼容）。
+- **3. `session.*` 事件发给被暂停钥匙签发链上的钥匙和管理员**（方案 a，sosonawang 在 #211 提，Airing 定）：这两种事件不带路径，D38 按路径过滤管不到，照原来的 `KeyAccess.Visible` / `visibleTo` 只有路径范围盖住 `/` 的钥匙收得到。改成投递时按 `SessionPausedData.key_id` 沿 `access_keys` 的签发关系往上找，签发链上的钥匙和管理员收得到，别人收不到。理由：收到事件的人正好是能解除的人（解除是 `x-hum-ops: [issue]`，同样限签发链和管理员）；不带路径，同目录能读的同事看不到谁被停、为什么停；不用加字段，钥匙后来过期或吊销了签发链照样查得到。这是存储那边的可见性规则，不改接口形状；实现归存储（sosonawang）。
 - **编号**：D44 在 #201、D45 在 #203、D46 在 #207 的分支上，都还没进 `main`，这条从 D47 编。迁移同理：0005（#201）、0006（#203）、0007（#207）要先合进 `main`；这个文件先合、或者别人占了 0008，合之前要改号（goose 不接受比已执行的版本号小的新文件）。新库上 0001～0004 之后直接跑 0008 没问题。
 - **分工**：contract（这一条）Airing；接入层（`:resume` 的处理函数、把 `Pauser` 接到 `core.Keys.PauseWrites` 和 `Caller.WritesPausedAt`、`hum key resume` 命令和客户端方法、`hum key list`/`show` 显示暂停状态、`cmd/hum` 的事件类型说明）siyao 休假回来做；核心 pgcore 的 `PauseWrites`、`ResumeWrites`、`Authenticate`（以及 `GetKey`、`ListKeys`）读暂停状态、操作记录和待发事件 Airing；存储的迁移文件（本 PR 先放了形状，有意见直接改）和 `KeyAccess.Visible` sosonawang。
 - 影响：设计稿 6.1、6.7、9.2、9.7、9.8、9.10、10.1、13.1、13.6、15.2、16.5、20 随这一条改了；D26 表加了限流的初值。
