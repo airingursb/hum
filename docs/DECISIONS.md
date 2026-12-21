@@ -424,6 +424,7 @@
 - 为什么不反过来让没写过的路径也回 404：v0.1 的客户端已经按「没写过就回空页」处理，改成 404 会让它们出错。
 - 推广：拿单个路径的读接口，隐藏时一律跟着「不存在」的回法走，不单独定一个 404。`GET /files` 本来不存在就回 404，不用改。
 - 影响：openapi 的 `fileHistory` 说明、设计稿 13.4 改了。pgcore 的 `History`（K-3 #159）跟着改，单开 PR。
+
 ### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
 
 - 背景：K-1 让合入 `/<repo>/.hum/policy.yaml` 真正生效（写 `policy_sets`、`policy_rules`，挪 `policy_head`，建重新分级作业，发 `policy.changed`），草稿的每次写入都按 `policy.CanWrite` 判。实现时碰到下面几处 D43 没写到的地方。
