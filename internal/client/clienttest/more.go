@@ -49,7 +49,7 @@ func isAdminRoute(method, path string) bool {
 		path == "/imports", path == "/exports",
 		strings.HasPrefix(path, "/imports/"), strings.HasPrefix(path, "/exports/"),
 		path == "/webhooks", strings.HasPrefix(path, "/webhooks/"),
-		path == "/admin/reclassifications":
+		strings.HasPrefix(path, "/admin/"):
 		return true
 	}
 	return false
@@ -439,6 +439,10 @@ func eventPaths(e map[string]any) []string {
 	}
 	if p, ok := e["data"].(map[string]any)["prefix"].(string); ok {
 		out = append(out, p)
+	}
+	// retention.pruned lists its paths as files (D42).
+	if ps, ok := e["data"].(map[string]any)["files"].([]string); ok {
+		out = append(out, ps...)
 	}
 	return out
 }
