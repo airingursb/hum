@@ -286,7 +286,7 @@ paths:
         Net change per path between `from` (exclusive) and `to` (inclusive).
         `format=unified` adds a unified text diff for text files.
       x-hum-ops: [read]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, UNAVAILABLE, INTERNAL]
       parameters:
         - name: from
           in: query
@@ -635,7 +635,7 @@ paths:
         old revision) is marked `pruned: true` with no line diff; the call
         stays 200 (D42).
       x-hum-ops: [read]
-      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, UNAVAILABLE, INTERNAL]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - name: rev
@@ -2663,9 +2663,12 @@ components:
             format=unified, text files only: `diff -u` style with 3 lines of
             context, headers `--- a<path>` / `+++ b<path>` (`/dev/null` for an
             added or deleted side) and `\ No newline at end of file` after a
-            last line without one. Left out for binary files, files over 1 MB,
-            pruned sides and mode-only changes.
-        pruned: { type: boolean, description: 'One side''s content was reclaimed; no line diff.' }
+            last line without one. Left out for binary files, text that isn't
+            valid UTF-8, files over 1 MB, pruned sides and mode-only changes,
+            and for entries past 8 MiB of unified text in one response.
+            `format=unified` reads both sides from the object store, so it
+            can answer UNAVAILABLE when `format=files` would not.
+        pruned: { type: boolean, description: 'One side''s content was reclaimed; no line diff (from v0.2).' }
     DiffResponse:
       type: object
       required: [from, to, entries]
