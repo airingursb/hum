@@ -430,7 +430,7 @@
   - **进行中的临时草稿**（`commit_request` 有值）不进活跃改动提示，过期不发 `draft.state_changed`。`GET /drafts` 的默认列表不变，照上面一条列出来（Airing 定）。
   - **没有幂等记录就不算进行中**（#204 评审，sosonawang 提，Airing 同意）：`commit_request` 只和 `commit_scope` 一起填（迁移 0006 的检查约束要求两列同时有值或同时为空）。直接调核心、不带幂等记录的提交没有键可以续做，要是也算进行中，中途失败的草稿会一直被拦着写，直到 14 天后过期；现在它就是主人的普通草稿。接口的写请求一定带键，不受影响。
   - **进行中的临时草稿别人不能写**（Airing 定）：`commit_scope` 或 `commit_request` 还有值时，只有这次 `POST /commit`（同键同请求体的重试也算）写它。经草稿接口交改动、上传、改范围、同步、解决冲突、合入、放弃、恢复，以及开叠在它上面的草稿，对所有调用方（包括建它的钥匙、管理员）回 423 `FROZEN`，`details` 是 `ref: draft/<草稿>`、`reason`，`next` 是 `hum draft show <草稿>`，草稿不动；草稿离开这次提交（两列清掉，比如留下冲突交给主人）以后照常。不加新码，复用 `FROZEN`：423 是"暂时锁住"，退出码 7 是"等状态变化"，正是这里的意思；`DRAFT_CLOSED`（草稿没关，`next` 会叫人去恢复）、`OP_FORBIDDEN`（换钥匙也没用）都会把人引错。叠草稿也拦，是因为提交放弃临时草稿时不发事件、也不处理叠在上面的草稿。草稿只会从"进行中"变成"不在进行中"、不会反过来，所以这项检查不用等行锁。
-  - **其它细则**：`resolve: true` 回 400 `INVALID_ARGUMENT`；另一个同键请求接手后草稿被推进或已关闭（`REV_MISMATCH`、`DRAFT_CLOSED`）回 `IDEM_IN_PROGRESS`，所以 `/commit` 不会回 412；幂等记录已有最终结果时什么都不建；`on_conflict: abandon` 的 `next` 是 `hum draft restore <草稿>`；出错被拒只记一条 `commit` 操作记录。
+  - **其它细则**：`resolve: true` 回 400 `INVALID_ARGUMENT`；另一个同键请求接手后草稿被推进或已关闭（`REV_MISMATCH`、`DRAFT_CLOSED`）回 `IDEM_IN_PROGRESS`，所以 `/commit` 不会回 412；同一个键、不同请求体同时到，后建的撞上唯一约束后也回 `IDEM_IN_PROGRESS`，不放弃先建的草稿（#204 评审，sosonawang 提）；幂等记录已有最终结果时什么都不建；`on_conflict: abandon` 的 `next` 是 `hum draft restore <草稿>`；出错被拒只记一条 `commit` 操作记录。
 - 迁移编号 0006：0005 是绿线（#201，D44）。goose 按编号顺序执行、不接受后补的小编号，所以 0005 要先合；万一 0006 先合，两张对调编号。
 - 影响：openapi（`POST /commit`、`CommitRequest`、`CommitResponse`、`DraftKind`、`Draft.kind`、`ConflictDetails.draft_state`、`GET /drafts?kind=`、草稿写接口的 423 `FROZEN`）、迁移 0006、`core.Committer`、`docs/errors.md` 在契约 PR 里一起改，路由先回 503；pgcore 实现和接入层（路由、`Client.Commit`、`hum commit`）随后。设计稿 6.6、7.8、9.2、9.7 随这一条改了。
 
