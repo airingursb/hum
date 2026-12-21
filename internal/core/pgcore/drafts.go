@@ -1513,9 +1513,12 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 	now = now.UTC().Truncate(time.Microsecond)
 	n := 0
 	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
-		rows, err := tx.Query(ctx, `WITH x AS (SELECT draft_id, state FROM drafts WHERE state IN (1, 4) AND expires_at < $1 ORDER BY draft_id FOR UPDATE SKIP LOCKED)
+		// quiet: a temporary draft of POST /commit still in flight was never
+		// announced (D45), so its expiry sends no draft.state_changed either.
+		rows, err := tx.Query(ctx, `WITH x AS (SELECT draft_id, state, (kind = 2 AND commit_request IS NOT NULL) AS quiet
+		    FROM drafts WHERE state IN (1, 4) AND expires_at < $1 ORDER BY draft_id FOR UPDATE SKIP LOCKED)
 		  UPDATE drafts d SET state = 7, closed_at = $1, updated_at = $1, commit_scope = NULL, commit_request = NULL FROM x
-		  WHERE d.draft_id = x.draft_id RETURNING d.draft_id, d.ref_id, x.state`, now)
+		  WHERE d.draft_id = x.draft_id RETURNING d.draft_id, d.ref_id, x.state, x.quiet`, now)
 		if err != nil {
 			return internal(err, "expire drafts")
 		}
@@ -1523,12 +1526,13 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 			id    string
 			refID int16
 			from  core.DraftState
+			quiet bool
 		}
 		var done []ex
 		for rows.Next() {
 			var e ex
 			var state int16
-			if err := rows.Scan(&e.id, &e.refID, &state); err != nil {
+			if err := rows.Scan(&e.id, &e.refID, &state, &e.quiet); err != nil {
 				rows.Close()
 				return internal(err, "scan expired draft")
 			}
@@ -1554,9 +1558,11 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 			}
 		}
 		for _, e := range done {
-			if err := s.emit(ctx, tx, st, systemCaller, now, outboxEvent{typ: core.EventDraftStateChanged, refID: e.refID, draftID: e.id,
-				payload: draftStatePayload(e.id, e.from, core.DraftExpired, 0, false)}); err != nil {
-				return err
+			if !e.quiet {
+				if err := s.emit(ctx, tx, st, systemCaller, now, outboxEvent{typ: core.EventDraftStateChanged, refID: e.refID, draftID: e.id,
+					payload: draftStatePayload(e.id, e.from, core.DraftExpired, 0, false)}); err != nil {
+					return err
+				}
 			}
 			a := auditFor(systemCaller, now, "draft.expire", "draft/"+e.id, nil)
 			if _, err := appendAudit(ctx, tx, a); err != nil {

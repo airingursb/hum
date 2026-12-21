@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -248,6 +249,59 @@ func TestCommitCalledAgainAfterDone(t *testing.T) {
 	wantCode(t, err, apierr.IdemInProgress)
 	if n := e.count(`SELECT count(*) FROM drafts`); n != 1 || head(e) != 1 {
 		t.Fatalf("%d drafts, head %d", n, head(e))
+	}
+}
+
+// While the commit is in flight (stopped after open, or after write) its
+// temporary draft is not an active change, and its expiry sends no
+// draft.state_changed. Expiry lets go of the key, so the retry opens a new
+// draft and finishes. (Whether GET /drafts lists it by default is D45's.)
+func TestCommitInFlightHidden(t *testing.T) {
+	for _, point := range []string{commitPointOpened, commitPointWritten} {
+		t.Run(point, func(t *testing.T) {
+			e := newEnv(t)
+			e.repo("kb")
+			a := e.agent("/kb/")
+			req := core.CommitRequest{Message: "w", Idem: commitIdem(e, "hidden-"+point), Changes: []core.Change{put("/kb/w.md", "w\n")}}
+			crash := crashAt(e, point)
+			tmp, err := e.svc.Commit(e.ctx, a, req)
+			if !errors.Is(err, crash) {
+				t.Fatalf("first: %v", err)
+			}
+			normal := e.open(a, "normal", "/kb/")
+			e.write(a, normal.Draft.ID, 0, put("/kb/w.md", "n\n"))
+
+			ac, err := e.svc.ActiveChanges(e.ctx, a, []string{"/kb/w.md", "/kb/"}, "")
+			must(t, err)
+			for _, x := range ac {
+				if x.DraftID == tmp.DraftID {
+					t.Fatalf("in-flight draft is an active change: %+v", x)
+				}
+			}
+			if !slices.ContainsFunc(ac, func(x core.ActiveChange) bool { return x.DraftID == normal.Draft.ID }) {
+				t.Fatalf("active changes %+v miss the normal draft", ac)
+			}
+
+			n, err := e.svc.ExpireDrafts(e.ctx, time.Now().Add(core.DraftTTL+24*time.Hour))
+			must(t, err)
+			if n != 2 {
+				t.Fatalf("expired %d", n)
+			}
+			if got := eventsFor(e, tmp.DraftID); len(got) != 0 {
+				t.Fatalf("events of the in-flight draft %v", got)
+			}
+			if got := eventsFor(e, normal.Draft.ID); !slices.Contains(got, string(core.EventDraftStateChanged)) {
+				t.Fatalf("events of the normal draft %v", got)
+			}
+			if st, scope, rq := draftCols(e, tmp.DraftID); st != core.DraftExpired || scope != nil || rq != nil {
+				t.Fatalf("expired draft state %d scope %x request %x", st, scope, rq)
+			}
+			r, err := e.svc.Commit(e.ctx, a, req)
+			must(t, err)
+			if r.DraftID == tmp.DraftID || r.Seq != 1 {
+				t.Fatalf("retry %+v", r)
+			}
+		})
 	}
 }
 
