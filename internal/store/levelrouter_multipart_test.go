@@ -133,3 +133,68 @@ func TestLevelRouterMultipartUnsupported(t *testing.T) {
 		t.Fatalf("list = %+v, %v", p, err)
 	}
 }
+
+// A level that shares the main backend under a key prefix: its uploads are
+// listed once, with router keys, never as the main route's (review of the
+// router's multipart methods).
+func TestLevelRouterMultipartSharedBackend(t *testing.T) {
+	fs, _ := newSignedFS(t, time.Now)
+	r, err := newLevelRouter(core.DefaultLevelConfig(), fs, map[core.Level]LevelRoute{2: {Prefix: "p"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	k2, kMain := "staging/l2/d_s/u_1", "staging/d_s/u_2"
+	id2, err := r.CreateMultipart(ctx, k2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idMain, err := r.CreateMultipart(ctx, kMain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"", "staging/", "staging/l2", "p/"} {
+		p, err := r.ListMultipartUploads(ctx, prefix, "", "")
+		if err != nil {
+			t.Fatalf("list %q: %v", prefix, err)
+		}
+		var got []string
+		for _, u := range p.Uploads {
+			got = append(got, u.Key+"#"+u.ID)
+		}
+		var want []string
+		switch prefix {
+		case "", "staging/":
+			want = []string{kMain + "#" + idMain, k2 + "#" + id2}
+		case "staging/l2":
+			want = []string{k2 + "#" + id2}
+		}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("list %q = %v, want %v", prefix, got, want)
+		}
+	}
+}
+
+// A level's key prefix may not start with blobs/ or staging/, and a prefix
+// ending inside the level segment does not narrow the listing to one level.
+func TestLevelRouterPrefixRules(t *testing.T) {
+	fs, err := NewFSStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"blobs", "blobs/l1", "staging", "staging/x"} {
+		if _, err := newLevelRouter(core.DefaultLevelConfig(), fs, map[core.Level]LevelRoute{2: {Prefix: p}}); err == nil {
+			t.Fatalf("prefix %q accepted", p)
+		}
+	}
+	r, err := newLevelRouter(core.DefaultLevelConfig(), fs, map[core.Level]LevelRoute{2: {Prefix: "p"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(r.routesFor("staging/l2/")); n != 1 {
+		t.Fatalf("routes for staging/l2/ = %d, want 1", n)
+	}
+	if n := len(r.routesFor("staging/l2")); n < 2 {
+		t.Fatalf("routes for staging/l2 = %d: it also matches staging/l20...", n)
+	}
+}

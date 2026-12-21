@@ -105,6 +105,13 @@ func newLevelRouter(lc core.LevelConfig, main core.ObjectStore, routes map[core.
 			if !ValidKey(p) {
 				return nil, fmt.Errorf("store: level %d prefix %q is not a clean relative path", id, lr.Prefix)
 			}
+			// A prefixed key must never look like an unprefixed one: in a
+			// backend the level shares with the main route, blobs/... or
+			// staging/... under the prefix would read as main-route keys
+			// (archived content, or another staging upload).
+			if first, _, _ := strings.Cut(p, "/"); first == "blobs" || first == "staging" {
+				return nil, fmt.Errorf("store: level %d prefix %q may not start with %s/", id, lr.Prefix, first)
+			}
 			rt.prefix = p + "/"
 			// Multipart uploads to this level's staging keys reach the
 			// backend as prefix + "staging/...": let it accept those.

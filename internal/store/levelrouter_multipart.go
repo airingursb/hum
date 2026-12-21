@@ -113,7 +113,7 @@ func (r *LevelRouter) ListMultipartUploads(ctx context.Context, prefix, keyMarke
 			}
 			for _, u := range page.Uploads {
 				k, ok := strings.CutPrefix(u.Key, rt.prefix)
-				if !ok || !strings.HasPrefix(k, prefix) || !r.routesTo(k, rt) {
+				if !ok || !IsStagingKey(k) || !strings.HasPrefix(k, prefix) || !r.routesTo(k, rt) {
 					continue // another route's key in a shared backend
 				}
 				u.Key = k
@@ -148,9 +148,13 @@ func (r *LevelRouter) ListMultipartUploads(ctx context.Context, prefix, keyMarke
 }
 
 // routesFor is every route that can hold keys under prefix: the main route
-// and, unless prefix names one level (staging/l{n}/...), every level's.
+// and, unless prefix names one level (staging/l{n}/...), every level's. A
+// prefix that stops inside the level segment (staging/l1) matches more than
+// one level (l1, l10, ...), so it does not narrow.
 func (r *LevelRouter) routesFor(prefix string) []route {
-	if lvl, ok, err := KeyLevel(prefix); err == nil && ok {
+	_, rest, _ := strings.Cut(prefix, "/")
+	_, _, levelEnded := strings.Cut(rest, "/")
+	if lvl, ok, err := KeyLevel(prefix); err == nil && ok && levelEnded {
 		if rt, ok := r.levels[lvl]; ok {
 			return []route{rt}
 		}
