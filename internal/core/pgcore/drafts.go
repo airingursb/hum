@@ -131,6 +131,15 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 	if err := needWrite(c, scope...); err != nil {
 		return res, err
 	}
+	// Levels and agent conditions of the scope (4.4 CanWrite): a key may
+	// not declare a draft it could not write, nor then see (canSeeDraft).
+	snap, err := s.Policy(ctx)
+	if err != nil {
+		return res, err
+	}
+	if err := s.checkWrites(c, snap, scope...); err != nil {
+		return res, err
+	}
 	if err := noNewline("title", req.Title); err != nil {
 		return res, err
 	}
@@ -354,7 +363,7 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 			return page, internal(err, "list drafts")
 		}
 		for _, d := range ds {
-			ok, err := s.canSeeDraftWith(ctx, s.pool, c, &ra, d)
+			ok, err := s.canSeeDraftAuth(ctx, s.pool, c, d, &ra)
 			if err != nil {
 				return page, err
 			}
@@ -788,9 +797,17 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	// reuses the source's hash and is archived at this path's level only by
 	// that merge; until then a read of the draft falls back to the
 	// source's copy (blobMetasAt).
-	levels, err := s.pathLevels(ctx, s.pool, paths)
+	snap, err := s.Policy(ctx)
 	if err != nil {
 		return res, err
+	}
+	// The write decision with levels and agent conditions (4.4 CanWrite).
+	if err := s.checkWrites(c, snap, paths...); err != nil {
+		return res, err
+	}
+	levels := make([]core.Level, len(paths))
+	for i, p := range paths {
+		levels[i] = snap.LevelOf(p)
 	}
 	// Content given inline is archived before the transaction too.
 	inline := map[int]core.Hash{}
@@ -916,6 +933,9 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 				case ch.CopyFrom != nil:
 					src, err := s.copySource(ctx, tx, c, *ch.CopyFrom)
 					if err != nil {
+						return err
+					}
+					if err := s.copyLevel(c, snap, p, levels[i], *ch.CopyFrom); err != nil {
 						return err
 					}
 					h = src.blob
@@ -1290,6 +1310,16 @@ func (s *Service) SetScope(ctx context.Context, c core.Caller, req core.ScopeReq
 	}
 	if err := needWrite(c, add...); err != nil {
 		return res, err
+	}
+	// Added scope is checked like OpenDraft's.
+	if len(add) > 0 {
+		snap, err := s.Policy(ctx)
+		if err != nil {
+			return res, err
+		}
+		if err := s.checkWrites(c, snap, add...); err != nil {
+			return res, err
+		}
 	}
 	repos, err := s.loadRepos(ctx, s.pool)
 	if err != nil {
