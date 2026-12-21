@@ -98,7 +98,8 @@ const pathRules = `hum path rules (design 10.4). The client checks them early; h
     outside the workspace unless --allow-outside-symlinks.
   - Modes are file or exec (as in git), plus symlink and submodule.
   - Line endings are stored byte for byte (git tree hashes stay equal).
-  - One upload is at most 100 MB in v0.1; this hum writes at most 1 MB inline.
+  - Up to 1 MB is sent inline; hum write uploads larger content first,
+    at most 100 MB per file in v0.1 (multipart uploads: #85).
 `
 
 // help prints the usage, or a topic: hum help paths.
