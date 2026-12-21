@@ -364,10 +364,11 @@ paths:
         by retention are folded into one entry of `kind: pruned` unless
         `expand=true` (8.6). A folded run counts as one entry for `limit`
         and is never split across pages.
-        A path on a concealed level the key
-        may not read answers 404 NOT_FOUND; on other levels 403
-        PATH_FORBIDDEN, with `need_level` and `path_level` only when the
-        key's level (not the agent condition) was the reason (v0.2).
+        A path on a concealed level the key may not read answers 200 with
+        no entries, exactly like a path that was never written (D48); on
+        other levels 403 PATH_FORBIDDEN, with `need_level` and
+        `path_level` only when the key's level (not the agent condition)
+        was the reason (v0.2).
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
