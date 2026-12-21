@@ -672,9 +672,14 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 		paths = append(paths, x.Path)
 	}
 	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
-		sql := `UPDATE drafts SET state = 4, updated_at = $3 WHERE draft_id = $1 AND rev = $2 AND state IN (1, 4)`
+		// A temporary draft leaves the commit here, kept or abandoned: it is
+		// its owner's now, so the key's link to it goes in this transaction
+		// (D45) and a later request with the key never reaches it.
+		sql := `UPDATE drafts SET state = 4, updated_at = $3, commit_scope = NULL, commit_request = NULL
+		  WHERE draft_id = $1 AND rev = $2 AND state IN (1, 4)`
 		if abandon {
-			sql = `UPDATE drafts SET state = 6, closed_at = $3, updated_at = $3 WHERE draft_id = $1 AND rev = $2 AND state = 1`
+			sql = `UPDATE drafts SET state = 6, closed_at = $3, updated_at = $3, commit_scope = NULL, commit_request = NULL
+			  WHERE draft_id = $1 AND rev = $2 AND state = 1`
 		}
 		tag, err := tx.Exec(ctx, sql, in.d.id, in.d.rev, now)
 		if err != nil {
@@ -718,7 +723,8 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 func (s *Service) closeUnchanged(ctx context.Context, c core.Caller, req core.MergeRequest, in mergeInput, h int64, res core.MergeResult) error {
 	now := s.now()
 	return s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
-		tag, err := tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, merged_unchanged = true, closed_at = $4, updated_at = $4
+		tag, err := tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, merged_unchanged = true, closed_at = $4, updated_at = $4,
+		    commit_scope = NULL, commit_request = NULL
 		  WHERE draft_id = $1 AND rev = $2 AND state = 1 AND stacked_on IS NULL`, in.d.id, in.d.rev, h, now)
 		if err != nil {
 			return internal(err, "close draft")
@@ -807,7 +813,7 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 		if err := s.writeLineFiles(ctx, tx, mainRefID, h, seq, in.entries, out); err != nil {
 			return err
 		}
-		tag, err = tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, closed_at = $4, updated_at = $4
+		tag, err = tx.Exec(ctx, `UPDATE drafts SET state = 5, merged_seq = $3, closed_at = $4, updated_at = $4, commit_scope = NULL, commit_request = NULL
 		  WHERE draft_id = $1 AND rev = $2 AND state = 1 AND stacked_on IS NULL`, in.d.id, in.d.rev, seq, now)
 		if err != nil {
 			return internal(err, "close draft")

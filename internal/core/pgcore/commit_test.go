@@ -233,7 +233,7 @@ func TestCommitResumes(t *testing.T) {
 			req := core.CommitRequest{Message: "m", Changes: []core.Change{put("/kb/a.md", "a\n")}, Idem: idem}
 			scope, err := normScope([]string{"/kb/a.md"})
 			must(t, err)
-			d, err := e.svc.openCommitDraft(e.ctx, a, req, scope)
+			d, err := e.svc.openCommitDraft(e.ctx, a, req, scope, commitRequestHash(req))
 			must(t, err)
 			if step == "written" {
 				_, err := e.svc.writeChanges(e.ctx, a, core.WriteChangesRequest{DraftID: d.id, Message: "m", Changes: req.Changes,
@@ -258,7 +258,8 @@ func TestCommitResumes(t *testing.T) {
 }
 
 // Once the key's record is gone (older than IdempotencyTTL) the key may be
-// used again: the old temporary draft is let go and a new one opened.
+// used again: a new temporary draft is opened. The merged one let go of the
+// key when it merged, and so does the second.
 func TestCommitKeyReused(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
@@ -274,7 +275,7 @@ func TestCommitKeyReused(t *testing.T) {
 	}
 	var scoped int
 	must(t, e.pool.QueryRow(e.ctx, `SELECT count(*) FROM drafts WHERE commit_scope IS NOT NULL`).Scan(&scoped))
-	if scoped != 1 {
+	if scoped != 0 {
 		t.Fatalf("%d drafts hold a commit_scope", scoped)
 	}
 }

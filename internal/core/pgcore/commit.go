@@ -1,7 +1,10 @@
 package pgcore
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"strconv"
 	"strings"
 
@@ -15,18 +18,22 @@ import (
 // Commit is POST /commit (design 7.8, D45): a temporary draft (kind 2) is
 // opened, written and merged, each step in its own transaction like the
 // three calls it stands for. drafts.commit_scope ties the draft to the
-// Idempotency-Key, so a retry after a crash goes on where the first try
-// stopped:
+// Idempotency-Key and drafts.commit_request to the request, so a retry
+// after a crash goes on where the first try stopped:
 //
 //   - no draft for the scope: open one;
 //   - an open draft at rev 0: write the changes;
 //   - an open draft at rev 1 or more: merge it.
 //
-// Every step that takes the draft out of "open" stores the request's final
-// result in the same transaction (merged, unchanged, conflicted, abandoned).
-// A draft for the scope that is no longer open therefore belongs to a
-// request whose idempotency record is gone (older than IdempotencyTTL, and
-// the key was used again): it is let go and the request starts over.
+// Both columns are set only while the commit is in flight: every way out
+// of it (merged, unchanged, conflicted, abandoned, expired, abandoned or
+// restored by hand) clears them in the same transaction, and every step
+// that takes the draft out of "open" also stores the request's final
+// result there. A draft found for the scope whose request hash differs
+// belongs to an earlier request with the same key that never got a final
+// result (its record was released after a retryable error, or expired):
+// it is abandoned, not merged, and the request opens a new one. The
+// approach follows #210 (sosonawang).
 // Crash points a test hook can stop POST /commit at (Service.commitHook).
 const (
 	commitPointOpening = "opening" // no draft found for the key, about to insert one
@@ -101,7 +108,8 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 		return res, err
 	}
 
-	d, found, err := s.commitDraft(ctx, req.Idem)
+	reqHash := commitRequestHash(req)
+	d, found, err := s.findCommitDraft(ctx, req.Idem, reqHash)
 	if err != nil {
 		return res, err
 	}
@@ -109,7 +117,7 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 		if err := s.point(commitPointOpening); err != nil {
 			return res, err
 		}
-		if d, err = s.openCommitDraft(ctx, c, req, scope); err != nil {
+		if d, err = s.openCommitDraft(ctx, c, req, scope, reqHash); err != nil {
 			return res, err
 		}
 	}
@@ -147,36 +155,68 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 	return res, nil
 }
 
-// commitDraft finds the temporary draft of this Idempotency-Key. A draft
-// for the scope that is no longer open is let go (see Commit).
-func (s *Service) commitDraft(ctx context.Context, idem *core.Idempotency) (draftRow, bool, error) {
+// commitRequestHash is the sha256 of the request as far as it decides
+// what is merged, kept in drafts.commit_request while the commit is in
+// flight. Behind the API one key always comes with one body while its
+// record lives (IDEM_KEY_REUSED otherwise); the hash catches the key
+// coming back with another body after the record was released or expired.
+func commitRequestHash(req core.CommitRequest) []byte {
+	ref := req.Ref
+	if ref == "" {
+		ref = "main"
+	}
+	b, err := json.Marshal(struct {
+		Ref, Base, Message, Ticket string
+		OnConflict                 core.CommitOnConflict
+		Changes                    []core.Change
+	}{ref, req.Base, req.Message, req.Ticket, req.OnConflict, req.Changes})
+	if err != nil {
+		panic("pgcore: encode commit request: " + err.Error()) // plain data
+	}
+	sum := sha256.Sum256(b)
+	return sum[:]
+}
+
+// findCommitDraft finds the in-flight temporary draft of this
+// Idempotency-Key. One with another request hash (or, defensively, one no
+// longer open) is let go: commit_scope and commit_request cleared and, if
+// still open, abandoned quietly (it was never announced; it can be
+// restored like any abandoned draft). found is then false and the caller
+// opens a new draft.
+func (s *Service) findCommitDraft(ctx context.Context, idem *core.Idempotency, reqHash []byte) (draftRow, bool, error) {
 	if idem == nil || len(idem.ScopeHash) == 0 {
 		return draftRow{}, false, nil
 	}
 	var id string
-	err := s.pool.QueryRow(ctx, `SELECT draft_id FROM drafts WHERE commit_scope = $1 AND kind = 2`, idem.ScopeHash).Scan(&id)
+	var state int16
+	var rh []byte
+	err := s.pool.QueryRow(ctx, `SELECT draft_id, state, commit_request FROM drafts WHERE commit_scope = $1 AND kind = 2`, idem.ScopeHash).Scan(&id, &state, &rh)
 	if err == pgx.ErrNoRows {
 		return draftRow{}, false, nil
 	}
 	if err != nil {
 		return draftRow{}, false, internal(err, "find temporary draft")
 	}
+	if core.DraftState(state) != core.DraftOpen || !bytes.Equal(rh, reqHash) {
+		now := s.now()
+		if _, err := s.pool.Exec(ctx, `UPDATE drafts SET commit_scope = NULL, commit_request = NULL,
+		    state = CASE WHEN state = 1 THEN 6 ELSE state END,
+		    closed_at = CASE WHEN state = 1 THEN $3 ELSE closed_at END, updated_at = $3
+		  WHERE draft_id = $1 AND commit_scope = $2`, id, idem.ScopeHash, now); err != nil {
+			return draftRow{}, false, internal(err, "release temporary draft")
+		}
+		return draftRow{}, false, nil
+	}
 	d, err := s.loadDraft(ctx, s.pool, id, false)
 	if err != nil {
 		return draftRow{}, false, err
 	}
-	if d.state == core.DraftOpen {
-		return d, true, nil
-	}
-	if _, err := s.pool.Exec(ctx, `UPDATE drafts SET commit_scope = NULL WHERE draft_id = $1 AND commit_scope = $2`, id, idem.ScopeHash); err != nil {
-		return draftRow{}, false, internal(err, "release temporary draft")
-	}
-	return draftRow{}, false, nil
+	return d, true, nil
 }
 
 // openCommitDraft inserts the temporary draft: no draft.created, no audit
 // row, no idempotent result (D45).
-func (s *Service) openCommitDraft(ctx context.Context, c core.Caller, req core.CommitRequest, scope []string) (draftRow, error) {
+func (s *Service) openCommitDraft(ctx context.Context, c core.Caller, req core.CommitRequest, scope []string, reqHash []byte) (draftRow, error) {
 	ticket := c.Ticket
 	if ticket == "" {
 		ticket = req.Ticket
@@ -215,10 +255,10 @@ func (s *Service) openCommitDraft(ctx context.Context, c core.Caller, req core.C
 			return cerrf(apierr.InvalidArgument, "base %q is not supported (use main or main@N)", req.Base)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO drafts (draft_id, ref_id, base_seq, base_from, rev, state, title, owner, key_id,
-		    agent_session, agent_runtime, agent_model, ticket, last_active_at, expires_at, created_at, updated_at, kind, commit_scope)
-		  VALUES ($1, $13, $2, $3, 0, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $11, $11, 2, $14)`,
+		    agent_session, agent_runtime, agent_model, ticket, last_active_at, expires_at, created_at, updated_at, kind, commit_scope, commit_request)
+		  VALUES ($1, $13, $2, $3, 0, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $11, $11, 2, $14, $15)`,
 			id, base, from, nullStr(title), c.Principal, c.KeyID, nullStr(c.AgentSession), nullStr(c.AgentRuntime),
-			nullStr(c.AgentModel), nullStr(ticket), now, now.Add(core.DraftTTL), mainRefID, commitScope); err != nil {
+			nullStr(c.AgentModel), nullStr(ticket), now, now.Add(core.DraftTTL), mainRefID, commitScope, reqHash); err != nil {
 			if isUniqueViolation(err) {
 				return cerr(apierr.IdemInProgress, "another request with this idempotency key is running; retry later")
 			}
@@ -253,7 +293,8 @@ func (s *Service) failCommit(ctx context.Context, c core.Caller, req core.Commit
 	}
 	now := s.now()
 	err := s.inTx(context.WithoutCancel(ctx), func(tx pgx.Tx, st *txState) error {
-		tag, err := tx.Exec(ctx, `UPDATE drafts SET state = 6, closed_at = $2, updated_at = $2 WHERE draft_id = $1 AND kind = 2 AND state = 1`, draftID, now)
+		tag, err := tx.Exec(ctx, `UPDATE drafts SET state = 6, closed_at = $2, updated_at = $2, commit_scope = NULL, commit_request = NULL
+		  WHERE draft_id = $1 AND kind = 2 AND state = 1`, draftID, now)
 		if err != nil {
 			return internal(err, "abandon temporary draft")
 		}

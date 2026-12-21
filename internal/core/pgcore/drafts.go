@@ -1466,7 +1466,10 @@ func (s *Service) setState(ctx context.Context, c core.Caller, draftID string, i
 		if to != core.DraftOpen {
 			closed = &now
 		}
-		if _, err := tx.Exec(ctx, `UPDATE drafts SET state = $2, closed_at = $3, last_active_at = $4, expires_at = $5, updated_at = $4 WHERE draft_id = $1`,
+		// Abandoning or restoring by hand ends any POST /commit the draft
+		// was part of (D45): the key's link to it goes.
+		if _, err := tx.Exec(ctx, `UPDATE drafts SET state = $2, closed_at = $3, last_active_at = $4, expires_at = $5, updated_at = $4,
+		    commit_scope = NULL, commit_request = NULL WHERE draft_id = $1`,
 			d.id, int16(to), closed, now, now.Add(core.DraftTTL)); err != nil {
 			return internal(err, "update draft state")
 		}
@@ -1511,7 +1514,7 @@ func (s *Service) ExpireDrafts(ctx context.Context, now time.Time) (int, error) 
 	n := 0
 	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
 		rows, err := tx.Query(ctx, `WITH x AS (SELECT draft_id, state FROM drafts WHERE state IN (1, 4) AND expires_at < $1 ORDER BY draft_id FOR UPDATE SKIP LOCKED)
-		  UPDATE drafts d SET state = 7, closed_at = $1, updated_at = $1 FROM x
+		  UPDATE drafts d SET state = 7, closed_at = $1, updated_at = $1, commit_scope = NULL, commit_request = NULL FROM x
 		  WHERE d.draft_id = x.draft_id RETURNING d.draft_id, d.ref_id, x.state`, now)
 		if err != nil {
 			return internal(err, "expire drafts")
