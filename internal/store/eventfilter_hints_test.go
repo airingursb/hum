@@ -16,7 +16,7 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-// L53: draft.created carries active_changes, hints about other drafts with
+// #173: draft.created carries active_changes, hints about other drafts with
 // their title, owner and session. A hint's path is the file another draft
 // changed ("modified") or the directory that was asked about ("declared"),
 // so a key that hears the event because something below the draft's scope
@@ -41,7 +41,7 @@ func hintPaths(t *testing.T, data []byte) ([]string, []map[string]any) {
 	return out, m.ActiveChanges
 }
 
-// The three steps of the L53 report, through pgcore, GET /events and
+// The three steps of the #173 report, through pgcore, GET /events and
 // webhook delivery.
 func TestEventsFilterActiveChangesScope(t *testing.T) {
 	ctx := context.Background()
@@ -288,5 +288,44 @@ func TestEventsFilterActiveChangesNotArray(t *testing.T) {
 	var m map[string]json.RawMessage
 	if e := got[nullID]; json.Unmarshal(e.Data, &m) != nil || string(m["active_changes"]) != "null" {
 		t.Errorf("null: data %s, want active_changes kept as null", e.Data)
+	}
+}
+
+// Two cases the level and file checks of canReadSubtree must keep (review of
+// #213): a declared hint on "/" needs the highest level in the config, not
+// the default one, and a declared hint whose path is a file is kept only
+// when the key reads that file.
+func TestEventsFilterActiveChangesRootAndFile(t *testing.T) {
+	a, es, db := newFilterAPI(t, kbPolicy(t))
+	filterKey(t, db, "L1", "", core.KeyPerson, lvInternal, []string{"/"})
+	filterKey(t, db, "L3", "", core.KeyPerson, lvRestricted, []string{"/"})
+	payload := `{"draft_id":"d_2","base_seq":1,"stacked_on":null,"paths":["/kb/"],"active_changes":[` +
+		`{"path":"/","draft_id":"d_r","title":"root-title","how":"declared"},` +
+		`{"path":"/kb/secret/s.md","draft_id":"d_f","title":"file-title","how":"declared"}]}`
+	id := appendRaw(t, es, core.EventDraftCreated, payload, []string{"/kb/"}, nil)
+	kc := store.NewKeyCaller(db.Pool, store.WithClock(func() time.Time { return filterNow }))
+	want := map[string][]string{
+		// "/" can hold the restricted /kb/secret/: a level 1 key gets
+		// neither hint, the file one being restricted too.
+		"L1": nil,
+		"L3": {"declared /", "declared /kb/secret/s.md"},
+	}
+	for key, w := range want {
+		c, err := kc.Caller(context.Background(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, ok := seen(t, a, c)[id]
+		if !ok {
+			t.Errorf("%s: event not delivered", key)
+			continue
+		}
+		got, _ := hintPaths(t, e.Data)
+		if !sameStrings(got, w...) {
+			t.Errorf("%s: active_changes %v, want %v", key, got, w)
+		}
+		if key == "L1" && (strings.Contains(string(e.Data), "root-title") || strings.Contains(string(e.Data), "file-title")) {
+			t.Errorf("L1: data leaks a hint: %s", e.Data)
+		}
 	}
 }

@@ -178,10 +178,10 @@ func (r eventReader) canReadExact(p string) bool {
 // canReadSubtree reports whether the key can read everything at and below
 // directory p, which is what a "declared" active_changes hint needs: its
 // path is the directory that was asked about, and the other draft's scope
-// (with its title, owner and session) may be anywhere below it (L53).
+// (with its title, owner and session) may be anywhere below it (#173).
 //
-// core.PolicySnapshot cannot list the rule prefixes under p, so this is
-// conservative:
+// It asks only core.PolicySnapshot, which answers for one path, so it is
+// conservative (an exact check is #218):
 //
 //   - policy.CanRead must allow p itself. Its paths check is a prefix
 //     check, so it covers the whole subtree.
@@ -189,8 +189,10 @@ func (r eventReader) canReadExact(p string) bool {
 //     names: LevelOf of /<repo>/.hum/policy.yaml (D43 Q2), never below any
 //     rule's level in that repo. For "/" (no repo) it is the highest level
 //     in the config.
-//   - Session keys are refused: an agent_read deny or labels rule may sit
-//     anywhere below p, and the snapshot cannot say whether one does.
+//   - Session keys are refused, even where no agent_read rule sits below
+//     p. The rules below p can be listed (policy.LevelsUnder, as
+//     CanReadDir does for session keys); until #218 does that here, a
+//     session key gets no declared hint.
 //
 // A path without trailing "/" names a file; then canReadExact decides.
 func (r eventReader) canReadSubtree(p string) bool {
@@ -265,7 +267,7 @@ func knownLevel(lc core.LevelConfig, l core.Level) bool {
 //     entry ("declared") names the directory asked about, not the other
 //     draft's scope, which may lie anywhere below it, so it stays only when
 //     the key can read that whole subtree (eventReader.canReadSubtree);
-//     the directory rule above would leak other drafts' titles (L53). An
+//     the directory rule above would leak other drafts' titles (#173). An
 //     "active_changes" value that is neither an array nor null is removed.
 //   - When anything was dropped, values that would count what was dropped
 //     go too (scrubCounts): retention.pruned keeps only repo, prefixes
@@ -494,7 +496,7 @@ func filterKept(in []string, keep func(string) bool) []string {
 //     about ("/r/"), not the other draft's scope, so "something below /r/
 //     is readable", or even "/r/ itself is", would hand a key the title,
 //     owner and session of a draft working in a part of /r/ it cannot read
-//     (L53): the whole subtree must be readable. An entry without an
+//     (#173): the whole subtree must be readable. An entry without an
 //     absolute path is dropped too.
 type redactRules struct {
 	keep, can func(string) bool
