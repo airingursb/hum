@@ -46,7 +46,9 @@ func (s *Service) PutBlob(ctx context.Context, level core.Level, size int64, bod
 }
 
 // BlobInfo returns metadata for the hashes that are registered; unknown
-// hashes are left out of the map.
+// hashes are left out of the map. The interface carries no path, so no
+// level: size and git sha1 are the same at every level, and blobMetas
+// answers from a row whose object is still there. No content is read.
 func (s *Service) BlobInfo(ctx context.Context, hashes []core.Hash) (map[core.Hash]core.BlobInfo, error) {
 	metas, err := blobMetas(ctx, s.pool, hashes)
 	if err != nil {

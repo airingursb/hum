@@ -76,9 +76,10 @@ func (s *Service) levelDef(l core.Level) (core.LevelDef, bool) {
 }
 
 // pathLevels is the level of each path under the current policy (13.4):
-// the level its content is archived at.
-func (s *Service) pathLevels(ctx context.Context, paths []string) ([]core.Level, error) {
-	snap, err := s.Policy(ctx)
+// the level its content is archived at. tx is the caller's transaction, or
+// s.pool outside one.
+func (s *Service) pathLevels(ctx context.Context, tx q, paths []string) ([]core.Level, error) {
+	snap, err := s.policyOn(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -99,10 +100,11 @@ type blobMeta struct {
 	storedSize  int64 // set by blobMetasAt only; 0 means size (uncompressed)
 }
 
-// blobMetas reads blobs rows for the hashes (first level found). It is for
-// what does not depend on the level (size, git sha1, whether content is
-// archived at all); content stored for a path is looked up with
-// blobMetasAt.
+// blobMetas reads one blobs row per hash: a row whose object is still there
+// first, then the lowest level. It is for what does not depend on the
+// level (size, git sha1) where no path, so no level, is known, such as
+// Bridge.BlobInfo; content stored for a path is read with blobMetasAt, and
+// whether content is present at a level is liveBlobsAt's answer.
 func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMeta, error) {
 	out := make(map[core.Hash]blobMeta, len(hs))
 	if len(hs) == 0 {
@@ -113,7 +115,7 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 		raw[i] = append([]byte(nil), hs[i][:]...)
 	}
 	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (sha256) sha256, size, is_text, line_count, level, compression, git_sha1
-	  FROM blobs WHERE sha256 = ANY($1) ORDER BY sha256, level`, raw)
+	  FROM blobs WHERE sha256 = ANY($1) ORDER BY sha256, (reclaimed_at IS NULL AND purged_at IS NULL) DESC, level`, raw)
 	if err != nil {
 		return nil, internal(err, "read blobs")
 	}
@@ -157,40 +159,93 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 			raw = append(raw, append([]byte(nil), p.h[:]...))
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT sha256, size, stored_size, is_text, line_count, level, compression, git_sha1
+	rows, err := tx.Query(ctx, `SELECT sha256, size, stored_size, is_text, line_count, level, compression, git_sha1,
+	    reclaimed_at IS NULL AND purged_at IS NULL
 	  FROM blobs WHERE sha256 = ANY($1)
 	  ORDER BY sha256, (reclaimed_at IS NULL AND purged_at IS NULL) DESC, level DESC`, raw)
 	if err != nil {
 		return nil, internal(err, "read blobs")
 	}
 	defer rows.Close()
-	byHash := map[core.Hash][]blobMeta{}
+	type row struct {
+		m    blobMeta
+		live bool
+	}
+	byHash := map[core.Hash][]row{}
 	for rows.Next() {
 		var h []byte
-		var m blobMeta
-		if err := rows.Scan(&h, &m.size, &m.storedSize, &m.isText, &m.lineCount, &m.level, &m.compression, &m.gitSHA1); err != nil {
+		var r row
+		if err := rows.Scan(&h, &r.m.size, &r.m.storedSize, &r.m.isText, &r.m.lineCount, &r.m.level, &r.m.compression, &r.m.gitSHA1, &r.live); err != nil {
 			return nil, internal(err, "scan blob")
 		}
-		byHash[mustHash(h)] = append(byHash[mustHash(h)], m)
+		byHash[mustHash(h)] = append(byHash[mustHash(h)], r)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, internal(err, "read blobs")
 	}
+	// pick picks the first row (live first, then highest level) that ok
+	// accepts.
+	pick := func(rs []row, ok func(row) bool) (blobMeta, bool) {
+		for _, r := range rs {
+			if ok(r) {
+				return r.m, true
+			}
+		}
+		return blobMeta{}, false
+	}
 	for _, p := range ps {
-		ms := byHash[p.h]
-		if len(ms) == 0 {
+		rs := byHash[p.h]
+		if len(rs) == 0 {
 			continue
 		}
-		m := ms[0]
-		for _, x := range ms {
-			if core.Level(x.level) == p.lv {
-				m = x
-				break
-			}
+		exact := func(r row) bool { return core.Level(r.m.level) == p.lv }
+		// The live row at the level asked for, else any live row, else the
+		// row at that level even if reclaimed (its read then answers that),
+		// else whatever there is.
+		m, ok := pick(rs, func(r row) bool { return r.live && exact(r) })
+		if !ok {
+			m, ok = pick(rs, func(r row) bool { return r.live })
+		}
+		if !ok {
+			m, ok = pick(rs, exact)
+		}
+		if !ok {
+			m = rs[0].m
 		}
 		out[p] = m
 	}
 	return out, nil
+}
+
+// liveBlobsAt is the set of pairs with a blobs row at exactly that level
+// whose object is still there (not reclaimed or purged). Unlike
+// blobMetasAt it never answers from another level: it decides whether
+// content is present at a level, not where to read it from.
+func liveBlobsAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]bool, error) {
+	out := make(map[blobAt]bool, len(ps))
+	if len(ps) == 0 {
+		return out, nil
+	}
+	raw, lvs := make([][]byte, len(ps)), make([]int16, len(ps))
+	for i, p := range ps {
+		raw[i], lvs[i] = append([]byte(nil), p.h[:]...), int16(p.lv)
+	}
+	rows, err := tx.Query(ctx, `SELECT b.sha256, b.level FROM blobs b
+	  JOIN unnest($1::bytea[], $2::int2[]) AS x(h, l) ON b.sha256 = x.h AND b.level = x.l
+	  WHERE b.reclaimed_at IS NULL AND b.purged_at IS NULL`, raw, lvs)
+	if err != nil {
+		return nil, internal(err, "read blobs")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var h []byte
+		var l int16
+		if err := rows.Scan(&h, &l); err != nil {
+			return nil, internal(err, "scan blob")
+		}
+		out[blobAt{mustHash(h), core.Level(l)}] = true
+	}
+	return out, internal(rows.Err(), "read blobs")
 }
 
 // isText is git's heuristic: no NUL byte in the first 8000 bytes.
@@ -246,8 +301,10 @@ func (s *Service) putBlobs(ctx context.Context, tx q, contents [][]byte, levels 
 }
 
 // archiveItem is content to archive at one level and where its bytes come
-// from: content in memory, or the object src (a staging upload, or the
-// same content archived at another level).
+// from: content in memory, or the object src (a staging upload of the
+// draft, or for archiveRefs another level's object). Only archiveRefs
+// copies from another level's prefix, for content a merged draft already
+// references; new_blob never does (13.4, D41).
 type archiveItem struct {
 	at      blobAt
 	content []byte   // nil when copying from src
@@ -355,6 +412,75 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		return nil, internal(err, "register blobs")
 	}
 	return out, nil
+}
+
+// archiveRefs makes sure content that a draft references is held at the
+// level of its path when the draft merges (4.2 step 4 of #130): each pair
+// (h, L) without a blobs row gets one, its object copied from a live row
+// of h at another level. (A row at L that was reclaimed or purged is left
+// to the retention job, as in ensureBlobsAt.) That covers copy_from, which reuses the
+// source's hash at the source's level, and content archived at write time
+// under a level that has changed since. It goes through ensureBlobsAt, so
+// levels_used and constant-time levels follow the same rules as every
+// other archive: on a constant_time_archive level the object is copied
+// again when another level holds it, even if L holds it already.
+//
+// The caller vouches that the draft may reference h at each path: it is
+// the draft's own content, already checked when written (copy_from reads,
+// new_blob uploads). Content without any live row fails: a reference that
+// no object backs is an internal error, as in contentOf.
+func (s *Service) archiveRefs(ctx context.Context, tx q, ats []blobAt) error {
+	if len(ats) == 0 {
+		return nil
+	}
+	var raw [][]byte
+	seen := map[core.Hash]bool{}
+	for _, at := range ats {
+		if !seen[at.h] {
+			seen[at.h] = true
+			raw = append(raw, append([]byte(nil), at.h[:]...))
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT sha256, level, size, stored_size, is_text, compression, git_sha1
+	  FROM blobs WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL
+	  ORDER BY sha256, level DESC`, raw)
+	if err != nil {
+		return internal(err, "read blobs")
+	}
+	defer rows.Close()
+	live := map[core.Hash][]blobMeta{}
+	for rows.Next() {
+		var h []byte
+		var m blobMeta
+		if err := rows.Scan(&h, &m.level, &m.size, &m.storedSize, &m.isText, &m.compression, &m.gitSHA1); err != nil {
+			return internal(err, "scan blob")
+		}
+		live[mustHash(h)] = append(live[mustHash(h)], m)
+	}
+	if err := rows.Err(); err != nil {
+		return internal(err, "read blobs")
+	}
+	rows.Close()
+	items := make([]archiveItem, 0, len(ats))
+	for _, at := range ats {
+		ms := live[at.h]
+		if len(ms) == 0 {
+			return internal(fmt.Errorf("no stored object for %x", at.h[:4]), "archive content")
+		}
+		// Another level's object first, so that a constant-time level
+		// copies; the level's own object only when it is the sole copy,
+		// and then ensureBlobsAt finds the row and writes nothing.
+		src := ms[0]
+		for _, m := range ms {
+			if core.Level(m.level) != at.lv {
+				src = m
+				break
+			}
+		}
+		items = append(items, archiveItem{at: at, src: blobKey(at.h, src.level, src.compression), meta: src})
+	}
+	_, err = s.ensureBlobsAt(ctx, tx, items)
+	return err
 }
 
 // noteLevels records levels in levels_used (13.4: humd refuses a level

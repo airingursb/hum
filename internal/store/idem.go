@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -17,7 +18,9 @@ import (
 type PGOption func(*pgOptions)
 
 type pgOptions struct {
-	now func() time.Time
+	now    func() time.Time
+	policy core.PolicyReader // WithPolicy; read by KeyAccess only
+	log    *slog.Logger      // WithLogger; read by KeyAccess only
 }
 
 // WithClock makes a store compare leases and ages against now instead of

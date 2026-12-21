@@ -539,8 +539,14 @@ func (r *exportRun) skipper(set core.RetentionRuleSet) func(string) bool {
 // after cs.
 func (r *exportRun) apply(cs core.Changeset, model *Tree, rules core.RetentionRuleSet, parent *core.SHA1) (*builtCommit, core.RetentionRuleSet, error) {
 	ctx, cc := r.ctx, r.b.core
-	if err := r.checkChangeset(cs); err != nil {
-		return nil, rules, err
+	// Only an export that passed checkLevels (which sets r.paths) checks
+	// each changeset again. A bundle (bundle.go) reuses apply for a full
+	// backup: it carries every level and is stored at the repo's highest
+	// one, so it checks no export limit.
+	if r.paths != nil {
+		if err := r.checkChangeset(cs); err != nil {
+			return nil, rules, err
+		}
 	}
 	next := rules
 	for _, f := range cs.Files {

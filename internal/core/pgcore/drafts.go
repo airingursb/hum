@@ -275,6 +275,10 @@ func (s *Service) visibleDraft(ctx context.Context, tx q, c core.Caller, id stri
 	return d, nil
 }
 
+// maxDraftScanBatches caps the batches of limit+1 drafts ListDrafts reads
+// to fill one page past hidden drafts.
+const maxDraftScanBatches = 10
+
 func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDraftsRequest) (core.DraftPage, error) {
 	var page core.DraftPage
 	if err := needRead(c); err != nil {
@@ -292,13 +296,18 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 		}
 	}
 	limit := clampLimit(req.Page.Limit)
-	args := []any{owner, states, limit + 1}
 	sql := `SELECT ` + draftColumns + ` FROM drafts d WHERE d.owner = $1 AND d.state = ANY($2)`
+	args := []any{owner, states, limit + 1}
 	if req.Prefix != "" {
 		args = append(args, likePrefix(req.Prefix))
 		sql += ` AND (EXISTS (SELECT 1 FROM draft_scopes s WHERE s.draft_id = d.draft_id AND s.prefix LIKE $4)
 		   OR EXISTS (SELECT 1 FROM draft_files f JOIN paths p ON p.path_id = f.path_id WHERE f.draft_id = d.draft_id AND p.path LIKE $4))`
 	}
+	n := len(args) + 2
+	sql += fmt.Sprintf(` AND ($%d::timestamptz IS NULL OR (d.last_active_at, d.draft_id) < ($%d, $%d::text))`, n-1, n-1, n)
+	sql += ` ORDER BY d.last_active_at DESC, d.draft_id DESC LIMIT $3`
+	var afterAt *time.Time
+	var afterID string
 	if req.Page.Cursor != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(req.Page.Cursor)
 		parts := strings.SplitN(string(raw), "|", 2)
@@ -309,42 +318,75 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 		if err != nil {
 			return page, cerr(apierr.InvalidArgument, "bad cursor")
 		}
-		args = append(args, time.UnixMicro(us).UTC(), parts[1])
-		n := len(args)
-		sql += fmt.Sprintf(` AND (d.last_active_at, d.draft_id) < ($%d, $%d)`, n-1, n)
+		t := time.UnixMicro(us).UTC()
+		afterAt, afterID = &t, parts[1]
 	}
-	sql += ` ORDER BY d.last_active_at DESC, d.draft_id DESC LIMIT $3`
-	rows, err := s.pool.Query(ctx, sql, args...)
+	// Drafts the caller may not see (canSeeDraft: paths, level, agent
+	// condition) are skipped while the page is filled, so a page is short
+	// only at the end of the list and the page size says nothing about
+	// hidden drafts. The cursor is the last draft returned; the next page
+	// skips the hidden ones after it again. At most maxDraftScanBatches
+	// batches are read per call, so many hidden drafts cost bounded time
+	// (and their number does not show in it): past that, the page returns
+	// what it has, with a cursor after the last draft read.
+	ra, err := s.readAuth(ctx, c)
 	if err != nil {
-		return page, internal(err, "list drafts")
+		return page, err
 	}
-	var ds []draftRow
-	for rows.Next() {
-		d, err := scanDraft(rows)
+	var visible []draftRow
+	var scanned *draftRow
+	for batch := 1; len(visible) <= limit; batch++ {
+		rows, err := s.pool.Query(ctx, sql, append(args, afterAt, afterID)...)
 		if err != nil {
-			rows.Close()
-			return page, internal(err, "scan draft")
+			return page, internal(err, "list drafts")
 		}
-		ds = append(ds, d)
+		var ds []draftRow
+		for rows.Next() {
+			d, err := scanDraft(rows)
+			if err != nil {
+				rows.Close()
+				return page, internal(err, "scan draft")
+			}
+			ds = append(ds, d)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return page, internal(err, "list drafts")
+		}
+		for _, d := range ds {
+			ok, err := s.canSeeDraftWith(ctx, s.pool, c, &ra, d)
+			if err != nil {
+				return page, err
+			}
+			if ok {
+				if visible = append(visible, d); len(visible) > limit {
+					break
+				}
+			}
+		}
+		if len(ds) <= limit {
+			break // the list is exhausted
+		}
+		last := ds[len(ds)-1]
+		t := last.lastActive
+		afterAt, afterID = &t, last.id
+		if batch >= maxDraftScanBatches && len(visible) <= limit {
+			scanned = &last
+			break
+		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return page, internal(err, "list drafts")
+	cursor := func(d draftRow) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(d.lastActive.UnixMicro(), 10) + "|" + d.id))
 	}
-	if len(ds) > limit {
-		ds = ds[:limit]
-		last := ds[limit-1]
-		page.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(last.lastActive.UnixMicro(), 10) + "|" + last.id))
+	switch {
+	case len(visible) > limit:
+		visible = visible[:limit]
+		page.NextCursor = cursor(visible[limit-1])
+	case scanned != nil:
+		page.NextCursor = cursor(*scanned)
 	}
 	page.Drafts = []core.Draft{}
-	for _, d := range ds {
-		ok, err := s.canSeeDraft(ctx, s.pool, c, d)
-		if err != nil {
-			return page, err
-		}
-		if !ok {
-			continue
-		}
+	for _, d := range visible {
 		cd, err := s.toDraft(ctx, s.pool, d, false)
 		if err != nil {
 			return page, err
@@ -392,7 +434,11 @@ func (s *Service) DraftDiff(ctx context.Context, c core.Caller, req core.DraftDi
 		from = &view{rv: core.ResolvedVersion{Requested: "base", Kind: core.VersionRefSeq, Ref: ref, RefID: d.refID, Seq: to.rv.Seq}}
 	}
 	res.From, res.To = from.rv, to.rv
-	res.Entries, err = s.diffViews(ctx, c, from, to, "/")
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return res, err
+	}
+	res.Entries, err = s.diffViews(ctx, ra, from, to, "/")
 	return res, err
 }
 
@@ -499,11 +545,15 @@ func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID strin
 	} else if !ok {
 		return nil, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 	}
+	// Only this draft's own verified uploads count (openapi checkUploads):
+	// archived content answers need: true at every level, so the answer
+	// never tells whether content exists at a level the caller cannot read
+	// (13.5 item 1), and needs no level of the probe's path.
 	var hs []core.Hash
 	for _, p := range probes {
 		hs = append(hs, p.SHA256)
 	}
-	have, err := s.availableBlobs(ctx, s.pool, d.id, hs)
+	have, err := draftUploads(ctx, s.pool, d.id, hs)
 	if err != nil {
 		return nil, err
 	}
@@ -514,23 +564,43 @@ func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID strin
 	return out, nil
 }
 
-// availableBlobs: archived blobs plus this draft's verified uploads.
-func (s *Service) availableBlobs(ctx context.Context, tx q, draftID string, hs []core.Hash) (map[core.Hash]bool, error) {
-	out := map[core.Hash]bool{}
-	metas, err := blobMetas(ctx, tx, hs)
+// availableBlobs says which content a write may reference by new_blob
+// (D41, design 7.3, 13.5): only this draft's own verified uploads (state 3
+// or 4), the same rule at every level. Archived content never counts, at
+// the path's level or any other: otherwise a write that succeeds without
+// an upload would say the content exists, and new_blob could pull content
+// stored at another level into the path's. Reusing content the caller can
+// read is copy_from. The answer is per pair so promoteUploads archives at
+// the path's level; the level does not change it.
+func (s *Service) availableBlobs(ctx context.Context, tx q, draftID string, ats []blobAt) (map[blobAt]bool, error) {
+	hs := make([]core.Hash, len(ats))
+	for i, at := range ats {
+		hs[i] = at.h
+	}
+	up, err := draftUploads(ctx, tx, draftID, hs)
 	if err != nil {
 		return nil, err
 	}
-	var raw [][]byte
-	for _, h := range hs {
-		if _, ok := metas[h]; ok {
-			out[h] = true
-		} else {
-			raw = append(raw, append([]byte(nil), h[:]...))
+	out := make(map[blobAt]bool, len(ats))
+	for _, at := range ats {
+		if up[at.h] {
+			out[at] = true
 		}
 	}
-	if len(raw) == 0 {
+	return out, nil
+}
+
+// draftUploads is the set of hashes this draft has uploaded and verified
+// (state 3 or 4). It is all uploads:check counts (openapi checkUploads,
+// 13.5 item 2): content archived elsewhere is never reported as present.
+func draftUploads(ctx context.Context, tx q, draftID string, hs []core.Hash) (map[core.Hash]bool, error) {
+	out := map[core.Hash]bool{}
+	if len(hs) == 0 {
 		return out, nil
+	}
+	raw := make([][]byte, len(hs))
+	for i := range hs {
+		raw[i] = append([]byte(nil), hs[i][:]...)
 	}
 	rows, err := tx.Query(ctx, `SELECT DISTINCT sha256 FROM uploads WHERE draft_id = $1 AND sha256 = ANY($2) AND state IN (3, 4)`, draftID, raw)
 	if err != nil {
@@ -614,21 +684,22 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 
 // promoteUploads archives this draft's verified uploads at the level of the
 // path each is written to (4.3 of #130), where that level does not hold the
-// content yet (blobs are registered at write time, not at merge). Content
-// that availableBlobs accepted without an upload is copied from the level
-// that holds it. On a ConstantTimeArchive level an upload is copied even
-// when the level holds the content already (13.5 item 5).
+// content yet (blobs are registered at write time; the merge archives
+// again at the level current then). availableBlobs accepts only content
+// with such an upload, and the object is copied from the upload's staging
+// key, never from another level, so content stored only at a higher level
+// cannot reach a lower level's prefix by naming its hash (13.4, 13.5). On
+// a ConstantTimeArchive level an upload is copied even when the level
+// holds the content already (13.5 item 5).
 func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, ats []blobAt) error {
-	metas, err := blobMetasAt(ctx, tx, ats)
+	exact, err := liveBlobsAt(ctx, tx, ats)
 	if err != nil {
 		return err
 	}
 	var items []archiveItem
 	var attach [][]byte
 	for _, at := range ats {
-		m, have := metas[at]
-		exact := have && core.Level(m.level) == at.lv
-		if exact {
+		if exact[at] {
 			if d, _ := s.levelDef(at.lv); !d.ConstantTimeArchive {
 				continue
 			}
@@ -645,12 +716,10 @@ func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, ats 
 			attach = append(attach, append([]byte(nil), at.h[:]...))
 		case !isNoRows(err):
 			return internal(err, "find upload")
-		case exact:
+		case exact[at]:
 			// constant-time level without an upload: nothing new arrived
-		case have:
-			items = append(items, archiveItem{at: at, src: blobKey(at.h, m.level, m.compression), meta: m})
 		default:
-			return internal(fmt.Errorf("no upload of %x", at.h[:4]), "find upload")
+			return internal(fmt.Errorf("no upload of %x for level %d", at.h[:4], at.lv), "find upload")
 		}
 	}
 	if _, err := s.ensureBlobsAt(ctx, tx, items); err != nil {
@@ -715,9 +784,11 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	}
 	// Content is archived at the level of its path (13.4) under the policy
 	// read here, outside the transaction; a merge archives again at the
-	// level current then (4.2 of #130). copy_from reuses the source's hash
-	// and is not archived here.
-	levels, err := s.pathLevels(ctx, paths)
+	// level current then (archiveOverlay, 4.2 step 4 of #130). copy_from
+	// reuses the source's hash and is archived at this path's level only by
+	// that merge; until then a read of the draft falls back to the
+	// source's copy (blobMetasAt).
+	levels, err := s.pathLevels(ctx, s.pool, paths)
 	if err != nil {
 		return res, err
 	}
@@ -798,7 +869,6 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		}
 		var mism []core.BaseMismatch
 		var pend []pendingFile
-		var need []core.Hash
 		var needAt []blobAt
 		var missing []core.UploadProbe
 		for i, ch := range req.Changes {
@@ -842,7 +912,6 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 					h = inline[i]
 				case ch.NewBlob != nil:
 					h = *ch.NewBlob
-					need = append(need, h)
 					needAt = append(needAt, blobAt{h, levels[i]})
 				case ch.CopyFrom != nil:
 					src, err := s.copySource(ctx, tx, c, *ch.CopyFrom)
@@ -863,13 +932,13 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		if len(mism) > 0 {
 			return withDetails(cerrf(apierr.BaseMismatch, "base_blob of %s does not match the draft", mism[0].Path), &core.BaseMismatchDetails{Paths: mism})
 		}
-		if len(need) > 0 {
-			have, err := s.availableBlobs(ctx, tx, d.id, need)
+		if len(needAt) > 0 {
+			have, err := s.availableBlobs(ctx, tx, d.id, needAt)
 			if err != nil {
 				return err
 			}
 			for i, ch := range req.Changes {
-				if ch.NewBlob != nil && ch.Content == nil && !have[*ch.NewBlob] {
+				if ch.NewBlob != nil && ch.Content == nil && !have[blobAt{*ch.NewBlob, levels[i]}] {
 					missing = append(missing, core.UploadProbe{Path: paths[i], SHA256: *ch.NewBlob})
 				}
 			}
@@ -937,6 +1006,21 @@ func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.
 	}
 	if d := auth.CheckPaths(scopeOf(c), auth.OpRead, p); d != nil {
 		return fileState{}, denied(d)
+	}
+	// The source is read like GET /files (D43, #118 4.5): on a concealed
+	// level it is answered exactly like a missing path and nothing about it
+	// is looked up; on another level the write fails with 403 and the
+	// levels. Without this a copy would both reveal that a hidden path
+	// exists and carry its content into a path the caller can read.
+	ra, err := s.readAuthOn(ctx, tx, c)
+	if err != nil {
+		return fileState{}, err
+	}
+	if d := ra.file(p); !d.OK {
+		if d.Conceal {
+			return fileState{}, cerrf(apierr.NotFound, "copy source %s not found", p)
+		}
+		return fileState{}, ra.deny(p, d)
 	}
 	v, err := s.openView(ctx, tx, c, src.Version)
 	if err != nil {

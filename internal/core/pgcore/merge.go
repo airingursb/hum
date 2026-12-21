@@ -135,7 +135,7 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 			}
 			return conflict(core.ConflictBothModified, hunks, allTakes())
 		}
-		lv, err := s.pathLevels(ctx, []string{d.path})
+		lv, err := s.pathLevels(ctx, s.pool, []string{d.path})
 		if err != nil {
 			return d, err
 		}
@@ -348,6 +348,14 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	if err := s.prepareConfigs(ctx, c, &in, head.HeadSeq); err != nil {
 		return res, err
 	}
+	// The draft's content is archived at the level of its path now (4.2
+	// step 4 of #130): copy_from referenced the source's copy, and a level
+	// may have changed since the write. Outside the transaction, like
+	// inline content in a write; a blobs row before its reference is
+	// harmless. Three-way results are archived where they are made (decide).
+	if err := s.archiveOverlay(ctx, ov); err != nil {
+		return res, err
+	}
 	// 2 register paths and directories outside the transaction
 	if in.entries, err = s.ensurePaths(ctx, paths); err != nil {
 		return res, err
@@ -473,6 +481,30 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	}
 	return core.MergeResult{}, withDetails(cerrf(apierr.RefMoved, "main kept moving; merge again with the same idempotency key"),
 		&core.RefMovedDetails{Ref: "main", Attempts: core.MergeCASAttempts, HeadSeq: h})
+}
+
+// archiveOverlay archives each new content of a draft's overlay at the
+// level of its path under the current policy (archiveRefs).
+func (s *Service) archiveOverlay(ctx context.Context, ov []overlayRow) error {
+	var paths []string
+	var hs []core.Hash
+	for _, o := range ov {
+		if o.newBlob != nil {
+			paths, hs = append(paths, o.path), append(hs, *o.newBlob)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	levels, err := s.pathLevels(ctx, s.pool, paths)
+	if err != nil {
+		return err
+	}
+	ats := make([]blobAt, len(paths))
+	for i := range paths {
+		ats[i] = blobAt{hs[i], levels[i]}
+	}
+	return s.archiveRefs(ctx, s.pool, ats)
 }
 
 func touchedSince(ctx context.Context, tx q, ids []int64, after, upTo int64) ([]int64, error) {
@@ -1125,7 +1157,7 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 		return res, err
 	}
 	// Content is archived at the level of its path (13.4, 4.3 of #130).
-	levels, err := s.pathLevels(ctx, paths)
+	levels, err := s.pathLevels(ctx, s.pool, paths)
 	if err != nil {
 		return res, err
 	}
@@ -1207,15 +1239,16 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 				case r.Content != nil:
 					nw = fileState{exists: true, blob: inline[i], mode: mode}
 				case r.NewBlob != nil:
-					have, err := s.availableBlobs(ctx, tx, d.id, []core.Hash{*r.NewBlob})
+					at := blobAt{*r.NewBlob, levels[i]}
+					have, err := s.availableBlobs(ctx, tx, d.id, []blobAt{at})
 					if err != nil {
 						return err
 					}
-					if !have[*r.NewBlob] {
+					if !have[at] {
 						return withDetails(cerrf(apierr.BlobMissing, "content for %s has not been uploaded", p),
 							&core.BlobMissingDetails{Missing: []core.UploadProbe{{Path: p, SHA256: *r.NewBlob}}})
 					}
-					if err := s.promoteUploads(ctx, tx, d.id, []blobAt{{*r.NewBlob, levels[i]}}); err != nil {
+					if err := s.promoteUploads(ctx, tx, d.id, []blobAt{at}); err != nil {
 						return err
 					}
 					nw = fileState{exists: true, blob: *r.NewBlob, mode: mode}
