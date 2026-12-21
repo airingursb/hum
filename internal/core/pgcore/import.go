@@ -138,6 +138,9 @@ func (s *Service) appendImported(ctx context.Context, c core.Caller, req core.Im
 		if seen[p] {
 			return out, cerrf(apierr.InvalidArgument, "commit %s lists %s twice", shaHex(req.GitSHA), p)
 		}
+		if p == repo.prefix+core.HumPolicyFile && f.Op != core.OpDelete {
+			return out, importPolicyRefused("commit " + shaHex(req.GitSHA) + " adds or changes " + p)
+		}
 		seen[p] = true
 		w := want{path: p}
 		if f.Op != core.OpDelete {
@@ -302,6 +305,17 @@ func (s *Service) appendImported(ctx context.Context, c core.Caller, req core.Im
 	return out, err
 }
 
+// importPolicyRefused is the error for a git import that carries
+// /<repo>/.hum/policy.yaml. Until git import compiles policy files into the
+// policy tables (4.2 of #118), such an import would put a policy file on main
+// that no level check follows, so both AppendImported (any commit that adds
+// or changes the file) and SnapshotToMain (a legacy head that has it) refuse
+// it before writing anything. Deleting it on the legacy line is allowed.
+func importPolicyRefused(what string) error {
+	return cerrf(apierr.InvalidArgument, "%s: git imports that carry %s are not supported yet; "+
+		"import a history without it and add the policy through a normal draft and merge instead", what, core.HumPolicyFile)
+}
+
 // importedRef answers a repeated AppendImported: relation 1 rows return
 // their changeset; a side commit (relation 2) cannot be appended.
 func (s *Service) importedRef(ctx context.Context, repo bridgeRepoRow, sha core.SHA1, seq int64) (core.ChangesetRef, error) {
@@ -460,6 +474,15 @@ func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string
 		cur, err := liveUnderPrefix(ctx, tx, mainRefID, r.prefix)
 		if err != nil {
 			return err
+		}
+		// The snapshot cannot carry the policy file, and cannot drop one that
+		// a normal merge put on main either: neither would reach the policy
+		// tables (importPolicyRefused).
+		if pf := r.prefix + core.HumPolicyFile; src[pf].st.exists {
+			return importPolicyRefused(legacyName + "@" + strconv.FormatInt(legacyHead, 10) + " has " + pf)
+		} else if cur[pf].st.exists {
+			return cerrf(apierr.InvalidArgument, "the import snapshot of %s would delete %s on main: git imports do not apply .hum/policy.yaml yet; "+
+				"remove the policy through a normal draft and merge before the snapshot, and add it again the same way after it", r.prefix, pf)
 		}
 		entries := map[string]pathEntry{}
 		var ds []decision

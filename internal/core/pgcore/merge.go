@@ -29,6 +29,9 @@ type decision struct {
 	kind     core.MergeKind
 	strategy core.Strategy
 	conflict *core.Conflict
+	// snap, when set, is the policy a three-way result is archived under
+	// (a merge's policy after it commits); else the current one.
+	snap core.PolicySnapshot
 }
 
 // rulesFor returns the compiled merge rules of every repo (merge_rules).
@@ -56,6 +59,15 @@ func pathStrategy(repos []repoRow, rules map[int16][]core.MergeRule, p string) c
 	if r == nil {
 		return core.StrategyText
 	}
+	// .hum/policy.yaml is never auto-merged, whatever merge.yaml says: a
+	// merge compiles the policy tables from the draft's copy (preparePolicy),
+	// so what lands on main must be that copy. Both sides changed is a
+	// conflict the draft resolves; the merge then compiles the resolved text.
+	// .hum/merge.yaml likewise: prepareConfigs compiles merge_rules and the
+	// retention rule set from the draft's copy, so it must be what lands.
+	if p == r.prefix+core.HumPolicyFile || p == r.prefix+core.HumConfigFile {
+		return core.StrategyNone
+	}
 	return merge.StrategyFor(rules[r.id], strings.TrimPrefix(p, r.prefix))
 }
 
@@ -80,12 +92,6 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 		return d, nil
 	}
 	// content
-	sameContent := func(a, b fileState) bool {
-		if !a.exists || !b.exists {
-			return a.exists == b.exists
-		}
-		return a.blob == b.blob
-	}
 	var out fileState
 	switch {
 	case sameContent(base, cur):
@@ -136,7 +142,17 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 			}
 			return conflict(core.ConflictBothModified, hunks, allTakes())
 		}
-		h, _, err := s.putBlob(ctx, s.pool, merged)
+		var lv core.Level
+		if d.snap != nil {
+			lv = d.snap.LevelOf(d.path)
+		} else {
+			lvs, err := s.pathLevels(ctx, s.pool, []string{d.path})
+			if err != nil {
+				return d, err
+			}
+			lv = lvs[0]
+		}
+		h, _, err := s.putBlob(ctx, s.pool, merged, lv)
 		if err != nil {
 			return d, err
 		}
@@ -171,6 +187,14 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 		d.kind = core.MergeAsIs
 	}
 	return d, nil
+}
+
+// sameContent compares two states by existence and content, not mode.
+func sameContent(a, b fileState) bool {
+	if !a.exists || !b.exists {
+		return a.exists == b.exists
+	}
+	return a.blob == b.blob
 }
 
 // targetChanges lists who changed path on the line in (after, upTo].
@@ -269,6 +293,7 @@ type mergeInput struct {
 	repos    []repoRow
 	rules    map[int16][]core.MergeRule
 	configs  map[int16]*core.HumConfig // repos whose .hum/merge.yaml the draft changes (nil = deleted)
+	policy   *mergePolicy              // policy before and after the merge (mergepolicy.go)
 	message  string
 	frozenOK bool
 }
@@ -294,7 +319,15 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	if err != nil {
 		return res, err
 	}
-	if ok, err := s.canSeeDraft(ctx, s.pool, c, d); err != nil {
+	// One policy read for the whole precheck: the draft visibility check and
+	// preparePolicy decide under the same version, which the transaction
+	// checks again (step 6).
+	pe, err := s.policyEntryOn(ctx, s.pool)
+	if err != nil {
+		return res, err
+	}
+	ra := readAuth{c: c, snap: pe.snap, lc: s.Levels()}
+	if ok, err := s.canSeeDraftAuth(ctx, s.pool, c, d, &ra); err != nil {
 		return res, err
 	} else if !ok {
 		return res, cerrf(apierr.NotFound, "draft %s not found", d.id)
@@ -345,9 +378,33 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	if err := s.prepareConfigs(ctx, c, &in, head.HeadSeq); err != nil {
 		return res, err
 	}
+	// .hum/policy.yaml (4.2 steps 1, 2, 5 of #118): the policy after this
+	// merge, under which its paths are checked and archived.
+	if in.policy, err = s.preparePolicy(ctx, c, &in, pe); err != nil {
+		return res, err
+	}
+	// step 3: the write decision with levels and agent conditions
+	if err := s.checkWrites(c, in.policy.after, paths...); err != nil {
+		return res, err
+	}
+	// copy_from may not have brought content down a level (checkHeld).
+	if err := s.checkHeld(ctx, c, in.policy, ov); err != nil {
+		return res, err
+	}
+	// The draft's content is archived at the level of its path now (4.2
+	// step 4 of #130): copy_from referenced the source's copy, and a level
+	// may have changed since the write. Outside the transaction, like
+	// inline content in a write; a blobs row before its reference is
+	// harmless. Three-way results are archived where they are made (decide).
+	if err := s.archiveOverlay(ctx, in.policy.after, ov); err != nil {
+		return res, err
+	}
 	// 2 register paths and directories outside the transaction
 	if in.entries, err = s.ensurePaths(ctx, paths); err != nil {
 		return res, err
+	}
+	if s.afterMergePrecheck != nil {
+		s.afterMergePrecheck()
 	}
 	in.message = normMessage(d.title)
 	if in.message == "" {
@@ -404,7 +461,7 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 					continue
 				}
 				x, err := s.decide(ctx, pathStrategy(in.repos, in.rules, o.path),
-					decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: cur[o.pathID], mine: o.state()})
+					decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: cur[o.pathID], mine: o.state(), snap: in.policy.after})
 				if err != nil {
 					return res, err
 				}
@@ -439,6 +496,10 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 		if len(cs) > 0 {
 			sort.Slice(cs, func(i, j int) bool { return cs[i].Path < cs[j].Path })
 			return res, s.recordMergeConflict(ctx, c, req, in, h, cs, targetModes)
+		}
+		// the policy file that lands is the one preparePolicy compiled
+		if err := in.policy.lands(in.repos, ds, attempt, h); err != nil {
+			return res, err
 		}
 		var out []decision
 		res.Dropped = []string{}
@@ -475,6 +536,19 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 		&core.RefMovedDetails{Ref: "main", Attempts: core.MergeCASAttempts, HeadSeq: h})
 }
 
+// archiveOverlay archives each new content of a draft's overlay at the
+// level of its path under snap, the policy once the merge commits
+// (archiveRefs).
+func (s *Service) archiveOverlay(ctx context.Context, snap core.PolicySnapshot, ov []overlayRow) error {
+	var ats []blobAt
+	for _, o := range ov {
+		if o.newBlob != nil {
+			ats = append(ats, blobAt{*o.newBlob, snap.LevelOf(o.path)})
+		}
+	}
+	return s.archiveRefs(ctx, s.pool, ats)
+}
+
 func touchedSince(ctx context.Context, tx q, ids []int64, after, upTo int64) ([]int64, error) {
 	rows, err := tx.Query(ctx, `SELECT DISTINCT path_id FROM changeset_files WHERE ref_id = 1 AND seq > $1 AND seq <= $2 AND path_id = ANY($3)`, after, upTo, ids)
 	if err != nil {
@@ -499,6 +573,12 @@ func (s *Service) prepareConfigs(ctx context.Context, c core.Caller, in *mergeIn
 	for _, o := range in.overlay {
 		r := repoOf(in.repos, o.path)
 		if r == nil || o.path != r.prefix+core.HumConfigFile {
+			continue
+		}
+		if sameContent(o.baseState(), o.state()) {
+			// The draft's copy is its base: the merge lands main's copy,
+			// whose rules are already current; compiling the draft's copy
+			// would write older rules back.
 			continue
 		}
 		var cfg *core.HumConfig
@@ -656,6 +736,14 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 			lost = true
 			return errCASLost
 		}
+		// 4.2 step 6 of #118: the policy the precheck archived and checked
+		// under must still be current.
+		if moved, err := policyMoved(ctx, tx, in.policy.pv); err != nil {
+			return err
+		} else if moved {
+			return withDetails(cerrf(apierr.RefMoved, "the policy changed during the merge; merge again with the same idempotency key"),
+				&core.RefMovedDetails{Ref: "main", Attempts: res.Attempts, HeadSeq: h})
+		}
 		var labels *string
 		if len(c.Labels) > 0 {
 			b, _ := canonicalJSON(c.Labels)
@@ -687,6 +775,9 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 			return err
 		}
 		if err := s.recompileConfigs(ctx, tx, in, seq, now); err != nil {
+			return err
+		}
+		if err := s.writePolicy(ctx, tx, st, c, in.policy, seq, now); err != nil {
 			return err
 		}
 		res.Seq, res.ChangesetHash, res.AutoMerged = seq, cs.Hash, auto
@@ -1136,10 +1227,22 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 	if err := needWrite(c, paths...); err != nil {
 		return res, err
 	}
+	// Content is archived at the level of its path (13.4, 4.3 of #130).
+	snap, err := s.Policy(ctx)
+	if err != nil {
+		return res, err
+	}
+	if err := s.checkWrites(c, snap, paths...); err != nil {
+		return res, err
+	}
+	levels := make([]core.Level, len(paths))
+	for i, p := range paths {
+		levels[i] = snap.LevelOf(p)
+	}
 	inline := map[int]core.Hash{}
 	for i, r := range req.Resolutions {
 		if r.Take == core.TakeContent && r.Content != nil {
-			h, _, err := s.putBlob(ctx, s.pool, r.Content)
+			h, _, err := s.putBlob(ctx, s.pool, r.Content, levels[i])
 			if err != nil {
 				return res, err
 			}
@@ -1147,7 +1250,7 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 		}
 	}
 	now := s.now()
-	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
+	err = s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
 		d, err := s.loadDraft(ctx, tx, req.DraftID, true)
 		if err != nil {
 			return err
@@ -1214,21 +1317,25 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 				case r.Content != nil:
 					nw = fileState{exists: true, blob: inline[i], mode: mode}
 				case r.NewBlob != nil:
-					have, err := s.availableBlobs(ctx, tx, d.id, []core.Hash{*r.NewBlob})
+					at := blobAt{*r.NewBlob, levels[i]}
+					have, err := s.availableBlobs(ctx, tx, d.id, []blobAt{at})
 					if err != nil {
 						return err
 					}
-					if !have[*r.NewBlob] {
+					if !have[at] {
 						return withDetails(cerrf(apierr.BlobMissing, "content for %s has not been uploaded", p),
 							&core.BlobMissingDetails{Missing: []core.UploadProbe{{Path: p, SHA256: *r.NewBlob}}})
 					}
-					if err := s.promoteUploads(ctx, tx, d.id, []core.Hash{*r.NewBlob}); err != nil {
+					if err := s.promoteUploads(ctx, tx, d.id, []blobAt{at}); err != nil {
 						return err
 					}
 					nw = fileState{exists: true, blob: *r.NewBlob, mode: mode}
 				case r.CopyFrom != nil:
 					src, err := s.copySource(ctx, tx, c, *r.CopyFrom)
 					if err != nil {
+						return err
+					}
+					if err := s.copyLevel(c, snap, p, levels[i], *r.CopyFrom); err != nil {
 						return err
 					}
 					nw = src

@@ -308,7 +308,7 @@ func TestReclaimedDraftContent(t *testing.T) {
 	gone := h("first draft\n")
 	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaim_after = now(), reclaimed_at = now() WHERE sha256 = $1`, gone[:])
 	must(t, err)
-	must(t, e.obj.Delete(e.ctx, blobKey(gone, blobLevel, 0)))
+	must(t, e.obj.Delete(e.ctx, blobKey(gone, 1, 0)))
 
 	r1 := "draft/" + d.Draft.ID + "@r1"
 	r := e.read(a, r1, "/kb/x.md")
@@ -470,7 +470,7 @@ func TestReclaimedDuringRead(t *testing.T) {
 	_, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
 	must(t, err)
 	gone := h("first draft\n")
-	key := blobKey(gone, blobLevel, 0)
+	key := blobKey(gone, 1, 0)
 	r1 := "draft/" + d.Draft.ID + "@r1"
 	read := func() (core.ReadFilesResult, error) {
 		return e.svc.ReadFiles(e.ctx, a, core.ReadFilesRequest{Version: r1, Files: []core.FileReadSpec{
