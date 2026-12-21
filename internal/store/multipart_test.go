@@ -215,7 +215,7 @@ func multipartContract(t *testing.T, st mpStore, advance func(time.Duration)) {
 	if _, err := st.ListParts(ctx, "staging/d_other/u_1", id, 0); !errors.Is(err, ErrNoSuchUpload) {
 		t.Fatalf("list parts under another key = %v", err)
 	}
-	if err := st.CompleteMultipart(ctx, key, id, []CompletedPart{{1, "wrong"}, {2, got[1].ETag}, {3, got[2].ETag}}); !errors.Is(err, ErrBadParts) {
+	if err := st.CompleteMultipart(ctx, key, id, []CompletedPart{{Number: 1, ETag: "wrong"}, {Number: 2, ETag: got[1].ETag}, {Number: 3, ETag: got[2].ETag}}); !errors.Is(err, ErrBadParts) {
 		t.Fatalf("complete with a wrong ETag = %v", err)
 	}
 
@@ -436,7 +436,7 @@ func TestCheckParts(t *testing.T) {
 	plan := PartPlan{Size: 25, PartSize: 10, Count: 3, Last: 5}
 	ok := []Part{{Number: 2, Size: 10, ETag: "b"}, {Number: 1, Size: 10, ETag: "a"}, {Number: 3, Size: 5, ETag: "c"}}
 	done, err := CheckParts(plan, ok)
-	if err != nil || len(done) != 3 || done[0] != (CompletedPart{1, "a"}) || done[2] != (CompletedPart{3, "c"}) {
+	if err != nil || len(done) != 3 || done[0] != (CompletedPart{Number: 1, ETag: "a"}) || done[2] != (CompletedPart{Number: 3, ETag: "c"}) {
 		t.Fatalf("complete set = %+v, %v", done, err)
 	}
 	var pe *PartsError
