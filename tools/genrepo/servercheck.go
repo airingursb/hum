@@ -65,9 +65,9 @@ const soakAcceptance = 30 * time.Minute
 // report unless --allow-skip.
 func checkDuration(writeSeconds float64) Check {
 	c := Check{ID: "20.duration", Name: "writers ran for at least 30 minutes", Via: "client", Status: Pass}
-	ran := time.Duration(writeSeconds * float64(time.Second)).Round(time.Second)
+	ran := time.Duration(writeSeconds * float64(time.Second)).Truncate(time.Second)
 	c.Detail = fmt.Sprintf("writers ran %s", ran)
-	if ran < soakAcceptance {
+	if writeSeconds < soakAcceptance.Seconds() {
 		c.Status = Skipped
 		c.Detail = fmt.Sprintf("writers ran %s; row 20 needs %s (--duration 30m)", ran, soakAcceptance)
 	}
