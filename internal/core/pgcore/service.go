@@ -82,14 +82,14 @@ type Service struct {
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
 
+	// policy caches the compiled policy keyed by policy_head.version
+	// (readpolicy.go, 13.3).
+	policy policyCache
 	// levels is the deployment level config (Config.Levels).
 	levels core.LevelConfig
 	// levelsUsed caches levels known to be in levels_used (core.Level ->
 	// true), so each level is inserted once per process (blobs.go).
 	levelsUsed sync.Map
-	// policy caches the compiled policy keyed by policy_head.version
-	// (readpolicy.go, 13.3).
-	policy policyCache
 	// afterMergePrecheck, when set (tests only), runs once a merge's
 	// precheck is done, before its CAS loop.
 	afterMergePrecheck func()
@@ -138,7 +138,8 @@ func New(cfg Config) (*Service, error) {
 	if cfg.Levels != nil {
 		s.levels = *cfg.Levels
 	}
-	// Reject a bad level config at start, not on the first request.
+	// Compile an empty policy once to reject a bad level config at start;
+	// the policies themselves are read per request (readpolicy.go).
 	if _, err := policy.Compile(s.levels, 0, nil); err != nil {
 		return nil, fmt.Errorf("pgcore: level config: %w", err)
 	}

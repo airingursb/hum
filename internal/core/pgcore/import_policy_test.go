@@ -80,7 +80,7 @@ func TestImportRefusesPolicyFileInCommits(t *testing.T) {
 		addFile("/kb/docs/.hum/policy.yaml", e.blob("x\n"), core.ModeFile), addFile("/kb/.hum/policy.yml", e.blob("y\n"), core.ModeFile)))
 	must(t, err)
 
-	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"))
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"), core.ImportSource{})
 	must(t, err)
 	if f := e.read(e.admin, "main", "/kb/a.md"); string(f.Content) != "a\n" {
 		t.Fatalf("a.md on main %+v", f)
@@ -109,7 +109,7 @@ func TestImportSnapshotRefusesPolicyFile(t *testing.T) {
 	  WHERE path = '/kb/.hum/old.yaml' AND NOT is_dir`)
 	must(t, err)
 
-	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c1"))
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c1"), core.ImportSource{})
 	wantImportPolicyRefused(t, err, "legacy/kb@1 has /kb/.hum/policy.yaml")
 	refs, err := e.svc.Refs(e.ctx, e.admin)
 	must(t, err)
@@ -127,7 +127,7 @@ func TestImportSnapshotRefusesPolicyFile(t *testing.T) {
 	_, err = e.svc.AppendImported(e.ctx, e.admin, e.imported("c2", []string{"c1"},
 		core.ImportedFile{Path: "/kb/.hum/policy.yaml", Op: core.OpDelete}))
 	must(t, err)
-	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"))
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"), core.ImportSource{})
 	must(t, err)
 	if snap.Seq != 1 {
 		t.Fatalf("snapshot %+v", snap)
@@ -145,7 +145,7 @@ func TestImportSnapshotRefusesDroppingMainPolicy(t *testing.T) {
 	_, err = p.svc.AppendImported(p.ctx, p.a3, p.imported("c1", nil, addFile("/kb/docs/a.md", p.blob("git\n"), core.ModeFile)))
 	must(t, err)
 
-	_, err = p.svc.SnapshotToMain(p.ctx, p.a3, "kb", fakeSHA("c1"))
+	_, err = p.svc.SnapshotToMain(p.ctx, p.a3, "kb", fakeSHA("c1"), core.ImportSource{})
 	ce := wantCode(t, err, apierr.InvalidArgument)
 	if !strings.Contains(ce.Message, "would delete /kb/.hum/policy.yaml on main") || !strings.Contains(ce.Message, "normal draft and merge") {
 		t.Fatalf("message %q", ce.Message)

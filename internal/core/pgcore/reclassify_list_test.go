@@ -92,6 +92,14 @@ func TestListReclassify(t *testing.T) {
 	if len(pg.Jobs) != 0 {
 		t.Fatalf("level-1 admin sees %v", prefixes(pg))
 	}
+	// an admin whose paths cover only something below a job's prefix does
+	// not see that job (#196): /kb/vault/ is not listed for /kb/vault/inner/
+	inner := p.leveled(3, core.IssueKeyRequest{Paths: []string{"/kb/vault/inner/"}, Ops: []core.Op{core.OpRead, core.OpAdmin}})
+	pg, err = p.svc.ListReclassify(p.ctx, inner, core.ListReclassifyRequest{})
+	must(t, err)
+	if len(pg.Jobs) != 0 {
+		t.Fatalf("admin on /kb/vault/inner/ sees %v", prefixes(pg))
+	}
 	_, err = p.svc.ListReclassify(p.ctx, p.a3, core.ListReclassifyRequest{Page: core.Page{Cursor: "nope"}})
 	wantCode(t, err, apierr.InvalidArgument)
 }

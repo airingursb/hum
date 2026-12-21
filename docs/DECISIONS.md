@@ -118,7 +118,7 @@
 
 - 分歧：第 7 节是 `POST /drafts/{id}/uploads:check` 和 `PUT /drafts/{id}/uploads/{sha256}`；第 9 节是 `/blobs/...`。
 - **建议：按第 7 节，挂在草稿下面。** 上传的内容先放在这个草稿的暂存区（`uploads` 表），合入时才变成全局内容。
-- 理由：「这个内容服务端有没有」不跨草稿回答，防止拿哈希去探别人仓里有没有某个文件（第 13.5 节）；草稿放弃时暂存区一起清掉。v0.1 只有一个保密级别，所以 `check` 照实回答。
+- 理由：「这个内容服务端有没有」不跨草稿回答，防止拿哈希去探别人仓里有没有某个文件（第 13.5 节）；草稿放弃时暂存区一起清掉。v0.1 只有一个保密级别，所以 `check` 照实回答（这一句由 D41 取代）。
 - 单次上传上限 100 MB（初值），不做分片上传，分片放到 v0.2。
 
 ### D13. 写入一条改动的字段
@@ -228,8 +228,14 @@
 | webhook 重试退避上限 | 10 分钟 | 部署配置 |
 | 限流 | 按钥匙、进程内存里计数 | v0.1 单实例够用，多实例时再放进 PG 或 Redis |
 | 保留策略：版本被替换后最短保留多久才可回收 | 24 小时 | `core.RetentionMinAge`（部署配置 `HUM_RETENTION_MIN_AGE`），v0.2 用 |
-| 保留策略：区间行删掉到内容删掉的宽限期 | 7 天 | `core.RetentionGracePeriod`，v0.2 用 |
+| 保留策略：区间行删掉到内容删掉的宽限期 | 7 天 | `core.RetentionGracePeriod`（部署配置 `HUM_RETENTION_GRACE`），v0.2 用 |
 | 保留策略：回收作业每批几个路径 | 500 | `core.RetentionBatchPaths`，v0.2 用 |
+| 保留策略：回收作业租约时长 | 2 分钟 | `core.RetentionLeaseTTL`，v0.2 用 |
+| 保留策略：回收作业多久醒一次 | 1 分钟 | `core.RetentionTick`，v0.2 用 |
+| 保留策略：排队一轮最多看几个变更集 | 5000 | `core.RetentionEnqueueSeqs`，v0.2 用 |
+| 保留策略：规则变化全扫一轮最多几个路径 | 10000 | `core.RetentionSweepPaths`，v0.2 用 |
+| 保留策略：删内容一批几个 | 1000 | `core.RetentionReclaimBatch`，v0.2 用 |
+| 保留策略：因受保护版本留下的路径多久再看 | 24 小时 | `core.RetentionDeferRecheck`，v0.2 用 |
 
 ---
 
@@ -323,7 +329,7 @@
 - 分歧：第 9 节说 `GET /events`「只给有权限路径上的事件」；第 15.3 节说「一个变更集全是订阅方看不到的路径，这条事件对它只剩线和版本号」。
 - **建议：拉取和推送同一个规则（`internal/store` 的 `visibleTo`）：** 钥匙盖住 `/` 的原样给；事件碰到的路径（`outbox.paths`，没有就用 `outbox.prefixes`）一个都读不到的，整条不给（按第 9 节，不发只剩线和版本号的空壳）；读得到一部分的，`paths`、`prefixes` 和 `data` 里凡是绝对路径、或者带 `path` 字段的数组元素，读不到的删掉；不碰任何路径的事件（比如草稿过期）只给盖住 `/` 的钥匙。推送时每条事件都按订阅钥匙**现在**的路径算，钥匙撤了、过期了订阅改「暂停」（第 15.4 节第 3 步）。
 - 推送签名密钥：注册时生成 32 字节随机数，返回它的 base64url（不补 `=`，43 个字符）；HMAC 的密钥就是这串字符本身的字节，接收方照原样用返回的字符串。库里存的是 `HUM_MASTER_KEY` 加密后的字节。
-- webhook 地址默认只许 https；部署可以打开 http（本地测试用）。禁止内网地址的配置还没做。
+- webhook 地址默认只许 https；部署可以打开 http（`HUM_WEBHOOK_ALLOW_HTTP`，本地测试用）。默认也不许发到本机、内网、链路本地、云上元数据这类内部地址（建连时按解析出的地址查，IPv6 里嵌的 IPv4 按嵌的那个算），要发得单独打开 `HUM_WEBHOOK_ALLOW_INTERNAL`，和 http 的开关分开（#62，第 15.4 节）。
 
 ### D39. docker compose 里的对象存储用 SeaweedFS，不用 MinIO
 
@@ -342,6 +348,46 @@
   - 退出码 2：按 HTTP 状态猜码的老客户端遇到不认识的 409 也是 2，新旧一致。命令行看到这个码会提示「钥匙已经建过，先吊销再跑一次」。
 - 编号：D37、D38 在 #48 那一串分支上，D39 在 #49 上，都还没进 `main`，这条接着从 D40 编。
 - 影响：`core.Idempotency.Encode` 给的是**要存的**结果；对这两个接口，它和这次发出去的响应只差 `secret`。核心层和 `internal/store` 照旧把 `Encode` 给的字节在业务事务里存下（D21、D37），不用改。
+
+### D41. `new_blob` 只认这个草稿传过的内容（#94，Airing、siyao、sosonawang 定）
+
+- 问题：`new_blob` 和 `uploads:check` 原先把 `blobs` 里已归档的内容都算「有」，不核对调用方能不能读到这份内容原来所在的路径。D12 和第 13.5 节只防了「受限级别」，同一级别里按路径限读的情况没防住。
+- **决定（#94 评论里的 a 方案）：** `new_blob`（写改动、解冲突 `take=content`）只认这个草稿 `uploads` 里已校验的上传（state 3、4）；`uploads:check` 对没在这个草稿传过的内容一律回 `need: true`。别的草稿传过的、库里已归档的都不算。服务端归档时照样按哈希去重，不多存一份。
+- 代价：库里已有的内容要再传一次。`copy_from` 不受影响，它会查调用方对来源路径的读权，改名、还原旧版本照旧走它。
+- 影响：客户端拿到 `BLOB_MISSING` 就补传再重试（`hum write` 在 #93 里已经这样做）。接口字段不变；`openapi.yaml` 里 `uploads:check` 的说明已在 #182 改好。
+
+### D42. 保留策略回收作业（v0.2）的接口和行为（#119、#129，Airing 定，接入层几条 siyao 定）
+
+- 依据：#119 的回收作业提案第 8 节。Airing 同意第 8 节全部推荐；标「siyao」的几条是接入层的事，siyao 在 #119 定。编号：D41 在 #108 的分支上，还没进 `main`，这条从 D42 编。
+- **Q1 核引用算哪些草稿**：开着的草稿，加上 30 天恢复窗口内已放弃或已过期的草稿；已合入的、过了恢复窗口的不算。
+- **Q2 非主线上读到已回收的内容**（已关闭草稿的修订、草稿 diff）：回 410 `VERSION_PRUNED`，不加新码。`VersionPrunedDetails` 的必填字段从 `[path, version, pruned, oldest_kept]` 放宽成 `[path, version]`，没有回收段时不给 `pruned`、`oldest_kept`；这时 `next` 是 `hum draft show <草稿>`、`hum log <路径>`（siyao）。草稿 diff 那一头标 `pruned: true`。读已回收对象不再回 503。
+- **Q3 到期以后谁来触发**：新表 `retention_queue`（迁移 0003），每个路径一行，带到期时间；处理完按下一个保留版本的到期时间重新排队。不再每天全扫。
+- **Q4 规则收紧后**：规则集一变，就把匹配新规则集的路径分批全部排队。
+- **Q5 保留几版、几天**：用主线头那一套规则；资格（这段版本里每一版都在 `export: skip` 规则下）按每一版当时的规则集判。
+- **Q6 规则配错后的恢复**：v0.2 只做暂停接口、宽限期和运维 SQL 手册；恢复接口 `POST /admin/retention:restore` 放到 v0.3。
+- **Q7 回退窗口存在哪**：`repos.retention_hold_until`、`retention_hold_reason`，和管理员手动暂停共用。管理接口 `GET /admin/retention`、`POST /admin/retention:hold`、`POST /admin/retention:release`，权限照 `POST /exports`、`POST /imports`：钥匙要带 admin（否则 403 `OP_FORBIDDEN`），钥匙的 paths 要盖住整个仓前缀 `/<仓>/`（否则 403 `PATH_FORBIDDEN`）。hold 的 `until` 必须晚于现在，否则 400 `INVALID_ARGUMENT`；hold、release 的 `x-hum-errors` 按现有写接口带上 `TOO_LARGE`、`UNAVAILABLE`（siyao），`GET /admin/retention` 照 `GET /exports/{id}` 带 `UNAVAILABLE`。
+  - hold 的副作用：只要有一个仓在暂停，整个部署都不删对象（Q15，状态里 `reclaim_held` 为真），不只是这个仓。停删只推迟删除，不丢数据；没有仓在暂停后照常删。
+  - hold 只要求钥匙覆盖该仓前缀（Airing 在 #135 确认）。`until` 最多比现在晚 `HUM_RETENTION_MAX_HOLD`（部署配置，默认 30 天），超过回 400 `INVALID_ARGUMENT`：一把只管一个仓的 admin 钥匙不能把整个部署的删除无限期停下。
+- **Q8 旧历史线 `legacy/*`**：不回收。
+- **Q9 草稿的哪些基线受保护**：开着的草稿当前的 `base_seq`，叠草稿沿链取到底；历史修订的基线不算。
+- **Q10 默认开不开**：默认关，部署配置 `HUM_RETENTION=on` 才跑；不加「马上跑一轮」的接口。`GET /admin/retention` 的结果带 `enabled`（作业开没开）和 `reclaim_held`（因为某个仓在暂停，删内容整步跳过）（siyao）。
+  - 结果里队列、`last_seq`、`pruned_ranges`、`pruned_changes` 是这个仓的；`reclaim_pending`、`reclaim_pending_bytes`、`reclaimed` 是**所有仓合计**，每个仓查到的都一样。原因：`blobs` 不记仓，`pruned_ranges` 没有内容哈希列，同一份内容还可能被几个仓共用，按仓分不出来（和 Q15 整步跳过是同一个原因）。
+- **Q11 删对象在事务里还是事务外**：在事务里，拿着 `blobs` 行锁删。写入方复用已有内容分两种情况（#162 审查）：
+  - 复用已打标记的行（`reclaim_after` 或 `reclaimed_at` 不为空）：按哈希顺序加 `blobs` 行锁，在锁下重新写对象、清空这两列。回收作业取行用 `FOR UPDATE SKIP LOCKED`，两边拿同一把行锁，互斥。`copy_from` 复制的内容在 `blobs` 里已打标记时，也走这条加锁的路径，不直接复用（#162 评审）。
+  - 复用未打标记的行（`reclaim_after` 为空）：不加锁。前提是写入事务在宽限期内提交。回收作业只处理 `reclaim_after <= 当前时间` 的行，`reclaim_after` 至少比打标记的时间晚一个宽限期；写入方读到「未打标记」之后，这一行最早也要过一个宽限期才会被回收作业取到，那时写入事务已经提交，回收作业核引用时能看到它写下的引用，不删。宽限期默认 7 天，远大于任何写入事务的时长。
+  - 回收作业和写入方的事务都显式用 READ COMMITTED：回收作业拿到行锁后核引用的语句，看得到在它之前提交的写入。
+- **Q12 `retention.pruned` 带不带路径**：带。`data` 是 `{repo, rule_set_seq, path_count, version_count, bytes, from_seq, to_seq, files, files_truncated}`：数量字段不叫 `paths`（别的事件里 `paths` 都是路径数组）；路径清单照 `changeset.merged` 叫 `files`，最多 200 个，`files_truncated` 必填；版本范围用整数 `from_seq`、`to_seq`。按钥匙过滤（D38）时只删 `files` 里看不到的路径，数量和范围是整批的（siyao）。
+- **Q13 `oldest_kept` 的意思**：这个路径在主线区间表里最早那一行的版本，和 `GET /retention`、8.6 的例子一致（siyao）。
+- **Q14 对象存储旧版本**：部署文档要求给旧版本对象配生命周期规则，建议保留 30 天后清除，怎么配见部署手册（#134，`deploy/retention.md`，还没合）。
+- **Q15 有仓暂停时删内容**：v0.2 整步跳过；prune 照常。
+- **规则匹配**（#131）：一个路径匹配多条规则时取 `Ord` 最小的那条；结尾的 `**` 匹配一段或多段，不匹配零段（`docs/**` 不匹配名叫 `docs` 的文件）。回收作业、`GET /retention`、git 导出统一用 `merge.RetentionMatcher`，三处对同一个路径判出同一条规则。
+- **全扫游标**（#132）：规则集变化后的全扫按路径分批，游标记在 `retention_progress.sweep_after_id`，存 `path_id`，按主键顺序扫。全扫只要求每个路径覆盖一次，顺序没有语义；按路径文本排序时，库的默认排序规则下排序和比较可能对不上，会漏路径或重复扫，`COLLATE "C"` 又用不上索引（#144 审查），所以用 `path_id`。游标之后插入、`path_id` 更小的路径由增量那一路覆盖。
+- **审计和事件**：`PruneBatch` 删了区间行（`Rows > 0`）才写一条 `retention.prune` 操作记录和一条 `retention.pruned` 事件；一行没删的批次两样都不写。作业没有钥匙，这两条的操作人都写系统身份 `principal=app:humd`（合 `Principal` 的格式 `app:<名字>`），事件 `actor` 的其它字段为空。
+- Go 接口：占位的 `core.RetentionAdmin` 改名 `core.RetentionJobs`（`EnqueueRetention`、`PruneBatch`、`ReclaimBlobs`、`RetentionRepos`，都带 `RetentionRun{Holder, Now, LeaseTTL}`），只有 humd 调；另加 `core.RetentionAdmin`（`RetentionStatus`、`HoldRetention`、`ReleaseRetention`）给接入层。作业里和当前时间比较的 SQL 都用 `RetentionRun.Now`。每个作业事务开头续租并核对 `retention-prune` 租约，核不上回 `core.ErrRetentionLeaseLost`。`ErrRetentionLeaseLost` 是普通的哨兵错误，不是 `*core.Error`，只在 humd 的循环里用 `errors.Is` 判，不会传到 API。
+- **为什么两个接口都不嵌进 `core.Service`**（和 #119 提案 3a 不同，3a 是嵌进去）：`core.Service` 是 pgcore 对外的整体接口，`var _ core.Service = (*Service)(nil)` 要求 pgcore 全部实现；接入层的 `api.Core`、git 桥都从它取一部分用。`RetentionJobs` 没有 `Caller`、不判权限、每个事务要续租，只该 humd 的后台循环调，放进 `core.Service` 就成了拿到服务的谁都能调的入口，所以 humd 用 pgcore 的具体类型调它。`RetentionAdmin` 只有接入层用；嵌进 `core.Service` 的话，这份只有接口的 contract 一合，pgcore 就编不过（实现在后面几步才写），所以也不嵌。`api.Core` 加嵌 `core.RetentionAdmin` 放在 R7，和三个管理接口的处理函数、pgcore 的实现一起到位。
+- 接入层要跟着改（R7）：`internal/api` 的事件类型白名单和 `cmd/hum` 加 `retention.pruned`，否则 `types=` 过滤和 webhook 订阅回 400；`VersionPrunedDetails` 的 `pruned`、`oldest_kept` 为空时不输出；`api.Core` 加嵌 `core.RetentionAdmin`。
+- **合入顺序**：R7（`VersionPrunedDetails` 为空的字段不输出）要在任何会对草稿场景回 410 的 pgcore 代码之前合入，或者和它在同一个版本里合入。否则草稿场景的 410 会带出空的 `pruned`、`oldest_kept`，不合 openapi。
+- 新初值见 D26 表。
 
 ### D43. 目录保密级别：v0.2 的做法（#130，Airing 定，接入层几条 siyao 定）
 
@@ -370,3 +416,15 @@
 - 对象 key：`blobs/l{level}/…` 不变；暂存区改成 `staging/l{level}/{draft_id}/{upload_id}`，级别取草稿声明范围里最高的一档（没声明范围或范围里有隐藏级别就取最高档）。由 `internal/store` 按前缀路由到各级别的桶或目录。
 - 编号：D41 在 #108 的分支上还没进 `main`，D42 是回收作业（#129），这条从 D43 编。
 - 影响：0004 迁移、openapi、`docs/errors.md`、`internal/core` 的类型和接口在 #130 C-0 里一起改；pgcore 的实现（K-0～K-5）、接入层（I-6、I-7）、存储（S-1～S-5）各自开 issue。设计稿 6.1、6.5、6.8、7.3、8.1、8.3、9.2、9.3、9.7、9.8、13.2、13.3、13.4、13.5、15.2、22 节随这一条改了。
+
+### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
+
+- 背景：K-1 让合入 `/<repo>/.hum/policy.yaml` 真正生效（写 `policy_sets`、`policy_rules`，挪 `policy_head`，建重新分级作业，发 `policy.changed`），草稿的每次写入都按 `policy.CanWrite` 判。实现时碰到下面几处 D43 没写到的地方。
+- **决定：**
+  1. 改 `.hum/policy.yaml` 让它自身的级别变了时，`/<repo>/.hum/` 的历史一起重新分级：建补存作业，出现在 `policy.changed` 的 `changed_prefixes` 里。
+  2. `copy_from` 不降级：高级别的源拷到更低级别的目标回 403 `PATH_FORBIDDEN`（`need_level` 是源的级别，`path_level` 是目标的），写入、解决冲突时查，合入预检再查一次。同级、从低拷到高照旧。要降级只能改 `.hum/policy.yaml` 再加补存作业。
+  3. 合入时 `copy_from` 带进来的内容，只要同一份字节在不高于目标路径级别的某一档已经有存活副本就放行：这份字节在那一档本来就读得到，复制没有把内容往下搬。
+  4. `.hum/policy.yaml` 合入时固定不自动合并（合并方式 none）：主线和草稿都改过就报冲突，规则表只按落进主线的那份文本编译。
+  5. git 导入还不会编译策略文件。在那之前：导入的提交新增或修改 `/<repo>/.hum/policy.yaml` 回 400 `INVALID_ARGUMENT`；做快照时 legacy 头上有这个文件，或快照会删掉 main 上的这个文件，也回 `INVALID_ARGUMENT`。改策略走普通草稿合入。
+  6. `.hum/merge.yaml` 同样固定不自动合并，两边都改过就报冲突。
+- 影响：`internal/core/pgcore` 的 `mergepolicy.go`、`writepolicy.go`、`import.go`，设计稿 13.4。

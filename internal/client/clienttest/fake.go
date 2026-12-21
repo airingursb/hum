@@ -136,6 +136,10 @@ type Server struct {
 	events    []map[string]any
 	hooks     map[string]map[string]any
 	hookOrder []string
+	// staged is each draft's upload area: draft id -> blob -> content.
+	staged map[string]map[string]string
+	// blobRule is which content counts as available to a draft.
+	blobRule BlobRule
 
 	// MaxLevel is the caller key's max_level (v0.2); default 1 (internal).
 	// Paths above it are 403 PATH_FORBIDDEN with need_level, or on the
@@ -163,6 +167,7 @@ func New(files map[string]string) *Server {
 		gitMap:    map[string]int64{},
 		jobs:      map[string]*job{},
 		hooks:     map[string]map[string]any{},
+		staged:    map[string]map[string]string{},
 	}
 	s.addRepo("hum", "")
 	for p, c := range files {
@@ -295,7 +300,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Read-only POSTs take no Idempotency-Key (9.6).
-	write := (r.Method == http.MethodPost && path != "/files:batchGet" && path != "/audit:verify") ||
+	write := (r.Method == http.MethodPost && path != "/files:batchGet" && path != "/audit:verify" &&
+		!strings.HasSuffix(path, "/uploads:check")) ||
 		r.Method == http.MethodDelete
 	var idemID string
 	if write {
@@ -422,6 +428,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 			s.rebase(w, d, body)
 		case r.Method == "POST" && action == "resolve":
 			s.resolve(w, d, body)
+		case r.Method == "POST" && action == "uploads:check":
+			s.checkUploads(w, d, body)
+		case r.Method == "PUT" && strings.HasPrefix(action, "uploads/"):
+			s.upload(w, r, d, strings.TrimPrefix(action, "uploads/"), body)
 		case r.Method == "POST" && action == "changes":
 			s.changes(w, d, body)
 		case r.Method == "POST" && action == "merge":
@@ -663,6 +673,7 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 			Op         string  `json:"op"`
 			BaseBlob   *string `json:"base_blob"`
 			ContentB64 *string `json:"content_b64"`
+			NewBlob    string  `json:"new_blob"`
 			CopyFrom   *struct {
 				Path    string `json:"path"`
 				Version string `json:"version"`
@@ -741,6 +752,17 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 			data, ok := src[c.CopyFrom.Path]
 			if !ok {
 				s.writeError(w, 404, apierr.NotFound, "copy source "+c.CopyFrom.Path+" not found at "+c.CopyFrom.Version, nil)
+				return
+			}
+			contents[i] = data
+			continue
+		}
+		if c.NewBlob != "" {
+			data, ok := s.blobContent(d, c.NewBlob, false)
+			if !ok {
+				s.writeErrorDetails(w, 422, apierr.BlobMissing, "content "+c.NewBlob+" was not uploaded to this draft",
+					[]string{"hum write " + c.Path + " --draft " + d.id},
+					map[string]any{"missing": []any{map[string]any{"path": c.Path, "sha256": c.NewBlob}}})
 				return
 			}
 			contents[i] = data
