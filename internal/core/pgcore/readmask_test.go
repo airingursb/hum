@@ -695,14 +695,15 @@ func TestCopyFromByLevel(t *testing.T) {
 	d0 := f.open(m0, "copies")
 	_, err = copyTo(m0, d0.Draft.ID, 0, "/kb/pub/c.md", "/kb/int/b.md")
 	wantForbidden(t, err, "/kb/int/b.md", lv(1))
-	// allowed at the key's level
-	_, err = copyTo(f.m1, d1.Draft.ID, 0, "/kb/pub/c.md", "/kb/int/b.md")
+	// allowed at the key's level, into a path at the source's level (a copy
+	// down a level is refused, K-1: TestCopyFromDownRefused)
+	_, err = copyTo(f.m1, d1.Draft.ID, 0, "/kb/int/c.md", "/kb/int/b.md")
 	must(t, err)
-	if r := f.read(f.m1, "draft/"+d1.Draft.ID, "/kb/pub/c.md"); string(r.Content) != "b2\n" {
+	if r := f.read(f.m1, "draft/"+d1.Draft.ID, "/kb/int/c.md"); string(r.Content) != "b2\n" {
 		t.Fatalf("copied %q", r.Content)
 	}
 	d2 := f.open(f.m2, "copies")
-	if _, err := copyTo(f.m2, d2.Draft.ID, 0, "/kb/pub/c.md", "/kb/secret/s.md"); err != nil {
+	if _, err := copyTo(f.m2, d2.Draft.ID, 0, "/kb/secret/c.md", "/kb/secret/s.md"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -721,11 +722,11 @@ func TestCopyFromByLevel(t *testing.T) {
 			{Path: path, Take: core.TakeContent, CopyFrom: &core.CopySource{Path: src, Version: "main"}}}})
 		return err
 	}
-	id1, rev1 := conflicted(f.m1, "/kb/pub/a.md", "a\n")
-	wantNotFound(t, resolveCopy(f.m1, id1, rev1, "/kb/pub/a.md", "/kb/secret/s.md"))
+	id1, rev1 := conflicted(f.m1, "/kb/int/b.md", "b2\n")
+	wantNotFound(t, resolveCopy(f.m1, id1, rev1, "/kb/int/b.md", "/kb/secret/s.md"))
 	id0, rev0 := conflicted(m0, "/kb/README.md", "readme\n")
 	wantForbidden(t, resolveCopy(m0, id0, rev0, "/kb/README.md", "/kb/int/b.md"), "/kb/int/b.md", lv(1))
-	must(t, resolveCopy(f.m1, id1, rev1, "/kb/pub/a.md", "/kb/int/b.md"))
+	must(t, resolveCopy(f.m1, id1, rev1, "/kb/int/b.md", "/kb/pub/a.md"))
 }
 
 // A changeset that mixes readable and concealed files lists the readable
@@ -815,13 +816,18 @@ func TestResolveGitConcealedCommit(t *testing.T) {
 func TestListDraftsPagingSkipsHidden(t *testing.T) {
 	f := newMaskFix(t)
 	want := []string{f.pubD}
+	// drafts on /kb/secret/ are opened by a level-2 key (K-1: a key may
+	// not open a draft on a level it cannot write) and hidden from the
+	// level-1 admin listing them
+	a2 := f.admin
+	a2.MaxLevel = 2
 	for i := 0; i < 3; i++ {
-		f.open(f.admin, "secret", "/kb/secret/")
-		f.open(f.admin, "secret too", "/kb/secret/x/")
+		f.open(a2, "secret", "/kb/secret/")
+		f.open(a2, "secret too", "/kb/secret/x/")
 		want = append(want, f.open(f.admin, "public", "/kb/pub/").Draft.ID)
 	}
-	f.open(f.admin, "secret last", "/kb/secret/") // the newest is hidden
-	slices.Reverse(want)                          // newest first
+	f.open(a2, "secret last", "/kb/secret/") // the newest is hidden
+	slices.Reverse(want)                     // newest first
 	all, err := f.svc.ListDrafts(f.ctx, f.admin, core.ListDraftsRequest{Page: core.Page{Limit: 100}})
 	must(t, err)
 	var ids []string
@@ -918,8 +924,11 @@ func TestActiveChangesHideMixedDraft(t *testing.T) {
 // on still lists every visible draft once (#159 review).
 func TestListDraftsScanIsBounded(t *testing.T) {
 	f := newMaskFix(t)
+	// opened at level 2 (K-1 write check), listed by the level-1 admin
+	a2 := f.admin
+	a2.MaxLevel = 2
 	for i := 0; i < 2*maxDraftScanBatches+5; i++ {
-		f.open(f.admin, "secret", "/kb/secret/")
+		f.open(a2, "secret", "/kb/secret/")
 	}
 	p, err := f.svc.ListDrafts(f.ctx, f.admin, core.ListDraftsRequest{Page: core.Page{Limit: 1}})
 	must(t, err)
