@@ -217,6 +217,9 @@ func (s *Service) appendImported(ctx context.Context, c core.Caller, req core.Im
 			ids[i] = entries[pathKey(w.path, false)].id
 		}
 		cur, err := lineStates(ctx, tx, *repo.legacyRefID, head, ids)
+		if err == nil {
+			err = failIfPruned(cur, "legacy head")
+		}
 		if err != nil {
 			return err
 		}
