@@ -499,13 +499,15 @@ func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID strin
 	} else if !ok {
 		return nil, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 	}
-	// Only this draft's own uploads answer need=false; whether the content
-	// exists anywhere else is not revealed (#94).
+	// Only this draft's own verified uploads count (openapi checkUploads):
+	// archived content answers need: true at every level, so the answer
+	// never tells whether content exists at a level the caller cannot read
+	// (13.5 item 1), and needs no level of the probe's path.
 	var hs []core.Hash
 	for _, p := range probes {
 		hs = append(hs, p.SHA256)
 	}
-	have, err := s.availableBlobs(ctx, s.pool, d.id, hs)
+	have, err := draftUploads(ctx, s.pool, d.id, hs)
 	if err != nil {
 		return nil, err
 	}
@@ -516,18 +518,43 @@ func (s *Service) CheckUploads(ctx context.Context, c core.Caller, draftID strin
 	return out, nil
 }
 
-// availableBlobs: the hashes this draft has a verified upload of (state 3,
-// or 4 once attached). Archived blobs do not count: new_blob only names
-// content the caller sent to this draft, never content that is merely
-// somewhere in the repo (#94, design 7.3). Archiving still dedups.
-func (s *Service) availableBlobs(ctx context.Context, tx q, draftID string, hs []core.Hash) (map[core.Hash]bool, error) {
+// availableBlobs says which content a write may reference by new_blob
+// (D41, design 7.3, 13.5): only this draft's own verified uploads (state 3
+// or 4), the same rule at every level. Archived content never counts, at
+// the path's level or any other: otherwise a write that succeeds without
+// an upload would say the content exists, and new_blob could pull content
+// stored at another level into the path's. Reusing content the caller can
+// read is copy_from. The answer is per pair so promoteUploads archives at
+// the path's level; the level does not change it.
+func (s *Service) availableBlobs(ctx context.Context, tx q, draftID string, ats []blobAt) (map[blobAt]bool, error) {
+	hs := make([]core.Hash, len(ats))
+	for i, at := range ats {
+		hs[i] = at.h
+	}
+	up, err := draftUploads(ctx, tx, draftID, hs)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[blobAt]bool, len(ats))
+	for _, at := range ats {
+		if up[at.h] {
+			out[at] = true
+		}
+	}
+	return out, nil
+}
+
+// draftUploads is the set of hashes this draft has uploaded and verified
+// (state 3 or 4). It is all uploads:check counts (openapi checkUploads,
+// 13.5 item 2): content archived elsewhere is never reported as present.
+func draftUploads(ctx context.Context, tx q, draftID string, hs []core.Hash) (map[core.Hash]bool, error) {
 	out := map[core.Hash]bool{}
 	if len(hs) == 0 {
 		return out, nil
 	}
-	raw := make([][]byte, 0, len(hs))
-	for _, h := range hs {
-		raw = append(raw, append([]byte(nil), h[:]...))
+	raw := make([][]byte, len(hs))
+	for i := range hs {
+		raw[i] = append([]byte(nil), hs[i][:]...)
 	}
 	rows, err := tx.Query(ctx, `SELECT DISTINCT sha256 FROM uploads WHERE draft_id = $1 AND sha256 = ANY($2) AND state IN (3, 4)`, draftID, raw)
 	if err != nil {
@@ -587,8 +614,12 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	case !isNoRows(err):
 		return res, internal(err, "find staged upload")
 	}
+	snap, err := s.Policy(ctx)
+	if err != nil {
+		return res, err
+	}
 	id := s.ids.New("u")
-	key := stagingKey(d.id, id)
+	key := stagingKey(s.stagingLevel(snap, d.scope), d.id, id)
 	if s.objects == nil {
 		return res, internal(fmt.Errorf("no object store configured"), "upload")
 	}
@@ -605,34 +636,51 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	return core.UploadResult{UploadID: id, SHA256: sum, Size: size, IsText: text, State: 3}, nil
 }
 
-// promoteUploads archives verified uploads of this draft for the hashes that
-// are not archived yet (blobs are registered at write time, not at merge).
-func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, hs []core.Hash) error {
-	metas, err := blobMetas(ctx, tx, hs)
+// promoteUploads archives this draft's verified uploads at the level of the
+// path each is written to (4.3 of #130), where that level does not hold the
+// content yet (blobs are registered at write time; the merge archives
+// again at the level current then). availableBlobs accepts only content
+// with such an upload, and the object is copied from the upload's staging
+// key, never from another level, so content stored only at a higher level
+// cannot reach a lower level's prefix by naming its hash (13.4, 13.5). On
+// a ConstantTimeArchive level an upload is copied even when the level
+// holds the content already (13.5 item 5).
+func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, ats []blobAt) error {
+	exact, err := liveBlobsAt(ctx, tx, ats)
 	if err != nil {
 		return err
 	}
-	for _, h := range hs {
-		if _, ok := metas[h]; ok {
-			continue
+	var items []archiveItem
+	var attach [][]byte
+	for _, at := range ats {
+		if exact[at] {
+			if d, _ := s.levelDef(at.lv); !d.ConstantTimeArchive {
+				continue
+			}
 		}
 		var key string
 		var size int64
 		var git []byte
 		var text bool
 		err := tx.QueryRow(ctx, `SELECT staging_key, size, git_sha1, is_text FROM uploads WHERE draft_id = $1 AND sha256 = $2 AND state IN (3, 4)
-		  ORDER BY created_at DESC LIMIT 1`, draftID, h[:]).Scan(&key, &size, &git, &text)
-		if err != nil {
+		  ORDER BY created_at DESC LIMIT 1`, draftID, at.h[:]).Scan(&key, &size, &git, &text)
+		switch {
+		case err == nil:
+			items = append(items, archiveItem{at: at, src: key, meta: blobMeta{size: size, isText: text, gitSHA1: git}})
+			attach = append(attach, append([]byte(nil), at.h[:]...))
+		case !isNoRows(err):
 			return internal(err, "find upload")
+		case exact[at]:
+			// constant-time level without an upload: nothing new arrived
+		default:
+			return internal(fmt.Errorf("no upload of %x for level %d", at.h[:4], at.lv), "find upload")
 		}
-		m := blobMeta{size: size, isText: text, level: blobLevel, gitSHA1: git}
-		if err := s.objects.Copy(ctx, key, blobKey(h, blobLevel, 0)); err != nil {
-			return &core.Error{Code: apierr.Unavailable, Message: "object storage copy failed", Cause: err}
-		}
-		if err := registerBlob(ctx, tx, h, m); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE uploads SET state = 4 WHERE draft_id = $1 AND sha256 = $2 AND state = 3`, draftID, h[:]); err != nil {
+	}
+	if _, err := s.ensureBlobsAt(ctx, tx, items); err != nil {
+		return err
+	}
+	if len(attach) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE uploads SET state = 4 WHERE draft_id = $1 AND sha256 = ANY($2) AND state = 3`, draftID, attach); err != nil {
 			return internal(err, "attach upload")
 		}
 	}
@@ -688,20 +736,31 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	if err != nil {
 		return res, err
 	}
+	// Content is archived at the level of its path (13.4) under the policy
+	// read here, outside the transaction; a merge archives again at the
+	// level current then (archiveOverlay, 4.2 step 4 of #130). copy_from
+	// reuses the source's hash and is archived at this path's level only by
+	// that merge; until then a read of the draft falls back to the
+	// source's copy (blobMetasAt).
+	levels, err := s.pathLevels(ctx, paths)
+	if err != nil {
+		return res, err
+	}
 	// Content given inline is archived before the transaction too.
 	inline := map[int]core.Hash{}
 	var idx []int
 	var contents [][]byte
+	var contentLevels []core.Level
 	for i, ch := range req.Changes {
 		if ch.Content != nil && (ch.Op == core.OpAdd || ch.Op == core.OpModify) {
 			if int64(len(ch.Content)) > core.InlineContentLimit {
 				return res, cerrf(apierr.TooLarge, "inline content for %s is over 1 MB; upload it", paths[i])
 			}
-			idx, contents = append(idx, i), append(contents, ch.Content)
+			idx, contents, contentLevels = append(idx, i), append(contents, ch.Content), append(contentLevels, levels[i])
 		}
 	}
 	if len(contents) > 0 {
-		hs, err := s.putBlobs(ctx, s.pool, contents)
+		hs, err := s.putBlobs(ctx, s.pool, contents, contentLevels)
 		if err != nil {
 			return res, err
 		}
@@ -764,7 +823,7 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		}
 		var mism []core.BaseMismatch
 		var pend []pendingFile
-		var need []core.Hash
+		var needAt []blobAt
 		var missing []core.UploadProbe
 		for i, ch := range req.Changes {
 			p, now := paths[i], cur[ids[i]]
@@ -807,7 +866,7 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 					h = inline[i]
 				case ch.NewBlob != nil:
 					h = *ch.NewBlob
-					need = append(need, h)
+					needAt = append(needAt, blobAt{h, levels[i]})
 				case ch.CopyFrom != nil:
 					src, err := s.copySource(ctx, tx, c, *ch.CopyFrom)
 					if err != nil {
@@ -827,20 +886,20 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		if len(mism) > 0 {
 			return withDetails(cerrf(apierr.BaseMismatch, "base_blob of %s does not match the draft", mism[0].Path), &core.BaseMismatchDetails{Paths: mism})
 		}
-		if len(need) > 0 {
-			have, err := s.availableBlobs(ctx, tx, d.id, need)
+		if len(needAt) > 0 {
+			have, err := s.availableBlobs(ctx, tx, d.id, needAt)
 			if err != nil {
 				return err
 			}
 			for i, ch := range req.Changes {
-				if ch.NewBlob != nil && ch.Content == nil && !have[*ch.NewBlob] {
+				if ch.NewBlob != nil && ch.Content == nil && !have[blobAt{*ch.NewBlob, levels[i]}] {
 					missing = append(missing, core.UploadProbe{Path: paths[i], SHA256: *ch.NewBlob})
 				}
 			}
 			if len(missing) > 0 {
 				return withDetails(cerrf(apierr.BlobMissing, "content for %s has not been uploaded", missing[0].Path), &core.BlobMissingDetails{Missing: missing})
 			}
-			if err := s.promoteUploads(ctx, tx, d.id, need); err != nil {
+			if err := s.promoteUploads(ctx, tx, d.id, needAt); err != nil {
 				return err
 			}
 		}
