@@ -31,6 +31,10 @@ type policyCache struct {
 type policyEntry struct {
 	version int64
 	snap    core.PolicySnapshot
+	// repos is what snap was compiled from: the newest live policy set of
+	// each repo, by repo_id. A merge compares a changed policy file with it
+	// and compiles the result (mergepolicy.go). Read-only once stored.
+	repos map[int16]core.HumPolicy
 }
 
 // Policy implements core.PolicyReader.
@@ -41,18 +45,28 @@ func (s *Service) Policy(ctx context.Context) (core.PolicySnapshot, error) {
 // policyOn is Policy on tx, for callers inside a transaction: a pool of one
 // connection must not deadlock on a second one.
 func (s *Service) policyOn(ctx context.Context, tx q) (core.PolicySnapshot, error) {
+	e, err := s.policyEntryOn(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	return e.snap, nil
+}
+
+// policyEntryOn is policyOn with the policies the snapshot was compiled
+// from and its version.
+func (s *Service) policyEntryOn(ctx context.Context, tx q) (*policyEntry, error) {
 	var head int64
 	if err := tx.QueryRow(ctx, `SELECT version FROM policy_head WHERE one`).Scan(&head); err != nil {
 		return nil, internal(err, "read policy head")
 	}
 	if e := s.policy.cur.Load(); e != nil && e.version == head {
-		return e.snap, nil
+		return e, nil
 	}
 	s.policy.mu.Lock()
 	defer s.policy.mu.Unlock()
 	if e := s.policy.cur.Load(); e != nil && e.version >= head {
 		// Another request reloaded meanwhile, at this head or a newer one.
-		return e.snap, nil
+		return e, nil
 	}
 	e, err := s.loadPolicy(ctx, tx)
 	if err != nil {
@@ -61,7 +75,7 @@ func (s *Service) policyOn(ctx context.Context, tx q) (core.PolicySnapshot, erro
 	if cur := s.policy.cur.Load(); cur == nil || e.version >= cur.version {
 		s.policy.cur.Store(e)
 	}
-	return e.snap, nil
+	return e, nil
 }
 
 // loadPolicySQL reads policy_head and the newest policy set of each repo,
@@ -135,8 +149,10 @@ func (s *Service) loadPolicy(ctx context.Context, tx q) (*policyEntry, error) {
 		return nil, internal(err, "read policy")
 	}
 	ps := make([]core.HumPolicy, 0, len(order))
+	repos := make(map[int16]core.HumPolicy, len(order))
 	for _, id := range order {
 		ps = append(ps, *byRepo[id])
+		repos[id] = *byRepo[id]
 	}
 	snap, err := policy.Compile(s.Levels(), version, ps)
 	if err != nil {
@@ -145,7 +161,7 @@ func (s *Service) loadPolicy(ctx context.Context, tx q) (*policyEntry, error) {
 		// decided without a policy.
 		return nil, &core.Error{Code: apierr.Internal, Message: "internal error", Cause: fmt.Errorf("compile stored policy: %w", err)}
 	}
-	return &policyEntry{version: version, snap: snap}, nil
+	return &policyEntry{version: version, snap: snap, repos: repos}, nil
 }
 
 // readAuth decides reads for one request: the caller, the policy snapshot
