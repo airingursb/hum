@@ -1073,6 +1073,13 @@ type blobRefs struct {
 // read, and the regrade job, which writes (h, L') from the copy at the old
 // level, would find no source.
 func (s *Service) reclaimRefs(ctx context.Context, tx q, hs [][]byte, run core.RetentionRun) (map[string]*blobRefs, error) {
+	//
+	// The merge that changes a policy and bumps policy_head (13.3) is not
+	// written yet; until it is, nothing takes the other side of this lock.
+	// That merge must not take blobs row locks after its UPDATE of
+	// policy_head, or it and this job wait on each other (PostgreSQL then
+	// aborts one). The lock is held for the whole batch, object deletes
+	// included, so such a merge waits that long.
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM policy_head WHERE one FOR SHARE`); err != nil {
 		return nil, internal(err, "pin policy head")
 	}
@@ -1081,6 +1088,34 @@ func (s *Service) reclaimRefs(ctx context.Context, tx q, hs [][]byte, run core.R
 		return nil, err
 	}
 	out := map[string]*blobRefs{}
+	at := func(sha []byte) *blobRefs {
+		r := out[string(sha)]
+		if r == nil {
+			r = &blobRefs{levels: map[int16]bool{}}
+			out[string(sha)] = r
+		}
+		return r
+	}
+	// No policy merged yet (policy_head.version 0, 0004_levels.sql): every
+	// path is at the one default level, so the paths are not needed and
+	// reclaimRefCheckSQL (one index probe per hash) answers.
+	if snap.Version() == 0 {
+		lv := int16(snap.LevelOf("/"))
+		rows, err := tx.Query(ctx, reclaimRefCheckSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
+		if err != nil {
+			return nil, internal(err, "check blob references")
+		}
+		used, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+		if err != nil {
+			return nil, internal(err, "check blob references")
+		}
+		for _, sha := range used {
+			if sha != nil {
+				at(sha).levels[lv] = true
+			}
+		}
+		return out, nil
+	}
 	rows, err := tx.Query(ctx, reclaimRefPathsSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
 	if err != nil {
 		return nil, internal(err, "check blob references")
@@ -1095,11 +1130,7 @@ func (s *Service) reclaimRefs(ctx context.Context, tx q, hs [][]byte, run core.R
 		if sha == nil {
 			continue
 		}
-		r := out[string(sha)]
-		if r == nil {
-			r = &blobRefs{levels: map[int16]bool{}}
-			out[string(sha)] = r
-		}
+		r := at(sha)
 		if path == nil {
 			r.every = true
 			continue
