@@ -122,10 +122,16 @@ func TestIssueKeyMaxLevelAboveParent(t *testing.T) {
 	if c2.MaxLevel != 2 {
 		t.Fatalf("child of level-2 key: max_level %d, want 2", c2.MaxLevel)
 	}
-	// An unconfigured level is INVALID_ARGUMENT before any authorization.
+	// An unconfigured level is INVALID_ARGUMENT for a caller who may issue
+	// the key otherwise...
 	_, err = e.svc.IssueKey(e.ctx, p1, core.IssueKeyRequest{Name: "x", Kind: core.KeyService,
 		Paths: []string{"/kb/a/"}, Ops: []core.Op{core.OpRead}, MaxLevel: lvp(3)})
 	wantCode(t, err, apierr.InvalidArgument)
+	// ... but only after the scope check: a caller asking for paths beyond
+	// its own gets the 403, and learns nothing about the configured levels.
+	_, err = e.svc.IssueKey(e.ctx, p1, core.IssueKeyRequest{Name: "x", Kind: core.KeyService,
+		Paths: []string{"/other/"}, Ops: []core.Op{core.OpRead}, MaxLevel: lvp(3)})
+	wantCode(t, err, apierr.PathForbidden)
 }
 
 // D43 Q13: a key with admin may issue above its own level (up to the top

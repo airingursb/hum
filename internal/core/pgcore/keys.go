@@ -214,10 +214,6 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 	default:
 		return core.IssuedKey{}, cerr(apierr.InvalidArgument, "kind must be person, service or session")
 	}
-	lc := s.Levels()
-	if req.MaxLevel != nil && !levelConfigured(lc, *req.MaxLevel) {
-		return core.IssuedKey{}, cerrf(apierr.InvalidArgument, "max_level %d is not a configured level (GET /levels)", *req.MaxLevel)
-	}
 	paths, err := normKeyPaths(req.Paths)
 	if err != nil {
 		return core.IssuedKey{}, err
@@ -295,6 +291,12 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 	}
 	if d := auth.CheckNarrower(scopeOf(c), c.ExpiresAt, paths, ops, expires); d != nil {
 		return core.IssuedKey{}, denied(d)
+	}
+	// Only now, after the scope check: a caller who may not issue this key
+	// learns nothing about the level configuration from the answer.
+	lc := s.Levels()
+	if req.MaxLevel != nil && !levelConfigured(lc, *req.MaxLevel) {
+		return core.IssuedKey{}, cerrf(apierr.InvalidArgument, "max_level %d is not a configured level (GET /levels)", *req.MaxLevel)
 	}
 	maxLevel, err := childMaxLevel(c, lc, req.MaxLevel)
 	if err != nil {
