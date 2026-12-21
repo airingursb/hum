@@ -66,12 +66,11 @@ jobs:
         run: go test -count=1 ./...
         env:
           # A skipped acceptance row fails the run (tests/e2e); row 1 needs
-          # docker compose and is covered by compose-smoke.yml. Row 21 (v0.2
-          # retention) is a partial skip until R3 (410 VERSION_PRUNED, pruned
-          # counts in GET /retention) and R7 (GET /admin/retention, hum
-          # retention status) land; drop it from the list then.
+          # docker compose and is covered by compose-smoke.yml. Rows 23-25
+          # and 27-29 (levels) skip with "partial:" until the level work
+          # lands; drop them here when HUM_E2E_LEVELS=required is turned on.
           HUM_E2E_STRICT: "1"
-          HUM_E2E_ALLOW_SKIP: "1,21"
+          HUM_E2E_ALLOW_SKIP: "1,23,24,25,27,28,29"
 
   openapi-changed:
     name: detect openapi change

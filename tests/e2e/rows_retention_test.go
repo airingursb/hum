@@ -368,8 +368,8 @@ func readAt(r *R, he *env, path string, seq int64) resp {
 	return he.do(r, http.MethodGet, fmt.Sprintf("/api/v1/files?path=%s&ref=main@%d&hints=false", url.QueryEscape(path), seq), he.adminKey, nil, "")
 }
 
-// contentOf is the inline content of a 200 GET /files, "" if absent.
-func contentOf(r *R, x resp) (string, bool) {
+// fileContentOf is the inline content of a 200 GET /files, "" if absent.
+func fileContentOf(r *R, x resp) (string, bool) {
 	r.Helper()
 	var f struct {
 		Exists  *bool   `json:"exists"`
@@ -529,7 +529,7 @@ func TestRow21RetentionPrune(t *testing.T) {
 		case x.status == http.StatusNotFound:
 			absent++
 		case x.status == http.StatusOK:
-			if body, ok := contentOf(r, x); ok {
+			if body, ok := fileContentOf(r, x); ok {
 				r.Fatalf("state/s.json at main@%d (version %d) still reads %q after it was pruned", seq, i+1, body)
 			}
 			absent++
@@ -548,7 +548,7 @@ func TestRow21RetentionPrune(t *testing.T) {
 	// A path without a rule keeps every version.
 	for i, seq := range rr.docSeqs {
 		x := readAt(r, he, rr.doc, seq)
-		if body, ok := contentOf(r, x); x.status != http.StatusOK || !ok || body != docBody(i+1) {
+		if body, ok := fileContentOf(r, x); x.status != http.StatusOK || !ok || body != docBody(i+1) {
 			r.Fatalf("docs/a.md (no rule) at main@%d: HTTP %d %s, want %q", seq, x.status, x.body, docBody(i+1))
 		}
 	}
@@ -592,7 +592,7 @@ func TestRow22RetentionOffByDefault(t *testing.T) {
 
 	for i, seq := range rr.stateSeqs {
 		x := readAt(r, he, rr.state, seq)
-		if body, ok := contentOf(r, x); x.status != http.StatusOK || !ok || body != stateBody(i+1) {
+		if body, ok := fileContentOf(r, x); x.status != http.StatusOK || !ok || body != stateBody(i+1) {
 			r.Fatalf("state/s.json at main@%d: HTTP %d %s, want %q", seq, x.status, x.body, stateBody(i+1))
 		}
 	}
