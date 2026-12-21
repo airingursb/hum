@@ -44,7 +44,7 @@ func decodeXML(resp *http.Response, v any, op, key string) error {
 
 // CreateMultipart starts an upload for key, which must be a staging key.
 func (s *S3Store) CreateMultipart(ctx context.Context, key string) (string, error) {
-	if err := checkStagingKey(key); err != nil {
+	if err := s.checkStaging(key); err != nil {
 		return "", err
 	}
 	hdr := http.Header{"Content-Type": {"application/octet-stream"}}
@@ -74,7 +74,7 @@ func (s *S3Store) CreateMultipart(ctx context.Context, key string) (string, erro
 // cannot tell whether id is open; the checks against plan and the ttl cap
 // (MultipartStore) are what bound the URL.
 func (s *S3Store) SignPart(ctx context.Context, key, id string, plan PartPlan, partNumber int, size int64, ttl time.Duration) (SignedPart, error) {
-	if err := checkStagingKey(key); err != nil {
+	if err := s.checkStaging(key); err != nil {
 		return SignedPart{}, err
 	}
 	if id == "" {

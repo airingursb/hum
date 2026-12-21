@@ -181,6 +181,41 @@ func checkPlan(p PartPlan) error {
 	return nil
 }
 
+// stagingRoots are the key prefixes a backend accepts multipart uploads
+// under: StagingPrefix, and for a backend a LevelRouter level uses with a
+// key prefix, that prefix + StagingPrefix (the router passes keys with the
+// route's prefix in front). It never includes blobs/, so a multipart upload
+// still cannot write archived content directly.
+type stagingRoots struct{ extra []string }
+
+// allowStagingRoot adds root (ending in StagingPrefix) to the accepted
+// prefixes. Only newLevelRouter calls it, while it builds the router,
+// before the store is in use.
+func (s *stagingRoots) allowStagingRoot(root string) {
+	for _, r := range s.extra {
+		if r == root {
+			return
+		}
+	}
+	s.extra = append(s.extra, root)
+}
+
+// checkStaging is checkStagingKey that also accepts the extra roots.
+func (s *stagingRoots) checkStaging(key string) error {
+	if err := checkKey(key); err != nil {
+		return err
+	}
+	if IsStagingKey(key) {
+		return nil
+	}
+	for _, r := range s.extra {
+		if strings.HasPrefix(key, r) && len(key) > len(r) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: multipart upload to %q, not a staging key", ErrBadKey, key)
+}
+
 // checkStagingKey refuses keys outside StagingPrefix for multipart uploads:
 // their content is unverified until VerifyStaged, so it must never land
 // where archived content lives, whatever the caller passes.

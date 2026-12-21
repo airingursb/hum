@@ -16,7 +16,16 @@ import (
 	"github.com/airingursb/hum/internal/core"
 )
 
-var _ core.ObjectStore = (*S3Store)(nil)
+var (
+	_ core.ObjectStore = (*S3Store)(nil)
+	_ SizedGetter      = (*S3Store)(nil)
+)
+
+// Values of S3Config.SSE.
+const (
+	SSES3  = "AES256"  // SSE-S3, keys managed by the service
+	SSEKMS = "aws:kms" // SSE-KMS
+)
 
 // S3Config configures an S3Store. Keys and secrets come from deployment
 // config (environment), never from the repo.
@@ -37,6 +46,14 @@ type S3Config struct {
 	// of the path (endpoint/bucket). MinIO and most self-hosted stores want
 	// path style, the default.
 	VirtualHost bool
+	// SSE asks the server to encrypt objects written by Put and Copy:
+	// "" (none, the default; the bucket's own default encryption still
+	// applies), "AES256" (SSE-S3) or "aws:kms" (SSE-KMS). Sent as
+	// x-amz-server-side-encryption. Reads need nothing extra for either.
+	SSE string
+	// SSEKMSKeyID is the KMS key for SSE "aws:kms"; empty means the
+	// service's default KMS key. Only allowed with SSE "aws:kms".
+	SSEKMSKeyID string
 	// Client sends the requests; nil means a client with a 60 s
 	// response-header timeout.
 	Client *http.Client
@@ -48,6 +65,7 @@ type S3Config struct {
 // other vendors' S3 APIs), written on net/http with Signature V4 instead of
 // a vendor SDK.
 type S3Store struct {
+	stagingRoots
 	cfg    S3Config
 	base   *url.URL
 	public *url.URL
@@ -61,6 +79,14 @@ type S3Store struct {
 func NewS3Store(cfg S3Config) (*S3Store, error) {
 	if cfg.Bucket == "" || cfg.AccessKeyID == "" || cfg.SecretKey == "" {
 		return nil, errors.New("store: s3 bucket, access key and secret key are required")
+	}
+	switch cfg.SSE {
+	case "", SSES3, SSEKMS:
+	default:
+		return nil, fmt.Errorf("store: s3 sse %q must be empty, %s or %s", cfg.SSE, SSES3, SSEKMS)
+	}
+	if cfg.SSEKMSKeyID != "" && cfg.SSE != SSEKMS {
+		return nil, fmt.Errorf("store: s3 kms key id needs sse %s", SSEKMS)
 	}
 	base, err := parseEndpoint(cfg.Endpoint)
 	if err != nil {
@@ -77,9 +103,7 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 	}
 	client := cfg.Client
 	if client == nil {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.ResponseHeaderTimeout = 60 * time.Second
-		client = &http.Client{Transport: tr}
+		client = newS3HTTPClient()
 	}
 	now := cfg.Now
 	if now == nil {
@@ -98,6 +122,14 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 		client: client,
 		now:    now,
 	}, nil
+}
+
+// newS3HTTPClient is the client of an S3Config without Client: its own
+// connection pool and a 60 s response-header timeout.
+func newS3HTTPClient() *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 60 * time.Second
+	return &http.Client{Transport: tr}
 }
 
 func parseEndpoint(s string) (*url.URL, error) {
@@ -174,6 +206,7 @@ func (s *S3Store) Put(ctx context.Context, key string, size int64, body io.Reade
 	}
 	cr := &countReader{r: io.LimitReader(body, size)}
 	hdr := http.Header{"Content-Type": {"application/octet-stream"}}
+	s.setSSE(hdr)
 	resp, err := s.do(ctx, http.MethodPut, key, hdr, cr, size)
 	if err != nil {
 		if cr.n != size && !errors.Is(err, context.Canceled) {
@@ -197,6 +230,14 @@ func (s *S3Store) Put(ctx context.Context, key string, size int64, body io.Reade
 
 // Get downloads the object; ErrNotFound when there is none.
 func (s *S3Store) Get(ctx context.Context, key string) (io.ReadCloser, error) {
+	resp, err := s.get(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+func (s *S3Store) get(ctx context.Context, key string) (*http.Response, error) {
 	if err := checkKey(key); err != nil {
 		return nil, err
 	}
@@ -208,7 +249,21 @@ func (s *S3Store) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 		defer drain(resp)
 		return nil, s3Error(resp, http.MethodGet, key)
 	}
-	return resp.Body, nil
+	return resp, nil
+}
+
+// GetSized is Get plus the object's length from Content-Length, for
+// LevelRouter's cross-backend Copy.
+func (s *S3Store) GetSized(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	resp, err := s.get(ctx, key)
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.ContentLength < 0 {
+		resp.Body.Close()
+		return nil, 0, fmt.Errorf("store: s3 get %s: no Content-Length", key)
+	}
+	return resp.Body, resp.ContentLength, nil
 }
 
 // GetRange reads [offset, offset+length), cut at the end of the object; an
@@ -260,13 +315,21 @@ func (s *S3Store) GetRange(ctx context.Context, key string, offset, length int64
 // Copy is a server-side copy (CopyObject); objects up to 5 GB, which covers
 // hum's 2 GB file limit.
 func (s *S3Store) Copy(ctx context.Context, srcKey, dstKey string) error {
+	return s.copyFrom(ctx, s.cfg.Bucket, srcKey, dstKey)
+}
+
+// copyFrom copies srcBucket/srcKey to dstKey in s's bucket on the server.
+// The new object gets s's SSE setting, whatever the source had. The
+// credentials must be able to read srcBucket.
+func (s *S3Store) copyFrom(ctx context.Context, srcBucket, srcKey, dstKey string) error {
 	if err := checkKey(srcKey); err != nil {
 		return err
 	}
 	if err := checkKey(dstKey); err != nil {
 		return err
 	}
-	hdr := http.Header{"X-Amz-Copy-Source": {escapeKey("/" + s.cfg.Bucket + "/" + srcKey)}}
+	hdr := http.Header{"X-Amz-Copy-Source": {escapeKey("/" + srcBucket + "/" + srcKey)}}
+	s.setSSE(hdr)
 	resp, err := s.do(ctx, http.MethodPut, dstKey, hdr, nil, 0)
 	if err != nil {
 		return err
@@ -285,6 +348,27 @@ func (s *S3Store) Copy(ctx context.Context, srcKey, dstKey string) error {
 	}
 	return nil
 }
+
+// setSSE adds the server-side encryption headers of cfg.SSE to a write.
+func (s *S3Store) setSSE(hdr http.Header) {
+	if s.cfg.SSE == "" {
+		return
+	}
+	hdr.Set("X-Amz-Server-Side-Encryption", s.cfg.SSE)
+	if s.cfg.SSEKMSKeyID != "" {
+		hdr.Set("X-Amz-Server-Side-Encryption-Aws-Kms-Key-Id", s.cfg.SSEKMSKeyID)
+	}
+}
+
+// sameService reports whether o talks to the same server with the same
+// credentials, so a server-side copy between the two buckets can work.
+func (s *S3Store) sameService(o *S3Store) bool {
+	return s.base.String() == o.base.String() && s.cfg.VirtualHost == o.cfg.VirtualHost &&
+		s.creds == o.creds
+}
+
+// Bucket is the bucket the store writes to.
+func (s *S3Store) Bucket() string { return s.cfg.Bucket }
 
 // Delete removes the object; a missing key is not an error.
 func (s *S3Store) Delete(ctx context.Context, key string) error {
