@@ -7,3 +7,8 @@
 
 # docker compose settings with real passwords
 deploy/.env
+
+# web UI build output (embedded into humd by internal/webui)
+/internal/webui/dist/*
+!/internal/webui/dist/.keep
+/web/node_modules/

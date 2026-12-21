@@ -33,10 +33,10 @@ import (
 
 type bundleEnv struct {
 	svc     *pgcore.Service
+	db      *pgtest.DB
 	admin   core.Caller
 	objects *store.FSStore
 	bridge  *gb.Bridge
-	db      *pgtest.DB
 }
 
 func newBundleEnv(t *testing.T) *bundleEnv {
@@ -63,7 +63,7 @@ func newBundleEnv(t *testing.T) *bundleEnv {
 		t.Fatal(err)
 	}
 	b := gb.New(svc, gb.Config{WorkDir: t.TempDir(), Committer: gb.Identity{Name: "hum", Email: "hum@noreply.example.com"}})
-	return &bundleEnv{svc: svc, admin: admin, objects: objects, bridge: b, db: db}
+	return &bundleEnv{svc: svc, db: db, admin: admin, objects: objects, bridge: b}
 }
 
 // git runs git in dir with a fixed, host-independent environment.
@@ -429,8 +429,9 @@ func TestBundleHumOnlyRepo(t *testing.T) {
 	}
 }
 
-// An imported repo whose remote does not have the imported history is
-// refused, not bundled without it.
+// An imported repo with no remote to fetch the imported history from, or a
+// remote that does not have it, is refused, not bundled without it; with only
+// the import's remote_url recorded, that is where the history comes from.
 func TestBundleRemoteWithoutHistory(t *testing.T) {
 	e := newBundleEnv(t)
 	ctx := context.Background()
@@ -442,21 +443,25 @@ func TestBundleRemoteWithoutHistory(t *testing.T) {
 	if _, err := e.bridge.Import(ctx, e.admin, gb.ImportRequest{Repo: name, RemoteURL: src.dir}); err != nil {
 		t.Fatalf("import: %v", err)
 	}
-	// Import records where it came from (repos.remote_url, 12.4), and Bundle
-	// falls back to that remote when none is given.
-	res, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Key: "backup/recorded.bundle"})
-	if err != nil {
-		t.Fatalf("bundle from the recorded import remote: %v", err)
-	}
-	if res.Remote == "" || res.SourceHead == "" {
-		t.Fatalf("bundle %+v, want the recorded remote and the imported head", res)
-	}
-	// A repo imported before the remote was recorded has none to fall back to.
+	// The imported history is not in hum (side commits brought in by merges
+	// are only git_map rows), so a bundle of an imported repo needs a remote
+	// that has it. With neither export_remote nor remote_url recorded (a repo
+	// imported before the import recorded its source) and none passed, it
+	// fails up front.
 	if _, err := e.db.Pool.Exec(ctx, `UPDATE repos SET remote_url = NULL, export_remote = NULL WHERE name = $1`, name); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name}); err == nil {
-		t.Fatal("bundle of an imported repo with no remote succeeded")
+	_, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Key: "backup/x.bundle"})
+	if err == nil || !strings.Contains(err.Error(), "export_remote") {
+		t.Fatalf("bundle of an imported repo with no remote recorded: %v", err)
+	}
+	// With the import's remote_url recorded, the bundle falls back to it.
+	if _, err := e.db.Pool.Exec(ctx, `UPDATE repos SET remote_url = $2 WHERE name = $1`, name, src.dir); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.bridge.Bundle(ctx, e.admin, e.objects, gb.BundleRequest{Repo: name, Key: "backup/y.bundle"})
+	if err != nil || res.Remote != gb.NormalizeRemote(src.dir) || res.SourceHead == "" {
+		t.Fatalf("bundle from the recorded remote_url: %+v, %v", res, err)
 	}
 	empty := filepath.Join(t.TempDir(), "empty.git")
 	bgit(t, filepath.Dir(empty), "", "init", "-q", "--bare", empty)
