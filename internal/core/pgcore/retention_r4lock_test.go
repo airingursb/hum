@@ -20,8 +20,10 @@ import (
 // COMMITTED, takes its blobs rows FOR UPDATE SKIP LOCKED in (sha256, level)
 // order, deletes inside the transaction; PruneBatch takes audit_chain_head
 // only after its blobs rows and sets reclaim_after at least the grace period
-// ahead. R4's writer (reviveBlobs, origin/airing/119-r4-reuse-check) is not
-// in this branch; r4Lock stands in for it on another connection: it locks
+// ahead. These tests were written before R4's writer (reviveBlobs,
+// reuse.go) and keep r4Lock as a stand-in on another connection, so they
+// pin the job's side of the contract on their own (reuse_test.go runs the
+// real writers against the job): it locks
 // the content's blobs rows FOR UPDATE in (sha256, level) order and reads
 // whether they are marked, as reviveBlobs does before it writes the object
 // again and clears both columns (r4Revive).
