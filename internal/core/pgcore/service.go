@@ -93,6 +93,9 @@ type Service struct {
 	// levelsUsed caches levels known to be in levels_used (core.Level ->
 	// true), so each level is inserted once per process (blobs.go).
 	levelsUsed sync.Map
+	// afterMergePrecheck, when set (tests only), runs once a merge's
+	// precheck is done, before its CAS loop.
+	afterMergePrecheck func()
 }
 
 var _ core.Service = (*Service)(nil)
