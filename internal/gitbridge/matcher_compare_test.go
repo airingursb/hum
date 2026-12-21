@@ -1,43 +1,24 @@
 package gitbridge
 
 import (
-	"flag"
 	"fmt"
-	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 	"testing"
 
 	"github.com/airingursb/hum/internal/core"
-	"github.com/airingursb/hum/internal/core/pgcore"
 	"github.com/airingursb/hum/internal/merge"
 )
 
-// G6 / T17: the three retention matchers side by side. The "gitbridge"
-// column is the matcher the exporter actually uses by default
-// (Config.withDefaults), which since #131 is merge.RetentionMatcher, so
-// those two columns must always agree. A case's want is the semantics #131
+// G6 / T17: the retention matchers side by side. The "gitbridge" column is
+// the matcher the exporter actually uses by default (Config.withDefaults),
+// which since #131 is merge.RetentionMatcher, so the two columns must always
+// agree; pgcore uses merge.RetentionMatcher too since R3 (#161), so there is
+// no third matcher left to compare. A case's want is the semantics #131
 // settled (lowest Ord wins; a trailing "**" matches one or more segments)
-// and is asserted on the gitbridge and merge columns whatever pgcore says.
-// Where pgcore still differs the row is pinned in a snapshot,
-// testdata/matcher_disagreements.txt, until pgcore switches to merge's
-// matcher (R3): any new, vanished or changed disagreement fails the test.
-// After an intended change, rewrite the snapshot with
-//
-//	go test ./internal/gitbridge/ -run TestMatcherCompare -update
-//
-// and review the diff.
+// and is asserted on both columns.
 
-var updateMatcherSnapshot = flag.Bool("update", false, "rewrite testdata/matcher_disagreements.txt from the current matchers")
-
-const (
-	matcherSnapshotPath = "testdata/matcher_disagreements.txt"
-	matcherSnapshotHead = "# Disagreements among the gitbridge, merge and pgcore retention matchers, pinned by TestMatcherCompare (matcher_compare_test.go); gitbridge is its default matcher (merge's since #131), so only pgcore differs; regenerate with -update.\n" +
-		"# group|rules|path|gitbridge|merge|pgcore  (rules are pattern#ord in slice order; empty fields are -)\n"
-	// matcherCaseCount guards against cases being dropped silently.
-	matcherCaseCount = 84
-)
+// matcherCaseCount guards against cases being dropped silently.
+const matcherCaseCount = 84
 
 var compareMatchers = []struct {
 	name string
@@ -45,7 +26,6 @@ var compareMatchers = []struct {
 }{
 	{"gitbridge", (&Config{}).withDefaults().Matcher},
 	{"merge", merge.RetentionMatcher{}},
-	{"pgcore", pgcore.RetentionMatcher{}},
 }
 
 // matchLabel names the rule a matcher picked: "pattern#ord", or "-".
@@ -59,7 +39,7 @@ func matchLabel(m core.RetentionMatcher, set core.RetentionRuleSet, path string)
 
 type compareRow struct {
 	group, rules, path string
-	got                [3]string
+	got                [2]string
 }
 
 func runCompare(t *testing.T, group string, set core.RetentionRuleSet, path, want string) compareRow {
@@ -75,7 +55,7 @@ func runCompare(t *testing.T, group string, set core.RetentionRuleSet, path, wan
 	if row.got[0] != row.got[1] {
 		t.Errorf("%s: rules [%s] path %q: gitbridge default says %s, merge says %s; #131 makes them the same matcher", group, row.rules, path, row.got[0], row.got[1])
 	}
-	for i := 0; i < 2; i++ {
+	for i := range row.got {
 		if want != "" && row.got[i] != want {
 			t.Errorf("%s: rules [%s] path %q: %s says %s, want %s (#131)", group, row.rules, path, compareMatchers[i].name, row.got[i], want)
 		}
@@ -193,8 +173,7 @@ func TestMatcherCompare(t *testing.T) {
 	}
 
 	// Rule order: Ord vs slice position, overlapping rules. #131: the
-	// matching rule with the lowest Ord wins, whatever its slice position
-	// (pgcore still takes the first match in slice order).
+	// matching rule with the lowest Ord wins, whatever its slice position.
 	ordered := []struct {
 		group string
 		set   core.RetentionRuleSet
@@ -221,139 +200,12 @@ func TestMatcherCompare(t *testing.T) {
 	if len(rows) != matcherCaseCount {
 		t.Errorf("ran %d cases, want %d: a case was added or dropped; update matcherCaseCount if that was intended", len(rows), matcherCaseCount)
 	}
-	checkMatcherSnapshot(t, rows)
-
 	if testing.Verbose() || t.Failed() {
-		logMatcherTables(t, rows)
-	}
-}
-
-// snapshotField writes an empty field as "-" and rejects values that would
-// break the line format.
-func snapshotField(t *testing.T, v string) string {
-	t.Helper()
-	if strings.ContainsAny(v, "|\n") {
-		t.Fatalf("value %q cannot go into the snapshot: contains | or newline", v)
-	}
-	if v == "" {
-		return "-"
-	}
-	return v
-}
-
-// disagreements returns key -> "gitbridge|merge|pgcore" for every row where
-// the matchers differ; key is "group|rules|path".
-func disagreements(t *testing.T, rows []compareRow) map[string]string {
-	t.Helper()
-	seen := map[string]bool{}
-	out := map[string]string{}
-	for _, r := range rows {
-		key := snapshotField(t, r.group) + "|" + snapshotField(t, r.rules) + "|" + snapshotField(t, r.path)
-		if seen[key] {
-			t.Fatalf("duplicate case %s: snapshot keys must be unique", key)
-		}
-		seen[key] = true
-		if r.got[0] == r.got[1] && r.got[1] == r.got[2] {
-			continue
-		}
-		out[key] = snapshotField(t, r.got[0]) + "|" + snapshotField(t, r.got[1]) + "|" + snapshotField(t, r.got[2])
-	}
-	return out
-}
-
-func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-func readMatcherSnapshot(t *testing.T) map[string]string {
-	t.Helper()
-	data, err := os.ReadFile(matcherSnapshotPath)
-	if err != nil {
-		t.Fatalf("read snapshot (run with -update to create it): %v", err)
-	}
-	out := map[string]string{}
-	for i, line := range strings.Split(string(data), "\n") {
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		f := strings.Split(line, "|")
-		if len(f) != 6 {
-			t.Fatalf("%s:%d: want 6 |-separated fields, got %d: %q", matcherSnapshotPath, i+1, len(f), line)
-		}
-		key := strings.Join(f[:3], "|")
-		if _, dup := out[key]; dup {
-			t.Fatalf("%s:%d: duplicate key %s", matcherSnapshotPath, i+1, key)
-		}
-		out[key] = strings.Join(f[3:], "|")
-	}
-	return out
-}
-
-func checkMatcherSnapshot(t *testing.T, rows []compareRow) {
-	t.Helper()
-	got := disagreements(t, rows)
-
-	if *updateMatcherSnapshot {
 		var b strings.Builder
-		b.WriteString(matcherSnapshotHead)
-		for _, k := range sortedKeys(got) {
-			b.WriteString(k + "|" + got[k] + "\n")
+		b.WriteString("\n| 组 | 规则(pattern#ord, 切片顺序) | 路径 | gitbridge | merge |\n|---|---|---|---|---|\n")
+		for _, r := range rows {
+			fmt.Fprintf(&b, "| %s | `%s` | `%s` | %s | %s |\n", r.group, r.rules, r.path, r.got[0], r.got[1])
 		}
-		if err := os.MkdirAll(filepath.Dir(matcherSnapshotPath), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(matcherSnapshotPath, []byte(b.String()), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		t.Logf("wrote %d disagreements to %s", len(got), matcherSnapshotPath)
-		return
+		t.Logf("all %d cases:%s", len(rows), b.String())
 	}
-
-	want := readMatcherSnapshot(t)
-	var diff []string
-	for _, k := range sortedKeys(got) {
-		w, ok := want[k]
-		switch {
-		case !ok:
-			diff = append(diff, "+ "+k+"|"+got[k]+"   (new disagreement)")
-		case w != got[k]:
-			diff = append(diff, "~ "+k+"   snapshot "+w+", now "+got[k])
-		}
-	}
-	for _, k := range sortedKeys(want) {
-		if _, ok := got[k]; !ok {
-			diff = append(diff, "- "+k+"|"+want[k]+"   (no longer disagrees, or case removed)")
-		}
-	}
-	if len(diff) > 0 {
-		t.Errorf("matcher disagreements differ from %s (%d in snapshot, %d now); fields group|rules|path|gitbridge|merge|pgcore.\n"+
-			"If the change is intended, rerun with -update and review the diff.\n%s",
-			matcherSnapshotPath, len(want), len(got), strings.Join(diff, "\n"))
-	}
-}
-
-func logMatcherTables(t *testing.T, rows []compareRow) {
-	t.Helper()
-	var b strings.Builder
-	b.WriteString("\n| 组 | 规则(pattern#ord, 切片顺序) | 路径 | gitbridge | merge | pgcore |\n|---|---|---|---|---|---|\n")
-	diff := 0
-	for _, r := range rows {
-		if r.got[0] == r.got[1] && r.got[1] == r.got[2] {
-			continue
-		}
-		diff++
-		fmt.Fprintf(&b, "| %s | `%s` | `%s` | %s | %s | %s |\n", r.group, r.rules, r.path, r.got[0], r.got[1], r.got[2])
-	}
-	t.Logf("%d of %d cases disagree:%s", diff, len(rows), b.String())
-
-	var all strings.Builder
-	for _, r := range rows {
-		fmt.Fprintf(&all, "| %s | `%s` | `%s` | %s | %s | %s |\n", r.group, r.rules, r.path, r.got[0], r.got[1], r.got[2])
-	}
-	t.Logf("all cases:\n%s", all.String())
 }
