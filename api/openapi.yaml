@@ -523,7 +523,7 @@ paths:
         main head (v0.1 has no green line). `stacked_on` stacks the draft on
         another draft (7.6, at most 4 layers). Returns active-change hints.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -546,6 +546,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -726,7 +727,7 @@ paths:
         HASH_MISMATCH and nothing is kept. Content-addressed, so no
         Idempotency-Key; re-uploading the same content returns 200.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, HASH_MISMATCH, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, HASH_MISMATCH, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - name: sha256
@@ -763,6 +764,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -783,7 +785,7 @@ paths:
         job ran), or when a `copy_from` source version was reclaimed; `next`
         then suggests `hum sync <draft>`.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, VERSION_PRUNED, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, VERSION_PRUNED, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -809,6 +811,7 @@ paths:
         '412': { $ref: '#/components/responses/PreconditionFailed' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -823,7 +826,7 @@ paths:
         hints. Removing a prefix that still covers changed files is
         INVALID_ARGUMENT. Does not create a revision but CAS-es on `expected_rev`.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -846,6 +849,7 @@ paths:
         '412': { $ref: '#/components/responses/PreconditionFailed' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -861,7 +865,7 @@ paths:
         committed, the draft becomes `conflicted`, and the response is 409
         MERGE_CONFLICT with structured conflicts.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, MERGE_CONFLICT, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, MERGE_CONFLICT, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -884,6 +888,7 @@ paths:
         '412': { $ref: '#/components/responses/PreconditionFailed' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -900,7 +905,7 @@ paths:
         change on that path), `content` uses the supplied content. One new
         revision; when no conflicts remain the draft returns to `open`.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -923,6 +928,7 @@ paths:
         '412': { $ref: '#/components/responses/PreconditionFailed' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -998,7 +1004,7 @@ paths:
       summary: Abandon a draft (restorable for 30 days)
       description: Owner only; admins may abandon anyone's draft.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1020,6 +1026,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -1031,7 +1038,7 @@ paths:
       summary: Restore an abandoned or expired draft
       description: Within 30 days of closing. The base is unchanged; conflicts surface at merge or sync.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1048,6 +1055,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -1108,7 +1116,15 @@ paths:
         or closed the draft, this one answers IDEM_IN_PROGRESS (never 412
         REV_MISMATCH); retrying with the key returns the stored result.
         While the commit is in flight its draft is not an active change, and
-        its expiry sends no event. Events: `changeset.merged` (with
+        its expiry sends no event. Only the commit writes it then: changes,
+        uploads, scope, rebase, resolve, merge, abandon or restore through
+        the draft routes, and opening a draft stacked on it, answer 423
+        FROZEN (`details.ref` = `draft/<id>`) to every caller, the key that
+        opened it included, and change nothing. Once the draft has left the
+        commit (a kept conflict) those routes work as for any draft.
+        Abandoning the earlier request's draft when the body changed writes
+        one audit entry, action `draft.abandon`, reason `request_changed`;
+        no event. Events: `changeset.merged` (with
         `draft_id`) on a merge, `draft.state_changed` when unchanged or
         abandoned, `draft.conflict` when kept with conflicts; never
         `draft.created` or `draft.revised`. One audit entry, action
@@ -2116,7 +2132,7 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     Locked:
-      description: FROZEN.
+      description: 'FROZEN: the line is frozen, or (D45) the draft is the temporary draft of a POST /commit still in flight, which only that commit writes.'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
