@@ -611,6 +611,7 @@ Idempotency-Key: kb-indexer:wq_88213
   - 幂等记录已经有了最终结果时又调到核心（接入层本来会直接回放）：什么都不建，回 `IDEM_IN_PROGRESS`。
   - 另一个带同一个键的请求接手了（前一个的租约过期）、把草稿推进了或者已经合完（`REV_MISMATCH`、`DRAFT_CLOSED`）：前一个回 `IDEM_IN_PROGRESS`（可以重发，重发拿到存下的结果），不动草稿。两个请求同时都没找到草稿、同时建，后建的撞上唯一约束，就接着用先建的那个。
 - 临时草稿一离开"打开"状态，这次请求的最终结果就在同一个事务里存进幂等记录：合入成功、内容没变、留下冲突、放弃都是。写入或合入因为确定的原因失败（`BASE_MISMATCH`、`FROZEN`、`PATH_FORBIDDEN` 这类 4xx），临时草稿放弃、错误存成结果、操作记录记一条失败的 `commit`，也在一个事务里；主线没动，也不发事件（这个草稿从没公布过）。`REF_MOVED`、5xx 不是最终结果，草稿留着等重试。
+- 进行中只有这次提交能写：`commit_scope`、`commit_request` 还有值时，临时草稿只由这次 `POST /commit`（同一个键、同样请求体的重试也算）写入、合入。别人经普通草稿接口改它（交改动、上传、改范围、同步、解决冲突、合入、放弃、恢复，或者开一个叠在它上面的草稿），不管是不是建它的那把钥匙、是不是管理员，一律回 423 `FROZEN`，`details` 是 `ref: draft/<草稿>`、`reason`，`next` 是 `hum draft show <草稿>`，草稿不动。草稿离开这次提交（留下冲突交给主人等，两列清掉）以后，这些接口照常能用，主人可以接着解决、合入。读（`GET /drafts/{id}`、差异、冲突）不受影响。用 `FROZEN` 不加新码：423 就是"暂时锁住"，退出码 7 是"等状态变化"；`DRAFT_CLOSED` 说草稿已关闭、`OP_FORBIDDEN` 说钥匙缺权限，都会让调用方去恢复草稿或换钥匙，走错路。
 - 列表：`GET /drafts` 不带 `kind` 时，临时草稿只在没合入、没放弃时出现（留下来的冲突草稿照常列，后台程序一天几百次成功的写入不进"已合入"列表）；`kind=commit` 只列临时草稿，`kind=draft` 只列普通草稿。`GET /drafts/{id}` 带 `kind`。
 - 事件：成功只发 `changeset.merged`（带 `draft_id`）；内容没变、冲突时放弃发 `draft.state_changed`；留下冲突只发 `draft.conflict`。不发 `draft.created`、`draft.revised`，免得刷屏。进行中的临时草稿不进活跃改动提示，进程退出后没人重试、放到过期也不发 `draft.state_changed`（它从来没被宣布过）。操作记录只有合入（或失败）那一步记一条 `commit`，建草稿和写入不单独记，被拒也只记一条；写入照常留一个修订，带幂等键。
 - 设计稿原来的 `on_behalf_of` 要预留的 `act_for` 权限，v0.2 不收（带了回 400 `INVALID_ARGUMENT`），做 `act_for` 时再加。
@@ -710,7 +711,7 @@ Idempotency-Key: kb-indexer:wq_88213
 | `BLOB_MISSING` | 422 | 引用的内容没传到这个草稿 | 重新 `hum write <路径> --draft <草稿>`（命令行会自动补传） | 是 |
 | `HASH_MISMATCH` | 422 | 上传的内容算出来的哈希和声明的不一样，传坏了 | 重新上传 | 是 |
 | `OUT_OF_DRAFT_SCOPE` | 422 | 改动不在草稿声明的范围里 | `hum draft scope <草稿> --add <前缀>` | 是 |
-| `FROZEN` | 423 | 这条线被冻结 | `hum refs` 看原因，等解冻 | 是 |
+| `FROZEN` | 423 | 这条线被冻结；或者草稿是 `POST /commit` 还在进行中的临时草稿（7.8） | `hum refs` 看原因，等解冻；临时草稿用 `hum draft show <草稿>`，等那次提交结束 | 是 |
 | `REVIEW_REQUIRED` | 409 | 评审没满足，或需人审目录发生了自动合并（已退回评审） | `hum review request <草稿>` | 预留（第十四节） |
 | `CHILD_DRAFTS_OPEN` | 409 | 还有开着的子草稿 | `hum draft list --parent <草稿>` | 预留 |
 | `USE_FOLD` | 409 | 子草稿不能直接合入主线 | `hum fold <子草稿>` | 预留 |

@@ -30,7 +30,10 @@ type Committer interface {
 	// the commit (merged, unchanged, conflicted, abandoned, expired,
 	// restored) clears both columns in the same transaction. A request
 	// with the same key and another hash abandons the in-flight draft and
-	// opens a new one. A key whose result is stored already opens nothing
+	// opens a new one. While the commit is in flight only it writes the
+	// draft: every other draft write (changes, upload, scope, rebase,
+	// resolve, merge, abandon, restore, stacking on it) is FROZEN for
+	// every caller. A key whose result is stored already opens nothing
 	// (IDEM_IN_PROGRESS), and so does losing the draft to another request
 	// with the same key (REV_MISMATCH and DRAFT_CLOSED become
 	// IDEM_IN_PROGRESS). Temporary drafts send no draft.created or

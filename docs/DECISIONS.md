@@ -425,12 +425,13 @@
   - **放行规则**：v0.2 只看钥匙有没有 `write` 和 `merge`，不加新的 op（比如 `commit`）。v0.5 有 `review.yaml` 以后再接评审规则，不允许免评审时回 `REVIEW_REQUIRED`。
   - **临时草稿不发 `draft.created`、`draft.revised`**；`GET /drafts` 不带 `kind` 时，已合入、已放弃的临时草稿不列，没终结的（比如留下来的冲突草稿）照常列；加 `kind` 参数（`draft`、`commit`）只列一种。草稿多一个 `kind` 字段。
   - **只收内联内容和 `copy_from`**（sosonawang 提，对上 D41）：临时草稿没有上传，`new_blob` 一律 422 `BLOB_MISSING`；不为 `/commit` 开"可以引用已归档哈希"的例外，那样会重新打开 D41 堵住的哈希探测。大文件走三步。
-  - **不加错误码**；`ConflictDetails` 加可选的 `draft_state`，只有 `/commit` 填。`on_behalf_of` v0.2 不收。
+  - **不加错误码**；`ConflictDetails` 加可选的 `draft_state`，只有 `/commit` 填。别人写进行中的临时草稿复用 `FROZEN`（见下）。`on_behalf_of` v0.2 不收。
   - **`commit_request` 和什么时候清**（#84 评审补，做法参考 sosonawang 在 #210 里的实现）：`drafts` 再加 `commit_request bytea`（请求的 sha256），和 `commit_scope` 只在提交进行中有值，草稿离开这次提交的那个事务里一起清掉：合入、内容没变、合不上（留下或放弃）、出错放弃、过期、手动放弃或恢复。原来写的"同一个键再用时顺手清掉"不够：可重试的错误让接入层释放了幂等记录后，同一个键换了请求体会接着用老草稿、合进老内容；留下的冲突草稿被人解决后，键过期再用会把人的草稿合进去。现在同一个键、哈希不同就放弃老的进行中草稿（不发事件），另开一个。
-  - **进行中的临时草稿**（`commit_request` 有值）不进活跃改动提示，过期不发 `draft.state_changed`。`GET /drafts` 的默认列表不变，照上面一条列出来（要不要也藏起来，待 Airing 定）。
+  - **进行中的临时草稿**（`commit_request` 有值）不进活跃改动提示，过期不发 `draft.state_changed`。`GET /drafts` 的默认列表不变，照上面一条列出来（Airing 定）。
+  - **进行中的临时草稿别人不能写**（Airing 定）：`commit_scope` 或 `commit_request` 还有值时，只有这次 `POST /commit`（同键同请求体的重试也算）写它。经草稿接口交改动、上传、改范围、同步、解决冲突、合入、放弃、恢复，以及开叠在它上面的草稿，对所有调用方（包括建它的钥匙、管理员）回 423 `FROZEN`，`details` 是 `ref: draft/<草稿>`、`reason`，`next` 是 `hum draft show <草稿>`，草稿不动；草稿离开这次提交（两列清掉，比如留下冲突交给主人）以后照常。不加新码，复用 `FROZEN`：423 是"暂时锁住"，退出码 7 是"等状态变化"，正是这里的意思；`DRAFT_CLOSED`（草稿没关，`next` 会叫人去恢复）、`OP_FORBIDDEN`（换钥匙也没用）都会把人引错。叠草稿也拦，是因为提交放弃临时草稿时不发事件、也不处理叠在上面的草稿。草稿只会从"进行中"变成"不在进行中"、不会反过来，所以这项检查不用等行锁。
   - **其它细则**：`resolve: true` 回 400 `INVALID_ARGUMENT`；另一个同键请求接手后草稿被推进或已关闭（`REV_MISMATCH`、`DRAFT_CLOSED`）回 `IDEM_IN_PROGRESS`，所以 `/commit` 不会回 412；幂等记录已有最终结果时什么都不建；`on_conflict: abandon` 的 `next` 是 `hum draft restore <草稿>`；出错被拒只记一条 `commit` 操作记录。
 - 迁移编号 0006：0005 是绿线（#201，D44）。goose 按编号顺序执行、不接受后补的小编号，所以 0005 要先合；万一 0006 先合，两张对调编号。
-- 影响：openapi（`POST /commit`、`CommitRequest`、`CommitResponse`、`DraftKind`、`Draft.kind`、`ConflictDetails.draft_state`、`GET /drafts?kind=`）、迁移 0006、`core.Committer` 在契约 PR 里一起改，路由先回 503；pgcore 实现和接入层（路由、`Client.Commit`、`hum commit`）随后。设计稿 6.6、7.8、9.2 随这一条改了。
+- 影响：openapi（`POST /commit`、`CommitRequest`、`CommitResponse`、`DraftKind`、`Draft.kind`、`ConflictDetails.draft_state`、`GET /drafts?kind=`、草稿写接口的 423 `FROZEN`）、迁移 0006、`core.Committer`、`docs/errors.md` 在契约 PR 里一起改，路由先回 503；pgcore 实现和接入层（路由、`Client.Commit`、`hum commit`）随后。设计稿 6.6、7.8、9.2、9.7 随这一条改了。
 
 ### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
 
