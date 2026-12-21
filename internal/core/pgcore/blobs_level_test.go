@@ -66,10 +66,29 @@ func (e *env) withLevels() *countingStore {
 		{Prefix: "/kb/secret/", Level: &two},
 	}}})
 	must(e.t, err)
-	e.svc.levels, e.svc.policy = lc, snap
+	e.svc.levels = lc
+	e.pinPolicy(snap)
 	st := &countingStore{memStore: e.obj, writes: map[string]int{}}
 	e.svc.objects = st
 	return st
+}
+
+// topAgent is e.agent at max_level 3, the top of levelTestConfig: reads
+// are masked by level (K-3), so a writer that puts content on every level
+// must be able to read them all.
+func (e *env) topAgent(paths ...string) core.Caller {
+	e.t.Helper()
+	return e.leveled(3, core.IssueKeyRequest{Paths: paths, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge}})
+}
+
+// pinPolicy makes snap the compiled policy at the current policy_head
+// version, without writing policy tables: Policy answers it until the head
+// moves.
+func (e *env) pinPolicy(snap core.PolicySnapshot) {
+	e.t.Helper()
+	var head int64
+	must(e.t, e.pool.QueryRow(e.ctx, `SELECT version FROM policy_head WHERE one`).Scan(&head))
+	e.svc.policy.cur.Store(&policyEntry{version: head, snap: snap})
 }
 
 // blobLevels lists the levels at which content is registered in blobs.
@@ -127,7 +146,7 @@ func TestContentStoredAtPathLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	st := e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	if got := e.levelsUsed(); !slices.Equal(got, nil) {
 		t.Fatalf("levels_used %v before any blob", got)
 	}
@@ -186,7 +205,7 @@ func TestMergeResultsStoredAtPathLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a, b := e.agent("/kb/"), e.agent("/kb/")
+	a, b := e.topAgent("/kb/"), e.topAgent("/kb/")
 
 	base := "a\nb\n"
 	e.commit(a, put("/kb/vault/log.md", base))
@@ -224,7 +243,8 @@ func TestStagingLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	snap := e.svc.policy
+	snap, err := e.svc.Policy(e.ctx)
+	must(t, err)
 	for _, c := range []struct {
 		scope []string
 		want  core.Level
@@ -251,7 +271,7 @@ func TestStagingLevel(t *testing.T) {
 	}
 
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	body := "staged\n"
 	for _, c := range []struct {
 		scope []string
@@ -275,7 +295,7 @@ func TestConstantTimeArchive(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	st := e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 
 	x := "restricted note\n"
 	d := e.open(a, "secret", "/kb/secret/")
@@ -384,7 +404,7 @@ func TestUploadCheckDoesNotProbeOtherLevels(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	secret, vault, internal := "the restricted contract\n", "the vault note\n", "an internal note\n"
 	e.commit(a, put("/kb/secret/contract.md", secret))
 	e.commit(a, put("/kb/vault/note.md", vault))
@@ -417,7 +437,7 @@ func TestNewBlobOnlyFromOwnUploads(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	secret, vault, internal := "the restricted contract\n", "the vault note\n", "an internal note\n"
 	e.commit(a, put("/kb/secret/contract.md", secret))
 	e.commit(a, put("/kb/vault/note.md", vault))
@@ -526,7 +546,7 @@ func TestReadUsesPathLevelCopy(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	x := "kept at two levels\n"
 	e.commit(a, put("/kb/pub.md", x), put("/kb/vault/a.md", x))
 	e.wantStored(h(x), x, 1, 3)
@@ -540,20 +560,21 @@ func TestReadUsesPathLevelCopy(t *testing.T) {
 
 // copy_from reuses the source's hash; the merge archives it at the level
 // of the destination path (4.2 step 4 of #130), so the destination does not
-// depend on the source level's copy (integration review of #158).
+// depend on the source level's copy (integration review of #158). The copy
+// goes up a level: a copy down is refused (K-1, TestCopyFromDownRefused).
 func TestCopyFromArchivesAtDestLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
-	x := "vault only\n"
-	e.commit(a, put("/kb/vault/a.md", x))
+	a := e.topAgent("/kb/")
+	x := "docs only\n"
+	e.commit(a, put("/kb/docs/a.md", x))
 	d := e.open(a, "copy")
-	w := e.write(a, d.Draft.ID, 0, core.Change{Path: "/kb/docs/c.md", Op: core.OpAdd,
-		CopyFrom: &core.CopySource{Path: "/kb/vault/a.md", Version: "main"}})
+	w := e.write(a, d.Draft.ID, 0, core.Change{Path: "/kb/vault/c.md", Op: core.OpAdd,
+		CopyFrom: &core.CopySource{Path: "/kb/docs/a.md", Version: "main"}})
 	// the draft references the source's copy until it merges (4.3)
-	e.wantStored(h(x), x, 3)
-	if f := e.read(a, "draft/"+d.Draft.ID, "/kb/docs/c.md"); string(f.Content) != x {
+	e.wantStored(h(x), x, 1)
+	if f := e.read(a, "draft/"+d.Draft.ID, "/kb/vault/c.md"); string(f.Content) != x {
 		t.Fatalf("draft reads %q", f.Content)
 	}
 	_, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
@@ -563,34 +584,34 @@ func TestCopyFromArchivesAtDestLevel(t *testing.T) {
 		t.Fatalf("levels_used %v, want [1 3]", got)
 	}
 
-	// the level-3 copy goes away: the level-1 path still reads
+	// the level-1 copy goes away: the level-3 path still reads
 	e.obj.mu.Lock()
-	delete(e.obj.m, blobKey(h(x), 3, 0))
+	delete(e.obj.m, blobKey(h(x), 1, 0))
 	e.obj.mu.Unlock()
 	sum := h(x)
-	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1 AND level = 3`, sum[:])
+	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1 AND level = 1`, sum[:])
 	must(t, err)
-	if f := e.read(a, "main", "/kb/docs/c.md"); string(f.Content) != x {
-		t.Fatalf("level-1 path reads %q", f.Content)
+	if f := e.read(a, "main", "/kb/vault/c.md"); string(f.Content) != x {
+		t.Fatalf("level-3 path reads %q", f.Content)
 	}
 
 	// copy_from in resolve take=content is archived by the merge too
-	base, y := "base\n", "another vault note\n"
-	e.commit(a, put("/kb/docs/r.md", base), put("/kb/vault/y.md", y))
+	base, y := "base\n", "another docs note\n"
+	e.commit(a, put("/kb/vault/r.md", base), put("/kb/docs/y.md", y))
 	other, rd := e.open(a, "other"), e.open(a, "resolve")
-	wo := e.write(a, other.Draft.ID, 0, modify("/kb/docs/r.md", h(base), "theirs\n"))
+	wo := e.write(a, other.Draft.ID, 0, modify("/kb/vault/r.md", h(base), "theirs\n"))
 	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: other.Draft.ID, Rev: wo.Rev})
 	must(t, err)
-	w = e.write(a, rd.Draft.ID, 0, modify("/kb/docs/r.md", h(base), "mine\n"))
+	w = e.write(a, rd.Draft.ID, 0, modify("/kb/vault/r.md", h(base), "mine\n"))
 	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: rd.Draft.ID, Rev: w.Rev})
 	wantCode(t, err, apierr.MergeConflict)
 	cur, err := e.svc.GetDraft(e.ctx, a, rd.Draft.ID)
 	must(t, err)
 	r, err := e.svc.Resolve(e.ctx, a, core.ResolveRequest{DraftID: rd.Draft.ID, ExpectedRev: cur.Rev,
-		Resolutions: []core.Resolution{{Path: "/kb/docs/r.md", Take: core.TakeContent,
-			CopyFrom: &core.CopySource{Path: "/kb/vault/y.md", Version: "main"}}}})
+		Resolutions: []core.Resolution{{Path: "/kb/vault/r.md", Take: core.TakeContent,
+			CopyFrom: &core.CopySource{Path: "/kb/docs/y.md", Version: "main"}}}})
 	must(t, err)
-	e.wantStored(h(y), y, 3)
+	e.wantStored(h(y), y, 1)
 	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: rd.Draft.ID, Rev: r.Rev})
 	must(t, err)
 	e.wantStored(h(y), y, 1, 3)
@@ -602,7 +623,7 @@ func TestCopyFromToConstantTimeLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	st := e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	x := "internal, then restricted\n"
 	e.commit(a, put("/kb/docs/a.md", x))
 	e.commit(a, core.Change{Path: "/kb/secret/a.md", Op: core.OpAdd, CopyFrom: &core.CopySource{Path: "/kb/docs/a.md", Version: "main"}})
@@ -626,7 +647,7 @@ func TestMergeArchivesAtLevelCurrentAtMerge(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	x := "written at 1, merged at 3\n"
 	d := e.open(a, "late")
 	w := e.write(a, d.Draft.ID, 0, put("/kb/docs/a.md", x))
@@ -636,7 +657,7 @@ func TestMergeArchivesAtLevelCurrentAtMerge(t *testing.T) {
 		{Prefix: "/kb/docs/", Level: &three},
 	}}})
 	must(t, err)
-	e.svc.policy = snap
+	e.pinPolicy(snap)
 	_, err = e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
 	must(t, err)
 	e.wantStored(h(x), x, 1, 3)

@@ -424,3 +424,14 @@
 - 为什么不反过来让没写过的路径也回 404：v0.1 的客户端已经按「没写过就回空页」处理，改成 404 会让它们出错。
 - 推广：拿单个路径的读接口，隐藏时一律跟着「不存在」的回法走，不单独定一个 404。`GET /files` 本来不存在就回 404，不用改。
 - 影响：openapi 的 `fileHistory` 说明、设计稿 13.4 改了。pgcore 的 `History`（K-3 #159）跟着改，单开 PR。
+### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
+
+- 背景：K-1 让合入 `/<repo>/.hum/policy.yaml` 真正生效（写 `policy_sets`、`policy_rules`，挪 `policy_head`，建重新分级作业，发 `policy.changed`），草稿的每次写入都按 `policy.CanWrite` 判。实现时碰到下面几处 D43 没写到的地方。
+- **决定：**
+  1. 改 `.hum/policy.yaml` 让它自身的级别变了时，`/<repo>/.hum/` 的历史一起重新分级：建补存作业，出现在 `policy.changed` 的 `changed_prefixes` 里。
+  2. `copy_from` 不降级：高级别的源拷到更低级别的目标回 403 `PATH_FORBIDDEN`（`need_level` 是源的级别，`path_level` 是目标的），写入、解决冲突时查，合入预检再查一次。同级、从低拷到高照旧。要降级只能改 `.hum/policy.yaml` 再加补存作业。
+  3. 合入时 `copy_from` 带进来的内容，只要同一份字节在不高于目标路径级别的某一档已经有存活副本就放行：这份字节在那一档本来就读得到，复制没有把内容往下搬。
+  4. `.hum/policy.yaml` 合入时固定不自动合并（合并方式 none）：主线和草稿都改过就报冲突，规则表只按落进主线的那份文本编译。
+  5. git 导入还不会编译策略文件。在那之前：导入的提交新增或修改 `/<repo>/.hum/policy.yaml` 回 400 `INVALID_ARGUMENT`；做快照时 legacy 头上有这个文件，或快照会删掉 main 上的这个文件，也回 `INVALID_ARGUMENT`。改策略走普通草稿合入。
+  6. `.hum/merge.yaml` 同样固定不自动合并，两边都改过就报冲突。
+- 影响：`internal/core/pgcore` 的 `mergepolicy.go`、`writepolicy.go`、`import.go`，设计稿 13.4。

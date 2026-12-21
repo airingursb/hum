@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 
-	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
 )
 
@@ -69,7 +68,7 @@ WHERE p.path = ANY($3)`
 // name `after`, sorted by name bytes, on a line version (no draft overlay),
 // and whether more follow. Entries the caller may not see are skipped and the
 // walk goes on, so a page is short only at the end of the directory.
-func (s *Service) pageLineDir(ctx context.Context, c core.Caller, v *view, dir, after string, limit int) ([]core.TreeEntry, bool, error) {
+func (s *Service) pageLineDir(ctx context.Context, ra readAuth, v *view, dir, after string, limit int) ([]core.TreeEntry, bool, error) {
 	hi := strings.TrimSuffix(dir, "/") + "0"
 	lo := dir + after + "\x01"
 	var out []core.TreeEntry
@@ -84,7 +83,11 @@ func (s *Service) pageLineDir(ctx context.Context, c core.Caller, v *view, dir, 
 			return nil, false, err
 		}
 		for _, e := range entries {
-			if visibleEntry(c, dir, e) {
+			p := dir + e.Name
+			if e.Type == core.EntryDir {
+				p += "/"
+			}
+			if visibleEntry(ra, p, &e) {
 				out = append(out, e)
 			}
 		}
@@ -157,10 +160,22 @@ func (s *Service) childEntries(ctx context.Context, v *view, paths []string) ([]
 	return out, nil
 }
 
-// visibleEntry applies the same per-entry checks as listDir.
-func visibleEntry(c core.Caller, dir string, e core.TreeEntry) bool {
+// visibleEntry applies the same per-entry checks as listDir: files the
+// caller may read, directories it may list (paths, level and agent
+// condition, D43); anything else is left out without a trace. p is the
+// entry's full path, with a trailing "/" for directories. It sets the
+// entry's current level.
+func visibleEntry(ra readAuth, p string, e *core.TreeEntry) bool {
 	if e.Type == core.EntryDir {
-		return dirVisible(c, dir+e.Name+"/")
+		if !ra.dir(p).OK {
+			return false
+		}
+		e.Level = ra.dirLevel(p)
+		return true
 	}
-	return auth.Covers(c.Paths, dir+e.Name)
+	if !ra.file(p).OK {
+		return false
+	}
+	e.Level = ra.fileLevel(p)
+	return true
 }
