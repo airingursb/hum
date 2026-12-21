@@ -26,7 +26,8 @@ type Committer interface {
 	// One req.Idem maps to one temporary draft (drafts.commit_scope =
 	// Idem.ScopeHash, drafts.commit_request = the request's hash) while
 	// the commit is in flight: a retry after a crash between the write
-	// and the merge finds that draft and merges it once. Every way out of
+	// and the merge finds that draft and merges it once. Without req.Idem
+	// neither column is set and the draft is never in flight. Every way out of
 	// the commit (merged, unchanged, conflicted, abandoned, expired,
 	// restored) clears both columns in the same transaction. A request
 	// with the same key and another hash abandons the in-flight draft (one
