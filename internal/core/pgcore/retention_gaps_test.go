@@ -55,7 +55,7 @@ func (e *env) addLevel(content string, level int16) {
 	_, err := e.pool.Exec(e.ctx, `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, line_count,
 	    scan_state, purged_at, reclaim_after, reclaimed_at, created_at)
 	  SELECT sha256, $2, size, stored_size, compression, git_sha1, is_text, line_count, scan_state, purged_at, reclaim_after, reclaimed_at, created_at
-	    FROM blobs WHERE sha256 = $1 AND level = $3`, hh[:], level, int16(blobLevel))
+	    FROM blobs WHERE sha256 = $1 AND level = $3`, hh[:], level, int16(core.DefaultLevelConfig().Default))
 	must(e.t, err)
 	must(e.t, e.obj.Put(e.ctx, blobKey(hh, level, 0), int64(len(content)), bytes.NewReader([]byte(content))))
 }
@@ -180,7 +180,7 @@ func (f *keyFailStore) Delete(ctx context.Context, key string) error {
 // go. The next round retries it and succeeds.
 func TestRetentionReclaimDeleteFailsThenRetries(t *testing.T) {
 	e, content := fourPruned(t)
-	bad := blobKey(h(content(0)), blobLevel, 0)
+	bad := blobKey(h(content(0)), int16(core.DefaultLevelConfig().Default), 0)
 	fs := &keyFailStore{memStore: e.obj, fail: map[string]bool{bad: true}, deletes: map[string]int{}}
 	e.svc.objects = fs
 	due := *e.blobRows(content(0))[0].reclaimAfter

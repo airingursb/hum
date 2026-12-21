@@ -95,7 +95,7 @@ func (e *env) remark(content string) {
 
 func (e *env) objectExists(content string) bool {
 	e.t.Helper()
-	ok, err := e.obj.Exists(e.ctx, blobKey(h(content), blobLevel, 0))
+	ok, err := e.obj.Exists(e.ctx, blobKey(h(content), int16(core.DefaultLevelConfig().Default), 0))
 	must(e.t, err)
 	return ok
 }
