@@ -197,6 +197,22 @@ func TestCommitKeyReusedAfterExpiry(t *testing.T) {
 	}
 }
 
+// Core called again with a key whose result is stored (the API replays it
+// instead): IDEM_IN_PROGRESS, and no temporary draft is opened.
+func TestCommitCalledAgainAfterDone(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	req := core.CommitRequest{Message: "m", Changes: []core.Change{put("/kb/a.md", "a\n")}, Idem: commitIdem(e, "k1")}
+	_, err := e.svc.Commit(e.ctx, a, req)
+	must(t, err)
+	_, err = e.svc.Commit(e.ctx, a, req)
+	wantCode(t, err, apierr.IdemInProgress)
+	if n := e.count(`SELECT count(*) FROM drafts`); n != 1 || head(e) != 1 {
+		t.Fatalf("%d drafts, head %d", n, head(e))
+	}
+}
+
 // A kept conflicted temporary draft is its owner's: listed and an active
 // change; resolved, it stays listed while open.
 func TestCommitHandedOverListed(t *testing.T) {

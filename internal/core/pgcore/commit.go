@@ -108,6 +108,9 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 		return res, err
 	}
 
+	if err := s.commitKeyDone(ctx, req.Idem); err != nil {
+		return res, err
+	}
 	reqHash := commitRequestHash(req)
 	d, found, err := s.findCommitDraft(ctx, req.Idem, reqHash)
 	if err != nil {
@@ -175,6 +178,29 @@ func commitRequestHash(req core.CommitRequest) []byte {
 	}
 	sum := sha256.Sum256(b)
 	return sum[:]
+}
+
+// commitKeyDone answers IDEM_IN_PROGRESS when the key's result is stored
+// already. The API replays a stored result without calling core, so this
+// is core called again directly; without it the call would open a
+// temporary draft whose merge then fails to store its result and stays
+// open for 14 days.
+func (s *Service) commitKeyDone(ctx context.Context, idem *core.Idempotency) error {
+	if idem == nil || len(idem.ScopeHash) == 0 {
+		return nil
+	}
+	var st int16
+	err := s.pool.QueryRow(ctx, `SELECT state FROM idempotency_keys WHERE scope_hash = $1`, idem.ScopeHash).Scan(&st)
+	if err == pgx.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return internal(err, "read idempotency record")
+	}
+	if st == 2 {
+		return cerr(apierr.IdemInProgress, "another request with this idempotency key already finished; retry to get its result")
+	}
+	return nil
 }
 
 // findCommitDraft finds the in-flight temporary draft of this

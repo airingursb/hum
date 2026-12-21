@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 )
 
@@ -28,7 +29,8 @@ func crashAt(e *env, point string) error {
 
 // A crash after each step: the retry with the same key finds the same
 // temporary draft, main moves once and the result is what a run without
-// the crash returns.
+// the crash returns. Core called once more with the finished key opens
+// nothing.
 func TestCommitRetryAfterCrash(t *testing.T) {
 	for _, point := range []string{commitPointOpened, commitPointWritten, commitPointMerge} {
 		t.Run(point, func(t *testing.T) {
@@ -67,6 +69,16 @@ func TestCommitRetryAfterCrash(t *testing.T) {
 			}
 			if got := auditFor_(e, r.DraftID); !slices.Equal(got, []string{"commit"}) {
 				t.Fatalf("audit %v", got)
+			}
+			if st, scope, rq := draftCols(e, r.DraftID); st != core.DraftMerged || scope != nil || rq != nil {
+				t.Fatalf("merged draft state %d scope %x request %x", st, scope, rq)
+			}
+			// The API replays the stored result; core reached again answers
+			// IDEM_IN_PROGRESS and adds nothing.
+			_, err = e.svc.Commit(e.ctx, a, req)
+			wantCode(t, err, apierr.IdemInProgress)
+			if head(e) != 1 || e.count(`SELECT count(*) FROM drafts`) != 1 || e.count(`SELECT count(*) FROM changesets`) != 1 {
+				t.Fatalf("after the extra call: head %d", head(e))
 			}
 		})
 	}
