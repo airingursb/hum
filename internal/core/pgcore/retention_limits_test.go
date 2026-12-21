@@ -69,7 +69,8 @@ func TestRetentionConfigZeroFieldsDefault(t *testing.T) {
 	pool := &pgxpool.Pool{} // New only checks it is set
 	s, err := New(Config{Pool: pool, Retention: &RetentionConfig{Enabled: true}})
 	must(t, err)
-	want := RetentionConfig{Enabled: true, MinAge: core.RetentionMinAge, Grace: core.RetentionGracePeriod, SweepPaths: core.RetentionSweepPaths}
+	want := RetentionConfig{Enabled: true, MinAge: core.RetentionMinAge, Grace: core.RetentionGracePeriod, SweepPaths: core.RetentionSweepPaths,
+		MaxHold: RetentionMaxHold}
 	if s.ret != want {
 		t.Fatalf("ret = %+v, want %+v", s.ret, want)
 	}
@@ -80,14 +81,14 @@ func TestRetentionConfigZeroFieldsDefault(t *testing.T) {
 		t.Fatalf("nil retention = %+v", s.ret)
 	}
 	// Values that are set are kept.
-	set := RetentionConfig{Enabled: true, MinAge: time.Nanosecond, Grace: time.Hour, SweepPaths: 7}
+	set := RetentionConfig{Enabled: true, MinAge: time.Nanosecond, Grace: time.Hour, SweepPaths: 7, MaxHold: 2 * time.Hour}
 	s, err = New(Config{Pool: pool, Retention: &set})
 	must(t, err)
 	if s.ret != set {
 		t.Fatalf("ret = %+v, want %+v", s.ret, set)
 	}
 	// Negative durations are still rejected.
-	for _, c := range []RetentionConfig{{MinAge: -time.Second}, {Grace: -time.Second}} {
+	for _, c := range []RetentionConfig{{MinAge: -time.Second}, {Grace: -time.Second}, {MaxHold: -time.Second}} {
 		c := c
 		if _, err := New(Config{Pool: pool, Retention: &c}); err == nil {
 			t.Fatalf("negative %+v accepted", c)

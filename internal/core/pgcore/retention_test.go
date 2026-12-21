@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -29,7 +30,7 @@ func newRetEnv(t *testing.T) *env {
 	e := newEnv(t)
 	e.clock.t = retT0
 	e.svc.clock = e.clock
-	e.svc.ret = RetentionConfig{Enabled: true, MinAge: day, Grace: 7 * day, SweepPaths: core.RetentionSweepPaths}
+	e.svc.ret = RetentionConfig{Enabled: true, MinAge: day, Grace: 7 * day, SweepPaths: core.RetentionSweepPaths, MaxHold: RetentionMaxHold}
 	_, err := e.pool.Exec(e.ctx, `INSERT INTO leases (name, holder, until) VALUES ($1, 'h1', $2)`, RetentionLeaseName, retT0.Add(time.Minute))
 	must(t, err)
 	e.repo("kb")
@@ -108,7 +109,7 @@ func (e *env) intervals(p string) [][2]int64 {
 	return out
 }
 
-type prunedRow struct {
+type prunedRangeRow struct {
 	from, to, count int64
 	firstAt, lastAt time.Time
 	bytes, ruleSet  int64
@@ -117,15 +118,15 @@ type prunedRow struct {
 	nameFold        string
 }
 
-func (e *env) pruned(p string) []prunedRow {
+func (e *env) pruned(p string) []prunedRangeRow {
 	e.t.Helper()
 	rows, err := e.pool.Query(e.ctx, `SELECT from_seq, to_seq, change_count, first_at, last_at, reclaimed_bytes, rule_set_seq, pruned_at, parent_id, name_fold
 	  FROM pruned_ranges WHERE ref_id = 1 AND path_id = $1 ORDER BY from_seq`, e.pathID(p))
 	must(e.t, err)
 	defer rows.Close()
-	var out []prunedRow
+	var out []prunedRangeRow
 	for rows.Next() {
-		var r prunedRow
+		var r prunedRangeRow
 		must(e.t, rows.Scan(&r.from, &r.to, &r.count, &r.firstAt, &r.lastAt, &r.bytes, &r.ruleSet, &r.prunedAt, &r.parentID, &r.nameFold))
 		r.firstAt, r.lastAt, r.prunedAt = r.firstAt.UTC(), r.lastAt.UTC(), r.prunedAt.UTC()
 		out = append(out, r)
@@ -654,23 +655,30 @@ func (f *failStore) Delete(ctx context.Context, key string) error {
 // content that got a new reference (another path on main, an open draft) is
 // kept and its reclaim_after cleared; a failed delete leaves reclaimed_at
 // NULL for the next round. Merged drafts' references do not count.
+//
+// The references are made before the prune marks the content: one a normal
+// write makes after the mark is revived by R4 (#162) at write time and never
+// reaches the job (see reclaimSetupRef).
 func TestRetentionReclaim(t *testing.T) {
 	e := newRetEnv(t)
 	fs := &failStore{memStore: e.obj}
 	e.svc.objects = fs
 	e.rules("retention:\n  - paths: [\"state/**\"]\n    keep_versions: 1\n")
 	e.versions("/kb/state/a.json", 5, time.Hour) // v0..v3 pruned
+	content := func(i int) string { return fmt.Sprintf("/kb/state/a.json v%d\n", i) }
+	key := func(i int) string { return blobKey(h(content(i)), blobLevel, 0) }
+	// references the reclaim will find: v1 on another path, v2 in an open draft
+	e.upsert("/kb/copy.txt", content(1))
+	d := e.open(e.admin, "holds v2")
+	e.write(e.admin, d.Draft.ID, 0, put("/kb/draft.txt", content(2)))
 	e.advance(2 * day)
 	e.enqueue()
 	if rep := e.prune(); rep.Rows != 4 {
 		t.Fatalf("prune %+v", rep)
 	}
-	content := func(i int) string { return fmt.Sprintf("/kb/state/a.json v%d\n", i) }
-	key := func(i int) string { return blobKey(h(content(i)), int16(core.DefaultLevelConfig().Default), 0) }
-	// new references before reclaim: v1 on another path, v2 in an open draft
-	e.upsert("/kb/copy.txt", content(1))
-	d := e.open(e.admin, "holds v2")
-	e.write(e.admin, d.Draft.ID, 0, put("/kb/draft.txt", content(2)))
+	for i := 0; i < 4; i++ {
+		e.mustBeMarked(content(i))
+	}
 	// before the grace period: nothing due
 	if rep, err := e.svc.ReclaimBlobs(e.ctx, e.run(), 0); err != nil || rep.Deleted+rep.Kept+rep.Failed != 0 {
 		t.Fatalf("early reclaim %+v %v", rep, err)
@@ -930,7 +938,10 @@ func TestRetentionHoldErrorsAndIdem(t *testing.T) {
 }
 
 // More than EventFilesLimit pruned paths: files truncated to 200, sorted;
-// outbox.paths and the counts keep the whole batch.
+// the counts keep the whole batch. outbox.paths is cut to the same 200
+// paths as files (R5, conservative): delivery decides visibility on exactly
+// the paths the event names, so a key that can read only /kb/s/200, past
+// the cut, does not get this event at all (it would have seen only counts).
 func TestRetentionEventTruncated(t *testing.T) {
 	e := newRetEnv(t)
 	e.rules("retention:\n  - paths: [\"s/**\"]\n    keep_versions: 1\n")
@@ -958,8 +969,8 @@ func TestRetentionEventTruncated(t *testing.T) {
 	must(t, e.pool.QueryRow(e.ctx, `SELECT payload::text, paths FROM outbox WHERE type = 'retention.pruned'`).Scan(&payload, &paths))
 	var pl retentionPrunedPayload
 	must(t, json.Unmarshal([]byte(payload), &pl))
-	if !pl.FilesTruncated || len(pl.Files) != core.EventFilesLimit || pl.PathCount != n || pl.VersionCount != n || len(paths) != n ||
-		!sort.StringsAreSorted(pl.Files) || pl.Files[0] != "/kb/s/000" {
+	if !pl.FilesTruncated || len(pl.Files) != core.EventFilesLimit || pl.PathCount != n || pl.VersionCount != n || !slices.Equal(paths, pl.Files) ||
+		!sort.StringsAreSorted(pl.Files) || pl.Files[0] != "/kb/s/000" || slices.Contains(paths, "/kb/s/200") {
 		t.Fatalf("payload truncated=%v files=%d count=%d paths=%d", pl.FilesTruncated, len(pl.Files), pl.PathCount, len(paths))
 	}
 	e.checkInvariants()

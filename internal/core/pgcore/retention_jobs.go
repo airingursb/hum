@@ -54,11 +54,22 @@ type RetentionConfig struct {
 	// SweepPaths caps the paths one EnqueueRetention call reads for the rule
 	// change sweep; <= 0 means core.RetentionSweepPaths.
 	SweepPaths int
+	// MaxHold is HUM_RETENTION_MAX_HOLD: HoldRetention refuses an until
+	// later than now + MaxHold with INVALID_ARGUMENT. A hold on any repo
+	// stops ReclaimBlobs for the whole deployment (D42, Q15), so it must
+	// end. Zero means RetentionMaxHold.
+	MaxHold time.Duration
 }
+
+// RetentionMaxHold is the default of RetentionConfig.MaxHold
+// (HUM_RETENTION_MAX_HOLD, Airing in #135): the longest a repo can be put on
+// hold, measured from the time of the HoldRetention call.
+const RetentionMaxHold = 30 * 24 * time.Hour
 
 // DefaultRetentionConfig is the D26/D42 default: off, initial values.
 func DefaultRetentionConfig() RetentionConfig {
-	return RetentionConfig{MinAge: core.RetentionMinAge, Grace: core.RetentionGracePeriod, SweepPaths: core.RetentionSweepPaths}
+	return RetentionConfig{MinAge: core.RetentionMinAge, Grace: core.RetentionGracePeriod, SweepPaths: core.RetentionSweepPaths,
+		MaxHold: RetentionMaxHold}
 }
 
 // withRetentionDefaults fills the zero fields of c with the D26 initial
@@ -73,6 +84,9 @@ func withRetentionDefaults(c RetentionConfig) RetentionConfig {
 	}
 	if c.SweepPaths <= 0 {
 		c.SweepPaths = d.SweepPaths
+	}
+	if c.MaxHold == 0 {
+		c.MaxHold = d.MaxHold
 	}
 	return c
 }
@@ -91,6 +105,40 @@ const draftRefWindow = core.DraftRestoreWindow + 24*time.Hour
 
 // RetentionLeaseName is the leases row the prune job holds (6.8).
 const RetentionLeaseName = "retention-prune"
+
+// inRetentionTx is inTx with the isolation level written out: PruneBatch
+// and ReclaimBlobs run READ COMMITTED whatever default_transaction_isolation
+// the database or role has (Airing in #162, proposal 4.4 step 1). Their
+// locking reads depend on it: under READ COMMITTED a row another
+// transaction changed and committed (an R4 writer that revived a blob and
+// cleared its reclaim_after) is re-checked against the WHERE clause when
+// FOR UPDATE reaches it, instead of failing with a serialization error, and
+// the reference re-check, a later statement, sees every reference committed
+// before it started.
+func (s *Service) inRetentionTx(ctx context.Context, fn func(tx pgx.Tx, st *txState) error) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return internal(err, "begin")
+	}
+	st := &txState{}
+	if err := fn(tx, st); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return err
+	}
+	if err := flushOutbox(ctx, tx, st); err != nil {
+		_ = tx.Rollback(context.WithoutCancel(ctx))
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return internal(err, "commit")
+	}
+	if s.notify != nil {
+		for _, id := range st.events {
+			s.notify.Notify(id)
+		}
+	}
+	return nil
+}
 
 // errRetentionHeld rolls a job transaction back when the repo (PruneBatch)
 // or any repo (ReclaimBlobs) is on hold; the caller turns it into a report.
@@ -434,23 +482,27 @@ type retentionPrunedPayload struct {
 	FilesTruncated bool     `json:"files_truncated"`
 }
 
-// PruneBatch implements core.RetentionJobs. One transaction; locks in this
+// PruneBatch implements core.RetentionJobs. One READ COMMITTED transaction
+// (inRetentionTx); locks in this
 // order: leases row; the repos row FOR SHARE (HoldRetention's UPDATE waits
 // for the batch); due retention_queue rows FOR UPDATE SKIP LOCKED; the
 // closed path_versions rows of the batch's paths FOR UPDATE, path_id then
 // from_seq ascending (the live rows are read without a lock, so a merge of
 // the same path never waits for the batch); their pruned_ranges rows; the
 // blobs rows of the deleted rows in (sha256, level) order; audit_chain_head;
-// the outbox lock at commit.
+// the outbox lock at commit. The blobs rows come before audit_chain_head and
+// the outbox lock, as in R4's writers (reviveBlobs), so neither waits for
+// the other while holding what the other needs.
 //
-// retentionHook, when set (tests only), runs after the locking reads.
+// retentionHook, when set (tests only), runs after the locking reads
+// ("prune:locked") and after the blobs rows are locked ("prune:blobs").
 func (s *Service) PruneBatch(ctx context.Context, run core.RetentionRun, repo string, limit int) (core.PruneReport, error) {
 	run = normRun(run)
 	if limit <= 0 {
 		limit = core.RetentionBatchPaths
 	}
 	var rep core.PruneReport
-	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
+	err := s.inRetentionTx(ctx, func(tx pgx.Tx, st *txState) error {
 		rep = core.PruneReport{}
 		return s.pruneBatch(ctx, tx, st, run, repo, limit, &rep)
 	})
@@ -706,7 +758,12 @@ func (s *Service) pruneBatch(ctx context.Context, tx pgx.Tx, st *txState, run co
 	}
 
 	// Step 6: reclaim_after on the deleted rows' content, rows locked in
-	// (sha256, level) order like R4's writers.
+	// (sha256, level) order like R4's writers. reclaim_after is never set
+	// less than a grace period ahead (s.ret.Grace, positive: New fills zero
+	// with core.RetentionGracePeriod and rejects negative values), and never
+	// moved earlier: R4's writers reuse an unmarked row without a lock, which
+	// is safe only because a row is marked at least a grace period before
+	// the reclaim may delete its object.
 	if len(deleted) > 0 {
 		hs := make([][]byte, 0, len(deleted))
 		for _, b := range deleted {
@@ -720,12 +777,17 @@ func (s *Service) pruneBatch(ctx context.Context, tx pgx.Tx, st *txState, run co
 		  WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL`, hs, run.Now.Add(s.ret.Grace)); err != nil {
 			return internal(err, "mark blobs for reclaim")
 		}
+		if s.retentionHook != nil {
+			s.retentionHook("prune:blobs")
+		}
 	}
-	var more bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM retention_queue WHERE repo_id = $1 AND due_at <= $2)`, r.id, run.Now).Scan(&more); err != nil {
+	var one int
+	switch err := tx.QueryRow(ctx, retentionMoreDueSQL, r.id, run.Now).Scan(&one); {
+	case isNoRows(err):
+		rep.Drained = true
+	case err != nil:
 		return internal(err, "check retention queue")
 	}
-	rep.Drained = !more
 	if rep.Rows == 0 {
 		return nil // no audit, no event (D42)
 	}
@@ -750,7 +812,22 @@ func (s *Service) pruneBatch(ctx context.Context, tx pgx.Tx, st *txState, run co
 	if len(files) > core.EventFilesLimit {
 		files, truncated = files[:core.EventFilesLimit], true
 	}
-	if err := s.emit(ctx, tx, st, systemCaller, run.Now, outboxEvent{typ: core.EventRetentionPruned, refID: mainRefID, paths: prunedPaths,
+	// outbox.paths is exactly data.files: full file paths, never the repo
+	// prefix (R5, Airing in #hum-dev). Delivery (internal/store visibleTo)
+	// passes an event through unredacted when every touched path is visible
+	// to the key; with only "/kb/" as the touched path, a key covering just
+	// /kb/docs/ would count as seeing all of it and get every entry of files.
+	// With the file paths it sees the event only if it can read some of
+	// them, and files is cut to those.
+	//
+	// When files is truncated (FilesTruncated), paths is cut to the same
+	// first EventFilesLimit paths (conservative): the visibility decision is
+	// made on exactly the paths the event discloses, and the outbox row stays
+	// bounded however large the batch. The cost: a key that can read only
+	// paths past the cut does not get this event (it could have seen nothing
+	// but the counts); those paths are still pruned, and the audit entry's
+	// list_sha256 covers the whole batch.
+	if err := s.emit(ctx, tx, st, systemCaller, run.Now, outboxEvent{typ: core.EventRetentionPruned, refID: mainRefID, paths: files,
 		payload: retentionPrunedPayload{Repo: r.prefix, RuleSetSeq: rep.RuleSetSeq, PathCount: rep.Paths, VersionCount: rep.Rows,
 			Bytes: rep.Bytes, FromSeq: fromSeq, ToSeq: toSeq, Files: files, FilesTruncated: truncated}}); err != nil {
 		return err
@@ -878,14 +955,286 @@ func writePrunedRange(ctx context.Context, tx q, pathID int64, seg pruneSegment,
 	return rest, nil
 }
 
+// retentionMoreDueSQL: does repo $1 still have queue rows due at $2? A row,
+// or none. Written as ORDER BY due_at LIMIT 1 rather than EXISTS so the plan
+// is a range read of retention_queue_due (repo_id, due_at) that stops at the
+// first row; the EXISTS form was planned as a Seq Scan of the whole queue,
+// reading other repos' rows first (the planner drops ORDER BY/LIMIT inside
+// EXISTS, so they have to be at the top level).
+const retentionMoreDueSQL = `SELECT 1 FROM retention_queue WHERE repo_id = $1 AND due_at <= $2 ORDER BY due_at LIMIT 1`
+
 // ---------- ReclaimBlobs (6.13 step 4, proposal 4.4) ----------
 
-// ReclaimBlobs implements core.RetentionJobs. One transaction; locks: leases
-// row; every repos row FOR SHARE in repo_id order (HoldRetention waits for
-// the step; any hold skips it, Q15); up to limit due blobs rows FOR UPDATE
-// SKIP LOCKED. References are re-checked inside the transaction, after the
-// row locks (proposal 4.4 step 3, D42 Q1), and the objects are deleted
-// while the locks are held (Q11).
+// reclaimRefCheckSQL returns the hashes of $1 (bytea[], the locked batch)
+// that are still referenced. $2: closed drafts count when closed after it
+// (now - draftRefWindow); $3: now, for uploads.expires_at. One statement, one
+// set query per table over the whole batch (no per-hash subplan).
+//
+//   - h: the batch, deduplicated. Each table's hash test is a semi-join
+//     against h, not "col = ANY($1)":
+//     with pgx's statement cache a connection switches to the generic plan
+//     from the sixth run, and there "= ANY($1)" cannot be hashed and compares
+//     every row with every candidate.
+//   - path_versions: pv_blob index. A semi-join from h, so each hash is one
+//     index probe that stops at the first row: a hash used by many rows (an
+//     empty file) costs one probe.
+//   - live: drafts that count (Q1), open, or abandoned/expired within the
+//     restore window + 1 day. state IN (1, 2, 3, 4) and IN (6, 7) are ranges
+//     of drafts_expiry (state, expires_at); closed_at is a filter, so the
+//     closed part reads every abandoned/expired draft ever (small rows, one
+//     per draft). Aggregated to one array, computed once; each table below
+//     reads it as an InitPlan parameter.
+//   - draft_files, draft_file_revs, draft_conflicts: no index on the content
+//     columns (0003 header, proposal 3c). Each is read through its primary
+//     key (draft_id, ...) with "draft_id = ANY(live ids)" as the index
+//     condition (a Bitmap Index Scan on the pkey, custom and generic plan
+//     alike), so only the working set of open drafts plus 31 days of
+//     closed ones is read (a draft touches tens of paths, a few revisions
+//     each), not the tables' history, which keeps every merged draft's rows
+//     for a year. A join with live (the earlier form) got a Seq Scan of the
+//     whole table plus a Hash Join in the generic plan: seconds per run.
+//   - uploads: uploads_draft (draft_id, sha256) by draft_id = ANY(live ids),
+//     and/or uploads_gc (state, expires_at) for the live states; either way
+//     only live rows are read.
+//
+// TestRetentionPlanExplain (HUM_RETENTION_EXPLAIN=1) checks these plans.
+//
+// The LATERAL VALUES turn a row's content columns into one value each, so
+// only the columns that matched (never NULL) come back.
+const reclaimRefCheckSQL = `WITH live AS (SELECT coalesce(array_agg(draft_id), '{}') AS ids FROM drafts
+    WHERE state IN (1, 2, 3, 4) OR (state IN (6, 7) AND closed_at > $2)),
+  h AS (SELECT DISTINCT sha FROM unnest($1::bytea[]) AS h(sha))
+SELECT h.sha FROM h
+ WHERE EXISTS (SELECT 1 FROM path_versions pv WHERE pv.blob = h.sha)
+UNION
+SELECT x.b FROM draft_files f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.new_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h)
+UNION
+SELECT x.b FROM draft_file_revs f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.new_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h)
+UNION
+SELECT x.b FROM draft_conflicts f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.target_blob), (f.draft_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h)
+UNION
+SELECT u.sha256 FROM uploads u
+ WHERE u.draft_id = ANY ((SELECT ids FROM live)::text[]) AND u.sha256 IN (SELECT sha FROM h)
+   AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3`
+
+// reclaimRefPathsSQL is reclaimRefCheckSQL with the referencing paths: for
+// each hash of $1 that is still referenced, the distinct paths that
+// reference it (same tables, same live drafts, same $2/$3), and one row
+// with a NULL path when a live upload references it (an upload has no path:
+// its level is not known). ReclaimBlobs runs it instead of
+// reclaimRefCheckSQL when paths are not all at one level, to find the
+// levels each hash is referenced at.
+//
+// Unlike reclaimRefCheckSQL, which stops at the first path_versions row of a
+// hash, it reads every path_versions row of the hash to collect the paths:
+// content shared by very many versions (an empty file) costs as many index
+// entries. Only multi-level deployments pay it.
+const reclaimRefPathsSQL = `WITH live AS (SELECT coalesce(array_agg(draft_id), '{}') AS ids FROM drafts
+    WHERE state IN (1, 2, 3, 4) OR (state IN (6, 7) AND closed_at > $2)),
+  h AS (SELECT DISTINCT sha FROM unnest($1::bytea[]) AS h(sha)),
+  ref AS (
+SELECT pv.blob AS sha, pv.path_id FROM path_versions pv WHERE pv.blob IN (SELECT sha FROM h)
+UNION
+SELECT x.b, f.path_id FROM draft_files f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.new_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h)
+UNION
+SELECT x.b, f.path_id FROM draft_file_revs f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.new_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h)
+UNION
+SELECT x.b, f.path_id FROM draft_conflicts f CROSS JOIN LATERAL (VALUES (f.base_blob), (f.target_blob), (f.draft_blob)) AS x(b)
+ WHERE f.draft_id = ANY ((SELECT ids FROM live)::text[]) AND x.b IN (SELECT sha FROM h))
+SELECT ref.sha, p.path FROM ref JOIN paths p ON p.path_id = ref.path_id
+UNION
+SELECT u.sha256, NULL::text FROM uploads u
+ WHERE u.draft_id = ANY ((SELECT ids FROM live)::text[]) AND u.sha256 IN (SELECT sha FROM h)
+   AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3`
+
+// blobRefs is where one hash is still referenced: at every level (a live
+// upload, whose path is not known) or at the levels in levels.
+type blobRefs struct {
+	every  bool
+	levels map[int16]bool
+}
+
+// reclaimRefs re-checks the references of hs (the locked batch's hashes)
+// and returns, for each hash still referenced, the levels it is referenced
+// at: the current level of each path whose path_versions rows or live
+// drafts' blob columns hold it (reclaimRefPathsSQL). A hash absent from the
+// map has no reference left.
+//
+// The levels come from the policy read in the job transaction, after the
+// blobs rows are locked, with policy_head held FOR SHARE until commit. A
+// policy change bumps policy_head, so it waits for this job: otherwise it
+// could commit while the job runs and move a referencing path to a level L'
+// with no (h, L') copy yet, after this job deleted copies by the levels it
+// read, and the regrade job, which writes (h, L') from the copy at the old
+// level, would find no source.
+func (s *Service) reclaimRefs(ctx context.Context, tx q, hs [][]byte, run core.RetentionRun) (map[string]*blobRefs, error) {
+	//
+	// The merge that changes a policy and bumps policy_head (13.3) is not
+	// written yet; until it is, nothing takes the other side of this lock.
+	// That merge must not take blobs row locks after its UPDATE of
+	// policy_head, or it and this job wait on each other (PostgreSQL then
+	// aborts one). The lock is held for the whole batch, object deletes
+	// included, so such a merge waits that long.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM policy_head WHERE one FOR SHARE`); err != nil {
+		return nil, internal(err, "pin policy head")
+	}
+	snap, err := s.policyOn(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]*blobRefs{}
+	at := func(sha []byte) *blobRefs {
+		r := out[string(sha)]
+		if r == nil {
+			r = &blobRefs{levels: map[int16]bool{}}
+			out[string(sha)] = r
+		}
+		return r
+	}
+	// No policy merged yet (policy_head.version 0, 0004_levels.sql): every
+	// path is at the one default level, so the paths are not needed and
+	// reclaimRefCheckSQL (one index probe per hash) answers.
+	if snap.Version() == 0 {
+		lv := int16(snap.LevelOf("/"))
+		rows, err := tx.Query(ctx, reclaimRefCheckSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
+		if err != nil {
+			return nil, internal(err, "check blob references")
+		}
+		used, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+		if err != nil {
+			return nil, internal(err, "check blob references")
+		}
+		for _, sha := range used {
+			if sha != nil {
+				at(sha).levels[lv] = true
+			}
+		}
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, reclaimRefPathsSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
+	if err != nil {
+		return nil, internal(err, "check blob references")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sha []byte
+		var path *string
+		if err := rows.Scan(&sha, &path); err != nil {
+			return nil, internal(err, "scan blob reference")
+		}
+		if sha == nil {
+			continue
+		}
+		r := at(sha)
+		if path == nil {
+			r.every = true
+			continue
+		}
+		r.levels[int16(snap.LevelOf(*path))] = true
+	}
+	return out, internal(rows.Err(), "check blob references")
+}
+
+// aliveLevels reads the levels at which each hash of hs still has a copy
+// (a blobs row not reclaimed and not purged), the batch's own rows included.
+//
+// The rows are read FOR SHARE SKIP LOCKED. FOR SHARE: keepCopy deletes a
+// copy on the strength of another level's copy being alive, so that copy
+// must stay alive until this transaction commits. Nothing excludes purge
+// (13.9) from this job otherwise: purge is not written yet (purged_at is
+// always NULL in v0.1, 0001_init.sql) and its design (13.9) shares no lock
+// with this job: not the retention lease, not the repos rows. Whatever else
+// it takes, it marks a copy purged with an UPDATE of the blobs row, which
+// waits for this lock, so it cannot take away the copy the decision relied
+// on before the deletes are committed. SKIP LOCKED: the job never
+// waits for a blobs row (PruneBatch and R4's writers lock every level of a
+// hash in (sha256, level) order and may hold (h, L') while waiting for a
+// row of the batch). A skipped row is left out of the result, which only
+// keeps more copies: a level with no copy read here makes keepCopy keep.
+// The batch's own rows are locked by this transaction and never skipped.
+func aliveLevels(ctx context.Context, tx q, hs [][]byte) (map[string]map[int16]bool, error) {
+	out := map[string]map[int16]bool{}
+	if len(hs) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT sha256, level FROM blobs WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL
+	  FOR SHARE SKIP LOCKED`, hs)
+	if err != nil {
+		return nil, internal(err, "read blob copies")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sha []byte
+		var level int16
+		if err := rows.Scan(&sha, &level); err != nil {
+			return nil, internal(err, "scan blob copy")
+		}
+		if out[string(sha)] == nil {
+			out[string(sha)] = map[int16]bool{}
+		}
+		out[string(sha)][level] = true
+	}
+	return out, internal(rows.Err(), "read blob copies")
+}
+
+// keepCopy decides whether the copy (sha, level) must stay (R5, K-5 #177).
+// It stays when it is referenced at its level: some referencing path is
+// currently at level, or a live upload references the hash (level unknown,
+// so every level counts). A copy not referenced at its level still stays
+// while it may be the last copy of the content: some referencing path's
+// current level L' has no live (sha, L') row yet, and the regrade job that
+// writes that row copies it from a copy at another level, this one among
+// them. Content with no reference at all is deleted at every level.
+func keepCopy(refs *blobRefs, alive map[int16]bool, level int16) bool {
+	if refs == nil {
+		return false
+	}
+	if refs.every || refs.levels[level] {
+		return true
+	}
+	for l := range refs.levels {
+		if !alive[l] {
+			return true
+		}
+	}
+	return false
+}
+
+// reclaimDueSQL takes ReclaimBlobs' batch: $2 rows due at $1 (now). The
+// batch is the rows due longest (due, read without a lock); they are then
+// locked in (sha256, level) order, the order R4's writers use (ORDER BY is
+// applied before FOR UPDATE: LockRows over a Sort). The due test is repeated
+// on b: under READ COMMITTED FOR UPDATE re-checks it against the latest
+// version of a row changed since the statement began, so a row a writer
+// revived and committed meanwhile is left out; one a writer still holds is
+// skipped (SKIP LOCKED), never waited for.
+const reclaimDueSQL = `WITH due AS (SELECT sha256, level FROM blobs
+   WHERE reclaim_after <= $1 AND reclaimed_at IS NULL AND purged_at IS NULL
+   ORDER BY reclaim_after, sha256, level LIMIT $2)
+ SELECT b.sha256, b.level, b.compression, b.size FROM blobs b JOIN due ON b.sha256 = due.sha256 AND b.level = due.level
+ WHERE b.reclaim_after <= $1 AND b.reclaimed_at IS NULL AND b.purged_at IS NULL
+ ORDER BY b.sha256, b.level FOR UPDATE OF b SKIP LOCKED`
+
+// ReclaimBlobs implements core.RetentionJobs. One READ COMMITTED
+// transaction (inRetentionTx, #162); locks: leases row; every repos row FOR
+// SHARE in repo_id order (HoldRetention waits for the step; any hold skips
+// it, Q15); up to limit due blobs rows FOR UPDATE SKIP LOCKED, taken in
+// (sha256, level) order like R4's writers (reviveBlobs). References are
+// re-checked inside the transaction, after the row locks (proposal 4.4 step
+// 3, D42 Q1), and the objects are deleted while the locks are held, before
+// the commit (Q11); a failed delete leaves the row as it was (no
+// reclaimed_at). It writes no audit entry (D42: only PruneBatch does); if
+// it ever does, the entry goes after every blobs row lock, as in PruneBatch.
+//
+// Lock order against R4: the job never waits for a blobs row (SKIP LOCKED
+// skips a row a writer holds, and the writer clears its reclaim_after), and
+// a writer waiting for a row the job holds waits only for the commit: the
+// job holds nothing else a writer takes after its blobs rows.
 func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit int) (core.ReclaimReport, error) {
 	run = normRun(run)
 	if limit <= 0 {
@@ -895,7 +1244,7 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 		return core.ReclaimReport{}, internal(errors.New("no object store"), "reclaim blobs")
 	}
 	var rep core.ReclaimReport
-	err := s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
+	err := s.inRetentionTx(ctx, func(tx pgx.Tx, _ *txState) error {
 		rep = core.ReclaimReport{}
 		if err := renewRetentionLease(ctx, tx, run); err != nil {
 			return err
@@ -918,9 +1267,7 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 			level, comp int16
 			size        int64
 		}
-		rows, err = tx.Query(ctx, `SELECT sha256, level, compression, size FROM blobs
-		 WHERE reclaim_after <= $1 AND reclaimed_at IS NULL AND purged_at IS NULL
-		 ORDER BY reclaim_after, sha256, level LIMIT $2 FOR UPDATE SKIP LOCKED`, run.Now, limit)
+		rows, err = tx.Query(ctx, reclaimDueSQL, run.Now, limit)
 		if err != nil {
 			return internal(err, "read due blobs")
 		}
@@ -945,63 +1292,32 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 				hs = append(hs, c.sha)
 			}
 		}
-		// Reference re-check, after the blobs rows are locked, by sha256
-		// across levels: content still used at any level keeps every level
-		// (4.4 "保密级别"). One statement, one set query per table over the
-		// whole batch (no per-hash subplan); the inUse filter is done in Go.
-		//
-		//   - path_versions: pv_blob index. A semi-join over the batch, so
-		//     each hash is one index probe that stops at the first row: a
-		//     hash used by many rows (an empty file) costs one probe, where
-		//     "blob = ANY($1)" would read every row using it.
-		//   - Drafts that count (Q1): open, or abandoned/expired within the
-		//     restore window + 1 day (draftRefWindow). state IN (1, 2, 3, 4) and IN (6, 7) are ranges
-		//     of drafts_expiry (state, expires_at); closed_at is a filter, so
-		//     the closed part reads every abandoned/expired draft ever (small
-		//     rows, one per draft).
-		//   - draft_files, draft_file_revs, draft_conflicts: no index on the
-		//     content columns (0003 header, proposal 3c). The join starts
-		//     from the drafts above and reaches each table through its
-		//     primary key (draft_id, ...); the hash test is a filter on those
-		//     rows only. That is the working set of open drafts plus 31 days
-		//     of closed ones (a draft touches tens of paths, a few revisions
-		//     each), not the tables' history, which keeps every merged
-		//     draft's rows for a year.
-		//   - uploads: uploads_draft (draft_id, sha256) answers both columns.
-		rows, err = tx.Query(ctx, `WITH live AS (SELECT draft_id FROM drafts
-		    WHERE state IN (1, 2, 3, 4) OR (state IN (6, 7) AND closed_at > $2))
-		SELECT h.sha FROM unnest($1::bytea[]) AS h(sha)
-		 WHERE EXISTS (SELECT 1 FROM path_versions pv WHERE pv.blob = h.sha)
-		UNION
-		SELECT unnest(ARRAY[f.base_blob, f.new_blob]) FROM draft_files f JOIN live USING (draft_id)
-		 WHERE f.base_blob = ANY($1) OR f.new_blob = ANY($1)
-		UNION
-		SELECT unnest(ARRAY[f.base_blob, f.new_blob]) FROM draft_file_revs f JOIN live USING (draft_id)
-		 WHERE f.base_blob = ANY($1) OR f.new_blob = ANY($1)
-		UNION
-		SELECT unnest(ARRAY[f.base_blob, f.target_blob, f.draft_blob]) FROM draft_conflicts f JOIN live USING (draft_id)
-		 WHERE f.base_blob = ANY($1) OR f.target_blob = ANY($1) OR f.draft_blob = ANY($1)
-		UNION
-		SELECT u.sha256 FROM uploads u JOIN live USING (draft_id)
-		 WHERE u.sha256 = ANY($1) AND u.state IN (1, 2, 3, 4) AND u.expires_at > $3`,
-			hs, run.Now.Add(-draftRefWindow), run.Now)
+		// Reference re-check, after the blobs rows are locked, by (sha256,
+		// level) (R5, K-5 #177): a copy is kept when the content is still
+		// referenced at that level, or while it may be the content's last
+		// copy for a level some reference needs (keepCopy). One statement
+		// for the references (reclaimRefs), one for the live copies of the
+		// referenced hashes.
+		refs, err := s.reclaimRefs(ctx, tx, hs, run)
 		if err != nil {
-			return internal(err, "check blob references")
+			return err
 		}
-		used, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
-		if err != nil {
-			return internal(err, "check blob references")
-		}
-		// A row can carry other hashes next to the one that matched (and
-		// NULLs); only the candidates' entries are looked up.
-		inUse := make(map[string]bool, len(used))
-		for _, u := range used {
-			if u != nil && seen[string(u)] {
-				inUse[string(u)] = true
+		var refd [][]byte
+		for _, sha := range hs {
+			if refs[string(sha)] != nil {
+				refd = append(refd, sha)
 			}
 		}
+		alive, err := aliveLevels(ctx, tx, refd)
+		if err != nil {
+			return err
+		}
 		for _, c := range cands {
-			if inUse[string(c.sha)] {
+			// A copy kept because it is the last one has reclaim_after
+			// cleared like a referenced one: it is out of the job's way
+			// until a prune marks it again; the regrade job, once it has
+			// written the copy at the new level, marks the old one.
+			if keepCopy(refs[string(c.sha)], alive[string(c.sha)], c.level) {
 				if _, err := tx.Exec(ctx, `UPDATE blobs SET reclaim_after = NULL WHERE sha256 = $1 AND level = $2`, c.sha, c.level); err != nil {
 					return internal(err, "keep blob")
 				}
@@ -1019,6 +1335,9 @@ func (s *Service) ReclaimBlobs(ctx context.Context, run core.RetentionRun, limit
 			}
 			rep.Deleted++
 			rep.Bytes += c.size
+		}
+		if s.retentionHook != nil {
+			s.retentionHook("reclaim:deleted")
 		}
 		return nil
 	})

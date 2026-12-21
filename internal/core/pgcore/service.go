@@ -140,7 +140,7 @@ func New(cfg Config) (*Service, error) {
 	s.ret = DefaultRetentionConfig()
 	if cfg.Retention != nil {
 		s.ret = withRetentionDefaults(*cfg.Retention)
-		if s.ret.MinAge < 0 || s.ret.Grace < 0 {
+		if s.ret.MinAge < 0 || s.ret.Grace < 0 || s.ret.MaxHold < 0 {
 			return nil, errors.New("pgcore: Config.Retention durations must not be negative")
 		}
 	}
