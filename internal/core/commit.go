@@ -13,19 +13,30 @@ type Committer interface {
 	// does: the result is the merge result, Unchanged included (7.14).
 	//
 	// Changes carry Content or CopyFrom; NewBlob is BLOB_MISSING, since
-	// the temporary draft has no uploads (D41). BaseBlob is checked
-	// against Base (default the line head); a mismatch is BASE_MISMATCH
-	// and the temporary draft is abandoned.
+	// the temporary draft has no uploads (D41), and Resolve is
+	// INVALID_ARGUMENT. BaseBlob is checked against Base (default the
+	// line head); a mismatch is BASE_MISMATCH and the temporary draft is
+	// abandoned.
 	//
 	// When the merge conflicts, the error is MERGE_CONFLICT whose
 	// ConflictDetails carries DraftID and DraftState: DraftConflicted with
-	// CommitKeepDraft, DraftAbandoned with CommitAbandon.
+	// CommitKeepDraft, DraftAbandoned with CommitAbandon (Next is then
+	// "hum draft restore <id>").
 	//
 	// One req.Idem maps to one temporary draft (drafts.commit_scope =
-	// Idem.ScopeHash): a retry after a crash between the write and the
-	// merge finds that draft and merges it once. Temporary drafts send no
-	// draft.created or draft.revised; the audit log gets one "commit"
-	// entry.
+	// Idem.ScopeHash, drafts.commit_request = the request's hash) while
+	// the commit is in flight: a retry after a crash between the write
+	// and the merge finds that draft and merges it once. Every way out of
+	// the commit (merged, unchanged, conflicted, abandoned, expired,
+	// restored) clears both columns in the same transaction. A request
+	// with the same key and another hash abandons the in-flight draft and
+	// opens a new one. A key whose result is stored already opens nothing
+	// (IDEM_IN_PROGRESS), and so does losing the draft to another request
+	// with the same key (REV_MISMATCH and DRAFT_CLOSED become
+	// IDEM_IN_PROGRESS). Temporary drafts send no draft.created or
+	// draft.revised; an in-flight one is not an active change and its
+	// expiry sends nothing. The audit log gets one "commit" entry, also
+	// for a refusal.
 	Commit(ctx context.Context, c Caller, req CommitRequest) (CommitResult, error)
 }
 
