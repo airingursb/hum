@@ -448,3 +448,15 @@
 - **编号**：D44 在 #201、D45 在 #203、D46 在 #207 的分支上，都还没进 `main`，这条从 D47 编。迁移同理：0005（#201）、0006（#203）、0007（#207）要先合进 `main`；这个文件先合、或者别人占了 0008，合之前要改号（goose 不接受比已执行的版本号小的新文件）。新库上 0001～0004 之后直接跑 0008 没问题。
 - **分工**：contract（这一条）Airing；接入层（`:resume` 的处理函数、把 `Pauser` 接到 `core.Keys.PauseWrites` 和 `Caller.WritesPausedAt`、`hum key resume` 命令和客户端方法、`hum key list`/`show` 显示暂停状态、`cmd/hum` 的事件类型说明）siyao 休假回来做；核心 pgcore 的 `PauseWrites`、`ResumeWrites`、`Authenticate`（以及 `GetKey`、`ListKeys`）读暂停状态、操作记录和待发事件 Airing；存储的迁移文件（本 PR 先放了形状，有意见直接改）和 `KeyAccess.Visible` sosonawang。
 - 影响：设计稿 6.1、6.7、9.2、9.7、9.8、9.10、10.1、13.1、13.6、15.2、16.5、20 随这一条改了；D26 表加了限流的初值。
+
+### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
+
+- 背景：K-1 让合入 `/<repo>/.hum/policy.yaml` 真正生效（写 `policy_sets`、`policy_rules`，挪 `policy_head`，建重新分级作业，发 `policy.changed`），草稿的每次写入都按 `policy.CanWrite` 判。实现时碰到下面几处 D43 没写到的地方。
+- **决定：**
+  1. 改 `.hum/policy.yaml` 让它自身的级别变了时，`/<repo>/.hum/` 的历史一起重新分级：建补存作业，出现在 `policy.changed` 的 `changed_prefixes` 里。
+  2. `copy_from` 不降级：高级别的源拷到更低级别的目标回 403 `PATH_FORBIDDEN`（`need_level` 是源的级别，`path_level` 是目标的），写入、解决冲突时查，合入预检再查一次。同级、从低拷到高照旧。要降级只能改 `.hum/policy.yaml` 再加补存作业。
+  3. 合入时 `copy_from` 带进来的内容，只要同一份字节在不高于目标路径级别的某一档已经有存活副本就放行：这份字节在那一档本来就读得到，复制没有把内容往下搬。
+  4. `.hum/policy.yaml` 合入时固定不自动合并（合并方式 none）：主线和草稿都改过就报冲突，规则表只按落进主线的那份文本编译。
+  5. git 导入还不会编译策略文件。在那之前：导入的提交新增或修改 `/<repo>/.hum/policy.yaml` 回 400 `INVALID_ARGUMENT`；做快照时 legacy 头上有这个文件，或快照会删掉 main 上的这个文件，也回 `INVALID_ARGUMENT`。改策略走普通草稿合入。
+  6. `.hum/merge.yaml` 同样固定不自动合并，两边都改过就报冲突。
+- 影响：`internal/core/pgcore` 的 `mergepolicy.go`、`writepolicy.go`、`import.go`，设计稿 13.4。

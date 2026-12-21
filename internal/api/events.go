@@ -119,14 +119,6 @@ var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConf
 	core.EventDraftRevised, core.EventDraftStateChanged, core.EventRetentionPruned,
 	core.EventPolicyChanged, core.EventReclassifyDone, core.EventSessionPaused, core.EventSessionResumed}
 
-// retentionOff and retentionWriteOff answer the retention admin routes
-// until R7 implements them (#119): the job and its admin surface are off.
-func (rc *reqCtx) retentionOff() (int, any, error) { return 0, nil, featureOff("retention admin") }
-
-func (rc *reqCtx) retentionWriteOff() (writeOp, error) {
-	return writeOp{}, featureOff("retention admin")
-}
-
 func parseEventTypes(field string, in []string) ([]core.EventType, error) {
 	out := make([]core.EventType, 0, len(in))
 	for _, s := range in {
