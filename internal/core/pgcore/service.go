@@ -65,6 +65,10 @@ type Config struct {
 	// Levels is the deployment level config (HUM_LEVELS_FILE, 13.4). nil
 	// means core.DefaultLevelConfig.
 	Levels *core.LevelConfig
+	// LeaseHolder names this instance in the leases table for background
+	// jobs run through core (the reclassify job). "" means a name made of
+	// the host name and a random suffix, unique per process.
+	LeaseHolder string
 }
 
 // Service implements core.Service.
@@ -96,6 +100,15 @@ type Service struct {
 	// afterMergePrecheck, when set (tests only), runs once a merge's
 	// precheck is done, before its CAS loop.
 	afterMergePrecheck func()
+
+	// holder is this instance in the leases table (Config.LeaseHolder).
+	holder string
+	// afterReclassifyCopy, when set (tests only), runs once a reclassify
+	// batch has copied its objects, before its transaction.
+	afterReclassifyCopy func()
+	// afterReclassifyLock, when set (tests only), runs inside a reclassify
+	// batch transaction once it holds its source rows, before it inserts.
+	afterReclassifyLock func()
 }
 
 var _ core.Service = (*Service)(nil)
@@ -130,6 +143,10 @@ func New(cfg Config) (*Service, error) {
 		if s.ret.MinAge < 0 || s.ret.Grace < 0 || s.ret.MaxHold < 0 {
 			return nil, errors.New("pgcore: Config.Retention durations must not be negative")
 		}
+	}
+	s.holder = cfg.LeaseHolder
+	if s.holder == "" {
+		s.holder = defaultHolder(s.rand)
 	}
 	s.levels = core.DefaultLevelConfig()
 	if cfg.Levels != nil {
