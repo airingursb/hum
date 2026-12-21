@@ -35,6 +35,13 @@ jobs:
     env:
       # Throwaway CI-only database; tests create and drop their own schemas.
       HUM_TEST_PG_DSN: postgres://hum:hum@localhost:5432/hum_test?sslmode=disable
+      # The SeaweedFS started below, for the live S3Store tests; the same
+      # throwaway credentials as deploy/docker-compose.yml.
+      HUM_TEST_S3_ENDPOINT: http://127.0.0.1:8333
+      HUM_TEST_S3_REGION: us-east-1
+      HUM_TEST_S3_BUCKET: hum-ci
+      HUM_TEST_S3_ACCESS_KEY: hum
+      HUM_TEST_S3_SECRET_KEY: hum-dev-secret
     steps:
       - uses: actions/checkout@v7
 
@@ -84,6 +91,16 @@ jobs:
           docker logs s3
           exit 1
 
+      # The live tests skip when HUM_TEST_S3_ENDPOINT is unset; here it is
+      # set, so a skip means the check silently stopped running: fail.
+      - name: live S3 tests
+        run: |
+          go test -count=1 -run 'Live$' -v ./internal/store/ | tee "$RUNNER_TEMP/s3-live.txt"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/s3-live.txt"; then
+            echo "a live S3 test skipped"
+            exit 1
+          fi
+
       - name: go test
         # -count=1: no test cache, so a re-run of the same commit runs the
         # concurrency tests again instead of printing (cached).
@@ -93,12 +110,6 @@ jobs:
           # docker compose and is covered by compose-smoke.yml.
           HUM_E2E_STRICT: "1"
           HUM_E2E_ALLOW_SKIP: "1"
-          # The live S3Store tests run against the SeaweedFS started above.
-          HUM_TEST_S3_ENDPOINT: http://127.0.0.1:8333
-          HUM_TEST_S3_REGION: us-east-1
-          HUM_TEST_S3_BUCKET: hum-ci
-          HUM_TEST_S3_ACCESS_KEY: hum
-          HUM_TEST_S3_SECRET_KEY: hum-dev-secret
 
   openapi-changed:
     name: detect openapi change
