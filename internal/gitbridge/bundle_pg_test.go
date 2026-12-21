@@ -33,11 +33,11 @@ import (
 
 type bundleEnv struct {
 	svc     *pgcore.Service
+	db      *pgtest.DB
 	admin   core.Caller
 	objects *store.LevelRouter
 	dirs    levelDirs // main: levels 0 and 1; l2: level 2, under "restricted/"
 	bridge  *gb.Bridge
-	db      *pgtest.DB
 }
 
 func newBundleEnv(t *testing.T) *bundleEnv {
