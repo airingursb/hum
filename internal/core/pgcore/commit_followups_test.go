@@ -2,6 +2,7 @@ package pgcore
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 
@@ -116,5 +117,64 @@ func TestCommitWithoutKeyNotInFlight(t *testing.T) {
 	must(t, err)
 	if d.State != core.DraftAbandoned || head(e) != 0 {
 		t.Fatalf("draft %+v head %d", d, head(e))
+	}
+}
+
+// The same key and the same body after the key's idempotency record is gone
+// (older than IdempotencyTTL, or released): the earlier result is no longer
+// known, so the request runs again with a new temporary draft. This pins
+// what that gives once the first one merged. With base pinned to the
+// version the caller read (as hum commit sends it), the same change meets
+// itself in the three-way merge and comes back unchanged (7.14). With the
+// default base (the head) base_blob no longer matches: BASE_MISMATCH, the
+// new draft abandoned. Main moves only once either way.
+func TestCommitSameBodyAfterRecordGone(t *testing.T) {
+	for _, op := range []string{"add", "modify"} {
+		for _, pinned := range []bool{true, false} {
+			name := op + "/base head"
+			if pinned {
+				name = op + "/base pinned"
+			}
+			t.Run(name, func(t *testing.T) {
+				e := newEnv(t)
+				e.repo("kb")
+				a := e.agent("/kb/")
+				ch := put("/kb/a.md", "a\n")
+				if op == "modify" {
+					e.commit(a, put("/kb/a.md", "a\n"))
+					ch = modify("/kb/a.md", h("a\n"), "b\n")
+				}
+				start := head(e)
+				idem := commitIdem(e, "again")
+				req := core.CommitRequest{Message: "m", Idem: idem, Changes: []core.Change{ch}}
+				if pinned {
+					req.Base = fmt.Sprintf("main@%d", start)
+				}
+				first, err := e.svc.Commit(e.ctx, a, req)
+				must(t, err)
+				if first.Seq != start+1 || first.Unchanged {
+					t.Fatalf("first %+v", first)
+				}
+				req.Idem = reuseIdem(e, idem)
+				r, err := e.svc.Commit(e.ctx, a, req)
+				if r.DraftID == "" || r.DraftID == first.DraftID {
+					t.Fatalf("second draft %q, first %q", r.DraftID, first.DraftID)
+				}
+				if pinned {
+					must(t, err)
+					if !r.Unchanged || r.Seq != start+1 {
+						t.Fatalf("again %+v", r)
+					}
+				} else {
+					wantCode(t, err, apierr.BaseMismatch)
+					if st, _, _ := draftCols(e, r.DraftID); st != core.DraftAbandoned {
+						t.Fatalf("second draft state %d", st)
+					}
+				}
+				if head(e) != start+1 {
+					t.Fatalf("head %d, want %d", head(e), start+1)
+				}
+			})
+		}
 	}
 }
