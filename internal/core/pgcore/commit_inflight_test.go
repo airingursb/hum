@@ -135,3 +135,84 @@ func TestCommitHandedOverResolveAndSubmit(t *testing.T) {
 		t.Fatalf("a.md %q", got)
 	}
 }
+
+// The same key with another body abandons the earlier request's in-flight
+// draft: one "draft.abandon" audit row for it, reason request_changed, by
+// the request that caused it, and no event. A retry with the same body
+// abandons nothing.
+func TestCommitRequestChangedAudit(t *testing.T) {
+	for _, same := range []bool{true, false} {
+		name := "same body"
+		if !same {
+			name = "other body"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.repo("kb")
+			a := e.agent("/kb/")
+			idem := commitIdem(e, "changed")
+			req := core.CommitRequest{Message: "a", Idem: idem, Changes: []core.Change{put("/kb/a.md", "a\n")}}
+			crash := crashAt(e, commitPointWritten)
+			first, err := e.svc.Commit(e.ctx, a, req)
+			if !errors.Is(err, crash) {
+				t.Fatalf("first: %v", err)
+			}
+			req.Idem = reuseIdem(e, idem)
+			if !same {
+				req.Message, req.Changes = "b", []core.Change{put("/kb/b.md", "b\n")}
+			}
+			_, err = e.svc.Commit(e.ctx, a, req)
+			must(t, err)
+			abandons := e.count(`SELECT count(*) FROM audit_log WHERE action = 'draft.abandon'`)
+			if same {
+				if abandons != 0 {
+					t.Fatalf("%d draft.abandon rows for a retry with the same body", abandons)
+				}
+				return
+			}
+			if abandons != 1 {
+				t.Fatalf("%d draft.abandon rows", abandons)
+			}
+			if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'draft.abandon' AND target = 'draft/'||$1
+			    AND detail->>'draft' = $1 AND detail->>'reason' = 'request_changed' AND detail->>'to' = 'abandoned'
+			    AND result = $4 AND key_id = $2 AND idem_key = $3`, first.DraftID, a.KeyID, idem.Key, int16(core.AuditOK)); n != 1 {
+				t.Fatalf("the abandon row does not name the draft, reason, key and idempotency key")
+			}
+			if got := eventsFor(e, first.DraftID); len(got) != 0 {
+				t.Fatalf("events of the abandoned draft %v", got)
+			}
+			if got := auditFor_(e, first.DraftID); !slices.Equal(got, []string{"draft.abandon"}) {
+				t.Fatalf("audit of the abandoned draft %v", got)
+			}
+		})
+	}
+}
+
+// Defensively, a draft found for the key that is no longer open (no exit
+// of the commit leaves its columns set, so this is a hand-made row) only
+// loses the link: its state stays and nothing is audited, since nothing
+// was abandoned.
+func TestCommitReleaseNotOpenNoAudit(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	idem := commitIdem(e, "stale")
+	req := core.CommitRequest{Message: "a", Idem: idem, Changes: []core.Change{put("/kb/a.md", "a\n")}}
+	crash := crashAt(e, commitPointWritten)
+	first, err := e.svc.Commit(e.ctx, a, req)
+	if !errors.Is(err, crash) {
+		t.Fatalf("first: %v", err)
+	}
+	_, err = e.pool.Exec(e.ctx, `UPDATE drafts SET state = 4 WHERE draft_id = $1`, first.DraftID)
+	must(t, err)
+	req.Idem = reuseIdem(e, idem)
+	req.Message, req.Changes = "b", []core.Change{put("/kb/b.md", "b\n")}
+	_, err = e.svc.Commit(e.ctx, a, req)
+	must(t, err)
+	if st, scope, rq := draftCols(e, first.DraftID); st != core.DraftConflicted || scope != nil || rq != nil {
+		t.Fatalf("first draft state %d scope %x request %x", st, scope, rq)
+	}
+	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'draft.abandon'`); n != 0 {
+		t.Fatalf("%d draft.abandon rows for a draft that was not abandoned", n)
+	}
+}

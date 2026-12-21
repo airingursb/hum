@@ -129,7 +129,7 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 		return res, err
 	}
 	reqHash := commitRequestHash(req)
-	d, found, err := s.findCommitDraft(ctx, req.Idem, reqHash)
+	d, found, err := s.findCommitDraft(ctx, c, req.Idem, reqHash)
 	if err != nil {
 		return res, err
 	}
@@ -144,7 +144,7 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 			// Another request with the key opened its draft between our
 			// look-up and insert; behind the API it has the same body, so
 			// go on with that draft.
-			if d, found, err = s.findCommitDraft(ctx, req.Idem, reqHash); err != nil {
+			if d, found, err = s.findCommitDraft(ctx, c, req.Idem, reqHash); err != nil {
 				return res, err
 			}
 			if !found {
@@ -233,11 +233,9 @@ func (s *Service) commitKeyDone(ctx context.Context, idem *core.Idempotency) err
 
 // findCommitDraft finds the in-flight temporary draft of this
 // Idempotency-Key. One with another request hash (or, defensively, one no
-// longer open) is let go: commit_scope and commit_request cleared and, if
-// still open, abandoned quietly (it was never announced; it can be
-// restored like any abandoned draft). found is then false and the caller
-// opens a new draft.
-func (s *Service) findCommitDraft(ctx context.Context, idem *core.Idempotency, reqHash []byte) (draftRow, bool, error) {
+// longer open) is let go (releaseCommitDraft). found is then false and the
+// caller opens a new draft.
+func (s *Service) findCommitDraft(ctx context.Context, c core.Caller, idem *core.Idempotency, reqHash []byte) (draftRow, bool, error) {
 	if idem == nil || len(idem.ScopeHash) == 0 {
 		return draftRow{}, false, nil
 	}
@@ -252,20 +250,47 @@ func (s *Service) findCommitDraft(ctx context.Context, idem *core.Idempotency, r
 		return draftRow{}, false, internal(err, "find temporary draft")
 	}
 	if core.DraftState(state) != core.DraftOpen || !bytes.Equal(rh, reqHash) {
-		now := s.now()
-		if _, err := s.pool.Exec(ctx, `UPDATE drafts SET commit_scope = NULL, commit_request = NULL,
-		    state = CASE WHEN state = 1 THEN 6 ELSE state END,
-		    closed_at = CASE WHEN state = 1 THEN $3 ELSE closed_at END, updated_at = $3
-		  WHERE draft_id = $1 AND commit_scope = $2`, id, idem.ScopeHash, now); err != nil {
-			return draftRow{}, false, internal(err, "release temporary draft")
-		}
-		return draftRow{}, false, nil
+		return draftRow{}, false, s.releaseCommitDraft(ctx, c, idem, id)
 	}
 	d, err := s.loadDraft(ctx, s.pool, id, false)
 	if err != nil {
 		return draftRow{}, false, err
 	}
 	return d, true, nil
+}
+
+// releaseCommitDraft lets go of the in-flight temporary draft of an earlier
+// request with the same key and another body: commit_scope and
+// commit_request are cleared and, if it is still open, it is abandoned
+// quietly (it was never announced, so no event; it can be restored like any
+// abandoned draft). The abandonment writes one "draft.abandon" audit row in
+// the same transaction, by the request that caused it, with the reason
+// "request_changed" (D45). Nothing is written when another request let
+// the draft go first.
+func (s *Service) releaseCommitDraft(ctx context.Context, c core.Caller, idem *core.Idempotency, draftID string) error {
+	now := s.now()
+	return s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
+		var was int16
+		err := tx.QueryRow(ctx, `WITH old AS (SELECT draft_id, state FROM drafts WHERE draft_id = $1 AND commit_scope = $2 FOR UPDATE)
+		  UPDATE drafts d SET commit_scope = NULL, commit_request = NULL,
+		    state = CASE WHEN old.state = 1 THEN 6 ELSE old.state END,
+		    closed_at = CASE WHEN old.state = 1 THEN $3 ELSE d.closed_at END, updated_at = $3
+		  FROM old WHERE d.draft_id = old.draft_id RETURNING old.state`, draftID, idem.ScopeHash, now).Scan(&was)
+		if isNoRows(err) {
+			return nil // another request with the key let it go first
+		}
+		if err != nil {
+			return internal(err, "release temporary draft")
+		}
+		if core.DraftState(was) != core.DraftOpen {
+			return nil // not in flight any more: only the link went
+		}
+		a := auditFor(c, now, "draft.abandon", "draft/"+draftID, idem)
+		a.Detail = map[string]any{"draft": draftID, "from": wState(core.DraftOpen), "to": wState(core.DraftAbandoned),
+			"reason": "request_changed", "kind": "commit"}
+		_, err = appendAudit(ctx, tx, a)
+		return err
+	})
 }
 
 // openCommitDraft inserts the temporary draft: no draft.created, no audit
