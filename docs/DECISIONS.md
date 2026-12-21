@@ -428,3 +428,12 @@
   5. git 导入还不会编译策略文件。在那之前：导入的提交新增或修改 `/<repo>/.hum/policy.yaml` 回 400 `INVALID_ARGUMENT`；做快照时 legacy 头上有这个文件，或快照会删掉 main 上的这个文件，也回 `INVALID_ARGUMENT`。改策略走普通草稿合入。
   6. `.hum/merge.yaml` 同样固定不自动合并，两边都改过就报冲突。
 - 影响：`internal/core/pgcore` 的 `mergepolicy.go`、`writepolicy.go`、`import.go`，设计稿 13.4。
+
+### D50. 草稿基线被回收时，410 的 `version` 写主线版本（#161 审查，sosonawang 提，Airing 定）
+
+- 背景：草稿的基线版本上某个路径已被回收（显式旧基线的草稿和回收作业同时发生，或读已关闭草稿的旧修订），往这个路径写、拿它当 copy 的源、读草稿或它的修订时回 410 `VERSION_PRUNED`。原来 `details.version` 写草稿视图的版本 `draft/<草稿>@rN`，而 `pruned`、`oldest_kept` 说的是主线上的区间。sosonawang 在 [#161 的审查](https://github.com/airingursb/hum/pull/161#pullrequestreview-6439498546) 里提议改。编号：D45～D48 在别的 PR 上还没进 `main`，这条从 D50 编。
+- **决定：** 这种情况下 `version` 写草稿（或读的那个修订）所基于的主线版本 `main@<base_seq>`。
+  - copy 的源是另一个草稿的视图、回收的是那个草稿的基线时，同样写那个草稿所基于的主线版本。
+  - 已关闭草稿的修订里**草稿自己的内容**被回收（没有回收段，只有 `path`、`version`，D42 Q2）不变，仍写 `draft/<草稿>@rN`：那一版确实是草稿的。
+- 理由：`version`、`pruned`、`oldest_kept` 三个字段说的都是主线上同一件事；草稿 id 调用方本来就知道；客户端下一步是把草稿 rebase 到 `oldest_kept` 之后，看的也是主线版本号。
+- 影响：草稿写入的 `next` 不变，仍是 `hum sync <草稿>`（草稿 id 从 URL 取，不从 `version` 取）；读的 `next` 照旧按有没有 `oldest_kept` 选，有回收段而没有 `oldest_kept`（这个路径在主线上一行区间都不剩）时按主线的情况给 `hum log <路径>`，不再给 `hum draft show <草稿>`。错误的 `message` 跟着写主线版本。openapi 的 `VersionPrunedDetails.version`、`Gone`、`writeChanges` 说明，`docs/errors.md`，设计稿 8.6 随这一条改了。pgcore 的实现另开 PR。
