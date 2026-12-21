@@ -222,8 +222,8 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 // blobMetasAt it never answers from another level: it decides whether
 // content is present at a level, not where to read it from.
 // reviveBlobsAt makes the reclaimed (not purged) rows of items live again:
-// reclaimed_at and reclaim_after cleared. It returns the rows it changed;
-// their objects must be stored again in the same transaction.
+// reclaimed_at and reclaim_after cleared. It returns the rows it changed.
+// The caller has written their objects already (ensureBlobsAt).
 func reviveBlobsAt(ctx context.Context, tx q, items []archiveItem) (map[blobAt]bool, error) {
 	raw, lvs := make([][]byte, len(items)), make([]int16, len(items))
 	for i, it := range items {
@@ -384,9 +384,12 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 			out[it.at] = m
 			if !live[it.at] {
 				// The row is there but its object was reclaimed: the content
-				// is written again, so the object is stored again and the row
-				// made live (reviveBlobsAt), in that order below.
-				revive = append(revive, it)
+				// is written again, so the object is stored again and then
+				// the row made live (reviveBlobsAt, below). Only with the
+				// row's compression, so the key matches the row.
+				if it.meta.compression == m.compression {
+					revive = append(revive, it)
+				}
 				continue
 			}
 			if def.ConstantTimeArchive && it.meta.compression == m.compression &&
@@ -400,21 +403,15 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		write = append(write, it)
 		register = append(register, it)
 	}
-	// Revive before the objects are written: the UPDATE locks each row, so
-	// a reclaim that holds it finishes first (deleting the old object), and
-	// the Put below then stores the object again. Rows that are purged are
-	// left alone (13.9), and their content is not written again.
-	if len(revive) > 0 {
-		revived, err := reviveBlobsAt(ctx, tx, revive)
-		if err != nil {
-			return nil, err
-		}
-		for _, it := range revive {
-			if revived[it.at] {
-				write = append(write, it)
-			}
-		}
-	}
+	// Objects of reclaimed rows are written with the others, and the rows
+	// made live only after every write succeeded (reviveBlobsAt below). tx
+	// may be the pool (archiveRefs from the merge precheck), where each
+	// statement commits on its own: reviving first would leave a live row
+	// without its object if a write failed. Writing first is safe: a row
+	// read as reclaimed has its reclaim committed, so the reclaim job does
+	// not touch it again and cannot delete the object written here; if the
+	// UPDATE then fails, the object is an orphan with no row, nothing worse.
+	write = append(write, revive...)
 	if len(write) == 0 {
 		return out, nil
 	}
@@ -440,6 +437,12 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 	}
 	if err := g.Wait(); err != nil {
 		return nil, err
+	}
+	if len(revive) > 0 {
+		// Purged rows are left as they are (13.9); reviveBlobsAt skips them.
+		if _, err := reviveBlobsAt(ctx, tx, revive); err != nil {
+			return nil, err
+		}
 	}
 	if len(register) == 0 {
 		return out, nil
