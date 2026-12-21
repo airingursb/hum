@@ -537,25 +537,36 @@ func (s *Service) noteLevels(ctx context.Context, tx q, lvs []core.Level) error 
 // readBlob returns the whole content of an archived blob. An object deleted
 // by retention is not read: 410 VERSION_PRUNED, not a retryable 503 (G9).
 func (s *Service) readBlob(ctx context.Context, h core.Hash, m blobMeta) ([]byte, error) {
+	rc, err := s.openBlob(ctx, h, m)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		return nil, s.objectReadFailed(ctx, h, m, err)
+	}
+	return b, nil
+}
+
+// openBlob opens the content of an archived blob for reading, with
+// readBlob's answers for reclaimed content. A read error from the returned
+// reader goes through objectReadFailed.
+func (s *Service) openBlob(ctx context.Context, h core.Hash, m blobMeta) (io.ReadCloser, error) {
 	if m.reclaimed {
 		return nil, errReclaimed(h)
 	}
 	if s.objects == nil {
 		return nil, internal(fmt.Errorf("no object store configured"), "read blob")
 	}
+	if m.compression != 0 {
+		return nil, internal(fmt.Errorf("compressed blobs are not supported yet"), "read blob")
+	}
 	rc, err := s.objects.Get(ctx, blobKey(h, m.level, m.compression))
 	if err != nil {
 		return nil, s.objectReadFailed(ctx, h, m, err)
 	}
-	defer rc.Close()
-	if m.compression != 0 {
-		return nil, internal(fmt.Errorf("compressed blobs are not supported yet"), "read blob")
-	}
-	b, err := io.ReadAll(rc)
-	if err != nil {
-		return nil, s.objectReadFailed(ctx, h, m, err)
-	}
-	return b, nil
+	return rc, nil
 }
 
 // objectReadFailed is readBlob's answer when the object store read fails.
