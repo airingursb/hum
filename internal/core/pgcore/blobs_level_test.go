@@ -73,6 +73,14 @@ func (e *env) withLevels() *countingStore {
 	return st
 }
 
+// topAgent is e.agent at max_level 3, the top of levelTestConfig: reads
+// are masked by level (K-3), so a writer that puts content on every level
+// must be able to read them all.
+func (e *env) topAgent(paths ...string) core.Caller {
+	e.t.Helper()
+	return e.leveled(3, core.IssueKeyRequest{Paths: paths, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge}})
+}
+
 // pinPolicy makes snap the compiled policy at the current policy_head
 // version, without writing policy tables: Policy answers it until the head
 // moves.
@@ -138,7 +146,7 @@ func TestContentStoredAtPathLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	st := e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	if got := e.levelsUsed(); !slices.Equal(got, nil) {
 		t.Fatalf("levels_used %v before any blob", got)
 	}
@@ -197,7 +205,7 @@ func TestMergeResultsStoredAtPathLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a, b := e.agent("/kb/"), e.agent("/kb/")
+	a, b := e.topAgent("/kb/"), e.topAgent("/kb/")
 
 	base := "a\nb\n"
 	e.commit(a, put("/kb/vault/log.md", base))
@@ -263,7 +271,7 @@ func TestStagingLevel(t *testing.T) {
 	}
 
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	body := "staged\n"
 	for _, c := range []struct {
 		scope []string
@@ -287,7 +295,7 @@ func TestConstantTimeArchive(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	st := e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 
 	x := "restricted note\n"
 	d := e.open(a, "secret", "/kb/secret/")
@@ -396,7 +404,7 @@ func TestUploadCheckDoesNotProbeOtherLevels(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	secret, vault, internal := "the restricted contract\n", "the vault note\n", "an internal note\n"
 	e.commit(a, put("/kb/secret/contract.md", secret))
 	e.commit(a, put("/kb/vault/note.md", vault))
@@ -429,7 +437,7 @@ func TestNewBlobOnlyFromOwnUploads(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	secret, vault, internal := "the restricted contract\n", "the vault note\n", "an internal note\n"
 	e.commit(a, put("/kb/secret/contract.md", secret))
 	e.commit(a, put("/kb/vault/note.md", vault))
@@ -538,7 +546,7 @@ func TestReadUsesPathLevelCopy(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	x := "kept at two levels\n"
 	e.commit(a, put("/kb/pub.md", x), put("/kb/vault/a.md", x))
 	e.wantStored(h(x), x, 1, 3)
@@ -557,7 +565,7 @@ func TestCopyFromArchivesAtDestLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	x := "vault only\n"
 	e.commit(a, put("/kb/vault/a.md", x))
 	d := e.open(a, "copy")
@@ -614,7 +622,7 @@ func TestCopyFromToConstantTimeLevel(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	st := e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	x := "internal, then restricted\n"
 	e.commit(a, put("/kb/docs/a.md", x))
 	e.commit(a, core.Change{Path: "/kb/secret/a.md", Op: core.OpAdd, CopyFrom: &core.CopySource{Path: "/kb/docs/a.md", Version: "main"}})
@@ -638,7 +646,7 @@ func TestMergeArchivesAtLevelCurrentAtMerge(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	e.withLevels()
-	a := e.agent("/kb/")
+	a := e.topAgent("/kb/")
 	x := "written at 1, merged at 3\n"
 	d := e.open(a, "late")
 	w := e.write(a, d.Draft.ID, 0, put("/kb/docs/a.md", x))
