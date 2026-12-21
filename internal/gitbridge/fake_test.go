@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +25,7 @@ type fakeCore struct {
 	blobs     map[core.Hash][]byte
 	lines     map[string]*fakeLine
 	gitmap    map[core.SHA1]core.GitResolution
+	sideMeta  map[core.SHA1]core.GitCommitMeta // SideCommitMeta seen by AppendImported
 	retention map[string][]core.RetentionRuleSet
 	records   []core.ExportRecord
 
@@ -51,6 +53,7 @@ type fakeLine struct {
 func newFakeCore() *fakeCore {
 	return &fakeCore{
 		repos: map[string]*core.Repo{}, blobs: map[core.Hash][]byte{}, gitmap: map[core.SHA1]core.GitResolution{},
+		sideMeta:           map[core.SHA1]core.GitCommitMeta{},
 		lines:              map[string]*fakeLine{"main": {name: "main", versions: []map[string]fakeFile{{}}}},
 		retention:          map[string][]core.RetentionRuleSet{},
 		snapshotSetsAnchor: true, pageLimit: 3,
@@ -64,7 +67,9 @@ func notFound(what string) error {
 }
 
 func (f *fakeCore) addRepo(name string) *core.Repo {
-	r := &core.Repo{ID: int16(len(f.repos) + 1), Name: name, Prefix: "/" + name + "/", Mode: core.RepoNormal, DefaultBranch: "main"}
+	// DefaultBranch stays empty like a fresh repos row: only an import
+	// (SnapshotToMain with an ImportSource) records it.
+	r := &core.Repo{ID: int16(len(f.repos) + 1), Name: name, Prefix: "/" + name + "/", Mode: core.RepoNormal}
 	f.repos[name] = r
 	return r
 }
@@ -75,7 +80,9 @@ func (f *fakeCore) put(data []byte) core.Hash {
 	return h
 }
 
-func (f *fakeCore) PutBlob(_ context.Context, size int64, body io.Reader) (core.BlobInfo, error) {
+func (f *fakeCore) LevelOf(context.Context, string) (core.Level, error) { return 1, nil }
+
+func (f *fakeCore) PutBlob(_ context.Context, _ core.Level, size int64, body io.Reader) (core.BlobInfo, error) {
 	data, err := io.ReadAll(io.LimitReader(body, size+1))
 	if err != nil {
 		return core.BlobInfo{}, err
@@ -178,6 +185,12 @@ func (f *fakeCore) AppendImported(_ context.Context, _ core.Caller, req core.Imp
 	if l == nil {
 		return core.ChangesetRef{}, notFound("legacy line")
 	}
+	for _, m := range req.SideCommitMeta {
+		if !slices.Contains(req.SideCommits, m.GitSHA) {
+			return core.ChangesetRef{}, fmt.Errorf("fake: side commit metadata for %s, which is not in SideCommits", Hex(m.GitSHA))
+		}
+		f.sideMeta[m.GitSHA] = m
+	}
 	files := map[string]*fakeFile{}
 	for _, file := range req.Files {
 		if file.Op == core.OpDelete {
@@ -199,10 +212,16 @@ func (f *fakeCore) AppendImported(_ context.Context, _ core.Caller, req core.Imp
 	return core.ChangesetRef{Ref: l.name, Seq: cs.Seq}, nil
 }
 
-func (f *fakeCore) SnapshotToMain(_ context.Context, _ core.Caller, repo string, head core.SHA1) (core.ChangesetRef, error) {
+func (f *fakeCore) SnapshotToMain(_ context.Context, _ core.Caller, repo string, head core.SHA1, source core.ImportSource) (core.ChangesetRef, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	r := f.repos[repo]
+	if source.RemoteURL != "" {
+		r.RemoteURL = source.RemoteURL
+	}
+	if source.SourceBranch != "" {
+		r.DefaultBranch = source.SourceBranch
+	}
 	legacy := f.lines["legacy/"+repo]
 	main := f.lines["main"]
 	cur := main.versions[len(main.versions)-1]

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/airingursb/hum/internal/apierr"
+	"github.com/airingursb/hum/internal/client"
 	"github.com/airingursb/hum/internal/client/clienttest"
 )
 
@@ -95,11 +96,22 @@ func TestDiff(t *testing.T) {
 		t.Fatalf("unexpected diff: %s", r.stdout)
 	}
 	r = run(t, srv, nil, "", "diff", "main@1", "main@2", "/hum/", "--patch", "-H")
-	if r.code != 0 || !strings.Contains(r.stdout, "modify /hum/a.md") {
+	if r.code != 0 || !strings.Contains(r.stdout, "modify /hum/a.md\n--- a/hum/a.md\n+++ b/hum/a.md\n") {
 		t.Fatalf("-H: exit %d: %s", r.code, r.stdout)
 	}
 	if q := srv.Requests()[len(srv.Requests())-1].Query; !strings.Contains(q, "format=unified") {
 		t.Fatalf("query %q", q)
+	}
+
+	mergeOne(t, srv, "/hum/bin", "\x00\x01")
+	r = run(t, srv, nil, "", "diff", "main@2", "main@3", "/hum/", "--patch", "-H")
+	if want := "add    /hum/bin\n  (no line diff: binary or over 1 MB; read it with hum cat /hum/bin --ref main@3)\n"; r.code != 0 ||
+		!strings.HasSuffix(r.stdout, want) {
+		t.Fatalf("binary -H: exit %d: %q, want suffix %q", r.code, r.stdout, want)
+	}
+	r = run(t, srv, nil, "", "diff", "main@2", "main@3", "/hum/", "-H")
+	if r.code != 0 || strings.Contains(r.stdout, "no line diff") {
+		t.Fatalf("note without --patch: exit %d: %s", r.code, r.stdout)
 	}
 
 	r = run(t, srv, nil, "", "diff", "main@1", "main@2")
@@ -107,3 +119,24 @@ func TestDiff(t *testing.T) {
 		t.Fatalf("two versions without a prefix: exit %d: %s", r.code, r.stdout)
 	}
 }
+
+func TestNoLineDiff(t *testing.T) {
+	blob, file, exec := "sha256:"+strings.Repeat("1", 64), "file", "exec"
+	for _, tc := range []struct {
+		e    client.DiffEntry
+		want string
+	}{
+		{client.DiffEntry{Path: "/hum/x", Op: "modify", OldBlob: &blob, NewBlob: &blob, OldMode: &file, NewMode: &exec},
+			"mode only: file -> exec"},
+		{client.DiffEntry{Path: "/hum/x", Op: "modify", OldBlob: &blob, Pruned: true}, "no line diff: one side's content was reclaimed by the retention policy"},
+		{client.DiffEntry{Path: "/hum/x", Op: "delete", OldBlob: &blob},
+			"no line diff: binary or over 1 MB; read it with hum cat /hum/x --ref main@1"},
+		{client.DiffEntry{Path: "/hum/x", Op: "add", NewBlob: ptr(emptyBlob)}, "empty file, no lines to diff"},
+	} {
+		if got := noLineDiff(tc.e, "main@1", "main@2"); got != tc.want {
+			t.Errorf("%+v: %q, want %q", tc.e, got, tc.want)
+		}
+	}
+}
+
+func ptr(s string) *string { return &s }

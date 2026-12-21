@@ -261,25 +261,32 @@ func printSide(a *app, name, text string) {
 	}
 }
 
-// draftDiff: hum diff <draft>, GET /drafts/{id}/diff.
-func (a *app) draftDiff(ctx context.Context, cmd string, id string, rev int, against string, g *globals) error {
+// draftDiff: hum diff <draft>, GET /drafts/{id}/diff; with patch,
+// format=unified.
+func (a *app) draftDiff(ctx context.Context, cmd string, id string, rev int, against string, patch bool, g *globals) error {
 	c, err := a.client(g)
 	if err != nil {
 		return err
 	}
-	d, err := c.DraftDiff(ctx, id, client.DraftDiffRequest{Rev: rev, Against: against})
+	req := client.DraftDiffRequest{Rev: rev, Against: against}
+	if patch {
+		req.Format = "unified"
+	}
+	d, err := c.DraftDiff(ctx, id, req)
 	if err != nil {
 		return err
 	}
 	if !g.human {
 		return a.emit(d.Raw)
 	}
-	a.printDiff(d, "")
+	a.printDiff(d, "", patch)
 	return nil
 }
 
-// printDiff writes a diff for -H.
-func (a *app) printDiff(d *client.DiffResponse, prefix string) {
+// printDiff writes a diff for -H. With patch (format=unified was asked
+// for), an entry the server sent no unified text for gets a one-line note
+// saying why there is none.
+func (a *app) printDiff(d *client.DiffResponse, prefix string, patch bool) {
 	under := ""
 	if prefix != "" {
 		under = " under " + prefix
@@ -292,8 +299,41 @@ func (a *app) printDiff(d *client.DiffResponse, prefix string) {
 			if !strings.HasSuffix(e.Unified, "\n") {
 				fmt.Fprintln(a.stdout)
 			}
+		} else if patch {
+			fmt.Fprintf(a.stdout, "  (%s)\n", noLineDiff(e, d.From, d.To))
 		}
 	}
+}
+
+func orEmpty(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+// emptyBlob is the blob of a zero-byte file.
+const emptyBlob = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+// noLineDiff says why a format=unified entry has no unified text. The
+// server leaves it out for pruned sides, mode-only changes, binary files
+// and files over 1 MB (DiffEntry.unified); the last two look the same from
+// here, so they share one note with the command that reads the content.
+func noLineDiff(e client.DiffEntry, from, to string) string {
+	old, cur := orEmpty(e.OldBlob), orEmpty(e.NewBlob)
+	switch {
+	case e.Pruned:
+		return "no line diff: one side's content was reclaimed by the retention policy"
+	case old != "" && old == cur:
+		return fmt.Sprintf("mode only: %s -> %s", orEmpty(e.OldMode), orEmpty(e.NewMode))
+	case (old == "" || old == emptyBlob) && (cur == "" || cur == emptyBlob):
+		return "empty file, no lines to diff"
+	}
+	side := to
+	if cur == "" {
+		side = from
+	}
+	return fmt.Sprintf("no line diff: binary or over 1 MB; read it with hum cat %s --ref %s", e.Path, side)
 }
 
 // parseLineSeq splits "main@1237" or "legacy/hum@88" into line and seq. A
@@ -310,9 +350,13 @@ func parseLineSeq(cmd, v string) (string, int64, error) {
 	return line, seq, nil
 }
 
-// show: GET /changesets/{seq}?ref=<line>.
+// show: GET /changesets/{seq}?ref=<line>. With --patch it also reads
+// GET /diff?from=<line>@<seq-1>&to=<line>@<seq>&format=unified under the
+// changeset's files and adds it to the output: JSON gets the body as is
+// under "diff", -H prints the patch after the file table.
 func (a *app) show(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
+	patch := fs.Bool("patch", false, "add the changeset's unified text diff (GET /diff with format=unified)")
 	pos, err := parse(fs, cmd, args)
 	if err != nil {
 		return err
@@ -336,8 +380,25 @@ func (a *app) show(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	var d *client.DiffResponse
+	prefix := ""
+	if *patch {
+		paths := make([]string, len(cs.Files))
+		for i, f := range cs.Files {
+			paths[i] = f.Path
+		}
+		prefix = commonDir(paths)
+		d, err = c.Diff(ctx, client.DiffRequest{From: fmt.Sprintf("%s@%d", line, seq-1), To: fmt.Sprintf("%s@%d", line, seq),
+			Prefix: prefix, Format: "unified"})
+		if err != nil {
+			return err
+		}
+	}
 	if !g.human {
-		return a.emit(cs.Raw)
+		if d == nil {
+			return a.emit(cs.Raw)
+		}
+		return a.emitWith(cs.Raw, "diff", d.Raw)
 	}
 	fmt.Fprintf(a.stdout, "changeset %s@%d  %s\n", cs.Ref, cs.Seq, cs.Hash)
 	fmt.Fprintf(a.stdout, "kind:    %s\n", cs.Kind)
@@ -367,7 +428,30 @@ func (a *app) show(ctx context.Context, cmd string, args []string) error {
 	if cs.FileCount > len(cs.Files) {
 		fmt.Fprintf(a.stdout, "(%d of %d files shown; your key cannot read the rest)\n", len(cs.Files), cs.FileCount)
 	}
+	if d != nil {
+		fmt.Fprintln(a.stdout)
+		a.printDiff(d, prefix, true)
+	}
 	return nil
+}
+
+// commonDir is the deepest directory ("/hum/internal/") that holds every
+// path; "/" when there are none.
+func commonDir(paths []string) string {
+	if len(paths) == 0 {
+		return "/"
+	}
+	dir := func(p string) string { return p[:strings.LastIndexByte(p, '/')+1] }
+	out := dir(paths[0])
+	for _, p := range paths[1:] {
+		for !strings.HasPrefix(p, out) {
+			out = dir(strings.TrimSuffix(out, "/"))
+		}
+	}
+	if out == "" {
+		return "/"
+	}
+	return out
 }
 
 // mv renames a file in a draft as one revision: delete the old path and

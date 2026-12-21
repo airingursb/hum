@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,9 +48,8 @@ type wireChangeset struct {
 	AutoMergedFiles int                 `json:"auto_merged_files"`
 	FileCount       int                 `json:"file_count"`
 	Files           []wireChangesetFile `json:"files"`
+	GitCommits      []string            `json:"git_commits"`
 	CreatedAt       string              `json:"created_at"`
-	// git_commits is in the schema but core.Changeset has no git ids;
-	// omitted until it does (see the report).
 }
 
 func changesetKindStr(k core.ChangesetKind) string {
@@ -106,8 +106,19 @@ func toChangeset(c core.Changeset) wireChangeset {
 		AutoMergedFiles: c.AutoMergedFiles,
 		FileCount:       c.FileCount,
 		Files:           toChangesetFiles(c.Files),
+		GitCommits:      gitCommitStrs(c.GitCommits),
 		CreatedAt:       timeStr(c.CreatedAt),
 	}
+}
+
+// gitCommitStrs is git_commits, sorted so the reply is stable; [] when none.
+func gitCommitStrs(in []core.SHA1) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		out = append(out, sha1Str(s))
+	}
+	slices.Sort(out)
+	return out
 }
 
 var gitPrefixRE = regexp.MustCompile(`^[0-9a-f]{7,40}$`)

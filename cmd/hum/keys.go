@@ -27,13 +27,13 @@ func (a *app) keyCreate(ctx context.Context, cmd string, args []string) error {
 	ttl := fs.String("ttl", "", "lifetime, e.g. 12h, 30m or 7d; required for session keys")
 	kind := fs.String("kind", "", "person, service, session or build; default session with --session, else person")
 	name := fs.String("name", "", "label for the key")
-	principal := fs.String("principal", "", "user:<name> or app:<name>; default the caller's")
+	principal := fs.String("principal", "", "who the key is for, user:<name> or app:<name>; default the caller (another principal needs admin)")
 	session := fs.String("session", "", "agent session the key is for (makes a session key)")
 	runtime := fs.String("runtime", "", "agent runtime recorded on the key")
 	model := fs.String("model", "", "agent model recorded on the key")
 	ticket := fs.String("ticket", "", "ticket recorded on the key")
-	authorName := fs.String("author-name", "", "git author name for exports")
-	authorEmail := fs.String("author-email", "", "git author email for exports")
+	authorName := fs.String("author-name", "", "git author name on the key's changesets and git exports; default the caller's, even with --principal")
+	authorEmail := fs.String("author-email", "", "git author email on the key's changesets and git exports; default the caller's, even with --principal")
 	out := fs.String("out", "", "write the secret to this new file (mode 600) instead of printing it")
 	pos, err := parse(fs, cmd, args)
 	if err != nil {
@@ -79,6 +79,9 @@ func (a *app) keyCreate(ctx context.Context, cmd string, args []string) error {
 		}
 		if d < time.Minute {
 			return usagef(cmd, "--ttl must be at least 1m")
+		}
+		if d > maxTTL {
+			return usagef(cmd, "--ttl must be at most %dd", maxTTLDays)
 		}
 		expiresIn = int64(d / time.Second)
 	}
@@ -130,12 +133,24 @@ func (a *app) keyCreate(ctx context.Context, cmd string, args []string) error {
 	return nil
 }
 
+// maxTTLDays caps --ttl, the same 36500 days the server allows for
+// expires_in (api.MaxKeyExpiresIn). time.Duration overflows past about
+// 106751 days, so the day count is checked before it is multiplied
+// (issue #150).
+const (
+	maxTTLDays = 36500
+	maxTTL     = maxTTLDays * 24 * time.Hour
+)
+
 // parseTTL reads a Go duration, or a whole number of days like 7d.
 func parseTTL(s string) (time.Duration, error) {
 	if n, ok := strings.CutSuffix(s, "d"); ok {
 		days, err := strconv.Atoi(n)
 		if err != nil || days <= 0 {
 			return 0, fmt.Errorf("bad duration %q", s)
+		}
+		if days > maxTTLDays {
+			return 0, fmt.Errorf("%q is longer than %dd", s, maxTTLDays)
 		}
 		return time.Duration(days) * 24 * time.Hour, nil
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"github.com/airingursb/hum/internal/core"
 )
@@ -11,6 +12,13 @@ import (
 // Key endpoints (13.1). Which keys a caller may see, issue or revoke (issuer
 // chain, admin, narrower-than-parent) is core's (Keys comments); the HTTP
 // layer checks only x-hum-ops.
+
+// MaxKeyExpiresIn caps expires_in at 36500 days, in seconds. The value is
+// multiplied into a time.Duration, which overflows past about 292 years;
+// without a cap a huge expires_in wraps into a short or negative TTL
+// (issue #150). api/openapi.yaml gives no maximum yet; hum key create uses
+// the same cap.
+const MaxKeyExpiresIn = 36500 * 24 * 60 * 60
 
 func (rc *reqCtx) whoami() (int, any, error) {
 	k, err := rc.s.core.GetKey(rc.r.Context(), rc.caller, rc.caller.KeyID)
@@ -73,7 +81,7 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 	if err != nil {
 		return writeOp{}, badArg(err.Error())
 	}
-	if len(req.Name) > MaxKeyNameLen {
+	if utf8.RuneCountInString(req.Name) > MaxKeyNameLen {
 		return writeOp{}, badArg("name is longer than 200 characters")
 	}
 	if len(req.Paths) == 0 {
@@ -103,6 +111,9 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 		if *req.ExpiresIn < MinKeyExpiresIn {
 			return writeOp{}, badArg("expires_in must be at least 60 seconds")
 		}
+		if *req.ExpiresIn > MaxKeyExpiresIn {
+			return writeOp{}, badArg("expires_in must be at most 3153600000 seconds (36500 days)")
+		}
 		in.ExpiresIn = time.Duration(*req.ExpiresIn) * time.Second
 	}
 	return writeOp{
@@ -119,7 +130,7 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 
 func (rc *reqCtx) revokeKey() (writeOp, error) {
 	reason := rc.r.URL.Query().Get("reason")
-	if len(reason) > MaxReasonLen {
+	if utf8.RuneCountInString(reason) > MaxReasonLen {
 		return writeOp{}, badArg("reason is longer than 500 characters")
 	}
 	id := rc.r.PathValue("key_id")

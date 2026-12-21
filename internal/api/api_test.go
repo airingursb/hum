@@ -827,7 +827,7 @@ func TestOtherReads(t *testing.T) {
 	if r.status != 200 || m["from"] != "main@1230" || m["to"] != "draft/d_x@r2" || de["new_blob"] != nil || de["old_mode"] != "file" {
 		t.Fatalf("diff: %s", r.body)
 	}
-	h.do("GET", "/api/v1/diff?from=main@1&to=main&prefix=/hum/&format=unified", secretReadOnly, "", nil).errObj(t, 400, apierr.InvalidArgument)
+	h.do("GET", "/api/v1/diff?from=main@1&to=main&prefix=/hum/&format=patch", secretReadOnly, "", nil).errObj(t, 400, apierr.InvalidArgument)
 	h.do("GET", "/api/v1/diff?from=main@1&prefix=/hum/", secretReadOnly, "", nil).errObj(t, 400, apierr.InvalidArgument)
 
 	r = h.do("GET", "/api/v1/active-changes?paths=/hum/a/,/hum/b.md&exclude_draft=d_me", secretReadOnly, "", nil)

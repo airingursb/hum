@@ -75,6 +75,8 @@ type env struct {
 	note  *countNotifier
 	admin core.Caller
 	clock *testClock
+	// faults makes one query fail when armed; see failQuery.
+	faults *queryFaults
 }
 
 func newEnv(t *testing.T) *env {
@@ -100,6 +102,8 @@ func newEnv(t *testing.T) *env {
 	}
 	cfg.ConnConfig.Database = db
 	cfg.MaxConns = 30
+	faults := &queryFaults{}
+	cfg.ConnConfig.Tracer = faults
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -112,7 +116,7 @@ func newEnv(t *testing.T) *env {
 	if _, err := pool.Exec(ctx, migrationUp(t)); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	e := &env{t: t, ctx: ctx, pool: pool, obj: newMemStore(), note: &countNotifier{}, clock: &testClock{}}
+	e := &env{t: t, ctx: ctx, pool: pool, obj: newMemStore(), note: &countNotifier{}, clock: &testClock{}, faults: faults}
 	e.svc, err = New(Config{Pool: pool, Objects: e.obj, Merger: &testMerger{}, Notifier: e.note})
 	if err != nil {
 		t.Fatal(err)

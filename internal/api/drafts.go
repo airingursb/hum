@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"unicode/utf8"
 
 	"github.com/airingursb/hum/internal/core"
 )
 
-// Limits from openapi (initial values, D26).
+// Limits from openapi (initial values, D26). Text limits are maxLength:
+// characters (code points), not bytes.
 const (
 	MaxDraftPaths   = 200
 	MaxTitleLen     = 200
@@ -49,7 +51,7 @@ func (rc *reqCtx) openDraft() (writeOp, error) {
 	if req.Title == nil {
 		return writeOp{}, badArg("title is required")
 	}
-	if len(*req.Title) > MaxTitleLen {
+	if utf8.RuneCountInString(*req.Title) > MaxTitleLen {
 		return writeOp{}, badArg("title is longer than 200 characters")
 	}
 	if len(req.Paths) == 0 {
@@ -106,7 +108,7 @@ func (rc *reqCtx) writeChanges() (writeOp, error) {
 	if req.ExpectedRev == nil || *req.ExpectedRev < 0 {
 		return writeOp{}, badArg("expected_rev is required (0 or more)")
 	}
-	if len(req.Message) > MaxMessageLen {
+	if utf8.RuneCountInString(req.Message) > MaxMessageLen {
 		return writeOp{}, badArg("message is longer than 10000 characters")
 	}
 	if len(req.Changes) == 0 {
@@ -311,7 +313,7 @@ func (rc *reqCtx) abandonDraft() (writeOp, error) {
 			return writeOp{}, err
 		}
 	}
-	if len(req.Reason) > MaxReasonLen {
+	if utf8.RuneCountInString(req.Reason) > MaxReasonLen {
 		return writeOp{}, badArg("reason is longer than 500 characters")
 	}
 	id := rc.r.PathValue("draft_id")
