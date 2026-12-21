@@ -59,6 +59,9 @@ type Config struct {
 	// Rand is the randomness source for key secrets and ids. nil means
 	// crypto/rand.
 	Rand io.Reader
+	// Retention configures the v0.2 prune job (6.13, D42). nil means
+	// DefaultRetentionConfig(): job off, D26 initial values.
+	Retention *RetentionConfig
 	// Levels is the deployment level config (HUM_LEVELS_FILE, 13.4). nil
 	// means core.DefaultLevelConfig.
 	Levels *core.LevelConfig
@@ -78,6 +81,10 @@ type Service struct {
 	notify  core.Notifier
 	clock   core.Clock
 	rand    io.Reader
+	ret     RetentionConfig
+	// retentionHook runs inside PruneBatch ("prune:locked") and ReclaimBlobs
+	// ("reclaim:locked") after their locking reads (tests).
+	retentionHook func(stage string)
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
@@ -133,6 +140,13 @@ func New(cfg Config) (*Service, error) {
 	}
 	if s.parser == nil {
 		s.parser = ConfigParser{}
+	}
+	s.ret = DefaultRetentionConfig()
+	if cfg.Retention != nil {
+		s.ret = withRetentionDefaults(*cfg.Retention)
+		if s.ret.MinAge < 0 || s.ret.Grace < 0 || s.ret.MaxHold < 0 {
+			return nil, errors.New("pgcore: Config.Retention durations must not be negative")
+		}
 	}
 	s.holder = cfg.LeaseHolder
 	if s.holder == "" {

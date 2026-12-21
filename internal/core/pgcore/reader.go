@@ -122,17 +122,50 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 	if err != nil {
 		return res, err
 	}
+	// Pruned files share one lookup: repos, rule sets and oldest kept
+	// versions are read once for the batch, not once per file.
+	pl := s.newPrunedLookup(s.pool)
+	var prunedIDs []int64
+	for id, st := range states {
+		if st.pruned != nil {
+			prunedIDs = append(prunedIDs, id)
+		}
+	}
+	if err := pl.prefetchOldest(ctx, v.rv.RefID, v.rv.Ref, prunedIDs); err != nil {
+		return res, err
+	}
 	for i, spec := range req.Files {
 		p := paths[i]
 		fr := core.FileResult{Path: p}
 		id, ok := ids[p]
 		st := states[id]
-		if hidden[i] || !ok || !st.exists {
+		if hidden[i] || !ok {
+			res.Files = append(res.Files, fr)
+			continue
+		}
+		if st.pruned != nil {
+			// The version is inside a pruned range (8.6): the file existed,
+			// its content is gone. GET /files answers 410, batchGet marks it.
+			if fr.Pruned, err = pl.details(ctx, v.rv, p, id, st.pruned); err != nil {
+				return res, err
+			}
+			fr.Exists, fr.Level = true, ra.fileLevel(p)
+			res.Files = append(res.Files, fr)
+			continue
+		}
+		if !st.exists {
 			res.Files = append(res.Files, fr)
 			continue
 		}
 		fr.Level = ra.fileLevel(p)
 		m := metas[blobAt{st.blob, fr.Level}]
+		if m.reclaimed {
+			// Content a closed draft's revision still names, deleted by
+			// retention (Q2, G9): no range explains it.
+			fr.Exists, fr.Pruned = true, reclaimedDetails(p, v.rv)
+			res.Files = append(res.Files, fr)
+			continue
+		}
 		fr.Exists, fr.Blob, fr.Mode, fr.Size, fr.IsText = true, st.blob, st.mode, m.size, m.isText
 		if len(spec.Lines) == 0 && m.size > core.InlineContentLimit {
 			url, err := s.objects.SignGet(ctx, blobKey(st.blob, m.level, m.compression), core.DownloadURLLifetime)
@@ -147,6 +180,14 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 			return res, cerrf(apierr.NotText, "%s is not a text file; read it whole", p)
 		}
 		content, err := s.readBlob(ctx, st.blob, m)
+		if isReclaimed(err) {
+			// Reclaimed after metas was read: marked like the case above,
+			// and so are later items naming the same content.
+			m.reclaimed = true
+			metas[blobAt{st.blob, fr.Level}] = m
+			res.Files = append(res.Files, core.FileResult{Path: p, Exists: true, Pruned: reclaimedDetails(p, v.rv)})
+			continue
+		}
 		if err != nil {
 			return res, err
 		}
@@ -346,6 +387,29 @@ func (s *Service) listDir(ctx context.Context, ra readAuth, v *view, dir string,
 		if err := rows.Err(); err != nil {
 			return nil, internal(err, "list files")
 		}
+		// pruned files at this version (pr_dir), listed without hash or size
+		rows, err = s.pool.Query(ctx, `SELECT p.name, p.path, cf.new_mode FROM pruned_ranges pr JOIN paths p ON p.path_id = pr.path_id
+		  LEFT JOIN LATERAL (SELECT f.new_mode FROM changeset_files f WHERE f.path_id = pr.path_id AND f.ref_id = pr.ref_id AND f.seq <= $3
+		     ORDER BY f.seq DESC LIMIT 1) cf ON true
+		 WHERE pr.ref_id = $1 AND pr.parent_id = $2 AND pr.from_seq <= $3 AND pr.to_seq > $3`, v.rv.RefID, dirID, v.rv.Seq)
+		if err != nil {
+			return nil, internal(err, "list pruned files")
+		}
+		for rows.Next() {
+			var name, p string
+			var mode *int16
+			if err := rows.Scan(&name, &p, &mode); err != nil {
+				rows.Close()
+				return nil, internal(err, "scan pruned file")
+			}
+			if _, ok := byName[name]; !ok {
+				byName[name] = &ent{e: prunedEntry(name, mode), path: p}
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, internal(err, "list pruned files")
+		}
 		rows, err = s.pool.Query(ctx, `SELECT p.name, p.path FROM dir_versions dv JOIN paths p ON p.path_id = dv.dir_id
 		 WHERE dv.ref_id = $1 AND dv.parent_id = $2 AND dv.from_seq <= $3 AND (dv.to_seq IS NULL OR dv.to_seq > $3) AND dv.live_children > 0`, v.rv.RefID, dirID, v.rv.Seq)
 		if err != nil {
@@ -410,8 +474,10 @@ func (s *Service) listDir(ctx context.Context, ra readAuth, v *view, dir string,
 			}
 			sub := dir + name + "/"
 			var live int
-			if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
-			  WHERE pv.ref_id = $1 AND p.path LIKE $2 AND pv.from_seq <= $3 AND (pv.to_seq IS NULL OR pv.to_seq > $3)`,
+			if err := s.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
+			  WHERE pv.ref_id = $1 AND p.path LIKE $2 AND pv.from_seq <= $3 AND (pv.to_seq IS NULL OR pv.to_seq > $3))
+			  + (SELECT count(*) FROM pruned_ranges pr JOIN paths p ON p.path_id = pr.path_id
+			  WHERE pr.ref_id = $1 AND p.path LIKE $2 AND pr.from_seq <= $3 AND pr.to_seq > $3)`,
 				v.rv.RefID, likePrefix(sub), v.rv.Seq).Scan(&live); err != nil {
 				return nil, internal(err, "count directory")
 			}
@@ -481,13 +547,49 @@ func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRe
 		return page, nil
 	}
 	limit := clampLimit(req.Page.Limit)
+	var ranges []core.PrunedRange
+	var spans [][2]int64 // [from, to) of each pruned range, newest first
+	if !req.Expand {
+		if ranges, spans, err = prunedRangesOf(ctx, s.pool, rv.RefID, rv.Ref, id, upTo); err != nil {
+			return page, err
+		}
+	}
+	// cursors[i] is where the page after entry i starts: its seq, or for a
+	// folded range its from_seq, so one range is never split over two pages.
+	var cursors []int64
+	for len(page.Entries) <= limit && upTo >= 1 {
+		n, next, err := s.historyRows(ctx, rv, id, upTo, limit+1-len(page.Entries), spans, ranges, &page, &cursors)
+		if err != nil {
+			return page, err
+		}
+		if n == 0 {
+			break
+		}
+		upTo = next
+	}
+	if len(page.Entries) > limit {
+		page.Entries = page.Entries[:limit]
+		page.NextCursor = strconv.FormatInt(cursors[limit-1], 10)
+	}
+	return page, nil
+}
+
+// historyRows reads up to want changes of a path at or before upTo, newest
+// first, and appends them to page. A change inside a pruned range (spans,
+// newest first; empty when Expand is set) is folded: the range is appended
+// once, as one HistoryPruned entry where its newest change would be, and the
+// read stops there. It returns how many rows it read and where the next read
+// starts (the range's from_seq - 1 after a fold).
+func (s *Service) historyRows(ctx context.Context, rv core.ResolvedVersion, id, upTo int64, want int, spans [][2]int64, ranges []core.PrunedRange,
+	page *core.HistoryPage, cursors *[]int64) (int, int64, error) {
 	rows, err := s.pool.Query(ctx, `SELECT `+changesetColumns+`, f.op, f.old_blob, f.new_blob
 	  FROM changeset_files f JOIN changesets c ON c.ref_id = f.ref_id AND c.seq = f.seq
-	 WHERE f.path_id = $1 AND f.ref_id = $2 AND f.seq <= $3 ORDER BY f.seq DESC LIMIT $4`, id, rv.RefID, upTo, limit+1)
+	 WHERE f.path_id = $1 AND f.ref_id = $2 AND f.seq <= $3 ORDER BY f.seq DESC LIMIT $4`, id, rv.RefID, upTo, want)
 	if err != nil {
-		return page, internal(err, "read history")
+		return 0, 0, internal(err, "read history")
 	}
 	defer rows.Close()
+	n, next := 0, int64(0)
 	for rows.Next() {
 		var op int16
 		var oldB, newB []byte
@@ -495,20 +597,53 @@ func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRe
 			return rows.Scan(append(dest, &op, &oldB, &newB)...)
 		}), rv.Ref)
 		if err != nil {
-			return page, internal(err, "scan history")
+			return 0, 0, internal(err, "scan history")
+		}
+		n++
+		next = cs.Seq - 1
+		if k := slices.IndexFunc(spans, func(sp [2]int64) bool { return sp[0] <= cs.Seq && cs.Seq < sp[1] }); k >= 0 {
+			pr := ranges[k]
+			page.Entries = append(page.Entries, core.HistoryEntry{Kind: core.HistoryPruned, Pruned: &pr, Ref: rv.Ref})
+			*cursors = append(*cursors, spans[k][0])
+			return n, spans[k][0] - 1, nil
 		}
 		page.Entries = append(page.Entries, core.HistoryEntry{Kind: core.HistoryChange, Ref: rv.Ref, Seq: cs.Seq,
 			Op: core.FileOp(op), OldBlob: toHash(oldB), NewBlob: toHash(newB), Message: cs.Message,
 			DraftID: cs.DraftID, DraftRev: cs.DraftRev, By: cs.By, CreatedAt: cs.CreatedAt})
+		*cursors = append(*cursors, cs.Seq)
 	}
 	if err := rows.Err(); err != nil {
-		return page, internal(err, "read history")
+		return 0, 0, internal(err, "read history")
 	}
-	if len(page.Entries) > limit {
-		page.Entries = page.Entries[:limit]
-		page.NextCursor = strconv.FormatInt(page.Entries[limit-1].Seq, 10)
+	if n < want {
+		return 0, 0, nil // no more rows: stop after this batch
 	}
-	return page, nil
+	return n, next, nil
+}
+
+// prunedRangesOf lists a path's pruned ranges on a line that start at or
+// before upTo, newest first (primary key prefix), as shown to callers and as
+// [from, to) spans.
+func prunedRangesOf(ctx context.Context, tx q, refID int16, ref string, id, upTo int64) ([]core.PrunedRange, [][2]int64, error) {
+	rows, err := tx.Query(ctx, `SELECT from_seq, to_seq, change_count, first_at, last_at FROM pruned_ranges
+	  WHERE ref_id = $1 AND path_id = $2 AND from_seq <= $3 ORDER BY from_seq DESC`, refID, id, upTo)
+	if err != nil {
+		return nil, nil, internal(err, "read pruned ranges")
+	}
+	defer rows.Close()
+	var out []core.PrunedRange
+	var spans [][2]int64
+	for rows.Next() {
+		var from, to int64
+		var r core.PrunedRange
+		if err := rows.Scan(&from, &to, &r.Changes, &r.FirstAt, &r.LastAt); err != nil {
+			return nil, nil, internal(err, "scan pruned range")
+		}
+		r.From, r.To = ref+"@"+strconv.FormatInt(from, 10), ref+"@"+strconv.FormatInt(to, 10)
+		r.FirstAt, r.LastAt = r.FirstAt.UTC(), r.LastAt.UTC()
+		out, spans = append(out, r), append(spans, [2]int64{from, to})
+	}
+	return out, spans, internal(rows.Err(), "read pruned ranges")
 }
 
 type scanFn func(dest ...any) error
@@ -703,9 +838,12 @@ func (s *Service) diffViews(ctx context.Context, ra readAuth, from, to *view, pr
 		return nil, err
 	}
 	out := []core.DiffEntry{}
+	var hs []core.Hash
 	for p, id := range cand {
-		x, y := a[id], b[id]
-		e := core.DiffEntry{Path: p, OldBlob: x.blobPtr(), NewBlob: y.blobPtr()}
+		// A pruned side still has its hash (changeset_files, 8.6), so the
+		// net op stays right; the entry is marked and gets no line diff.
+		x, y := a[id].asOf(), b[id].asOf()
+		e := core.DiffEntry{Path: p, OldBlob: x.blobPtr(), NewBlob: y.blobPtr(), Pruned: x.pruned != nil || y.pruned != nil}
 		if x.exists {
 			e.OldMode = x.mode
 		}
@@ -726,7 +864,25 @@ func (s *Service) diffViews(ctx context.Context, ra readAuth, from, to *view, pr
 		default:
 			continue
 		}
+		for _, bp := range []*core.Hash{e.OldBlob, e.NewBlob} {
+			if bp != nil {
+				hs = append(hs, *bp)
+			}
+		}
 		out = append(out, e)
+	}
+	// A side whose object retention deleted (a closed draft's content, Q2,
+	// G9) is marked the same way.
+	metas, err := blobMetas(ctx, s.pool, hs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		for _, bp := range []*core.Hash{out[i].OldBlob, out[i].NewBlob} {
+			if bp != nil && metas[*bp].reclaimed {
+				out[i].Pruned = true
+			}
+		}
 	}
 	slices.SortFunc(out, func(a, b core.DiffEntry) int { return strings.Compare(a.Path, b.Path) })
 	return out, nil
@@ -1050,7 +1206,7 @@ func (s *Service) Retention(ctx context.Context, c core.Caller, path string, ver
 		return info, err
 	}
 	info.RuleSetSeq = set.SourceSeq
-	if rule := (RetentionMatcher{}).Match(set, strings.TrimPrefix(p, r.prefix)); rule != nil {
+	if rule := matchRetention(set, *r, p); rule != nil {
 		info.Keep, info.Rule = "limited", rule
 	}
 	ids, err := s.pathIDsOf(ctx, s.pool, []string{p})
@@ -1058,13 +1214,15 @@ func (s *Service) Retention(ctx context.Context, c core.Caller, path string, ver
 		return info, err
 	}
 	if id, ok := ids[p]; ok {
-		var first *int64
-		if err := s.pool.QueryRow(ctx, `SELECT min(from_seq) FROM path_versions WHERE ref_id = $1 AND path_id = $2`, rv.RefID, id).Scan(&first); err != nil {
-			return info, internal(err, "oldest version")
+		if info.OldestKept, err = oldestKept(ctx, s.pool, rv.RefID, rv.Ref, id); err != nil {
+			return info, err
 		}
-		if first != nil {
-			info.OldestKept = rv.Ref + "@" + strconv.FormatInt(*first, 10)
+		var changes int64
+		if err := s.pool.QueryRow(ctx, `SELECT count(*), COALESCE(sum(change_count), 0) FROM pruned_ranges WHERE ref_id = $1 AND path_id = $2`,
+			rv.RefID, id).Scan(&info.PrunedRanges, &changes); err != nil {
+			return info, internal(err, "count pruned ranges")
 		}
+		info.PrunedChanges = changes
 	}
 	return info, nil
 }
