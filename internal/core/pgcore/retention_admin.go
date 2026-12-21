@@ -2,6 +2,8 @@ package pgcore
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -15,7 +17,8 @@ import (
 // core.RetentionAdmin (GET /admin/retention, POST /admin/retention:hold and
 // :release; D42 Q7, Q10). Every method needs op admin (OP_FORBIDDEN) and key
 // paths covering the whole repo root (PATH_FORBIDDEN), as POST /exports and
-// POST /imports do (12.12); an unknown repo is NOT_FOUND. Times are compared
+// POST /imports do (12.12); an unknown repo is NOT_FOUND, but only for a key
+// that covers its root (retentionAccess checks the scope first). Times are compared
 // with the service clock s.now(). Enabled comes from Config.Retention.
 
 var _ core.RetentionAdmin = (*Service)(nil)
@@ -23,21 +26,32 @@ var _ core.RetentionAdmin = (*Service)(nil)
 // maxHoldReason is RetentionHoldRequest.reason's maxLength (openapi).
 const maxHoldReason = 500
 
-// retentionAccess checks op admin, finds the repo and checks the key covers
-// its root. Order as gitbridge's jobs: admin, repo, scope.
+// retentionAccess checks op admin, checks the key covers the repo root
+// /<repo>/, then finds the repo. Order: admin, scope, repo (R5, Airing in
+// #hum-dev): the scope check comes before any read of repos, so a key that
+// does not cover /<repo>/ gets the same PATH_FORBIDDEN (code, message,
+// details) whether or not the repo exists, and cannot probe repo names
+// outside its paths. Only a key that covers the root learns NOT_FOUND.
+//
+// The root is built from the argument, as createRepo builds repos.prefix
+// ("/" + name + "/"); a name or prefix with a malformed segment gives a
+// non-canonical root, which auth.Covers never covers (PATH_FORBIDDEN, also
+// without a read).
 func (s *Service) retentionAccess(ctx context.Context, tx q, c core.Caller, repo, lock string) (retentionRepo, error) {
 	if err := requireAdmin(c); err != nil {
 		return retentionRepo{}, err
 	}
-	r, err := lockRetentionRepo(ctx, tx, repo, lock)
-	if err != nil {
-		return r, err
+	if root := retentionRoot(repo); !auth.Covers(c.Paths, root) {
+		return retentionRepo{}, withDetails(cerrf(apierr.PathForbidden, "retention admin needs a key whose paths cover the whole repo %s", root),
+			&core.PathForbiddenDetails{Path: root, Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops})
 	}
-	if !auth.Covers(c.Paths, r.prefix) {
-		return r, withDetails(cerrf(apierr.PathForbidden, "retention admin needs a key whose paths cover the whole repo %s", r.prefix),
-			&core.PathForbiddenDetails{Path: r.prefix, Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops})
-	}
-	return r, nil
+	return lockRetentionRepo(ctx, tx, repo, lock)
+}
+
+// retentionRoot is the root /<name>/ of the repo a RetentionAdmin argument
+// names: a name ("kb") or a prefix ("/kb/"), as lockRetentionRepo reads it.
+func retentionRoot(repo string) string {
+	return "/" + strings.Trim(repo, "/") + "/"
 }
 
 // retentionStatus reads one repo's status in tx at now.
@@ -95,6 +109,11 @@ func (s *Service) holdRetention(ctx context.Context, c core.Caller, req core.Ret
 	until := req.Until.UTC().Truncate(time.Microsecond)
 	if !until.After(now) {
 		return core.RetentionStatus{}, cerrf(apierr.InvalidArgument, "until %s must be later than now (%s)", until.Format(time.RFC3339), now.Format(time.RFC3339))
+	}
+	// until == now + MaxHold is allowed; one microsecond later is not.
+	if limit := now.Add(s.ret.MaxHold); until.After(limit) {
+		return core.RetentionStatus{}, cerrf(apierr.InvalidArgument, "until %s is beyond the maximum hold of %s (HUM_RETENTION_MAX_HOLD): it must be at most %s",
+			until.Format(time.RFC3339Nano), holdDuration(s.ret.MaxHold), limit.Format(time.RFC3339Nano))
 	}
 	if utf8.RuneCountInString(req.Reason) > maxHoldReason {
 		return core.RetentionStatus{}, cerrf(apierr.InvalidArgument, "reason must be at most %d characters", maxHoldReason)
@@ -173,4 +192,17 @@ func (s *Service) releaseRetention(ctx context.Context, c core.Caller, req core.
 		return core.RetentionStatus{}, err
 	}
 	return out, nil
+}
+
+// holdDuration writes d in whole days when it is one ("30 days"), else as
+// time.Duration does ("36h0m0s").
+func holdDuration(d time.Duration) string {
+	const day = 24 * time.Hour
+	switch {
+	case d == day:
+		return "1 day"
+	case d > 0 && d%day == 0:
+		return strconv.FormatInt(int64(d/day), 10) + " days"
+	}
+	return d.String()
 }
