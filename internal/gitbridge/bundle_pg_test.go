@@ -33,6 +33,7 @@ import (
 
 type bundleEnv struct {
 	svc     *pgcore.Service
+	db      *pgtest.DB
 	admin   core.Caller
 	objects *store.LevelRouter
 	dirs    levelDirs // main: levels 0 and 1; l2: level 2, under "restricted/"
@@ -61,7 +62,7 @@ func newBundleEnv(t *testing.T) *bundleEnv {
 		t.Fatal(err)
 	}
 	b := gb.New(svc, gb.Config{WorkDir: t.TempDir(), Committer: gb.Identity{Name: "hum", Email: "hum@noreply.example.com"}})
-	return &bundleEnv{svc: svc, admin: admin, objects: objects, dirs: dirs, bridge: b}
+	return &bundleEnv{svc: svc, db: db, admin: admin, objects: objects, dirs: dirs, bridge: b}
 }
 
 // git runs git in dir with a fixed, host-independent environment.
@@ -429,8 +430,9 @@ func TestBundleHumOnlyRepo(t *testing.T) {
 	}
 }
 
-// An imported repo whose remote does not have the imported history is
-// refused, not bundled without it.
+// An imported repo with no remote to fetch the imported history from, or a
+// remote that does not have it, is refused, not bundled without it; with only
+// the import's remote_url recorded, that is where the history comes from.
 func TestBundleRemoteWithoutHistory(t *testing.T) {
 	e := newBundleEnv(t)
 	ctx := context.Background()
