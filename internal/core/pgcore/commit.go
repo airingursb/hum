@@ -300,9 +300,13 @@ func (s *Service) openCommitDraft(ctx context.Context, c core.Caller, req core.C
 	if ticket == "" {
 		ticket = req.Ticket
 	}
-	var commitScope []byte
+	// Without an idempotency record (core called directly; the API always
+	// has one) nobody can resume the commit by key, so the draft is never
+	// in flight: no commit_scope and no commit_request, and it is its
+	// owner's to write like any draft if the commit stops half-way (D45).
+	var commitScope, commitReq []byte
 	if req.Idem != nil && len(req.Idem.ScopeHash) > 0 {
-		commitScope = req.Idem.ScopeHash
+		commitScope, commitReq = req.Idem.ScopeHash, reqHash
 	}
 	// The title is the message's first line, cut to a draft title's 200
 	// characters; the changeset gets the whole message.
@@ -337,7 +341,7 @@ func (s *Service) openCommitDraft(ctx context.Context, c core.Caller, req core.C
 		    agent_session, agent_runtime, agent_model, ticket, last_active_at, expires_at, created_at, updated_at, kind, commit_scope, commit_request)
 		  VALUES ($1, $13, $2, $3, 0, 1, $4, $5, $6, $7, $8, $9, $10, $11, $12, $11, $11, 2, $14, $15)`,
 			id, base, from, nullStr(title), c.Principal, c.KeyID, nullStr(c.AgentSession), nullStr(c.AgentRuntime),
-			nullStr(c.AgentModel), nullStr(ticket), now, now.Add(core.DraftTTL), mainRefID, commitScope, reqHash); err != nil {
+			nullStr(c.AgentModel), nullStr(ticket), now, now.Add(core.DraftTTL), mainRefID, commitScope, commitReq); err != nil {
 			if isUniqueViolation(err) {
 				return errCommitRace
 			}
