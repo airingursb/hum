@@ -2,7 +2,7 @@
 
 **hum = Hosted Unified Mainline**（托管统一主线）。给 agent 用的版本化文件库，代码和文档都能放。
 
-> **这个仓目前以 GitHub 为准**（2026-12-20 起）：照常在 GitHub 上开 PR、评审、合入。hum 服务器上的 `/hum/` 是从 GitHub 导入的副本，用来试用和演示，不往回导出。12-19 曾切到以 hum 为源头（#33），之后改回。
+> **这个仓目前以 GitHub 为准**（2026-12-20 起）：照常在 GitHub 上开 PR、评审、合入。hum 服务器上的 `/hum/` 是从 GitHub 导入的副本，用来试用和演示，不往回导出。12-19 曾切到以 hum 为源头（#33），之后改回。agent 怎么用 hum 见 [docs/agents.md](./docs/agents.md)。
 
 - 内容只在服务端放一份，不用整仓克隆，按路径和版本读。
 - 人和很多 agent 同时往里写：每人开一份「草稿」，合入时只在主线上做一次比较并交换，不抢整仓锁；冲突返回结构化结果，agent 能自己处理。
@@ -44,7 +44,8 @@ hum/
     ├── design/               设计稿，一节一个文件
     ├── DECISIONS.md        ✓ 已定和待定的取舍
     ├── errors.md           ✓ 错误码全表
-    └── acceptance.md       ✓ v0.1 验收清单对到哪些接口和表
+    ├── acceptance.md       ✓ v0.1 验收清单对到哪些接口和表
+    └── agents.md           ✓ agent 怎么用 hum（MCP 和命令行，基线、冲突、写回）
 ```
 
 `internal/core` 里各文件：

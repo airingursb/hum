@@ -121,7 +121,7 @@ type Server struct {
 	keyOrder  []string
 
 	// NoAdmin makes admin routes (repos create, imports, exports,
-	// webhooks, audit) answer 403 OP_FORBIDDEN, as for a key without admin.
+	// webhooks, audit, retention admin) answer 403 OP_FORBIDDEN, as for a key without admin.
 	NoAdmin bool
 	// JobFailure, when set, makes every import and export job end failed
 	// with this code.
@@ -135,6 +135,14 @@ type Server struct {
 	events    []map[string]any
 	hooks     map[string]map[string]any
 	hookOrder []string
+
+	retentionOn bool                     // GET /admin/retention "enabled"
+	holds       map[string]retentionHold // repo name -> hold
+	pruned      map[string][]prunedRange // path -> pruned ranges (PruneHistory)
+	// staged is each draft's upload area: draft id -> blob -> content.
+	staged map[string]map[string]string
+	// blobRule is which content counts as available to a draft.
+	blobRule BlobRule
 }
 
 // New starts a fake humd with the given files on main at seq 1.
@@ -154,6 +162,7 @@ func New(files map[string]string) *Server {
 		gitMap:    map[string]int64{},
 		jobs:      map[string]*job{},
 		hooks:     map[string]map[string]any{},
+		staged:    map[string]map[string]string{},
 	}
 	s.addRepo("hum", "")
 	for p, c := range files {
@@ -286,7 +295,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Read-only POSTs take no Idempotency-Key (9.6).
-	write := (r.Method == http.MethodPost && path != "/files:batchGet" && path != "/audit:verify") ||
+	write := (r.Method == http.MethodPost && path != "/files:batchGet" && path != "/audit:verify" &&
+		!strings.HasSuffix(path, "/uploads:check")) ||
 		r.Method == http.MethodDelete
 	var idemID string
 	if write {
@@ -379,6 +389,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.writeError(w, 403, apierr.OpForbidden, "the key has no admin", []string{"hum key show"})
 	case r.Method == "POST" && path == "/repos":
 		s.createRepo(w, body)
+	case (r.Method == "GET" && path == "/admin/retention") ||
+		(r.Method == "POST" && (path == "/admin/retention:hold" || path == "/admin/retention:release")):
+		s.retentionAdmin(w, r, path, body)
 	case r.Method == "POST" && (path == "/imports" || path == "/exports"):
 		s.startJob(w, strings.TrimSuffix(strings.TrimPrefix(path, "/"), "s"), body)
 	case r.Method == "GET" && (strings.HasPrefix(path, "/imports/") || strings.HasPrefix(path, "/exports/")):
@@ -409,6 +422,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 			s.rebase(w, d, body)
 		case r.Method == "POST" && action == "resolve":
 			s.resolve(w, d, body)
+		case r.Method == "POST" && action == "uploads:check":
+			s.checkUploads(w, d, body)
+		case r.Method == "PUT" && strings.HasPrefix(action, "uploads/"):
+			s.upload(w, r, d, strings.TrimPrefix(action, "uploads/"), body)
 		case r.Method == "POST" && action == "changes":
 			s.changes(w, d, body)
 		case r.Method == "POST" && action == "merge":
@@ -484,6 +501,9 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 	view, d, err := s.view(ref)
 	if err != nil {
 		s.writeError(w, 400, apierr.InvalidArgument, err.Error(), nil)
+		return
+	}
+	if s.prunedRead(w, path, ref) {
 		return
 	}
 	if _, ok := view[path]; !ok {
@@ -636,6 +656,7 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 			Op         string  `json:"op"`
 			BaseBlob   *string `json:"base_blob"`
 			ContentB64 *string `json:"content_b64"`
+			NewBlob    string  `json:"new_blob"`
 			CopyFrom   *struct {
 				Path    string `json:"path"`
 				Version string `json:"version"`
@@ -714,6 +735,17 @@ func (s *Server) changes(w http.ResponseWriter, d *draft, body []byte) {
 			data, ok := src[c.CopyFrom.Path]
 			if !ok {
 				s.writeError(w, 404, apierr.NotFound, "copy source "+c.CopyFrom.Path+" not found at "+c.CopyFrom.Version, nil)
+				return
+			}
+			contents[i] = data
+			continue
+		}
+		if c.NewBlob != "" {
+			data, ok := s.blobContent(d, c.NewBlob, false)
+			if !ok {
+				s.writeErrorDetails(w, 422, apierr.BlobMissing, "content "+c.NewBlob+" was not uploaded to this draft",
+					[]string{"hum write " + c.Path + " --draft " + d.id},
+					map[string]any{"missing": []any{map[string]any{"path": c.Path, "sha256": c.NewBlob}}})
 				return
 			}
 			contents[i] = data
@@ -905,6 +937,9 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	if len(entries) == 0 {
 		s.writeError(w, 404, apierr.NotFound, path+" has no history", []string{"hum ls " + parent(path)})
 		return
+	}
+	if r.URL.Query().Get("expand") != "true" {
+		entries = s.foldPruned(path, entries)
 	}
 	writeJSON(w, 200, map[string]any{"path": path, "entries": entries, "next_cursor": nil})
 }
