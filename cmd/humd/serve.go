@@ -21,6 +21,7 @@ import (
 	"github.com/airingursb/hum/internal/core/pgcore"
 	"github.com/airingursb/hum/internal/merge"
 	"github.com/airingursb/hum/internal/store"
+	"github.com/airingursb/hum/internal/webui"
 )
 
 // objectsPath is where local-directory objects are served for signed URLs.
@@ -149,7 +150,12 @@ func retentionConfig(r RetentionEnv) *pgcore.RetentionConfig {
 func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, objHandler http.Handler,
 	svc core.Drafts, pool *pgxpool.Pool, feat *features) error {
 	mux := http.NewServeMux()
-	mux.Handle("/", apiHandler)
+	// The API owns /api/, the health checks and its own 404s there; every
+	// other path is the browser UI (internal/webui).
+	mux.Handle("/api/", apiHandler)
+	mux.Handle("/healthz", apiHandler)
+	mux.Handle("/readyz", apiHandler)
+	mux.Handle("/", webui.Handler())
 	if objHandler != nil {
 		mux.Handle(objectsPath, http.StripPrefix(objectsPath[:len(objectsPath)-1], objHandler))
 	}

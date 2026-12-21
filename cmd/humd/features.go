@@ -34,6 +34,10 @@ type features struct {
 	runner     *gitbridge.Runner  // git jobs
 	jobsAPI    gitbridge.APIJobs  // POST /imports, /exports
 	retention  *retentionLoop     // nil unless HUM_RETENTION=on
+	// policy is what eventsAPI and the dispatcher filter by (levels, agent
+	// conditions). Core is built after them, so addGit sets it; until then
+	// every event read or delivery fails closed.
+	policy *store.LatePolicy
 }
 
 // noSecrets refuses to seal webhook secrets when there is no master key; the
@@ -46,10 +50,11 @@ func (noSecrets) Seal([]byte) ([]byte, error) { return nil, errNoMasterKey }
 func (noSecrets) Open([]byte) ([]byte, error) { return nil, errNoMasterKey }
 
 // newEvents builds the event pull API and, with a master key, the webhook
-// dispatcher. Both filter every event by the reading key's current paths
-// (store.KeyAccess, D38).
+// dispatcher. Both filter every event by the reading key's current paths,
+// level and agent condition (store.KeyAccess, D38), with the policy core
+// gives once addGit has set it.
 func newEvents(cfg Config, pool *pgxpool.Pool, ids core.IDs, log *slog.Logger) (*features, error) {
-	f := &features{}
+	f := &features{policy: &store.LatePolicy{}}
 	es := store.NewEventStore(pool)
 	var secrets store.SecretBox = noSecrets{}
 	if cfg.MasterKey != nil {
@@ -60,7 +65,7 @@ func newEvents(cfg Config, pool *pgxpool.Pool, ids core.IDs, log *slog.Logger) (
 		secrets = box
 		f.webhooks = true
 		f.dispatcher, err = events.New(events.Config{
-			Store: es, OpenSecret: box.Open, Access: store.NewKeyAccess(pool),
+			Store: es, OpenSecret: box.Open, Access: store.NewKeyAccess(pool, store.WithPolicy(f.policy), store.WithLogger(log)),
 			UserAgent: "humd/" + version, Logger: log,
 			AllowHTTP: cfg.WebhookAllowHTTP, AllowInternal: cfg.WebhookAllowInternal,
 		})
@@ -72,7 +77,8 @@ func newEvents(cfg Config, pool *pgxpool.Pool, ids core.IDs, log *slog.Logger) (
 		log.Warn("HUM_MASTER_KEY not set: webhooks are off (GET /events still works)")
 	}
 	var err error
-	f.eventsAPI, err = store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: secrets, IDs: ids, AllowHTTP: cfg.WebhookAllowHTTP})
+	f.eventsAPI, err = store.NewEventsAPI(store.EventsAPIConfig{Store: es, Secrets: secrets, IDs: ids, AllowHTTP: cfg.WebhookAllowHTTP,
+		Policy: f.policy, Logger: log})
 	if err != nil {
 		return nil, err
 	}
@@ -82,8 +88,11 @@ func newEvents(cfg Config, pool *pgxpool.Pool, ids core.IDs, log *slog.Logger) (
 
 // addGit builds the git bridge and its job runner on top of core. It
 // creates the work directory now, so a bad HUM_GIT_WORKDIR stops humd at
-// startup instead of failing every import and export later.
+// startup instead of failing every import and export later. It is also
+// where features first get core, so it points the event filter's policy at
+// svc (core.Service is a core.PolicyReader).
 func (f *features) addGit(cfg Config, pool *pgxpool.Pool, svc core.Service, ids core.IDs) error {
+	f.policy.Set(svc)
 	if cfg.Git.WorkDir != "" {
 		if err := os.MkdirAll(cfg.Git.WorkDir, 0o700); err != nil {
 			return fmt.Errorf("HUM_GIT_WORKDIR: %w", err)

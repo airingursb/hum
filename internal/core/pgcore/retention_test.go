@@ -673,7 +673,7 @@ func TestRetentionReclaim(t *testing.T) {
 		t.Fatalf("prune %+v", rep)
 	}
 	content := func(i int) string { return fmt.Sprintf("/kb/state/a.json v%d\n", i) }
-	key := func(i int) string { return blobKey(h(content(i)), blobLevel, 0) }
+	key := func(i int) string { return blobKey(h(content(i)), int16(core.DefaultLevelConfig().Default), 0) }
 	// new references before reclaim: v1 on another path, v2 in an open draft
 	e.upsert("/kb/copy.txt", content(1))
 	d := e.open(e.admin, "holds v2")
