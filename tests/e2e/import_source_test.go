@@ -10,7 +10,8 @@ import (
 )
 
 // Exercise source selection with real git repositories, including a shallow
-// clone whose missing history must not be reported as hum's full history.
+// clone whose missing history must not be reported as hum's full history:
+// a fallback source leaves row 3 partial.
 func TestRow03ImportSource(t *testing.T) {
 	source := makeGitRepo(&R{T: t})
 	for _, tc := range []struct {
@@ -48,6 +49,12 @@ func TestRow03ImportSource(t *testing.T) {
 			}
 			if !strings.Contains(strings.Join(r.notes, "\n"), tc.note) {
 				t.Fatalf("notes %v do not explain source selection: want %q", r.notes, tc.note)
+			}
+			// A fallback still runs the row, but 19.7 row 3 asks for hum's
+			// whole history: the row must end partial, not ok.
+			fallback := tc.name == "shallow" || tc.name == "non-git"
+			if fallback != (len(r.gaps) > 0) {
+				t.Fatalf("gaps %v: a fallback source must record a gap, a full or chosen source none", r.gaps)
 			}
 		})
 	}

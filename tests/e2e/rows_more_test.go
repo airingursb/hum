@@ -82,7 +82,6 @@ func TestRow03Import(t *testing.T) {
 	}
 	r.ok("POST /imports job %s succeeded: %d commits imported, as many as git rev-list --first-parent, 0 tree mismatches, %d files verified by the server; the same Idempotency-Key replays the job",
 		job.JobID, res.CommitsImported, res.FilesVerified)
-	r.ok("all %d reachable git commits accounted for: %d first-parent changesets + %d side commits mapped", total, len(shas), *res.SideCommitsMapped)
 
 	// Read back: the first commit in full, then for every later first-parent
 	// commit only the paths git reports changed against the previous one
@@ -91,6 +90,7 @@ func TestRow03Import(t *testing.T) {
 	// git cat-file --batch.
 	key := E.writerKey(r, repo)
 	c := E.client(key)
+	row3Resolve(r, c, repo, src, head, shas, total, *res.SideCommitsMapped)
 	blobs := openGitBlobs(r, src)
 	defer blobs.close()
 	readbackStarted := time.Now()
@@ -130,6 +130,59 @@ func TestRow03Import(t *testing.T) {
 		len(shas)-1, reads, deleted, headFiles, head)
 	r.note("file readback took %s; row 3 completed in %s", time.Since(readbackStarted).Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
 	r.finish()
+}
+
+// row3Resolve asks GET /resolve for every commit reachable from head, so
+// the commit count is checked against the git_map rows hum stored, not
+// against the importer's own count. A first-parent commit maps one to one,
+// with seq strictly increasing along the chain; a side commit maps
+// side_merge to the changeset of the first-parent merge that brought it in,
+// the commits git rev-list <other parents> ^<first parent> lists for it.
+func row3Resolve(r *R, c *client.Client, repo, src, head string, shas []string, total, sideMapped int) {
+	r.Helper()
+	started := time.Now()
+	resolve := func(sha string) *client.GitResolution {
+		r.Helper()
+		ctx, cancel := ctxT()
+		defer cancel()
+		g, err := c.ResolveGit(ctx, repo, sha)
+		if err != nil {
+			r.Fatalf("GET /resolve %s in %s: %v", sha[:12], repo, err)
+		}
+		return g
+	}
+	seqs := make(map[string]int64, len(shas))
+	var prev int64
+	for _, sha := range shas {
+		g := resolve(sha)
+		if g.Relation != "one_to_one" || g.Seq <= prev {
+			r.Fatalf("GET /resolve %s: relation %q seq %d, want one_to_one with seq above %d (the previous first-parent commit): %s", sha[:12], g.Relation, g.Seq, prev, g.Raw)
+		}
+		prev = g.Seq
+		seqs[sha] = g.Seq
+	}
+	side := 0
+	for _, line := range strings.Split(strings.TrimSpace(git(r, src, "log", "--first-parent", "--format=%H %P", head)), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue // not a merge
+		}
+		merge, parents := f[0], f[1:]
+		args := append([]string{"rev-list"}, parents[1:]...)
+		args = append(args, "^"+parents[0], "--")
+		for _, sha := range gitLines(r, src, args...) {
+			g := resolve(sha)
+			if g.Relation != "side_merge" || g.Seq != seqs[merge] {
+				r.Fatalf("GET /resolve %s: relation %q seq %d, want side_merge at seq %d, the changeset of merge %s: %s", sha[:12], g.Relation, g.Seq, seqs[merge], merge[:12], g.Raw)
+			}
+			side++
+		}
+	}
+	if side != sideMapped || len(shas)+side != total {
+		r.Fatalf("GET /resolve found %d first-parent + %d side commits, git rev-list --count is %d and the import reported %d side commits", len(shas), side, total, sideMapped)
+	}
+	r.ok("all %d reachable git commits resolve through GET /resolve: %d first-parent commits one_to_one with increasing seq, %d side commits side_merge to the changeset of the merge that brought them in (%s)",
+		total, len(shas), side, time.Since(started).Round(time.Millisecond))
 }
 
 // readGone checks that path does not exist at ref: GET /files answers 200
@@ -231,9 +284,11 @@ func row3ImportSource(r *R, root string) string {
 		return root
 	}
 	if err == nil && strings.TrimSpace(string(out)) == "true" {
-		r.note("module checkout is shallow: falling back to a generated 4-commit repo; hum's full history is not verified")
+		r.note("module checkout is shallow: falling back to a generated 4-commit repo")
+		r.gap("hum's own repository with its whole history: the checkout is shallow (check out with fetch-depth 0, or set HUM_E2E_IMPORT_REPO)")
 	} else {
-		r.note("module root is not an available git repository: falling back to a generated 4-commit repo; hum's full history is not verified")
+		r.note("module root is not an available git repository: falling back to a generated 4-commit repo")
+		r.gap("hum's own repository with its whole history: the module root is not a git repository (set HUM_E2E_IMPORT_REPO to a full clone)")
 	}
 	return makeGitRepo(r)
 }
