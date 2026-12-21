@@ -76,9 +76,10 @@ func (s *Service) levelDef(l core.Level) (core.LevelDef, bool) {
 }
 
 // pathLevels is the level of each path under the current policy (13.4):
-// the level its content is archived at.
-func (s *Service) pathLevels(ctx context.Context, paths []string) ([]core.Level, error) {
-	snap, err := s.Policy(ctx)
+// the level its content is archived at. tx is the caller's transaction, or
+// s.pool outside one.
+func (s *Service) pathLevels(ctx context.Context, tx q, paths []string) ([]core.Level, error) {
+	snap, err := s.policyOn(ctx, tx)
 	if err != nil {
 		return nil, err
 	}

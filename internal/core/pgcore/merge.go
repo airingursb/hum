@@ -135,7 +135,7 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 			}
 			return conflict(core.ConflictBothModified, hunks, allTakes())
 		}
-		lv, err := s.pathLevels(ctx, []string{d.path})
+		lv, err := s.pathLevels(ctx, s.pool, []string{d.path})
 		if err != nil {
 			return d, err
 		}
@@ -496,7 +496,7 @@ func (s *Service) archiveOverlay(ctx context.Context, ov []overlayRow) error {
 	if len(paths) == 0 {
 		return nil
 	}
-	levels, err := s.pathLevels(ctx, paths)
+	levels, err := s.pathLevels(ctx, s.pool, paths)
 	if err != nil {
 		return err
 	}
@@ -1157,7 +1157,7 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 		return res, err
 	}
 	// Content is archived at the level of its path (13.4, 4.3 of #130).
-	levels, err := s.pathLevels(ctx, paths)
+	levels, err := s.pathLevels(ctx, s.pool, paths)
 	if err != nil {
 		return res, err
 	}

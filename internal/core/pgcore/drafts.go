@@ -275,6 +275,10 @@ func (s *Service) visibleDraft(ctx context.Context, tx q, c core.Caller, id stri
 	return d, nil
 }
 
+// maxDraftScanBatches caps the batches of limit+1 drafts ListDrafts reads
+// to fill one page past hidden drafts.
+const maxDraftScanBatches = 10
+
 func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDraftsRequest) (core.DraftPage, error) {
 	var page core.DraftPage
 	if err := needRead(c); err != nil {
@@ -292,13 +296,18 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 		}
 	}
 	limit := clampLimit(req.Page.Limit)
-	args := []any{owner, states, limit + 1}
 	sql := `SELECT ` + draftColumns + ` FROM drafts d WHERE d.owner = $1 AND d.state = ANY($2)`
+	args := []any{owner, states, limit + 1}
 	if req.Prefix != "" {
 		args = append(args, likePrefix(req.Prefix))
 		sql += ` AND (EXISTS (SELECT 1 FROM draft_scopes s WHERE s.draft_id = d.draft_id AND s.prefix LIKE $4)
 		   OR EXISTS (SELECT 1 FROM draft_files f JOIN paths p ON p.path_id = f.path_id WHERE f.draft_id = d.draft_id AND p.path LIKE $4))`
 	}
+	n := len(args) + 2
+	sql += fmt.Sprintf(` AND ($%d::timestamptz IS NULL OR (d.last_active_at, d.draft_id) < ($%d, $%d::text))`, n-1, n-1, n)
+	sql += ` ORDER BY d.last_active_at DESC, d.draft_id DESC LIMIT $3`
+	var afterAt *time.Time
+	var afterID string
 	if req.Page.Cursor != "" {
 		raw, err := base64.RawURLEncoding.DecodeString(req.Page.Cursor)
 		parts := strings.SplitN(string(raw), "|", 2)
@@ -309,42 +318,75 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 		if err != nil {
 			return page, cerr(apierr.InvalidArgument, "bad cursor")
 		}
-		args = append(args, time.UnixMicro(us).UTC(), parts[1])
-		n := len(args)
-		sql += fmt.Sprintf(` AND (d.last_active_at, d.draft_id) < ($%d, $%d)`, n-1, n)
+		t := time.UnixMicro(us).UTC()
+		afterAt, afterID = &t, parts[1]
 	}
-	sql += ` ORDER BY d.last_active_at DESC, d.draft_id DESC LIMIT $3`
-	rows, err := s.pool.Query(ctx, sql, args...)
+	// Drafts the caller may not see (canSeeDraft: paths, level, agent
+	// condition) are skipped while the page is filled, so a page is short
+	// only at the end of the list and the page size says nothing about
+	// hidden drafts. The cursor is the last draft returned; the next page
+	// skips the hidden ones after it again. At most maxDraftScanBatches
+	// batches are read per call, so many hidden drafts cost bounded time
+	// (and their number does not show in it): past that, the page returns
+	// what it has, with a cursor after the last draft read.
+	ra, err := s.readAuth(ctx, c)
 	if err != nil {
-		return page, internal(err, "list drafts")
+		return page, err
 	}
-	var ds []draftRow
-	for rows.Next() {
-		d, err := scanDraft(rows)
+	var visible []draftRow
+	var scanned *draftRow
+	for batch := 1; len(visible) <= limit; batch++ {
+		rows, err := s.pool.Query(ctx, sql, append(args, afterAt, afterID)...)
 		if err != nil {
-			rows.Close()
-			return page, internal(err, "scan draft")
+			return page, internal(err, "list drafts")
 		}
-		ds = append(ds, d)
+		var ds []draftRow
+		for rows.Next() {
+			d, err := scanDraft(rows)
+			if err != nil {
+				rows.Close()
+				return page, internal(err, "scan draft")
+			}
+			ds = append(ds, d)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return page, internal(err, "list drafts")
+		}
+		for _, d := range ds {
+			ok, err := s.canSeeDraftWith(ctx, s.pool, c, &ra, d)
+			if err != nil {
+				return page, err
+			}
+			if ok {
+				if visible = append(visible, d); len(visible) > limit {
+					break
+				}
+			}
+		}
+		if len(ds) <= limit {
+			break // the list is exhausted
+		}
+		last := ds[len(ds)-1]
+		t := last.lastActive
+		afterAt, afterID = &t, last.id
+		if batch >= maxDraftScanBatches && len(visible) <= limit {
+			scanned = &last
+			break
+		}
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return page, internal(err, "list drafts")
+	cursor := func(d draftRow) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(d.lastActive.UnixMicro(), 10) + "|" + d.id))
 	}
-	if len(ds) > limit {
-		ds = ds[:limit]
-		last := ds[limit-1]
-		page.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(last.lastActive.UnixMicro(), 10) + "|" + last.id))
+	switch {
+	case len(visible) > limit:
+		visible = visible[:limit]
+		page.NextCursor = cursor(visible[limit-1])
+	case scanned != nil:
+		page.NextCursor = cursor(*scanned)
 	}
 	page.Drafts = []core.Draft{}
-	for _, d := range ds {
-		ok, err := s.canSeeDraft(ctx, s.pool, c, d)
-		if err != nil {
-			return page, err
-		}
-		if !ok {
-			continue
-		}
+	for _, d := range visible {
 		cd, err := s.toDraft(ctx, s.pool, d, false)
 		if err != nil {
 			return page, err
@@ -392,7 +434,11 @@ func (s *Service) DraftDiff(ctx context.Context, c core.Caller, req core.DraftDi
 		from = &view{rv: core.ResolvedVersion{Requested: "base", Kind: core.VersionRefSeq, Ref: ref, RefID: d.refID, Seq: to.rv.Seq}}
 	}
 	res.From, res.To = from.rv, to.rv
-	res.Entries, err = s.diffViews(ctx, c, from, to, "/")
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return res, err
+	}
+	res.Entries, err = s.diffViews(ctx, ra, from, to, "/")
 	return res, err
 }
 
@@ -742,7 +788,7 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	// reuses the source's hash and is archived at this path's level only by
 	// that merge; until then a read of the draft falls back to the
 	// source's copy (blobMetasAt).
-	levels, err := s.pathLevels(ctx, paths)
+	levels, err := s.pathLevels(ctx, s.pool, paths)
 	if err != nil {
 		return res, err
 	}
@@ -960,6 +1006,21 @@ func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.
 	}
 	if d := auth.CheckPaths(scopeOf(c), auth.OpRead, p); d != nil {
 		return fileState{}, denied(d)
+	}
+	// The source is read like GET /files (D43, #118 4.5): on a concealed
+	// level it is answered exactly like a missing path and nothing about it
+	// is looked up; on another level the write fails with 403 and the
+	// levels. Without this a copy would both reveal that a hidden path
+	// exists and carry its content into a path the caller can read.
+	ra, err := s.readAuthOn(ctx, tx, c)
+	if err != nil {
+		return fileState{}, err
+	}
+	if d := ra.file(p); !d.OK {
+		if d.Conceal {
+			return fileState{}, cerrf(apierr.NotFound, "copy source %s not found", p)
+		}
+		return fileState{}, ra.deny(p, d)
 	}
 	v, err := s.openView(ctx, tx, c, src.Version)
 	if err != nil {
