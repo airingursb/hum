@@ -42,7 +42,9 @@ func TestListTreePagesMatchFullListing(t *testing.T) {
 			version := fmt.Sprintf("main@%d", seq)
 			v, err := e.svc.openView(e.ctx, e.svc.pool, who.c, version)
 			must(t, err)
-			want, err := e.svc.listDir(e.ctx, who.c, v, "/kb/d/", 1)
+			ra, err := e.svc.readAuth(e.ctx, who.c)
+			must(t, err)
+			want, err := e.svc.listDir(e.ctx, ra, v, "/kb/d/", 1)
 			must(t, err)
 			for _, limit := range []int{1, 2, 3, 7, 100} {
 				var got []core.TreeEntry
