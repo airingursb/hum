@@ -70,35 +70,51 @@ CREATE INDEX keys_expiry    ON access_keys (expires_at) WHERE revoked_at IS NULL
 
 ## 13.2 权限规则怎么写
 
-v0.1 的权限只有一层：钥匙上的路径范围和操作。以后加第二层：**每个顶层目录一份 `.hum/policy.yaml`**，按组、按人、按应用给权限。规则文件跟着版本走，改它本身要管理员批（第十四节的评审规则里，这个文件固定要求管理员批准）。合入时在同一个事务里把它编译进 `acl_rules` 表（v0.1 不建，见 docs/DECISIONS.md 的 D25）。
+v0.1 的权限只有一层：钥匙上的路径范围和操作。v0.2 加第二层：**每个仓一份 `/<仓>/.hum/policy.yaml`**，给目录标保密级别（13.4）和 agent 读的条件。规则文件跟着版本走，改了编译结果的合入要带 `admin` 的钥匙（以后有了评审规则，改成这个文件固定要求管理员批准）。合入时在同一个事务里把它编译进 `policy_sets`、`policy_rules` 两张表（`migrations/0004_levels.sql`）。
+
+v0.2 不做按组、按人、按应用的读写名单（`read:`、`write:`、`group:`）：组从哪里来（13.1）还没定。「受限目录只给谁读」用钥匙表达：签发方给那把钥匙 `max_level` 到受限一档，路径范围只盖那几个目录。所以表叫 `policy_rules`，没有主体和权限位两列；以后要按主体给权限，再加表（docs/DECISIONS.md 的 D43）。
 
 ```yaml
-# /team-notes/.hum/policy.yaml (example, group names are placeholders)
-classification: restricted
+# /team-notes/.hum/policy.yaml (example)
+classification: internal          # repo default; omitted = deployment default
 rules:
-  - prefix: "/"
-    read:  ["group:core-team"]
-    write: ["group:core-team", "app:notes-writer"]
-    agent_read: labels           # agents may read only with a matching key label
+  - prefix: /team-notes/meetings/ # absolute, a directory under this repo
+    classification: restricted
+    agent_read: labels            # agents may read only with a matching key label
     agent_read_labels: { account: compliant }
-  - prefix: "/meetings/"
-    read:  ["group:core-team"]
-    agent_read: deny             # no agent may read meeting transcripts
+  - prefix: /team-notes/meetings/public-notes/
+    agent_read: allow             # level inherited (restricted)
+  - prefix: /team-notes/drafts/
+    agent_read: deny              # no agent may read these
 ```
 
+- 规则的 `prefix` 和表里一样写绝对路径（`/<仓>/meetings/`），以 `/` 结尾，必须在这个仓下面；同一份文件里前缀不能重复。
+- 一个路径的级别取前缀最长、写了 `classification` 的那条规则；都没写就是仓的 `classification`；再没有就是部署配置里的默认级别。agent 条件同理：取前缀最长、写了 `agent_read` 的那条，都没写就是允许；没写的规则在表里存 0（继承），不存成允许，否则只改级别的子目录会放开上级的 `deny`（D43）。
+- 子目录的级别不能比上级低，否则解析报错（400 `INVALID_ARGUMENT`，`ConfigInvalidDetails`）：子路径里带着上级目录的名字，低级别的子路径会把受限目录的名字带出去。
+- 级别名必须是部署配置里有的；`agent_read: labels` 必须带 `agent_read_labels`。
+- v0.2 只支持目录前缀，不支持 `*`。
+- 规则文件自己会写出受限目录的名字，所以 `.hum/policy.yaml`（和 `.hum/merge.yaml`）的级别按文件里出现的最高级别算，读不到那一档的人看不到这两个文件。
+
 ```sql
-CREATE TABLE acl_rules (
-  rule_id        bigint   PRIMARY KEY,
-  prefix         text     NOT NULL,   -- '/team-notes/meetings/', may contain '*' per segment
-  classification smallint,            -- level 0/1/2 (13.4); NULL = inherit from nearest parent
-  principal      text     NOT NULL,   -- 'group:..' / 'user:..' / 'app:..'
-  perms          smallint NOT NULL,   -- bits: read / write / review / admin
-  agent_read     smallint NOT NULL,   -- 1 allow 2 only-with-labels 3 deny
-  agent_labels   jsonb,               -- required key labels when agent_read = 2
-  deny           boolean  NOT NULL DEFAULT false,
-  source_seq     bigint   NOT NULL    -- main@N whose policy file produced this row
+-- migrations/0004_levels.sql (abridged)
+CREATE TABLE policy_sets (               -- one row per merge that changes the compiled policy
+  repo_id smallint, source_seq bigint, default_level smallint, rule_count int, file_sha256 bytea, created_at timestamptz,
+  PRIMARY KEY (repo_id, source_seq)
 );
+CREATE TABLE policy_rules (
+  repo_id      smallint NOT NULL,
+  source_seq   bigint   NOT NULL,        -- policy_sets.source_seq
+  ord          int      NOT NULL,
+  prefix       text     NOT NULL,        -- absolute, ends with '/', e.g. '/team-notes/meetings/'
+  level        smallint,                 -- NULL = inherit
+  agent_read   smallint NOT NULL DEFAULT 0, -- 0 inherit 1 allow 2 only-with-labels 3 deny
+  agent_labels jsonb,                    -- required key labels when agent_read = 2
+  PRIMARY KEY (repo_id, source_seq, ord)
+);
+CREATE TABLE policy_head (one boolean PRIMARY KEY, version bigint NOT NULL, updated_at timestamptz NOT NULL);
 ```
+
+判定只用每个仓 `source_seq` 最大的那一组；老的几组留着查审计、算「哪些前缀的级别变了」。
 
 ## 13.3 判定一步一步怎么走
 
@@ -106,10 +122,10 @@ CREATE TABLE acl_rules (
 |---|---|---|
 | ① 认钥匙 | 按 sha256 查一行 | 没有、撤了、过期了 → 401（`UNAUTHENTICATED` / `KEY_EXPIRED`，见 docs/errors.md），不重试 |
 | ② 定来源 | 人、会话、agent 种类、模型、账号类型、工单全从钥匙取；请求头里自报的一概不用 | — |
-| ③ 钥匙范围 | 路径在钥匙的路径前缀里、操作在钥匙的操作列表里 | 路径不在 → 403 `PATH_FORBIDDEN`；操作不在 → 403 `OP_FORBIDDEN`；有 write 没有 merge 却去合入 → 403 `MERGE_NOT_ALLOWED`。响应里写缺哪一条 |
-| ④ 目录规则（v0.1 之后） | 按**当前**规则做最长前缀匹配，明确拒绝优先；受限级别默认谁都不能读，除非规则明确给了 | 403 |
-| ⑤ agent 读的额外条件 | 钥匙是会话钥匙时，再看命中规则的 `agent_read`：允许 / 只许带指定标签 / 不许 | 403 |
-| ⑥ 放行 | 最终权限 = 钥匙范围 ∩ 这个人（或应用）在规则里的权限 ∩ agent 条件 | — |
+| ③ 钥匙范围 | 路径在钥匙的路径前缀里、操作在钥匙的操作列表里 | 路径不在 → 403 `PATH_FORBIDDEN`，不论路径是什么级别；操作不在 → 403 `OP_FORBIDDEN`；有 write 没有 merge 却去合入 → 403 `MERGE_NOT_ALLOWED`。响应里写缺哪一条 |
+| ④ 级别（v0.2） | 按**当前**规则做最长前缀匹配得到路径的级别，级别不能高于钥匙的 `max_level`。`admin` 不越过级别 | 读：这一档隐藏（`conceal`）→ 当作不存在（404 / `exists: false` / 不列出）；其余 → 403 `PATH_FORBIDDEN`，带 `need_level`、`path_level`。写：一律 403，隐藏的档不带级别 |
+| ⑤ agent 读的额外条件（v0.2） | 钥匙是会话钥匙时，再看命中规则的 `agent_read`：允许 / 只许带指定标签 / 不许。人的钥匙、服务钥匙不看这一步 | 读：这一档隐藏 → 当作不存在（404 / `exists: false` / 不列出）；其余 → 403 `PATH_FORBIDDEN`，**不带** `need_level`、`path_level`（级别够，带了也不说明该改什么）。写：一律 403，不带级别 |
+| ⑥ 放行 | 最终权限 = 钥匙范围 ∩ 级别 ∩ agent 条件 | — |
 
 ```mermaid
 flowchart TD
@@ -117,11 +133,11 @@ flowchart TD
   A --> B["② 定来源：全从钥匙取"]
   B --> C["③ 钥匙范围：路径前缀、操作"]
   C -->|不在范围| X2["403 PATH_FORBIDDEN / OP_FORBIDDEN"]
-  C --> D["④ 目录规则（v0.1 之后）：当前规则、最长前缀、明确拒绝优先"]
-  D -->|规则不给| X3["403"]
+  C --> D["④ 级别（v0.2）：当前规则、最长前缀，路径级别 ≤ max_level"]
+  D -->|级别不够| X3["隐藏的档：404；其余：403"]
   D --> E["⑤ agent 读的额外条件：agent_read"]
-  E -->|不许 / 标签不符| X4["403"]
-  E --> F["⑥ 放行：钥匙范围 ∩ 规则权限 ∩ agent 条件"]
+  E -->|不许 / 标签不符| X4["隐藏的档：404；其余：403"]
+  E --> F["⑥ 放行：钥匙范围 ∩ 级别 ∩ agent 条件"]
 ```
 
 几条细则：
@@ -130,18 +146,20 @@ flowchart TD
 - **列目录时，没权限的子目录直接不出现**，不是报 403。报错就等于告诉对方「这里有个目录」。
 - **内容先授权、再给**：内容按哈希存，要是谁都能按哈希取，就等于绕过了目录权限。所以内容只能通过「路径 + 版本」拿：服务端先确认你能读这个路径、这个路径在这个版本确实是这个哈希，再返回内容或签一个 5 分钟有效的下载地址。客户端缓存里已经有的内容，拿到目录清单里的哈希就能直接用。
 - **写入时每个路径都判一遍**：草稿开的时候声明了路径范围（学 Lit 的「先声明范围」），交改动时超出声明范围（`OUT_OF_DRAFT_SCOPE`）或钥匙范围（`PATH_FORBIDDEN`）的路径整次请求拒掉，不做「部分成功」。
-- **规则怎么刷新**：每个 humd 实例在内存里把规则编译成前缀树；规则文件合入后发 `policy.changed` 事件（第十五节），各实例收到就重编译。实例刚启动、或者漏了事件时，按 `acl_rules` 里最大的 `source_seq` 对一下，落后就重载。
-- **谁能改规则**：`.hum/policy.yaml`、`.hum/review.yaml`、`.hum/merge.yaml` 这几个文件固定要管理员批，agent 的钥匙再宽也不能自己合这类改动。v0.1 还没有评审，只管住 `merge.yaml` 的 `retention:` 段：草稿改了这一段，合入的钥匙必须带 `admin`，否则 403 `OP_FORBIDDEN`（见 docs/DECISIONS.md 的 D30）。
+- **为什么钥匙范围外一律 403**：③ 不过时如果也按级别回 404，只管 `/kb/docs/` 的钥匙去读 `/kb/<猜的名字>/x`，404 就说明猜中了一个受限目录。所以只有钥匙范围盖住、卡在 ④⑤ 的时候才按「不存在」回（D43）。
+- **规则怎么刷新**：每个 humd 实例在内存里把规则编译成前缀树，带上版本号。每个请求先查一次 `policy_head.version`（按主键查一行，可以并进认钥匙那条查询），和内存里的不一样就重载。改了规则的合入在同一个事务里推进 `policy_head`，所以合入一提交，所有实例的下一个请求就按新规则判，没有「别的实例还按旧规则放行」的时间段。合入后照样发 `policy.changed` 事件（第十五节），只用来让实例提前重载，不靠它保证正确。合入预检时记下 `policy_head.version`，事务里发现变了（预检之后有别的合入改了规则）就回 409 `REF_MOVED`，客户端用同一个幂等键重试（D43）。
+- **谁能改规则**：`.hum/policy.yaml`、`.hum/review.yaml`、`.hum/merge.yaml` 这几个文件固定要管理员批，agent 的钥匙再宽也不能自己合这类改动。v0.1 还没有评审，只管住 `merge.yaml` 的 `retention:` 段：草稿改了这一段，合入的钥匙必须带 `admin`，否则 403 `OP_FORBIDDEN`（见 docs/DECISIONS.md 的 D30）。v0.2 起 `policy.yaml` 照这个做：编译后的规则（级别加 agent 条件）和主线上的不一样，合入的钥匙就要带 `admin`；只改格式、编译结果一样的不用。
+- **签钥匙**：子钥匙的 `max_level` 不给时取父钥匙和部署默认值里小的那个；高于父钥匙回 403 `PATH_FORBIDDEN`（`need: issue`、`need_level`）。例外：带 `admin` 的钥匙可以签高于自己级别的钥匙，上限是配置里最高的一档，记审计；不然已有部署（钥匙都是 1）签不出第一把受限钥匙。`admin` 钥匙自己仍按自己的 `max_level` 读。子钥匙的 `labels` 不给就继承，给 `{}` 表示不带，给了就必须是父钥匙 labels 的子集，带 `admin` 的除外，否则 403 `OP_FORBIDDEN`（`need: admin`）：不然任何能签钥匙的都能给子钥匙写上 `account: compliant`，`agent_read: labels` 就不起作用（D43）。
 
 ## 13.4 目录保密级别
 
-hum 用一组通用的级别，默认三档，部署的人可以改名、加档。级别编号存在 `blobs.level`、`acl_rules.classification`、`access_keys.max_level` 里；v0.1 不按级别判，所有内容都按「1 内部」存。
+hum 用一组通用的级别，默认三档，部署的人可以改名、加档：档数、名字、每档是否隐藏（`conceal`，读不到时当作不存在）、归档是否固定耗时（`constant_time_archive`，13.5 第 5 条）、存到哪个桶都写在部署配置 `HUM_LEVELS_FILE` 里，不给就用下表的默认三档。编号一旦用过就不能改、不能删，名字可以改；接口里级别一律是整数，名字从 `GET /levels` 查。级别编号存在 `blobs.level`、`policy_rules.level`、`access_keys.max_level`、`repos.export_max_level` 里。v0.1 不按级别判，所有内容都按「1 内部」存；v0.2 起按级别判（D43），已有的钥匙和内容都是 1，迁移后行为不变。
 
 | 编号 | 级别 | 意思 | 内容存哪（对象存储前缀） | 客户端查重（上传前问「这个哈希你有没有」） |
 |---|---|---|---|---|
 | 0 | 公开 | 谁都能读，包括没登录的（要部署的人打开） | `blobs/l0/…` | 回答真话 |
 | 1 | 内部 | 有权限的人和应用能读 | `blobs/l1/…` | 在同一级别里回答真话 |
-| 2 | 受限 | 默认谁都不能读，规则明确给了才行 | `blobs/l2/…`（建议单独的桶、单独的加密钥匙） | **永远回答「请上传」**，服务端内部照样去重 |
+| 2 | 受限 | 默认谁都不能读：钥匙的 `max_level` 到 2、路径范围盖住才行；读不到时当作不存在 | `blobs/l2/…`（建议单独的桶、单独的加密钥匙） | **永远回答「请上传」**，服务端内部照样去重 |
 
 接入方自己的保密分级怎么对到这三档，由接入方的对接件负责（第 15.10 节）。像「只有用合规账号跑的 agent 才能读」这类要求，写成 `agent_read: labels` 加标签 `account: compliant`（13.2 的例子）。
 
@@ -149,15 +167,19 @@ hum 用一组通用的级别，默认三档，部署的人可以改名、加档�
 
 - 每个路径的级别由策略文件决定（`classification`），没写就继承最近的上级。
 - 同一份内容在不同级别各存一份，**不跨级别去重**（`blobs` 的主键是（sha256, level））；上传前查重也只在同一级别里查。
-- 文件从内部目录挪到受限目录，或者目录级别调高：内容在新级别的前缀下再存一份；后台作业把这个目录历史上所有版本的内容都补存到新级别，补完之前读老版本也按新级别判权限。
+- 文件从内部目录挪到受限目录，或者目录级别调高：内容在新级别的前缀下再存一份；后台作业把这个目录历史上所有版本的内容都补存到新级别，补完之前读老版本也按新级别判权限。作业表是 `reclassify_jobs`，进度看 `GET /admin/reclassifications`；做完发 `reclassify.done` 事件。低级别桶里的旧副本 v0.2 不删，归 v0.3 的垃圾回收（D43）。
+- 对象 key：`blobs/l{级别}/…` 存正式内容；暂存区是 `staging/l{级别}/{草稿}/{上传}`，级别取草稿声明范围里最高的一档（没声明范围、或范围里有隐藏的档，就取最高一档），受限内容上传时不会进低级别的桶。按前缀分到哪个桶由 `internal/store` 决定，核心层不知道有几个桶。
+- `admin` 不越过级别：`admin` 管操作，不管内容级别。管理员要读受限内容，就给自己签一把 `max_level` 到受限的钥匙（13.3「签钥匙」）。
 - 快照包、本机缓存、派生数据（blame、改名识别）都带级别，按请求方权限过滤。快照包按权限分开打，包名里带级别。
 - 级别只能由规则文件定，客户端上传时声明的级别不算数（见 13.5 上传顺序）。
+- **启动检查**：humd 启动时拿级别配置核对库里用到的级别编号，下面任何一处有配置里没有的编号就拒绝启动，日志写明是哪张表、哪个编号：`levels_used`（写进过 `blobs` 的级别）、`access_keys.max_level`、当前生效的策略（每个仓 `source_seq` 最大那一组的 `policy_rules.level` 和 `policy_sets.default_level`）、`repos.export_max_level`。为什么：判定和导出碰到不认识的编号，不知道这一档隐不隐藏、存哪个桶，只能猜；启动时拒掉比运行中猜错安全（D43）。
 
 **遮蔽**（CarterT27/scion 写明自己没做的两处，正好是受限目录的漏洞）：
 
 - 受限目录的名字不能出现在没权限的人看到的上级目录列表里（13.3 已写）。
 - 只改了受限目录的变更集：没权限的人看历史时，说明文字、作者、文件列表都遮掉，只留「main@N：有一次你看不到的改动」。改了多个目录的变更集，只遮掉看不到的那部分文件。
 - 事件（第十五节）按同样的规则过滤：订阅者看不到的路径不出现在载荷里。
+- 接口上怎么落：列目录、批量读、历史、diff、活跃改动、草稿、仓列表、`/resolve`、`/retention`、事件拉取和推送都按 13.3 的判定过滤，读不到的隐藏级别路径和不存在一样。`GET /changesets/{seq}` 一个文件都看不到时回占位（`hidden: true`，只有 `ref`、`seq`、`created_at`）。`GET /refs` 不变：版本号本来就连续可见。
 - 服务端自己的运行日志不记受限目录的原始路径，只记路径的哈希（照 CarterT27/scion 运维文档的做法），目录名不会从日志漏出去；审计库（13.6）记原始路径，但审计库只有管理员能读。
 
 ## 13.5 受限目录防哈希试探
@@ -166,13 +188,13 @@ hum 用一组通用的级别，默认三档，部署的人可以改名、加档�
 
 做法：
 
-1. **受限级别不对客户端查重**：`POST /drafts/{id}/uploads:check` 对受限路径永远回「请上传」。服务端收下以后内部照样去重（同一份内容只存一份），只是不告诉客户端。代价：受限目录里的大文件会被重复上传，流量多一点。
+1. **不对客户端查重**：`POST /drafts/{id}/uploads:check` 只认这个草稿自己传过的内容，别的一律回「请上传」；`new_blob` 也只认这个草稿传过的（各级别都这样，D41）。服务端收下以后内部照样去重（同一份内容只存一份），只是不告诉客户端。代价：库里已有的大文件会被重复上传，流量多一点。
 2. **上传先进草稿自己的暂存区**（`uploads` 表），不进任何级别的正式前缀。每个草稿一个暂存区，草稿之间互相看不到；「这个内容服务端有没有」不跨草稿回答（见 docs/DECISIONS.md 的 D12）。
 3. **交改动时才把内容挂到路径上**，这时才知道级别，再从暂存区归档到对应级别的前缀。这样上传顺序的问题就没有了。
 4. **内容只能经「路径 + 版本」读**（13.3），按哈希直接取内容的接口不存在。
-5. 报错不泄露：上传一份别处已经有的内容，和上传全新内容，返回完全一样。响应耗时会不会因为服务端内部去重而不同、能不能被拿来试探，待确认（可以在受限级别里固定走完整的写入路径来消掉差别）。
+5. 报错不泄露：上传一份别处已经有的内容，和上传全新内容，返回完全一样。耗时：服务端归档时同一级别已有这份内容会跳过拷贝，耗时会不同。v0.2 的做法：级别配置里 `constant_time_archive: true` 的档（默认只有受限一档），归档时已有也照样拷一次，新旧内容走同样的路径（D43）。代价是每个受限文件写入多一次桶内拷贝。
 
-v0.1 只有一个级别，`uploads:check` 照实回答。
+原先打算 v0.1 只有一个级别、`uploads:check` 照实回答；但钥匙按路径限读，同一级别里也有读不到的目录，照实回答会绕过读权（#94），所以 v0.1 起就按第 1 条做（D41）。
 
 ## 13.6 审计：记什么、存哪
 

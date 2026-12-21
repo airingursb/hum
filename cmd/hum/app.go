@@ -208,7 +208,9 @@ var commands = map[string]command{
 	"webhook delete": {"webhook rm", (*app).webhookRm},
 }
 
-// writeCommands send exactly one write and take --idempotency-key.
+// writeCommands send exactly one write and take --idempotency-key. (hum
+// write may post its changes a second time, under client.RetryKey of the
+// key, after uploading content the server said was missing.)
 var writeCommands = map[string]bool{
 	"draft new": true, "draft abandon": true, "abandon": true, "write": true, "submit": true,
 	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,

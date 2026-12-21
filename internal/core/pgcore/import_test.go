@@ -21,7 +21,7 @@ func shaBytes(s string) []byte {
 
 func (e *env) blob(content string) *core.Hash {
 	e.t.Helper()
-	info, err := e.svc.PutBlob(e.ctx, int64(len(content)), strings.NewReader(content))
+	info, err := e.svc.PutBlob(e.ctx, 1, int64(len(content)), strings.NewReader(content))
 	if err != nil {
 		e.t.Fatalf("put blob: %v", err)
 	}
@@ -198,11 +198,11 @@ func TestImportSnapshotToMain(t *testing.T) {
 	a := e.agent("/kb/")
 	e.commit(a, put("/kb/a.md", "other\n"), put("/kb/old.md", "old\n"))
 
-	_, err = e.svc.SnapshotToMain(e.ctx, a, "kb", fakeSHA("c4"))
+	_, err = e.svc.SnapshotToMain(e.ctx, a, "kb", fakeSHA("c4"), core.ImportSource{})
 	wantCode(t, err, apierr.OpForbidden)
-	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"))
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"), core.ImportSource{})
 	wantCode(t, err, apierr.InvalidArgument)
-	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"))
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"), core.ImportSource{})
 	must(t, err)
 	if snap.Ref != "main" || snap.Seq != 2 {
 		t.Fatalf("snapshot %+v", snap)
@@ -261,12 +261,12 @@ func TestImportSnapshotToMain(t *testing.T) {
 		t.Fatalf("resolve head %+v", got)
 	}
 	// idempotent for the same head; a different head is refused
-	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"))
+	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"), core.ImportSource{})
 	must(t, err)
 	if again != snap {
 		t.Fatalf("again %+v", again)
 	}
-	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"))
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
 	wantCode(t, err, apierr.AlreadyExists)
 	// EnsureLegacyRef after the cutover does not freeze again
 	ref, err := e.svc.EnsureLegacyRef(e.ctx, e.admin, "kb")
@@ -278,5 +278,57 @@ func TestImportSnapshotToMain(t *testing.T) {
 	must(t, err)
 	if !rep.OK {
 		t.Fatalf("verify %+v", rep.FirstFailure)
+	}
+}
+
+// Issue #104: SnapshotToMain records the import source in repos.remote_url
+// and default_branch; empty fields never overwrite what is stored.
+func TestSnapshotRecordsImportSource(t *testing.T) {
+	e := newEnv(t)
+	e.importChain()
+	source := func() (string, string) {
+		t.Helper()
+		repos, err := e.svc.ListRepos(e.ctx, e.admin)
+		must(t, err)
+		return repos[0].RemoteURL, repos[0].DefaultBranch
+	}
+
+	// The zero source (the old behaviour) leaves both columns NULL.
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
+	must(t, err)
+	if u, b := source(); u != "" || b != "" {
+		t.Fatalf("no source given, got %q %q", u, b)
+	}
+	// Re-snapshotting the same head returns the existing snapshot and still
+	// records the source.
+	again, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{RemoteURL: "/srv/git/kb.git", SourceBranch: "master"})
+	must(t, err)
+	if again != snap {
+		t.Fatalf("again %+v, want %+v", again, snap)
+	}
+	if u, b := source(); u != "/srv/git/kb.git" || b != "master" {
+		t.Fatalf("recorded %q %q", u, b)
+	}
+	// The zero source keeps the stored values.
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{})
+	must(t, err)
+	if u, b := source(); u != "/srv/git/kb.git" || b != "master" {
+		t.Fatalf("empty source overwrote: %q %q", u, b)
+	}
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{SourceBranch: "trunk"})
+	must(t, err)
+	if u, b := source(); u != "/srv/git/kb.git" || b != "trunk" {
+		t.Fatalf("branch only: %q %q", u, b)
+	}
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c3"), core.ImportSource{RemoteURL: "https://git.example.com/kb.git"})
+	must(t, err)
+	if u, b := source(); u != "https://git.example.com/kb.git" || b != "trunk" {
+		t.Fatalf("url only: %q %q", u, b)
+	}
+	// A refused snapshot writes nothing (same transaction).
+	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c2"), core.ImportSource{RemoteURL: "/elsewhere", SourceBranch: "other"})
+	wantCode(t, err, apierr.AlreadyExists)
+	if u, b := source(); u != "https://git.example.com/kb.git" || b != "trunk" {
+		t.Fatalf("refused snapshot wrote %q %q", u, b)
 	}
 }
