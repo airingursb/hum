@@ -82,14 +82,33 @@ func (c sigCreds) signRequest(req *http.Request, payloadHash string, t time.Time
 // presign returns u with the query-string signature for a GET valid for ttl.
 // Only host is signed, so the URL works from any HTTP client.
 func (c sigCreds) presign(method string, u *url.URL, ttl time.Duration, t time.Time) string {
+	return c.presignHeaders(method, u, ttl, t, nil)
+}
+
+// presignHeaders is presign that also signs the given headers (lower-case
+// names): the client must send them with exactly these values. Part uploads
+// sign content-length so a URL cannot write a part of another length.
+func (c sigCreds) presignHeaders(method string, u *url.URL, ttl time.Duration, t time.Time, hdr map[string]string) string {
 	t = t.UTC()
 	scope := c.scope(t)
+	names := []string{"host"}
+	values := map[string]string{"host": u.Host}
+	for k, v := range hdr {
+		names = append(names, k)
+		values[k] = v
+	}
+	sort.Strings(names)
+	var ch strings.Builder
+	for _, n := range names {
+		ch.WriteString(n + ":" + values[n] + "\n")
+	}
+	signed := strings.Join(names, ";")
 	q := u.Query()
 	q.Set("X-Amz-Algorithm", sigAlgorithm)
 	q.Set("X-Amz-Credential", c.accessKey+"/"+scope)
 	q.Set("X-Amz-Date", t.Format(amzDateFormat))
 	q.Set("X-Amz-Expires", formatSeconds(ttl))
-	q.Set("X-Amz-SignedHeaders", "host")
+	q.Set("X-Amz-SignedHeaders", signed)
 	if c.sessionToken != "" {
 		q.Set("X-Amz-Security-Token", c.sessionToken)
 	}
@@ -97,8 +116,8 @@ func (c sigCreds) presign(method string, u *url.URL, ttl time.Duration, t time.T
 		method,
 		canonicalURI(u),
 		canonicalQuery(q),
-		"host:" + u.Host + "\n",
-		"host",
+		ch.String(),
+		signed,
 		unsignedBody,
 	}, "\n")
 	sig := c.signature(t, scope, canonical)

@@ -34,16 +34,26 @@ type fakeS3 struct {
 	ignoreRange bool
 	// copyErrorIn200 makes CopyObject answer 200 with an <Error> body.
 	copyErrorIn200 bool
+
+	// Multipart uploads (s3multipart_test.go).
+	uploads  map[string]*fakeUpload
+	modified map[string]time.Time
+	nextID   int
+	// minPart, when set, makes Complete refuse non-last parts shorter
+	// than this (EntityTooSmall), as real S3 does at 5 MiB.
+	minPart int
 }
 
 func newFakeS3(t *testing.T) (*fakeS3, *httptest.Server) {
 	f := &fakeS3{
-		t:       t,
-		bucket:  "hum-test",
-		creds:   sigCreds{accessKey: "test-access", secretKey: "test-secret-key", region: "us-east-1"},
-		now:     time.Now,
-		objects: map[string][]byte{},
-		hasBkt:  true,
+		t:        t,
+		bucket:   "hum-test",
+		creds:    sigCreds{accessKey: "test-access", secretKey: "test-secret-key", region: "us-east-1"},
+		now:      time.Now,
+		objects:  map[string][]byte{},
+		hasBkt:   true,
+		uploads:  map[string]*fakeUpload{},
+		modified: map[string]time.Time{},
 	}
 	srv := httptest.NewServer(f)
 	t.Cleanup(srv.Close)
@@ -63,6 +73,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.serveMultipart(w, r, key) {
+		return
+	}
 	if key == "" {
 		switch r.Method {
 		case http.MethodHead:
@@ -92,6 +105,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			f.objects[key] = append([]byte(nil), b...)
+			f.modified[key] = f.now()
 			fmt.Fprint(w, `<CopyObjectResult><ETag>"x"</ETag></CopyObjectResult>`)
 			return
 		}
@@ -101,6 +115,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.objects[key] = b
+		f.modified[key] = f.now()
 	case http.MethodGet, http.MethodHead:
 		b, ok := f.objects[key]
 		if !ok {
@@ -131,6 +146,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	case http.MethodDelete:
 		delete(f.objects, key)
+		delete(f.modified, key)
 		w.WriteHeader(204)
 	default:
 		f.fail(w, 405, "MethodNotAllowed")
@@ -156,8 +172,21 @@ func (f *fakeS3) authorised(r *http.Request) bool {
 			return false
 		}
 		q.Del("X-Amz-Signature")
+		signed := q.Get("X-Amz-SignedHeaders")
+		var ch strings.Builder
+		for _, h := range strings.Split(signed, ";") {
+			v := r.Header.Get(h)
+			switch h {
+			case "host":
+				v = r.Host
+			case "content-length":
+				// net/http moves Content-Length out of the header map.
+				v = strconv.FormatInt(r.ContentLength, 10)
+			}
+			ch.WriteString(h + ":" + v + "\n")
+		}
 		canonical := strings.Join([]string{r.Method, canonicalURI(r.URL), canonicalQuery(q),
-			"host:" + r.Host + "\n", "host", unsignedBody}, "\n")
+			ch.String(), signed, unsignedBody}, "\n")
 		return hmac.Equal([]byte(sig), []byte(f.creds.signature(t, f.creds.scope(t), canonical)))
 	}
 	auth := r.Header.Get("Authorization")

@@ -79,6 +79,10 @@ func (s *FSStore) file(key string) (string, error) {
 	if err := checkKey(key); err != nil {
 		return "", err
 	}
+	if key == fsMultipartDir || strings.HasPrefix(key, fsMultipartDir+"/") {
+		// Multipart state lives there (fsmultipart.go).
+		return "", fmt.Errorf("%w: %q is reserved", ErrBadKey, key)
+	}
 	return filepath.Join(s.root, filepath.FromSlash(key)), nil
 }
 
@@ -252,23 +256,28 @@ func (s *FSStore) mac(key, exp string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-// Handler serves URLs made by SignGet; mount it at SignConfig.BaseURL's path
-// with http.StripPrefix. It answers 403 for a bad or expired signature and
-// 404 for a missing object, and supports Range requests.
+// Handler serves URLs made by SignGet (GET, HEAD) and SignPart (PUT); mount
+// it at SignConfig.BaseURL's path with http.StripPrefix. It answers 403 for a
+// bad or expired signature and 404 for a missing object or upload, and
+// supports Range requests.
 func (s *FSStore) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.sign == nil {
 			http.NotFound(w, r)
 			return
 		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodPut {
+			w.Header().Set("Allow", "GET, HEAD, PUT")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		key, err := url.PathUnescape(strings.TrimPrefix(r.URL.EscapedPath(), "/"))
 		if err != nil || !ValidKey(key) {
 			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodPut {
+			s.servePart(w, r, key)
 			return
 		}
 		exp := r.URL.Query().Get("exp")
