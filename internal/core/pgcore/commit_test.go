@@ -42,13 +42,6 @@ func (e *env) idemRow(idem *core.Idempotency) (state, status int, body string) {
 	return state, status, string(b)
 }
 
-func (e *env) count(sql string, args ...any) int {
-	e.t.Helper()
-	var n int
-	must(e.t, e.pool.QueryRow(e.ctx, sql, args...).Scan(&n))
-	return n
-}
-
 func (e *env) head() int64 {
 	e.t.Helper()
 	var h int64
