@@ -85,7 +85,7 @@ func (s *FSStore) mpDir(key, id string) (string, error) {
 
 // CreateMultipart starts an upload for key, which must be a staging key.
 func (s *FSStore) CreateMultipart(ctx context.Context, key string) (string, error) {
-	if err := checkStagingKey(key); err != nil {
+	if err := s.checkStaging(key); err != nil {
 		return "", err
 	}
 	if _, err := s.file(key); err != nil {
@@ -118,7 +118,7 @@ func (s *FSStore) SignPart(ctx context.Context, key, id string, plan PartPlan, p
 	if s.sign == nil {
 		return SignedPart{}, ErrSignUnsupported
 	}
-	if err := checkStagingKey(key); err != nil {
+	if err := s.checkStaging(key); err != nil {
 		return SignedPart{}, err
 	}
 	ttl, err := checkPartArgs(plan, partNumber, size, ttl)
