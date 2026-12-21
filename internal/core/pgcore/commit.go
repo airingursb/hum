@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -124,7 +125,18 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 			return res, err
 		}
 		if d, err = s.openCommitDraft(ctx, c, req, scope, reqHash); err != nil {
-			return res, err
+			if !errors.Is(err, errCommitRace) {
+				return res, err
+			}
+			// Another request with the key opened its draft between our
+			// look-up and insert; behind the API it has the same body, so
+			// go on with that draft.
+			if d, found, err = s.findCommitDraft(ctx, req.Idem, reqHash); err != nil {
+				return res, err
+			}
+			if !found {
+				return res, errCommitBusy("")
+			}
 		}
 	}
 	res.DraftID = d.id
@@ -289,7 +301,7 @@ func (s *Service) openCommitDraft(ctx context.Context, c core.Caller, req core.C
 			id, base, from, nullStr(title), c.Principal, c.KeyID, nullStr(c.AgentSession), nullStr(c.AgentRuntime),
 			nullStr(c.AgentModel), nullStr(ticket), now, now.Add(core.DraftTTL), mainRefID, commitScope, reqHash); err != nil {
 			if isUniqueViolation(err) {
-				return cerr(apierr.IdemInProgress, "another request with this idempotency key is running; retry later")
+				return errCommitRace
 			}
 			return internal(err, "insert temporary draft")
 		}
@@ -304,18 +316,46 @@ func (s *Service) openCommitDraft(ctx context.Context, c core.Caller, req core.C
 	return d, err
 }
 
+// errCommitRace is openCommitDraft losing drafts_commit_scope to another
+// request with the same key.
+var errCommitRace = cerr(apierr.IdemInProgress, "another request with this idempotency key opened its temporary draft first; retry to get its result")
+
+// errCommitBusy is the retryable answer when another request with the
+// same key is working on the temporary draft (its lease was taken over)
+// or has finished with it: a retry gets the stored result.
+func errCommitBusy(draftID string) error {
+	msg := "another request with this idempotency key is working on its temporary draft or has finished; retry to get its result"
+	if draftID != "" {
+		msg = "another request with this idempotency key is working on temporary draft " + draftID + " or has finished; retry to get its result"
+	}
+	return cerr(apierr.IdemInProgress, msg)
+}
+
 // failCommit settles a write or merge step that failed for good: the
 // temporary draft is abandoned and the error stored as the request's
 // result in one transaction, so a retry replays it and the draft does not
 // linger. A failure that is not final (REF_MOVED, 5xx, ...) leaves the
 // draft open for the retry.
 //
-// REV_MISMATCH means another request with the same key (one whose lease ran
-// out while it was still working) moved the draft: that request settles
-// it, this one answers IDEM_IN_PROGRESS.
+// REV_MISMATCH and DRAFT_CLOSED mean another request with the same key
+// (this one's lease ran out while it was still working) moved or closed
+// the draft: that request settles it, this one answers IDEM_IN_PROGRESS
+// and leaves the draft alone. IDEM_IN_PROGRESS from a step means another
+// request stored the key's result first and this step's transaction rolled
+// back; a draft still in flight under the finished key is a leftover of
+// that race and is abandoned.
 func (s *Service) failCommit(ctx context.Context, c core.Caller, req core.CommitRequest, draftID string, cause error, audited *bool) error {
-	if coreCode(cause) == apierr.RevMismatch {
-		return cerr(apierr.IdemInProgress, "another request with this idempotency key is working on draft "+draftID+"; retry later")
+	switch coreCode(cause) {
+	case apierr.RevMismatch, apierr.DraftClosed:
+		return errCommitBusy(draftID)
+	case apierr.IdemInProgress:
+		if req.Idem != nil && len(req.Idem.ScopeHash) > 0 {
+			now := s.now()
+			_, _ = s.pool.Exec(context.WithoutCancel(ctx), `UPDATE drafts SET state = 6, closed_at = $2, updated_at = $2, commit_scope = NULL, commit_request = NULL
+			  WHERE draft_id = $1 AND kind = 2 AND state = 1 AND commit_scope = $3
+			    AND EXISTS (SELECT 1 FROM idempotency_keys WHERE scope_hash = $3 AND state = 2)`, draftID, now, req.Idem.ScopeHash)
+		}
+		return cause
 	}
 	if !finalOutcome(apierr.HTTPStatus(coreCode(cause)), cause) {
 		return cause

@@ -3,6 +3,7 @@ package pgcore
 import (
 	"errors"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -339,5 +340,143 @@ func TestCommitHandedOverListed(t *testing.T) {
 	}
 	if !listed() {
 		t.Fatal("resolved open draft not listed")
+	}
+}
+
+// A second request with the same key (it took over the lease) runs the
+// whole commit while the first is held at a point. The first then answers
+// IDEM_IN_PROGRESS and leaves the draft as the second left it: merged
+// once, not abandoned.
+func TestCommitConcurrentSameKey(t *testing.T) {
+	for _, point := range []string{commitPointOpened, commitPointWritten, commitPointMerge} {
+		t.Run(point, func(t *testing.T) {
+			e := newEnv(t)
+			e.repo("kb")
+			a := e.agent("/kb/")
+			idem := commitIdem(e, "race-"+point)
+			req := core.CommitRequest{Message: "race", Idem: idem, Changes: []core.Change{put("/kb/r.md", "r\n")}}
+
+			var mu sync.Mutex
+			held := false
+			reached, release := make(chan struct{}), make(chan struct{})
+			e.svc.commitHook = func(p string) error {
+				if p != point {
+					return nil
+				}
+				mu.Lock()
+				first := !held
+				held = true
+				mu.Unlock()
+				if first {
+					close(reached)
+					<-release
+				}
+				return nil
+			}
+			type out struct {
+				r   core.CommitResult
+				err error
+			}
+			done := make(chan out, 1)
+			go func() {
+				r, err := e.svc.Commit(e.ctx, a, req)
+				done <- out{r, err}
+			}()
+			select {
+			case <-reached:
+			case <-time.After(time.Minute):
+				t.Fatal("first request did not reach " + point)
+			}
+			second, err := e.svc.Commit(e.ctx, a, req)
+			must(t, err)
+			close(release)
+			first := <-done
+			wantCode(t, first.err, apierr.IdemInProgress)
+			if first.r.DraftID != second.DraftID {
+				t.Fatalf("requests used drafts %s and %s", first.r.DraftID, second.DraftID)
+			}
+			if st, _, _ := draftCols(e, second.DraftID); st != core.DraftMerged {
+				t.Fatalf("draft state %d, want merged", st)
+			}
+			if head(e) != 1 || e.count(`SELECT count(*) FROM drafts`) != 1 {
+				t.Fatalf("head %d, %d drafts", head(e), e.count(`SELECT count(*) FROM drafts`))
+			}
+			if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'commit'`); n != 1 {
+				t.Fatalf("%d commit audit rows", n)
+			}
+			if st, status, _ := idemRow(e, idem); st != 2 || status != 200 {
+				t.Fatalf("idempotency record %d %d", st, status)
+			}
+		})
+	}
+}
+
+// Two requests with the same key both find no draft; the second inserts
+// first, so the first one's insert hits drafts_commit_scope, reads the
+// second one's draft and finishes the commit on it. The second, held
+// after opening, then answers IDEM_IN_PROGRESS without abandoning it.
+func TestCommitConcurrentOpen(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	req := core.CommitRequest{Message: "race", Idem: commitIdem(e, "race-open"), Changes: []core.Change{put("/kb/r.md", "r\n")}}
+
+	var mu sync.Mutex
+	calls := map[string]int{}
+	aOpening, releaseA := make(chan struct{}), make(chan struct{})
+	bOpened, releaseB := make(chan struct{}), make(chan struct{})
+	e.svc.commitHook = func(p string) error {
+		mu.Lock()
+		calls[p]++
+		n := calls[p]
+		mu.Unlock()
+		switch {
+		case p == commitPointOpening && n == 1: // A found nothing; hold before the insert
+			close(aOpening)
+			<-releaseA
+		case p == commitPointOpened && n == 1: // B inserted; hold
+			close(bOpened)
+			<-releaseB
+		}
+		return nil
+	}
+	type out struct {
+		r   core.CommitResult
+		err error
+	}
+	da, db := make(chan out, 1), make(chan out, 1)
+	wait := func(ch chan struct{}, what string) {
+		select {
+		case <-ch:
+		case <-time.After(time.Minute):
+			t.Fatal(what)
+		}
+	}
+	go func() {
+		r, err := e.svc.Commit(e.ctx, a, req)
+		da <- out{r, err}
+	}()
+	wait(aOpening, "A did not reach opening")
+	go func() {
+		r, err := e.svc.Commit(e.ctx, a, req)
+		db <- out{r, err}
+	}()
+	wait(bOpened, "B did not open its draft")
+	close(releaseA)
+	ra := <-da
+	if ra.err != nil || ra.r.Seq != 1 {
+		t.Fatalf("A: %+v %v", ra.r, ra.err)
+	}
+	close(releaseB)
+	rb := <-db
+	wantCode(t, rb.err, apierr.IdemInProgress)
+	if ra.r.DraftID != rb.r.DraftID {
+		t.Fatalf("A used %s, B opened %s", ra.r.DraftID, rb.r.DraftID)
+	}
+	if st, _, _ := draftCols(e, ra.r.DraftID); st != core.DraftMerged {
+		t.Fatalf("draft state %d", st)
+	}
+	if head(e) != 1 || e.count(`SELECT count(*) FROM drafts`) != 1 {
+		t.Fatalf("head %d, %d drafts", head(e), e.count(`SELECT count(*) FROM drafts`))
 	}
 }
