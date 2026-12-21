@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -23,11 +24,6 @@ const MaxSessionKeyLifetime = 12 * time.Hour
 
 // lastUsedEvery throttles access_keys.last_used_at writes (13.1).
 const lastUsedEvery = time.Minute
-
-// keyDefaultLevel is the access_keys.max_level column default (0001):
-// every key is inserted at it until IssueKey takes MaxLevel (#130 K-0
-// to K-5).
-const keyDefaultLevel core.Level = 1
 
 // v01Ops are the ops a bootstrap key gets (D7).
 var v01Ops = []core.Op{core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin, core.OpIssue}
@@ -218,13 +214,6 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 	default:
 		return core.IssuedKey{}, cerr(apierr.InvalidArgument, "kind must be person, service or session")
 	}
-	// Issuing above level 1 needs the D43 rules (caller's level, the admin
-	// exception, the configured top level), which land with the pgcore level
-	// work (#130 K-0 to K-5). Until then refuse the field, like PutBlob does
-	// for levels other than 1, instead of quietly issuing a level-1 key.
-	if req.MaxLevel != nil {
-		return core.IssuedKey{}, cerr(apierr.InvalidArgument, "max_level is not supported yet; leave it out to get the default level")
-	}
 	paths, err := normKeyPaths(req.Paths)
 	if err != nil {
 		return core.IssuedKey{}, err
@@ -303,6 +292,19 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 	if d := auth.CheckNarrower(scopeOf(c), c.ExpiresAt, paths, ops, expires); d != nil {
 		return core.IssuedKey{}, denied(d)
 	}
+	// Only now, after the scope check: a caller who may not issue this key
+	// learns nothing about the level configuration from the answer.
+	lc := s.Levels()
+	if req.MaxLevel != nil && !levelConfigured(lc, *req.MaxLevel) {
+		return core.IssuedKey{}, cerrf(apierr.InvalidArgument, "max_level %d is not a configured level (GET /levels)", *req.MaxLevel)
+	}
+	maxLevel, err := childMaxLevel(c, lc, req.MaxLevel)
+	if err != nil {
+		return core.IssuedKey{}, err
+	}
+	if err := checkChildLabels(c, req.Labels); err != nil {
+		return core.IssuedKey{}, err
+	}
 	// Revocation and the ancestor check walk the chain at most 64 deep, so
 	// the chain is capped well below that when a key is issued.
 	var depth int
@@ -325,7 +327,7 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 		KeyID: s.ids.New("k"), Name: req.Name, Kind: req.Kind, Principal: principal,
 		AuthorName: authorName, AuthorEmail: authorEmail, Paths: paths, ParentKeyID: c.KeyID,
 		IssuedBy: c.Principal, AgentSession: session, AgentRuntime: runtime, AgentModel: model,
-		Ticket: ticket, Labels: labels, ExpiresAt: expires, CreatedAt: now, MaxLevel: keyDefaultLevel,
+		Ticket: ticket, Labels: labels, ExpiresAt: expires, CreatedAt: now, MaxLevel: maxLevel,
 	}
 	for _, o := range ops {
 		info.Ops = append(info.Ops, core.Op(o))
@@ -340,6 +342,11 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 		}
 		a := auditFor(c, now, "key.issue", "key/"+info.KeyID, req.Idem)
 		a.Detail = keyDetail(info)
+		if info.MaxLevel > c.MaxLevel {
+			// The admin exception of D43 Q13: recorded so an audit query
+			// finds every key issued above its issuer's own level.
+			a.Detail["issuer_max_level"] = int(c.MaxLevel)
+		}
 		_, err := appendAudit(ctx, tx, a)
 		return err
 	})
@@ -349,9 +356,78 @@ func (s *Service) issueKey(ctx context.Context, c core.Caller, req core.IssueKey
 	return res, nil
 }
 
+// levelConfigured reports whether lv is a level id of the deployment config.
+func levelConfigured(lc core.LevelConfig, lv core.Level) bool {
+	for _, d := range lc.Levels {
+		if d.ID == lv {
+			return true
+		}
+	}
+	return false
+}
+
+// childMaxLevel is the max_level of a key c issues (D43, Q13). Not asked:
+// the lower of c's own level and LevelConfig.KeyDefault. Asked: at most c's
+// own level, except that a caller with OpAdmin may go up to any configured
+// level (issueKey has already refused unconfigured ones), so an existing deployment
+// can issue its first restricted key; the admin key itself still reads only
+// up to its own level. Otherwise 403 PATH_FORBIDDEN with need: issue and
+// need_level set to the level asked for.
+//
+// This belongs next to the path, op and expiry checks in
+// auth.CheckNarrower (D43 Q3); it lives here until internal/auth takes it.
+func childMaxLevel(c core.Caller, lc core.LevelConfig, asked *core.Level) (core.Level, error) {
+	if asked == nil {
+		return min(c.MaxLevel, lc.KeyDefault), nil
+	}
+	lv := *asked
+	if lv <= c.MaxLevel || hasOp(c, core.OpAdmin) {
+		return lv, nil
+	}
+	return 0, &core.Error{
+		Code:    apierr.PathForbidden,
+		Message: fmt.Sprintf("key %s cannot issue a key with max_level %d: its own max_level is %d", c.KeyID, lv, c.MaxLevel),
+		Details: &core.PathForbiddenDetails{Need: core.OpIssue, KeyID: c.KeyID, KeyPaths: slices.Clone(c.Paths),
+			KeyOps: slices.Clone(c.Ops), NeedLevel: &lv},
+	}
+}
+
+// checkChildLabels applies D43 Q3 to the labels a key asks for: nil
+// inherits the caller's and an empty map means none, so neither is
+// checked; otherwise every pair must be one of the caller's labels with the
+// same value, unless the caller has OpAdmin. Else 403 OP_FORBIDDEN with
+// need: admin. Without this, any key holding issue could give a child the
+// labels an agent_read: labels rule asks for.
+//
+// Like childMaxLevel, this is the labels part of auth.CheckNarrower.
+func checkChildLabels(c core.Caller, asked map[string]string) error {
+	if len(asked) == 0 || hasOp(c, core.OpAdmin) {
+		return nil
+	}
+	keys := make([]string, 0, len(asked))
+	for k := range asked {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if pv, ok := c.Labels[k]; ok && pv == asked[k] {
+			continue
+		}
+		return &core.Error{
+			Code: apierr.OpForbidden,
+			Message: fmt.Sprintf("key %s cannot issue a key with label %s=%s: labels must be a subset of its own unless it has admin",
+				c.KeyID, k, asked[k]),
+			Details: &core.PathForbiddenDetails{Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: slices.Clone(c.Paths),
+				KeyOps: slices.Clone(c.Ops)},
+		}
+	}
+	return nil
+}
+
 func keyDetail(k core.KeyInfo) map[string]any {
 	d := map[string]any{
 		"principal": k.Principal, "kind": int(k.Kind), "paths": k.Paths, "ops": k.Ops,
+		"max_level": int(k.MaxLevel),
 	}
 	if k.Name != "" {
 		d["name"] = k.Name
@@ -384,11 +460,11 @@ func insertKey(ctx context.Context, tx q, k core.KeyInfo, secret string) error {
 	}
 	_, err := tx.Exec(ctx, `INSERT INTO access_keys
 	  (key_id, secret_sha256, name, principal, author_name, author_email, kind, paths, ops, parent_key_id, issued_by,
-	   agent_session, agent_runtime, agent_model, ticket, labels, expires_at, created_at)
-	  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18)`,
+	   agent_session, agent_runtime, agent_model, ticket, labels, expires_at, created_at, max_level)
+	  VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17,$18,$19)`,
 		k.KeyID, h[:], nullStr(k.Name), k.Principal, k.AuthorName, k.AuthorEmail, int16(k.Kind), k.Paths, ops,
 		nullStr(k.ParentKeyID), k.IssuedBy, nullStr(k.AgentSession), nullStr(k.AgentRuntime), nullStr(k.AgentModel),
-		nullStr(k.Ticket), labels, k.ExpiresAt, k.CreatedAt)
+		nullStr(k.Ticket), labels, k.ExpiresAt, k.CreatedAt, int16(k.MaxLevel))
 	return internal(err, "insert key")
 }
 
@@ -541,7 +617,7 @@ func (s *Service) Bootstrap(ctx context.Context, req core.BootstrapRequest) (cor
 	info := core.KeyInfo{
 		KeyID: s.ids.New("k"), Name: req.Name, Kind: core.KeyPerson, Principal: req.Principal,
 		AuthorName: req.AuthorName, AuthorEmail: req.AuthorEmail, Paths: []string{"/"},
-		Ops: slices.Clone(v01Ops), IssuedBy: req.Principal, CreatedAt: now, MaxLevel: keyDefaultLevel,
+		Ops: slices.Clone(v01Ops), IssuedBy: req.Principal, CreatedAt: now, MaxLevel: s.Levels().KeyDefault,
 	}
 	err = s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
 		if _, err := tx.Exec(ctx, `LOCK TABLE access_keys IN EXCLUSIVE MODE`); err != nil {

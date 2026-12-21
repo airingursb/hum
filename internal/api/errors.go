@@ -32,6 +32,10 @@ type wireErrorEnvelope struct {
 type errorContext struct {
 	requestID string
 	draftID   string
+	// draftWrite marks POST /drafts/{draft_id}/changes, the one route whose
+	// VERSION_PRUNED answer is "hum sync <draft>" (versionPrunedNext). Other
+	// routes under /drafts/{draft_id} carry draftID but not this.
+	draftWrite bool
 	// log receives 5xx responses (logServerError); nil logs nothing.
 	log *slog.Logger
 }
@@ -129,6 +133,10 @@ func fillNext(defaults []string, ce *core.Error, ec errorContext) []string {
 		if d.OldestKept != "" {
 			repl = append(repl, "<oldest_kept>", d.OldestKept)
 		}
+		defaults = versionPrunedNext(defaults, d, ec)
+		if draft == "" {
+			draft = draftOfVersion(d.Version)
+		}
 	case *core.CollisionDetails:
 		path = d.Path
 	}
@@ -147,6 +155,48 @@ func fillNext(defaults []string, ce *core.Error, ec errorContext) []string {
 		out[i] = r.Replace(s)
 	}
 	return out
+}
+
+// VERSION_PRUNED next commands outside a read on main (D42, docs/errors.md),
+// chosen by what the request was, not by whether the URL names a draft:
+//   - POST /drafts/{id}/changes (ec.draftWrite): the draft's base view has
+//     the path pruned, either a path the write touches or a copy source, so
+//     the way on is to move the draft's base with "hum sync <draft>". No
+//     other route under /drafts/{id} (diff, conflicts, scope, rebase,
+//     resolve, ...) gets this.
+//   - no oldest_kept and the version is a draft revision: content of a closed
+//     draft's revision, nothing kept to read instead, so point at the draft
+//     and the path's history.
+//   - no oldest_kept otherwise: only the path's history.
+//   - anything else (a read on main) keeps the defaults
+//     ("hum cat <path> --ref <oldest_kept>", "hum log <path>").
+var (
+	prunedDraftWriteNext = []string{"hum sync <draft>"}
+	prunedRevisionNext   = []string{"hum draft show <draft>", "hum log <path>"}
+	prunedNoKeptNext     = []string{"hum log <path>"}
+)
+
+func versionPrunedNext(defaults []string, d *core.VersionPrunedDetails, ec errorContext) []string {
+	switch {
+	case ec.draftWrite:
+		return prunedDraftWriteNext
+	case d.OldestKept == "" && draftOfVersion(d.Version) != "":
+		return prunedRevisionNext
+	case d.OldestKept == "":
+		// No version to read instead: leave out "hum cat --ref <oldest_kept>".
+		return prunedNoKeptNext
+	}
+	return defaults
+}
+
+// draftOfVersion returns the draft id of a version "draft/d_...[@rN]", or "".
+func draftOfVersion(v string) string {
+	id, ok := strings.CutPrefix(v, "draft/")
+	if !ok {
+		return ""
+	}
+	id, _, _ = strings.Cut(id, "@")
+	return id
 }
 
 // ---------- details ----------
@@ -234,11 +284,15 @@ type wireRetentionRuleRef struct {
 	KeepDays     *int   `json:"keep_days"`
 }
 
+// wireVersionPrunedDet is openapi VersionPrunedDetails. Only path and
+// version are required: content read through a closed draft's revision or a
+// draft diff has no pruned range, and then pruned, oldest_kept and rule are
+// left out rather than sent empty (D42).
 type wireVersionPrunedDet struct {
 	Path       string                `json:"path"`
 	Version    string                `json:"version"`
-	Pruned     wirePrunedRange       `json:"pruned"`
-	OldestKept string                `json:"oldest_kept"`
+	Pruned     *wirePrunedRange      `json:"pruned,omitempty"`
+	OldestKept string                `json:"oldest_kept,omitempty"`
 	Rule       *wireRetentionRuleRef `json:"rule,omitempty"`
 }
 
@@ -294,7 +348,11 @@ func toPrunedRange(p core.PrunedRange) wirePrunedRange {
 }
 
 func toVersionPruned(d core.VersionPrunedDetails) wireVersionPrunedDet {
-	w := wireVersionPrunedDet{Path: d.Path, Version: d.Version, Pruned: toPrunedRange(d.Pruned), OldestKept: d.OldestKept}
+	w := wireVersionPrunedDet{Path: d.Path, Version: d.Version, OldestKept: d.OldestKept}
+	if d.Pruned != (core.PrunedRange{}) {
+		p := toPrunedRange(d.Pruned)
+		w.Pruned = &p
+	}
 	if d.Rule != (core.RetentionRuleRef{}) {
 		w.Rule = &wireRetentionRuleRef{Repo: d.Rule.Repo, Pattern: d.Rule.Pattern, KeepVersions: intPtr(d.Rule.KeepVersions), KeepDays: intPtr(d.Rule.KeepDays)}
 	}
