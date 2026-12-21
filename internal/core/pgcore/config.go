@@ -2,6 +2,7 @@ package pgcore
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"strings"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/merge"
 )
 
 // ConfigParser parses /<repo>/.hum/merge.yaml (7.5 rules:, 6.13 retention:).
@@ -202,6 +204,11 @@ func parseRetention(n *yaml.Node, bad badFn) ([]core.RetentionRule, error) {
 				}
 				if x < 1 {
 					return nil, bad(v.Line, f, "below_minimum")
+				}
+				// Same limits and reason as merge.keepValue: the column is
+				// int, and keep_days stops at merge.MaxKeepDays.
+				if x > math.MaxInt32 || (k.Value == "keep_days" && x > merge.MaxKeepDays) {
+					return nil, bad(v.Line, f, "bad_value")
 				}
 				if k.Value == "keep_versions" {
 					kv = x

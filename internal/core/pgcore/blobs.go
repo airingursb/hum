@@ -356,6 +356,10 @@ func (s *Service) storeObjects(ctx context.Context, tx q, items []archiveItem) (
 	if err != nil {
 		return nil, nil, err
 	}
+	live, err := liveBlobsAt(ctx, tx, ats)
+	if err != nil {
+		return nil, nil, err
+	}
 	out := make(map[blobAt]blobMeta, len(items))
 	var write, register []archiveItem
 	for _, it := range items {
@@ -368,6 +372,17 @@ func (s *Service) storeObjects(ctx context.Context, tx q, items []archiveItem) (
 		}
 		if m, ok := metas[it.at]; ok && core.Level(m.level) == it.at.lv {
 			out[it.at] = m
+			if !live[it.at] && it.meta.compression == m.compression {
+				// The row is there but its object was reclaimed (retention,
+				// 6.13): the content is stored again, and registerBlobs,
+				// which runs after every object is written, makes the row
+				// live again. Only with the row's compression, so the key
+				// matches the row.
+				it.meta.level = int16(it.at.lv)
+				write = append(write, it)
+				register = append(register, it)
+				continue
+			}
 			if def.ConstantTimeArchive && it.meta.compression == m.compression &&
 				(it.content != nil || it.src != blobKey(it.at.h, m.level, m.compression)) {
 				write = append(write, it)
@@ -409,9 +424,14 @@ func (s *Service) storeObjects(ctx context.Context, tx q, items []archiveItem) (
 }
 
 // registerBlobs is the row half of ensureBlobsAt: it records the items'
-// levels in levels_used and inserts their blobs rows (ON CONFLICT DO
-// NOTHING), after storeObjects stored every object. It returns how many
-// rows it inserted.
+// levels in levels_used and inserts their blobs rows, after storeObjects
+// stored every object. A row already there is left as it is, unless its
+// object was reclaimed (not purged, 13.9): storeObjects wrote the object
+// again, so the row is made live again (reclaimed_at, reclaim_after
+// cleared). Rows are changed only after the objects are written: tx may be
+// the pool (archiveRefs in the merge precheck), where each statement
+// commits alone, and a live row must never lack its object. It returns how
+// many rows it inserted or made live.
 func (s *Service) registerBlobs(ctx context.Context, tx q, register []archiveItem) (int64, error) {
 	if len(register) == 0 {
 		return 0, nil
@@ -433,7 +453,8 @@ func (s *Service) registerBlobs(ctx context.Context, tx q, register []archiveIte
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, created_at)
 	  SELECT h, l, n, sn, c, g, t, now() FROM unnest($1::bytea[], $2::int2[], $3::int8[], $4::int8[], $5::int2[], $6::bytea[], $7::bool[]) AS x(h, l, n, sn, c, g, t)
-	  ON CONFLICT DO NOTHING`, raw, level, size, stored, comp, git, text)
+	  ON CONFLICT (sha256, level) DO UPDATE SET reclaimed_at = NULL, reclaim_after = NULL
+	    WHERE blobs.reclaimed_at IS NOT NULL AND blobs.purged_at IS NULL`, raw, level, size, stored, comp, git, text)
 	if err != nil {
 		return 0, internal(err, "register blobs")
 	}
