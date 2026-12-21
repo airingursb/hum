@@ -48,7 +48,8 @@ func isAdminRoute(method, path string) bool {
 	case method == http.MethodPost && path == "/repos",
 		path == "/imports", path == "/exports",
 		strings.HasPrefix(path, "/imports/"), strings.HasPrefix(path, "/exports/"),
-		path == "/webhooks", strings.HasPrefix(path, "/webhooks/"):
+		path == "/webhooks", strings.HasPrefix(path, "/webhooks/"),
+		strings.HasPrefix(path, "/admin/"):
 		return true
 	}
 	return false
@@ -425,6 +426,10 @@ func eventPaths(e map[string]any) []string {
 	if ps, ok := e["data"].(map[string]any)["paths"].([]string); ok {
 		out = append(out, ps...)
 	}
+	// retention.pruned lists its paths as files (D42).
+	if ps, ok := e["data"].(map[string]any)["files"].([]string); ok {
+		out = append(out, ps...)
+	}
 	return out
 }
 
@@ -453,7 +458,7 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 	if raw := q.Get("types"); raw != "" {
 		for _, t := range strings.Split(raw, ",") {
 			switch t {
-			case "changeset.merged", "draft.conflict", "draft.created", "draft.revised", "draft.state_changed":
+			case "changeset.merged", "draft.conflict", "draft.created", "draft.revised", "draft.state_changed", "retention.pruned":
 				types[t] = true
 			default:
 				s.writeError(w, 400, apierr.InvalidArgument, "types: "+t+" is not an event type", nil)
@@ -511,7 +516,7 @@ func (s *Server) webhooksRoute(w http.ResponseWriter, r *http.Request, path stri
 		}
 		for _, t := range req.Types {
 			switch t {
-			case "changeset.merged", "draft.conflict", "draft.created", "draft.revised", "draft.state_changed":
+			case "changeset.merged", "draft.conflict", "draft.created", "draft.revised", "draft.state_changed", "retention.pruned":
 			default:
 				s.writeError(w, 400, apierr.InvalidArgument, "types: "+t+" is not an event type", nil)
 				return
