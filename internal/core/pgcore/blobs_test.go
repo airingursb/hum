@@ -40,7 +40,7 @@ func (s *failingStore) Put(ctx context.Context, key string, size int64, body io.
 func TestPutBlobs(t *testing.T) {
 	e := newEnv(t)
 	old := []byte("already stored\n")
-	if _, _, err := e.svc.putBlob(e.ctx, e.pool, old); err != nil {
+	if _, _, err := e.svc.putBlob(e.ctx, e.pool, old, 1); err != nil {
 		t.Fatal(err)
 	}
 	var contents [][]byte
@@ -50,7 +50,7 @@ func TestPutBlobs(t *testing.T) {
 	contents = append(contents, old, []byte("file 3\n"), []byte("bin\x00ary"))
 	store := &failingStore{memStore: e.obj}
 	e.svc.objects = store
-	hs, err := e.svc.putBlobs(e.ctx, e.pool, contents)
+	hs, err := e.svc.putBlobs(e.ctx, e.pool, contents, levelsOf(len(contents), 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestPutBlobs(t *testing.T) {
 		if m.size != int64(len(c)) || m.isText != (i != 42) || !bytes.Equal(m.gitSHA1, gitBlobSHA1(c)) {
 			t.Fatalf("meta of %q: %+v", c, m)
 		}
-		if got := store.m[blobKey(hs[i], blobLevel, 0)]; !bytes.Equal(got, c) {
+		if got := store.m[blobKey(hs[i], 1, 0)]; !bytes.Equal(got, c) {
 			t.Fatalf("object of %q: %q", c, got)
 		}
 	}
@@ -80,8 +80,8 @@ func TestPutBlobs(t *testing.T) {
 	// one failed object write: an error, and no row promises content that
 	// is not there
 	bad := [][]byte{[]byte("ok one\n"), []byte("fails\n"), []byte("ok two\n")}
-	store.failKey = blobKey(h("fails\n"), blobLevel, 0)
-	_, err = e.svc.putBlobs(e.ctx, e.pool, bad)
+	store.failKey = blobKey(h("fails\n"), 1, 0)
+	_, err = e.svc.putBlobs(e.ctx, e.pool, bad, levelsOf(len(bad), 1))
 	if ce := wantCode(t, err, apierr.Unavailable); ce == nil {
 		t.Fatal("want UNAVAILABLE")
 	}
@@ -89,4 +89,12 @@ func TestPutBlobs(t *testing.T) {
 	if err != nil || len(metas) != 0 {
 		t.Fatalf("rows after a failed batch: %d %v", len(metas), err)
 	}
+}
+
+func levelsOf(n int, l core.Level) []core.Level {
+	out := make([]core.Level, n)
+	for i := range out {
+		out[i] = l
+	}
+	return out
 }

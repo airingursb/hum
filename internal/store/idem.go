@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -17,7 +18,9 @@ import (
 type PGOption func(*pgOptions)
 
 type pgOptions struct {
-	now func() time.Time
+	now    func() time.Time
+	policy core.PolicyReader // WithPolicy; read by KeyAccess only
+	log    *slog.Logger      // WithLogger; read by KeyAccess only
 }
 
 // WithClock makes a store compare leases and ages against now instead of
@@ -173,6 +176,23 @@ func FinishIdempotency(ctx context.Context, q Querier, scopeHash []byte, status 
 		return fmt.Errorf("store: idem finish: %w", err)
 	}
 	return nil
+}
+
+// idemReply renders the reply a successful write stores under its
+// Idempotency-Key: idem.Encode(result, nil), the same bytes the HTTP layer
+// sends (D21, D37). ok = false when there is no placeholder to fill (nil
+// idem, as for callers other than internal/api) or the status is not 2xx.
+// Stores that are not core call it before their transaction and then
+// FinishIdempotency inside it.
+func idemReply(idem *core.Idempotency, result any) (status int, body []byte, ok bool, err error) {
+	if idem == nil || idem.Encode == nil || len(idem.ScopeHash) == 0 {
+		return 0, nil, false, nil
+	}
+	status, body, err = idem.Encode(result, nil)
+	if err != nil {
+		return 0, nil, false, fmt.Errorf("store: encode idempotent reply: %w", err)
+	}
+	return status, body, status >= 200 && status < 300, nil
 }
 
 // PurgeIdempotency deletes records older than core.IdempotencyTTL (D1), for

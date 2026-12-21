@@ -1,0 +1,29 @@
+name: compose smoke
+
+# Acceptance row 1: the docker compose stack comes up from nothing, passes its
+# health checks, and serves a write/merge/read across a humd restart.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - deploy/**
+      - Dockerfile
+      - .dockerignore
+      - cmd/**
+      - web/**
+      - internal/**
+      - migrations/**
+      - go.mod
+      - go.sum
+      - .github/workflows/compose-smoke.yml
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: compose up, bootstrap, write, merge, restart, read
+        run: deploy/smoke.sh

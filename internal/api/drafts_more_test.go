@@ -74,7 +74,7 @@ func TestDraftDiff(t *testing.T) {
 	if got != (core.DraftDiffRequest{DraftID: draftID}) {
 		t.Fatalf("defaults: %+v", got)
 	}
-	for _, q := range []string{"?rev=0", "?against=r0", "?against=x1", "?against=r01", "?rev=2&against=r2", "?format=unified", "?format=patch"} {
+	for _, q := range []string{"?rev=0", "?against=r0", "?against=x1", "?against=r01", "?rev=2&against=r2", "?format=patch"} {
 		h.do("GET", "/api/v1/drafts/"+draftID+"/diff"+q, secretReadOnly, "", nil).errObj(t, 400, apierr.InvalidArgument)
 	}
 	h.do("GET", "/api/v1/drafts/d_other/diff", secretReadOnly, "", nil).errObj(t, 404, apierr.NotFound)

@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,9 +48,8 @@ type wireChangeset struct {
 	AutoMergedFiles int                 `json:"auto_merged_files"`
 	FileCount       int                 `json:"file_count"`
 	Files           []wireChangesetFile `json:"files"`
+	GitCommits      []string            `json:"git_commits"`
 	CreatedAt       string              `json:"created_at"`
-	// git_commits is in the schema but core.Changeset has no git ids;
-	// omitted until it does (see the report).
 }
 
 func changesetKindStr(k core.ChangesetKind) string {
@@ -92,7 +92,22 @@ func toChangesetFiles(in []core.ChangesetFile) []wireChangesetFile {
 	return out
 }
 
-func toChangeset(c core.Changeset) wireChangeset {
+// wireHiddenChangeset is openapi HiddenChangeset: a changeset none of whose
+// files the caller can read (13.4, D43). It says only that ref@seq exists.
+type wireHiddenChangeset struct {
+	Hidden    bool   `json:"hidden"`
+	Ref       string `json:"ref"`
+	Seq       int64  `json:"seq"`
+	CreatedAt string `json:"created_at"`
+}
+
+// toChangeset renders a changeset, or the HiddenChangeset placeholder when
+// core marked it Hidden: then nothing but ref, seq and created_at is sent,
+// whatever else core left in the struct.
+func toChangeset(c core.Changeset) any {
+	if c.Hidden {
+		return wireHiddenChangeset{Hidden: true, Ref: c.Ref, Seq: c.Seq, CreatedAt: timeStr(c.CreatedAt)}
+	}
 	return wireChangeset{
 		Ref:             c.Ref,
 		Seq:             c.Seq,
@@ -106,8 +121,19 @@ func toChangeset(c core.Changeset) wireChangeset {
 		AutoMergedFiles: c.AutoMergedFiles,
 		FileCount:       c.FileCount,
 		Files:           toChangesetFiles(c.Files),
+		GitCommits:      gitCommitStrs(c.GitCommits),
 		CreatedAt:       timeStr(c.CreatedAt),
 	}
+}
+
+// gitCommitStrs is git_commits, sorted so the reply is stable; [] when none.
+func gitCommitStrs(in []core.SHA1) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		out = append(out, sha1Str(s))
+	}
+	slices.Sort(out)
+	return out
 }
 
 var gitPrefixRE = regexp.MustCompile(`^[0-9a-f]{7,40}$`)

@@ -1,0 +1,108 @@
+# hum on one machine: humd + PostgreSQL + SeaweedFS (S3-compatible object
+# storage). From the repo root:
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build --wait
+#
+# Every setting has a development default; override them in deploy/.env
+# (see deploy/.env.example) before putting anything real in here.
+name: hum
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: hum
+      POSTGRES_PASSWORD: ${HUM_PG_PASSWORD:-hum-dev-password}
+      POSTGRES_DB: hum
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hum -d hum"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  # MinIO's community edition is archived and no longer ships images, so the
+  # default object store is SeaweedFS. humd only speaks plain S3: point the
+  # HUM_S3_* variables at any S3-compatible service instead.
+  s3:
+    image: chrislusf/seaweedfs:4.58
+    command: >-
+      server -dir=/data -ip.bind=0.0.0.0
+      -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
+    configs:
+      - source: s3_identities
+        target: /etc/seaweedfs/s3.json
+    volumes:
+      - s3data:/data
+    ports:
+      # humd hands out signed download links for large files; they point here.
+      - "${HUM_S3_PORT:-8333}:8333"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    restart: unless-stopped
+
+  humd:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: hum/humd:dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+      s3:
+        condition: service_healthy
+    environment:
+      HUM_PG_DSN: postgres://hum:${HUM_PG_PASSWORD:-hum-dev-password}@postgres:5432/hum?sslmode=disable
+      HUM_PUBLIC_URL: ${HUM_PUBLIC_URL:-http://localhost:8080}
+      HUM_S3_ENDPOINT: http://s3:8333
+      HUM_S3_PUBLIC_ENDPOINT: ${HUM_S3_PUBLIC_ENDPOINT:-http://localhost:8333}
+      HUM_S3_BUCKET: hum
+      HUM_S3_ACCESS_KEY: ${HUM_S3_ACCESS_KEY:-hum}
+      HUM_S3_SECRET_KEY: ${HUM_S3_SECRET_KEY:-hum-dev-secret}
+      HUM_S3_CREATE_BUCKET: "true"
+      # Empty = webhooks off. Generate one with: openssl rand -hex 32
+      HUM_MASTER_KEY: ${HUM_MASTER_KEY:-}
+      HUM_LOG_LEVEL: ${HUM_LOG_LEVEL:-info}
+      # Git bridge: the committer of exported commits, and https credentials
+      # for the one host exports push to (e.g. github.com with a fine-grained
+      # token). Leave empty for import from public repos or local paths only.
+      HUM_GIT_COMMITTER_NAME: ${HUM_GIT_COMMITTER_NAME:-hum}
+      HUM_GIT_COMMITTER_EMAIL: ${HUM_GIT_COMMITTER_EMAIL:-hum@localhost}
+      HUM_GIT_HOST: ${HUM_GIT_HOST:-}
+      HUM_GIT_USERNAME: ${HUM_GIT_USERNAME:-}
+      # The token is a file mounted as a secret, not an environment variable,
+      # so `docker inspect` doesn't show it. Empty file = no credentials.
+      HUM_GIT_PASSWORD_FILE: /run/secrets/git_password
+    secrets:
+      - git_password
+    ports:
+      - "${HUM_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "humd", "health"]
+      interval: 3s
+      timeout: 6s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+secrets:
+  git_password:
+    # A host file holding only the token; humd runs as uid 65532 and must be
+    # able to read it (see .env.example). /dev/null means no credentials.
+    file: ${HUM_GIT_PASSWORD_FILE_HOST:-/dev/null}
+
+configs:
+  s3_identities:
+    content: |
+      {"identities": [{"name": "hum",
+        "credentials": [{"accessKey": "${HUM_S3_ACCESS_KEY:-hum}", "secretKey": "${HUM_S3_SECRET_KEY:-hum-dev-secret}"}],
+        "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}
+
+volumes:
+  pgdata:
+  s3data:

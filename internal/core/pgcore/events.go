@@ -207,10 +207,19 @@ func wConflictOne(c core.Conflict) wConflict {
 	return w
 }
 
+// wConflicts is the conflict list a draft.conflict event carries (15.2):
+// files, line ranges, the three content hashes and the next commands, but
+// no hunk text. Events reach every key covering a path, while the text of
+// an unmerged draft is only for whoever can see the draft
+// (GET /drafts/{id}/conflicts checks that).
 func wConflicts(d core.ConflictDetails) wConflictDetails {
 	w := wConflictDetails{DraftID: d.DraftID, Rev: d.Rev, BaseSeq: d.BaseSeq, Against: d.Against, Conflicts: []wConflict{}}
 	for _, c := range d.Conflicts {
-		w.Conflicts = append(w.Conflicts, wConflictOne(c))
+		one := wConflictOne(c)
+		for i := range one.Hunks {
+			one.Hunks[i].Base, one.Hunks[i].Target, one.Hunks[i].Draft, one.Hunks[i].Truncated = "", "", "", false
+		}
+		w.Conflicts = append(w.Conflicts, one)
 	}
 	return w
 }
