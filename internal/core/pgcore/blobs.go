@@ -221,34 +221,6 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 // whose object is still there (not reclaimed or purged). Unlike
 // blobMetasAt it never answers from another level: it decides whether
 // content is present at a level, not where to read it from.
-// reviveBlobsAt makes the reclaimed (not purged) rows of items live again:
-// reclaimed_at and reclaim_after cleared. It returns the rows it changed.
-// The caller has written their objects already (ensureBlobsAt).
-func reviveBlobsAt(ctx context.Context, tx q, items []archiveItem) (map[blobAt]bool, error) {
-	raw, lvs := make([][]byte, len(items)), make([]int16, len(items))
-	for i, it := range items {
-		raw[i], lvs[i] = append([]byte(nil), it.at.h[:]...), int16(it.at.lv)
-	}
-	rows, err := tx.Query(ctx, `UPDATE blobs b SET reclaimed_at = NULL, reclaim_after = NULL
-	  FROM unnest($1::bytea[], $2::int2[]) AS x(h, l)
-	  WHERE b.sha256 = x.h AND b.level = x.l AND b.reclaimed_at IS NOT NULL AND b.purged_at IS NULL
-	  RETURNING b.sha256, b.level`, raw, lvs)
-	if err != nil {
-		return nil, internal(err, "revive blobs")
-	}
-	defer rows.Close()
-	out := map[blobAt]bool{}
-	for rows.Next() {
-		var h []byte
-		var l int16
-		if err := rows.Scan(&h, &l); err != nil {
-			return nil, internal(err, "scan revived blob")
-		}
-		out[blobAt{mustHash(h), core.Level(l)}] = true
-	}
-	return out, internal(rows.Err(), "revive blobs")
-}
-
 func liveBlobsAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]bool, error) {
 	out := make(map[blobAt]bool, len(ps))
 	if len(ps) == 0 {
@@ -358,38 +330,55 @@ func contentItem(at blobAt, c []byte) archiveItem {
 // once. Objects are written in parallel; on tx that is a transaction (new
 // uploads in a write) they are written inside it, as before levels.
 func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) (map[blobAt]blobMeta, error) {
+	out, register, err := s.storeObjects(ctx, tx, items)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.registerBlobs(ctx, tx, register); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// storeObjects is the object half of ensureBlobsAt: it looks the items up
+// on tx, writes or copies the objects that must be written, and returns
+// the row of each item and the items whose rows registerBlobs must insert.
+// The reclassify job (reclassify.go) calls the halves apart, so that its
+// copies run outside the batch transaction that inserts the rows.
+func (s *Service) storeObjects(ctx context.Context, tx q, items []archiveItem) (map[blobAt]blobMeta, []archiveItem, error) {
 	ats := make([]blobAt, len(items))
 	for i, it := range items {
 		ats[i] = it.at
 	}
 	metas, err := blobMetasAt(ctx, tx, ats)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	live, err := liveBlobsAt(ctx, tx, ats)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := make(map[blobAt]blobMeta, len(items))
-	var write, register, revive []archiveItem
+	var write, register []archiveItem
 	for _, it := range items {
 		if _, done := out[it.at]; done {
 			continue
 		}
 		def, ok := s.levelDef(it.at.lv)
 		if !ok {
-			return nil, internal(fmt.Errorf("level %d is not in the level config", it.at.lv), "store blob")
+			return nil, nil, internal(fmt.Errorf("level %d is not in the level config", it.at.lv), "store blob")
 		}
 		if m, ok := metas[it.at]; ok && core.Level(m.level) == it.at.lv {
 			out[it.at] = m
-			if !live[it.at] {
-				// The row is there but its object was reclaimed: the content
-				// is written again, so the object is stored again and then
-				// the row made live (reviveBlobsAt, below). Only with the
-				// row's compression, so the key matches the row.
-				if it.meta.compression == m.compression {
-					revive = append(revive, it)
-				}
+			if !live[it.at] && it.meta.compression == m.compression {
+				// The row is there but its object was reclaimed (retention,
+				// 6.13): the content is stored again, and registerBlobs,
+				// which runs after every object is written, makes the row
+				// live again. Only with the row's compression, so the key
+				// matches the row.
+				it.meta.level = int16(it.at.lv)
+				write = append(write, it)
+				register = append(register, it)
 				continue
 			}
 			if def.ConstantTimeArchive && it.meta.compression == m.compression &&
@@ -403,20 +392,11 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		write = append(write, it)
 		register = append(register, it)
 	}
-	// Objects of reclaimed rows are written with the others, and the rows
-	// made live only after every write succeeded (reviveBlobsAt below). tx
-	// may be the pool (archiveRefs from the merge precheck), where each
-	// statement commits on its own: reviving first would leave a live row
-	// without its object if a write failed. Writing first is safe: a row
-	// read as reclaimed has its reclaim committed, so the reclaim job does
-	// not touch it again and cannot delete the object written here; if the
-	// UPDATE then fails, the object is an orphan with no row, nothing worse.
-	write = append(write, revive...)
 	if len(write) == 0 {
-		return out, nil
+		return out, register, nil
 	}
 	if s.objects == nil {
-		return nil, internal(fmt.Errorf("no object store configured"), "store blob")
+		return nil, nil, internal(fmt.Errorf("no object store configured"), "store blob")
 	}
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(putParallel)
@@ -436,16 +416,23 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if len(revive) > 0 {
-		// Purged rows are left as they are (13.9); reviveBlobsAt skips them.
-		if _, err := reviveBlobsAt(ctx, tx, revive); err != nil {
-			return nil, err
-		}
-	}
+	return out, register, nil
+}
+
+// registerBlobs is the row half of ensureBlobsAt: it records the items'
+// levels in levels_used and inserts their blobs rows, after storeObjects
+// stored every object. A row already there is left as it is, unless its
+// object was reclaimed (not purged, 13.9): storeObjects wrote the object
+// again, so the row is made live again (reclaimed_at, reclaim_after
+// cleared). Rows are changed only after the objects are written: tx may be
+// the pool (archiveRefs in the merge precheck), where each statement
+// commits alone, and a live row must never lack its object. It returns how
+// many rows it inserted or made live.
+func (s *Service) registerBlobs(ctx context.Context, tx q, register []archiveItem) (int64, error) {
 	if len(register) == 0 {
-		return out, nil
+		return 0, nil
 	}
 	n := len(register)
 	raw, level, size, stored, comp, git, text := make([][]byte, n), make([]int16, n), make([]int64, n), make([]int64, n), make([]int16, n), make([][]byte, n), make([]bool, n)
@@ -460,15 +447,16 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		lvs = append(lvs, it.at.lv)
 	}
 	if err := s.noteLevels(ctx, tx, lvs); err != nil {
-		return nil, err
+		return 0, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, created_at)
+	tag, err := tx.Exec(ctx, `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, created_at)
 	  SELECT h, l, n, sn, c, g, t, now() FROM unnest($1::bytea[], $2::int2[], $3::int8[], $4::int8[], $5::int2[], $6::bytea[], $7::bool[]) AS x(h, l, n, sn, c, g, t)
-	  ON CONFLICT DO NOTHING`, raw, level, size, stored, comp, git, text)
+	  ON CONFLICT (sha256, level) DO UPDATE SET reclaimed_at = NULL, reclaim_after = NULL
+	    WHERE blobs.reclaimed_at IS NOT NULL AND blobs.purged_at IS NULL`, raw, level, size, stored, comp, git, text)
 	if err != nil {
-		return nil, internal(err, "register blobs")
+		return 0, internal(err, "register blobs")
 	}
-	return out, nil
+	return tag.RowsAffected(), nil
 }
 
 // archiveRefs makes sure content that a draft references is held at the
