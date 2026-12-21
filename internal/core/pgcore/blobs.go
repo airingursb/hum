@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -76,9 +77,10 @@ func (s *Service) levelDef(l core.Level) (core.LevelDef, bool) {
 }
 
 // pathLevels is the level of each path under the current policy (13.4):
-// the level its content is archived at.
-func (s *Service) pathLevels(ctx context.Context, paths []string) ([]core.Level, error) {
-	snap, err := s.Policy(ctx)
+// the level its content is archived at. tx is the caller's transaction, or
+// s.pool outside one.
+func (s *Service) pathLevels(ctx context.Context, tx q, paths []string) ([]core.Level, error) {
+	snap, err := s.policyOn(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +98,7 @@ type blobMeta struct {
 	level       int16
 	compression int16
 	gitSHA1     []byte
+	reclaimed   bool  // reclaimed_at is set: retention deleted the object (G9)
 	storedSize  int64 // set by blobMetasAt only; 0 means size (uncompressed)
 }
 
@@ -113,7 +116,7 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 	for i := range hs {
 		raw[i] = append([]byte(nil), hs[i][:]...)
 	}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (sha256) sha256, size, is_text, line_count, level, compression, git_sha1
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (sha256) sha256, size, is_text, line_count, level, compression, git_sha1, reclaimed_at IS NOT NULL
 	  FROM blobs WHERE sha256 = ANY($1) ORDER BY sha256, (reclaimed_at IS NULL AND purged_at IS NULL) DESC, level`, raw)
 	if err != nil {
 		return nil, internal(err, "read blobs")
@@ -122,7 +125,7 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 	for rows.Next() {
 		var h []byte
 		var m blobMeta
-		if err := rows.Scan(&h, &m.size, &m.isText, &m.lineCount, &m.level, &m.compression, &m.gitSHA1); err != nil {
+		if err := rows.Scan(&h, &m.size, &m.isText, &m.lineCount, &m.level, &m.compression, &m.gitSHA1, &m.reclaimed); err != nil {
 			return nil, internal(err, "scan blob")
 		}
 		out[mustHash(h)] = m
@@ -159,7 +162,7 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 		}
 	}
 	rows, err := tx.Query(ctx, `SELECT sha256, size, stored_size, is_text, line_count, level, compression, git_sha1,
-	    reclaimed_at IS NULL AND purged_at IS NULL
+	    reclaimed_at IS NULL AND purged_at IS NULL, reclaimed_at IS NOT NULL
 	  FROM blobs WHERE sha256 = ANY($1)
 	  ORDER BY sha256, (reclaimed_at IS NULL AND purged_at IS NULL) DESC, level DESC`, raw)
 	if err != nil {
@@ -174,7 +177,7 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 	for rows.Next() {
 		var h []byte
 		var r row
-		if err := rows.Scan(&h, &r.m.size, &r.m.storedSize, &r.m.isText, &r.m.lineCount, &r.m.level, &r.m.compression, &r.m.gitSHA1, &r.live); err != nil {
+		if err := rows.Scan(&h, &r.m.size, &r.m.storedSize, &r.m.isText, &r.m.lineCount, &r.m.level, &r.m.compression, &r.m.gitSHA1, &r.live, &r.m.reclaimed); err != nil {
 			return nil, internal(err, "scan blob")
 		}
 		byHash[mustHash(h)] = append(byHash[mustHash(h)], r)
@@ -329,13 +332,29 @@ func contentItem(at blobAt, c []byte) archiveItem {
 // once. Objects are written in parallel; on tx that is a transaction (new
 // uploads in a write) they are written inside it, as before levels.
 func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) (map[blobAt]blobMeta, error) {
+	out, register, err := s.storeObjects(ctx, tx, items)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.registerBlobs(ctx, tx, register); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// storeObjects is the object half of ensureBlobsAt: it looks the items up
+// on tx, writes or copies the objects that must be written, and returns
+// the row of each item and the items whose rows registerBlobs must insert.
+// The reclassify job (reclassify.go) calls the halves apart, so that its
+// copies run outside the batch transaction that inserts the rows.
+func (s *Service) storeObjects(ctx context.Context, tx q, items []archiveItem) (map[blobAt]blobMeta, []archiveItem, error) {
 	ats := make([]blobAt, len(items))
 	for i, it := range items {
 		ats[i] = it.at
 	}
 	metas, err := blobMetasAt(ctx, tx, ats)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := make(map[blobAt]blobMeta, len(items))
 	var write, register []archiveItem
@@ -345,7 +364,7 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		}
 		def, ok := s.levelDef(it.at.lv)
 		if !ok {
-			return nil, internal(fmt.Errorf("level %d is not in the level config", it.at.lv), "store blob")
+			return nil, nil, internal(fmt.Errorf("level %d is not in the level config", it.at.lv), "store blob")
 		}
 		if m, ok := metas[it.at]; ok && core.Level(m.level) == it.at.lv {
 			out[it.at] = m
@@ -361,10 +380,10 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		register = append(register, it)
 	}
 	if len(write) == 0 {
-		return out, nil
+		return out, register, nil
 	}
 	if s.objects == nil {
-		return nil, internal(fmt.Errorf("no object store configured"), "store blob")
+		return nil, nil, internal(fmt.Errorf("no object store configured"), "store blob")
 	}
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(putParallel)
@@ -384,10 +403,18 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		})
 	}
 	if err := g.Wait(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	return out, register, nil
+}
+
+// registerBlobs is the row half of ensureBlobsAt: it records the items'
+// levels in levels_used and inserts their blobs rows (ON CONFLICT DO
+// NOTHING), after storeObjects stored every object. It returns how many
+// rows it inserted.
+func (s *Service) registerBlobs(ctx context.Context, tx q, register []archiveItem) (int64, error) {
 	if len(register) == 0 {
-		return out, nil
+		return 0, nil
 	}
 	n := len(register)
 	raw, level, size, stored, comp, git, text := make([][]byte, n), make([]int16, n), make([]int64, n), make([]int64, n), make([]int16, n), make([][]byte, n), make([]bool, n)
@@ -402,15 +429,15 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		lvs = append(lvs, it.at.lv)
 	}
 	if err := s.noteLevels(ctx, tx, lvs); err != nil {
-		return nil, err
+		return 0, err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, created_at)
+	tag, err := tx.Exec(ctx, `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, created_at)
 	  SELECT h, l, n, sn, c, g, t, now() FROM unnest($1::bytea[], $2::int2[], $3::int8[], $4::int8[], $5::int2[], $6::bytea[], $7::bool[]) AS x(h, l, n, sn, c, g, t)
 	  ON CONFLICT DO NOTHING`, raw, level, size, stored, comp, git, text)
 	if err != nil {
-		return nil, internal(err, "register blobs")
+		return 0, internal(err, "register blobs")
 	}
-	return out, nil
+	return tag.RowsAffected(), nil
 }
 
 // archiveRefs makes sure content that a draft references is held at the
@@ -507,14 +534,18 @@ func (s *Service) noteLevels(ctx context.Context, tx q, lvs []core.Level) error 
 	return nil
 }
 
-// readBlob returns the whole content of an archived blob.
+// readBlob returns the whole content of an archived blob. An object deleted
+// by retention is not read: 410 VERSION_PRUNED, not a retryable 503 (G9).
 func (s *Service) readBlob(ctx context.Context, h core.Hash, m blobMeta) ([]byte, error) {
+	if m.reclaimed {
+		return nil, errReclaimed(h)
+	}
 	if s.objects == nil {
 		return nil, internal(fmt.Errorf("no object store configured"), "read blob")
 	}
 	rc, err := s.objects.Get(ctx, blobKey(h, m.level, m.compression))
 	if err != nil {
-		return nil, &core.Error{Code: apierr.Unavailable, Message: "object storage read failed", Cause: err}
+		return nil, s.objectReadFailed(ctx, h, m, err)
 	}
 	defer rc.Close()
 	if m.compression != 0 {
@@ -522,9 +553,30 @@ func (s *Service) readBlob(ctx context.Context, h core.Hash, m blobMeta) ([]byte
 	}
 	b, err := io.ReadAll(rc)
 	if err != nil {
-		return nil, &core.Error{Code: apierr.Unavailable, Message: "object storage read failed", Cause: err}
+		return nil, s.objectReadFailed(ctx, h, m, err)
 	}
 	return b, nil
+}
+
+// objectReadFailed is readBlob's answer when the object store read fails.
+// m was read before the reclaim job committed (reclaimed_at still empty)
+// and the object is gone now: the row says so once that commit is visible,
+// and the answer is 410 like any reclaimed content, not a 503 the caller
+// would retry for ever. Otherwise, including while the job's transaction
+// is still open, it is the retryable 503; the retry then sees the 410.
+func (s *Service) objectReadFailed(ctx context.Context, h core.Hash, m blobMeta, cause error) error {
+	var reclaimed bool
+	err := s.pool.QueryRow(ctx, `SELECT reclaimed_at IS NOT NULL FROM blobs WHERE sha256 = $1 AND level = $2`, h[:], m.level).Scan(&reclaimed)
+	if err == nil && reclaimed {
+		return errReclaimed(h)
+	}
+	return &core.Error{Code: apierr.Unavailable, Message: "object storage read failed", Cause: cause}
+}
+
+// isReclaimed reports whether err is readBlob's 410 for reclaimed content.
+func isReclaimed(err error) bool {
+	var ce *core.Error
+	return errors.As(err, &ce) && ce.Code == apierr.VersionPruned
 }
 
 // contentOf reads a blob by hash, looking up its metadata.

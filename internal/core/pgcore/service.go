@@ -62,6 +62,10 @@ type Config struct {
 	// Levels is the deployment level config (HUM_LEVELS_FILE, 13.4). nil
 	// means core.DefaultLevelConfig.
 	Levels *core.LevelConfig
+	// LeaseHolder names this instance in the leases table for background
+	// jobs run through core (the reclassify job). "" means a name made of
+	// the host name and a random suffix, unique per process.
+	LeaseHolder string
 }
 
 // Service implements core.Service.
@@ -78,13 +82,26 @@ type Service struct {
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
 
-	// levels is the deployment level config; policy is the snapshot that
-	// Policy returns (levels_stub.go).
+	// policy caches the compiled policy keyed by policy_head.version
+	// (readpolicy.go, 13.3).
+	policy policyCache
+	// levels is the deployment level config (Config.Levels).
 	levels core.LevelConfig
-	policy core.PolicySnapshot
 	// levelsUsed caches levels known to be in levels_used (core.Level ->
 	// true), so each level is inserted once per process (blobs.go).
 	levelsUsed sync.Map
+	// afterMergePrecheck, when set (tests only), runs once a merge's
+	// precheck is done, before its CAS loop.
+	afterMergePrecheck func()
+
+	// holder is this instance in the leases table (Config.LeaseHolder).
+	holder string
+	// afterReclassifyCopy, when set (tests only), runs once a reclassify
+	// batch has copied its objects, before its transaction.
+	afterReclassifyCopy func()
+	// afterReclassifyLock, when set (tests only), runs inside a reclassify
+	// batch transaction once it holds its source rows, before it inserts.
+	afterReclassifyLock func()
 }
 
 var _ core.Service = (*Service)(nil)
@@ -113,15 +130,19 @@ func New(cfg Config) (*Service, error) {
 	if s.parser == nil {
 		s.parser = ConfigParser{}
 	}
+	s.holder = cfg.LeaseHolder
+	if s.holder == "" {
+		s.holder = defaultHolder(s.rand)
+	}
 	s.levels = core.DefaultLevelConfig()
 	if cfg.Levels != nil {
 		s.levels = *cfg.Levels
 	}
-	snap, err := policy.Compile(s.levels, 0, nil)
-	if err != nil {
+	// Compile an empty policy once to reject a bad level config at start;
+	// the policies themselves are read per request (readpolicy.go).
+	if _, err := policy.Compile(s.levels, 0, nil); err != nil {
 		return nil, fmt.Errorf("pgcore: level config: %w", err)
 	}
-	s.policy = snap
 	return s, nil
 }
 
