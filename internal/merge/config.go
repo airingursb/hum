@@ -107,6 +107,12 @@ func (ConfigParser) OptionsJSON(repo string, data []byte) ([][]byte, error) {
 // MaxConfigSize is the largest .hum/merge.yaml accepted.
 const MaxConfigSize = 256 << 10
 
+// MaxKeepDays is the largest keep_days a retention rule accepts (100
+// years). Both config parsers (this one and pgcore's) enforce it. More
+// than that is "keep forever" in practice, and without a cap
+// keep_days * 24h overflowed a time.Duration past 106751 days.
+const MaxKeepDays = 36500
+
 // ParseConfig parses and validates the config of repo ("/kb/"). Errors are
 // *core.Error with code INVALID_ARGUMENT and *core.ConfigInvalidDetails.
 func ParseConfig(repo string, data []byte) (*Config, error) {
@@ -366,7 +372,8 @@ func (c *Config) compileRetention(file string, section *ynode, line int) error {
 }
 
 // keepValue reads keep_versions or keep_days: absent is 0 ("no limit by
-// this"), otherwise an integer >= 1.
+// this"), otherwise an integer >= 1 and <= MaxInt32 (an int column);
+// keep_days also <= MaxKeepDays.
 func keepValue(file, field string, e *ynode, key string) (int, error) {
 	v, l, ok := e.get(key)
 	if !ok {
@@ -384,6 +391,9 @@ func keepValue(file, field string, e *ynode, key string) (int, error) {
 	}
 	if n > math.MaxInt32 {
 		return 0, configErr(file, l, field+"."+key, "bad_value", key+" is too large")
+	}
+	if key == "keep_days" && n > MaxKeepDays {
+		return 0, configErr(file, l, field+"."+key, "bad_value", fmt.Sprintf("keep_days must be at most %d", MaxKeepDays))
 	}
 	return int(n), nil
 }

@@ -65,6 +65,11 @@ func (s *Service) createRepo(ctx context.Context, c core.Caller, req core.Create
 	if err := noNewline("export_remote", req.ExportRemote); err != nil {
 		return core.Repo{}, err
 	}
+	// export_max_level is stored and enforced with the export check of
+	// #130; until then refuse it instead of creating a repo without it.
+	if req.ExportMaxLevel != nil {
+		return core.Repo{}, cerr(apierr.InvalidArgument, "export_max_level is not supported yet; leave it out")
+	}
 	now := s.now()
 	var out core.Repo
 	err := s.inTx(ctx, func(tx pgx.Tx, st *txState) error {
@@ -105,11 +110,18 @@ func (s *Service) createRepo(ctx context.Context, c core.Caller, req core.Create
 	return out, err
 }
 
-// ListRepos lists repos the caller can read some part of: a key path covers
-// the repo prefix or lies inside it.
+// ListRepos lists repos whose root the caller can list: a key path covers
+// the repo prefix or a readable one lies inside it, and the root's level and
+// agent condition pass (D43). Admins see every repo whose root's level and
+// agent condition pass, whatever their paths (Q4: admin does not raise the
+// level).
 func (s *Service) ListRepos(ctx context.Context, c core.Caller) ([]core.Repo, error) {
 	if !hasOp(c, core.OpRead) && !hasOp(c, core.OpAdmin) {
 		return nil, denied(auth.CheckOp(scopeOf(c), auth.OpRead))
+	}
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := s.pool.Query(ctx, `SELECT `+repoColumns+` FROM repos r LEFT JOIN refs l ON l.ref_id = r.legacy_ref_id ORDER BY r.prefix`)
 	if err != nil {
@@ -122,19 +134,20 @@ func (s *Service) ListRepos(ctx context.Context, c core.Caller) ([]core.Repo, er
 		if err != nil {
 			return nil, internal(err, "scan repo")
 		}
-		if hasOp(c, core.OpAdmin) || canSeePrefix(c, r.Prefix) {
+		if ra.repoVisible(r.Prefix) {
 			out = append(out, r)
 		}
 	}
 	return out, internal(rows.Err(), "list repos")
 }
 
-// canSeePrefix: some key path covers prefix or lies inside it.
-func canSeePrefix(c core.Caller, prefix string) bool {
-	for _, p := range c.Paths {
-		if strings.HasPrefix(prefix, p) && strings.HasSuffix(p, "/") || strings.HasPrefix(p, prefix) {
-			return true
-		}
+// repoVisible decides whether a repo (its prefix, "/<name>/") shows in
+// GET /repos and answers GET /resolve: the caller can list its root
+// (policy.CanReadDir: paths, level, agent condition); an admin skips the
+// paths but not the level and agent condition.
+func (a readAuth) repoVisible(prefix string) bool {
+	if hasOp(a.c, core.OpAdmin) {
+		return a.levelOnly(prefix)
 	}
-	return false
+	return a.dir(prefix).OK
 }

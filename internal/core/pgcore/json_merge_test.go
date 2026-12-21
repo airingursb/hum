@@ -436,7 +436,7 @@ func TestJSONImportSnapshotOptions(t *testing.T) {
 		addFile("/kb/.hum/merge.yaml", e.blob(cfg), core.ModeFile),
 		addFile(p, e.blob(ownersBase), core.ModeFile)))
 	must(t, err)
-	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"))
+	snap, err := e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"), core.ImportSource{})
 	must(t, err)
 
 	var opts []byte

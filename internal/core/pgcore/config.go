@@ -2,6 +2,7 @@ package pgcore
 
 import (
 	"fmt"
+	"math"
 	"path"
 	"strings"
 
@@ -9,6 +10,7 @@ import (
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/merge"
 )
 
 // ConfigParser parses /<repo>/.hum/merge.yaml (7.5 rules:, 6.13 retention:).
@@ -203,6 +205,11 @@ func parseRetention(n *yaml.Node, bad badFn) ([]core.RetentionRule, error) {
 				if x < 1 {
 					return nil, bad(v.Line, f, "below_minimum")
 				}
+				// Same limits and reason as merge.keepValue: the column is
+				// int, and keep_days stops at merge.MaxKeepDays.
+				if x > math.MaxInt32 || (k.Value == "keep_days" && x > merge.MaxKeepDays) {
+					return nil, bad(v.Line, f, "bad_value")
+				}
 				if k.Value == "keep_versions" {
 					kv = x
 				} else {
@@ -228,52 +235,4 @@ func parseRetention(n *yaml.Node, bad badFn) ([]core.RetentionRule, error) {
 		}
 	}
 	return out, nil
-}
-
-// globMatch matches a repo-relative path against a pattern with * (one
-// segment, no "/") and ** (any number of segments, including none).
-func globMatch(pattern, rel string) bool {
-	return matchSegs(strings.Split(pattern, "/"), strings.Split(rel, "/"))
-}
-
-func matchSegs(p, s []string) bool {
-	// Each (pattern index, path index) pair is tried once, so a pattern
-	// full of ** stays linear in its length times the path depth; plain
-	// backtracking was exponential in the number of **.
-	seen := make(map[[2]int]bool)
-	var match func(i, j int) bool
-	match = func(i, j int) bool {
-		k := [2]int{i, j}
-		if v, ok := seen[k]; ok {
-			return v
-		}
-		var ok bool
-		switch {
-		case i == len(p):
-			ok = j == len(s)
-		case p[i] == "**":
-			ok = match(i+1, j) || (j < len(s) && match(i, j+1))
-		case j == len(s):
-			ok = false
-		default:
-			m, _ := path.Match(p[i], s[j])
-			ok = m && match(i+1, j+1)
-		}
-		seen[k] = ok
-		return ok
-	}
-	return match(0, 0)
-}
-
-// RetentionMatcher implements core.RetentionMatcher with globMatch.
-type RetentionMatcher struct{}
-
-func (RetentionMatcher) Match(set core.RetentionRuleSet, rel string) *core.RetentionRule {
-	for i := range set.Rules {
-		if globMatch(set.Rules[i].Pattern, rel) {
-			r := set.Rules[i]
-			return &r
-		}
-	}
-	return nil
 }
