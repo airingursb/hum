@@ -1,6 +1,7 @@
 package pgcore
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -256,7 +257,10 @@ func (p *policyFile) rules(n *yaml.Node, line int) ([]core.PolicyRule, error) {
 }
 
 // prefix checks a rule prefix: absolute, a directory (trailing "/"),
-// canonical, no wildcard, and under the repo root.
+// canonical, no wildcard, under the repo root, and a valid directory path
+// by the 6.2 rules (normPath: control characters, lengths, .git). A rule on
+// .hum/ is allowed: it can only raise those files above their parent (Q2),
+// and the policy file's own level stays at least the highest it names.
 func (p *policyFile) prefix(k, v *yaml.Node, field string) (string, error) {
 	if v.Kind != yaml.ScalarNode || v.Tag != "!!str" || v.Value == "" {
 		return "", policyErr(p.file, k.Line, field, "bad_value", "prefix must be a directory such as "+p.root+"meetings/")
@@ -278,6 +282,11 @@ func (p *policyFile) prefix(k, v *yaml.Node, field string) (string, error) {
 	case !strings.HasPrefix(s, p.root):
 		return "", policyErr(p.file, k.Line, field, "bad_value",
 			fmt.Sprintf("prefix %q is outside %s", s, p.root))
+	}
+	if _, err := normPath(s, true); err != nil {
+		var ce *core.Error
+		errors.As(err, &ce)
+		return "", policyErr(p.file, k.Line, field, "bad_value", fmt.Sprintf("prefix %q: %s", s, ce.Message))
 	}
 	return s, nil
 }
@@ -335,6 +344,11 @@ func (p *policyFile) checkParents(h core.HumPolicy) error {
 				break
 			}
 		}
+		// A higher level id is more secret by definition, not by the
+		// levels file: everything compares ids that way (13.4: a key reads
+		// a path when its max_level >= the path's level), and the file
+		// only names and configures each id. So there is no order to check
+		// when loading it.
 		if *r.Level < parent {
 			return policyErr(p.file, p.classLines[i], "rules["+strconv.Itoa(i)+"].classification", "below_parent_level",
 				fmt.Sprintf("%s has level %s, below %s (%s)", r.Prefix,
@@ -360,7 +374,7 @@ func isNull(n *yaml.Node) bool {
 // decodeOneDoc decodes exactly one YAML document. It returns nil for a file
 // with no document (empty or comments only).
 func decodeOneDoc(data []byte) (*yaml.Node, error) {
-	dec := yaml.NewDecoder(strings.NewReader(string(data)))
+	dec := yaml.NewDecoder(bytes.NewReader(data))
 	var doc yaml.Node
 	if err := dec.Decode(&doc); err != nil {
 		if errors.Is(err, io.EOF) {

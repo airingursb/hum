@@ -110,15 +110,12 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 	if err != nil {
 		return res, err
 	}
-	// content is read from the row at the path's level (4.9 of #130)
-	levels, err := s.pathLevels(ctx, paths)
-	if err != nil {
-		return res, err
-	}
+	// content is read from the row at the path's level (4.9 of #130),
+	// under the snapshot the read was decided on
 	var ats []blobAt
-	for i, p := range paths {
+	for _, p := range paths {
 		if st := states[ids[p]]; st.exists {
-			ats = append(ats, blobAt{st.blob, levels[i]})
+			ats = append(ats, blobAt{st.blob, ra.fileLevel(p)})
 		}
 	}
 	metas, err := blobMetasAt(ctx, s.pool, ats)
@@ -134,9 +131,9 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 			res.Files = append(res.Files, fr)
 			continue
 		}
-		m := metas[blobAt{st.blob, levels[i]}]
-		fr.Exists, fr.Blob, fr.Mode, fr.Size, fr.IsText = true, st.blob, st.mode, m.size, m.isText
 		fr.Level = ra.fileLevel(p)
+		m := metas[blobAt{st.blob, fr.Level}]
+		fr.Exists, fr.Blob, fr.Mode, fr.Size, fr.IsText = true, st.blob, st.mode, m.size, m.isText
 		if len(spec.Lines) == 0 && m.size > core.InlineContentLimit {
 			url, err := s.objects.SignGet(ctx, blobKey(st.blob, m.level, m.compression), core.DownloadURLLifetime)
 			if err != nil {
@@ -195,7 +192,7 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		if v.draft != nil {
 			exclude = v.draft.id
 		}
-		res.Active, err = s.ActiveChanges(ctx, c, visible, exclude)
+		res.Active, err = s.activeChangesWith(ctx, s.pool, &ra, visible, exclude)
 		if err != nil {
 			return res, err
 		}
@@ -370,10 +367,7 @@ func (s *Service) listDir(ctx context.Context, ra readAuth, v *view, dir string,
 	if v.overlay != nil {
 		removed := map[string]int{} // subdir -> deletions below it
 		added := map[string]bool{}
-		snap, err := s.Policy(ctx)
-		if err != nil {
-			return nil, err
-		}
+		snap := ra.snap
 		var sizes []blobAt
 		for p, o := range v.byPath {
 			if !strings.HasPrefix(p, dir) {
@@ -648,17 +642,15 @@ func (s *Service) Diff(ctx context.Context, c core.Caller, req core.DiffRequest)
 		res.Entries = []core.DiffEntry{}
 		return res, nil
 	}
-	res.Entries, err = s.diffViews(ctx, c, from, to, prefix)
+	res.Entries, err = s.diffViews(ctx, ra, from, to, prefix)
 	return res, err
 }
 
 // diffViews compares two views on the same line: candidate paths are those
 // touched by changesets between the two seqs plus both drafts' overlays.
-func (s *Service) diffViews(ctx context.Context, c core.Caller, from, to *view, prefix string) ([]core.DiffEntry, error) {
-	ra, err := s.readAuth(ctx, c)
-	if err != nil {
-		return nil, err
-	}
+// ra is the caller's read check, built once per request.
+func (s *Service) diffViews(ctx context.Context, ra readAuth, from, to *view, prefix string) ([]core.DiffEntry, error) {
+	var err error
 	lo, hi := from.rv.Seq, to.rv.Seq
 	if lo > hi {
 		lo, hi = hi, lo
@@ -860,6 +852,19 @@ func (s *Service) ActiveChanges(ctx context.Context, c core.Caller, paths []stri
 }
 
 func (s *Service) activeChanges(ctx context.Context, tx q, c core.Caller, paths []string, excludeDraft string) ([]core.ActiveChange, error) {
+	if len(paths) == 0 {
+		return []core.ActiveChange{}, nil
+	}
+	ra, err := s.readAuthOn(ctx, tx, c)
+	if err != nil {
+		return nil, err
+	}
+	return s.activeChangesWith(ctx, tx, &ra, paths, excludeDraft)
+}
+
+// activeChangesWith is activeChanges with the caller's read check already
+// built, so a read that also returns hints builds the policy snapshot once.
+func (s *Service) activeChangesWith(ctx context.Context, tx q, ra *readAuth, paths []string, excludeDraft string) ([]core.ActiveChange, error) {
 	out := []core.ActiveChange{}
 	if len(paths) == 0 {
 		return out, nil
@@ -879,10 +884,6 @@ func (s *Service) activeChanges(ctx context.Context, tx q, c core.Caller, paths 
 		} else {
 			files = append(files, n)
 		}
-	}
-	ra, err := s.readAuthOn(ctx, tx, c)
-	if err != nil {
-		return nil, err
 	}
 	likes := make([]string, len(dirs))
 	for i, d := range dirs {
@@ -953,7 +954,55 @@ func (s *Service) activeChanges(ctx context.Context, tx q, c core.Caller, paths 
 	if err := add(rows, "declared"); err != nil {
 		return nil, err
 	}
-	return out, nil
+	// A draft that also works on paths above the caller's level is left
+	// out whole, as canSeeDraft hides it whole: its title, rev and
+	// last_active_at would otherwise move with the hidden files.
+	hidden := map[string]bool{}
+	kept := out[:0]
+	for _, a := range out {
+		h, ok := hidden[a.DraftID]
+		if !ok {
+			var err error
+			if h, err = s.draftAboveLevel(ctx, tx, *ra, a.DraftID); err != nil {
+				return nil, err
+			}
+			hidden[a.DraftID] = h
+		}
+		if !h {
+			kept = append(kept, a)
+		}
+	}
+	return kept, nil
+}
+
+// draftAboveLevel reports whether a draft's declared scope or changed
+// files include a path ra may not read for its level or agent condition.
+func (s *Service) draftAboveLevel(ctx context.Context, tx q, ra readAuth, id string) (bool, error) {
+	files, err := s.draftPaths(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
+	rows, err := tx.Query(ctx, `SELECT prefix FROM draft_scopes WHERE draft_id = $1`, id)
+	if err != nil {
+		return false, internal(err, "read draft scope")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return false, internal(err, "scan draft scope")
+		}
+		files = append(files, p)
+	}
+	if err := rows.Err(); err != nil {
+		return false, internal(err, "read draft scope")
+	}
+	for _, p := range files {
+		if !ra.levelOnly(p) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ---------- retention (6.13) ----------

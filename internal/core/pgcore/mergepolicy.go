@@ -59,12 +59,9 @@ type levelChange struct {
 
 // preparePolicy is precheck steps 1, 2 and 5 of 4.2: the policy before and
 // after this merge, the admin check, and the prefixes whose level changes.
-func (s *Service) preparePolicy(ctx context.Context, c core.Caller, in *mergeInput) (*mergePolicy, error) {
-	e, err := s.policyEntryOn(ctx, s.pool)
-	if err != nil {
-		return nil, err
-	}
-	mp := &mergePolicy{pv: e.version, before: e.snap, after: e.snap}
+// e is the policy the merge read at the start of its precheck.
+func (s *Service) preparePolicy(ctx context.Context, c core.Caller, in *mergeInput, e *policyEntry) (mp *mergePolicy, err error) {
+	mp = &mergePolicy{pv: e.version, before: e.snap, after: e.snap}
 	next := maps.Clone(e.repos)
 	if next == nil {
 		next = map[int16]core.HumPolicy{}

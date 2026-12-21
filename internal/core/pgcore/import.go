@@ -352,8 +352,14 @@ func insertGitCommit(ctx context.Context, tx q, repoID int16, m core.GitCommitMe
 // row is written for main: (repo, headGitSHA) is already the legacy head's
 // relation-1 row (12.13). Calling it again for the same head returns the
 // existing snapshot.
-func (s *Service) SnapshotToMain(ctx context.Context, c core.Caller, repo string, headGitSHA core.SHA1) (core.ChangesetRef, error) {
-	r, err := s.snapshotToMain(ctx, c, repo, headGitSHA)
+//
+// src records where the import came from in repos.remote_url and
+// default_branch (empty fields keep the stored value; the zero value records
+// nothing), so export pushes back to the imported branch (12.4). It is
+// written in the snapshot's transaction, also when an existing snapshot is
+// returned.
+func (s *Service) SnapshotToMain(ctx context.Context, c core.Caller, repo string, headGitSHA core.SHA1, src core.ImportSource) (core.ChangesetRef, error) {
+	r, err := s.snapshotToMain(ctx, c, repo, headGitSHA, src)
 	if err != nil {
 		s.auditDenied(ctx, c, "import.snapshot", "repo/"+strings.Trim(repo, "/"), nil, err)
 	}
@@ -390,7 +396,7 @@ func liveUnderPrefix(ctx context.Context, tx q, refID int16, prefix string) (map
 	return out, internal(rows.Err(), "list head files")
 }
 
-func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string, headGitSHA core.SHA1) (core.ChangesetRef, error) {
+func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string, headGitSHA core.SHA1, source core.ImportSource) (core.ChangesetRef, error) {
 	var out core.ChangesetRef
 	if err := requireAdmin(c); err != nil {
 		return out, err
@@ -446,6 +452,17 @@ func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string
 		}
 		if frozen {
 			return cerrf(apierr.Frozen, "main is frozen: %s", strOr(reason))
+		}
+		// Recorded before the same-tree check below on purpose: calling again
+		// for the same head (resync, which returns the existing snapshot)
+		// still writes the source, so a re-run import with another branch or
+		// address takes effect. Refused calls roll back with the transaction.
+		if source.RemoteURL != "" || source.SourceBranch != "" {
+			if _, err := tx.Exec(ctx, `UPDATE repos SET remote_url = COALESCE(NULLIF($2, ''), remote_url),
+			    default_branch = COALESCE(NULLIF($3, ''), default_branch) WHERE repo_id = $1`,
+				r.id, source.RemoteURL, source.SourceBranch); err != nil {
+				return internal(err, "record import source")
+			}
 		}
 		src, err := liveUnderPrefix(ctx, tx, *r.legacyRefID, r.prefix)
 		if err != nil {
