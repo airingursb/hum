@@ -33,6 +33,7 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/core/policy"
 )
 
 // Config wires a Service.
@@ -58,6 +59,9 @@ type Config struct {
 	// Rand is the randomness source for key secrets and ids. nil means
 	// crypto/rand.
 	Rand io.Reader
+	// Levels is the deployment level config (HUM_LEVELS_FILE, 13.4). nil
+	// means core.DefaultLevelConfig.
+	Levels *core.LevelConfig
 }
 
 // Service implements core.Service.
@@ -73,6 +77,18 @@ type Service struct {
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
+
+	// policy caches the compiled policy keyed by policy_head.version
+	// (readpolicy.go, 13.3).
+	policy policyCache
+	// levels is the deployment level config (Config.Levels).
+	levels core.LevelConfig
+	// levelsUsed caches levels known to be in levels_used (core.Level ->
+	// true), so each level is inserted once per process (blobs.go).
+	levelsUsed sync.Map
+	// afterMergePrecheck, when set (tests only), runs once a merge's
+	// precheck is done, before its CAS loop.
+	afterMergePrecheck func()
 }
 
 var _ core.Service = (*Service)(nil)
@@ -100,6 +116,15 @@ func New(cfg Config) (*Service, error) {
 	}
 	if s.parser == nil {
 		s.parser = ConfigParser{}
+	}
+	s.levels = core.DefaultLevelConfig()
+	if cfg.Levels != nil {
+		s.levels = *cfg.Levels
+	}
+	// Compile an empty policy once to reject a bad level config at start;
+	// the policies themselves are read per request (readpolicy.go).
+	if _, err := policy.Compile(s.levels, 0, nil); err != nil {
+		return nil, fmt.Errorf("pgcore: level config: %w", err)
 	}
 	return s, nil
 }
