@@ -221,6 +221,34 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 // whose object is still there (not reclaimed or purged). Unlike
 // blobMetasAt it never answers from another level: it decides whether
 // content is present at a level, not where to read it from.
+// reviveBlobsAt makes the reclaimed (not purged) rows of items live again:
+// reclaimed_at and reclaim_after cleared. It returns the rows it changed;
+// their objects must be stored again in the same transaction.
+func reviveBlobsAt(ctx context.Context, tx q, items []archiveItem) (map[blobAt]bool, error) {
+	raw, lvs := make([][]byte, len(items)), make([]int16, len(items))
+	for i, it := range items {
+		raw[i], lvs[i] = append([]byte(nil), it.at.h[:]...), int16(it.at.lv)
+	}
+	rows, err := tx.Query(ctx, `UPDATE blobs b SET reclaimed_at = NULL, reclaim_after = NULL
+	  FROM unnest($1::bytea[], $2::int2[]) AS x(h, l)
+	  WHERE b.sha256 = x.h AND b.level = x.l AND b.reclaimed_at IS NOT NULL AND b.purged_at IS NULL
+	  RETURNING b.sha256, b.level`, raw, lvs)
+	if err != nil {
+		return nil, internal(err, "revive blobs")
+	}
+	defer rows.Close()
+	out := map[blobAt]bool{}
+	for rows.Next() {
+		var h []byte
+		var l int16
+		if err := rows.Scan(&h, &l); err != nil {
+			return nil, internal(err, "scan revived blob")
+		}
+		out[blobAt{mustHash(h), core.Level(l)}] = true
+	}
+	return out, internal(rows.Err(), "revive blobs")
+}
+
 func liveBlobsAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]bool, error) {
 	out := make(map[blobAt]bool, len(ps))
 	if len(ps) == 0 {
@@ -338,8 +366,12 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 	if err != nil {
 		return nil, err
 	}
+	live, err := liveBlobsAt(ctx, tx, ats)
+	if err != nil {
+		return nil, err
+	}
 	out := make(map[blobAt]blobMeta, len(items))
-	var write, register []archiveItem
+	var write, register, revive []archiveItem
 	for _, it := range items {
 		if _, done := out[it.at]; done {
 			continue
@@ -350,6 +382,13 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		}
 		if m, ok := metas[it.at]; ok && core.Level(m.level) == it.at.lv {
 			out[it.at] = m
+			if !live[it.at] {
+				// The row is there but its object was reclaimed: the content
+				// is written again, so the object is stored again and the row
+				// made live (reviveBlobsAt), in that order below.
+				revive = append(revive, it)
+				continue
+			}
 			if def.ConstantTimeArchive && it.meta.compression == m.compression &&
 				(it.content != nil || it.src != blobKey(it.at.h, m.level, m.compression)) {
 				write = append(write, it)
@@ -360,6 +399,21 @@ func (s *Service) ensureBlobsAt(ctx context.Context, tx q, items []archiveItem) 
 		out[it.at] = it.meta
 		write = append(write, it)
 		register = append(register, it)
+	}
+	// Revive before the objects are written: the UPDATE locks each row, so
+	// a reclaim that holds it finishes first (deleting the old object), and
+	// the Put below then stores the object again. Rows that are purged are
+	// left alone (13.9), and their content is not written again.
+	if len(revive) > 0 {
+		revived, err := reviveBlobsAt(ctx, tx, revive)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range revive {
+			if revived[it.at] {
+				write = append(write, it)
+			}
+		}
 	}
 	if len(write) == 0 {
 		return out, nil
