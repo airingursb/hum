@@ -145,25 +145,35 @@ func (s *Service) draftPaths(ctx context.Context, tx q, id string) ([]string, er
 // parent's principal, so the principal alone would let a narrower key see
 // or act on the same person's drafts outside its paths.
 func (s *Service) ownsDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
+	ok, _, err := s.ownsDraftFiles(ctx, tx, c, d)
+	return ok, err
+}
+
+// ownsDraftFiles is ownsDraft that also returns the draft's paths when it
+// read them (never nil then), else nil.
+func (s *Service) ownsDraftFiles(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, []string, error) {
 	if c.Principal != d.owner {
-		return false, nil
+		return false, nil, nil
 	}
 	if c.Kind == core.KeySession && d.session != c.AgentSession {
-		return false, nil
+		return false, nil, nil
 	}
 	if auth.Covers(c.Paths, "/") {
-		return true, nil
+		return true, nil, nil
 	}
 	files, err := s.draftPaths(ctx, tx, d.id)
 	if err != nil {
-		return false, err
+		return false, nil, err
+	}
+	if files == nil {
+		files = []string{}
 	}
 	for _, p := range append(slices.Clone(d.scope), files...) {
 		if !auth.Covers(c.Paths, p) {
-			return false, nil
+			return false, files, nil
 		}
 	}
-	return true, nil
+	return true, files, nil
 }
 
 // canSeeDraft: the owner (ownsDraft), or a key with merge on every path of
@@ -174,13 +184,14 @@ func (s *Service) ownsDraft(ctx context.Context, tx q, c core.Caller, d draftRow
 // see: its title and scope would tell where restricted work goes on. Admin
 // does not raise the level (Q4).
 func (s *Service) canSeeDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
-	return s.canSeeDraftWith(ctx, tx, c, nil, d)
+	return s.canSeeDraftAuth(ctx, tx, c, d, nil)
 }
 
-// canSeeDraftWith is canSeeDraft with the caller's readAuth already built
-// (nil builds it), so a listing builds the policy snapshot once.
-func (s *Service) canSeeDraftWith(ctx context.Context, tx q, c core.Caller, ra *readAuth, d draftRow) (bool, error) {
-	ok, err := s.canSeeDraftPaths(ctx, tx, c, d)
+// canSeeDraftAuth is canSeeDraft deciding levels under ra when it is not
+// nil, so a caller that already holds the policy (merge) does not read
+// policy_head again; with nil it loads ra only once the paths pass.
+func (s *Service) canSeeDraftAuth(ctx context.Context, tx q, c core.Caller, d draftRow, ra *readAuth) (bool, error) {
+	ok, files, err := s.canSeeDraftPaths(ctx, tx, c, d)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -191,9 +202,10 @@ func (s *Service) canSeeDraftWith(ctx context.Context, tx q, c core.Caller, ra *
 		}
 		ra = &a
 	}
-	files, err := s.draftPaths(ctx, tx, d.id)
-	if err != nil {
-		return false, err
+	if files == nil {
+		if files, err = s.draftPaths(ctx, tx, d.id); err != nil {
+			return false, err
+		}
 	}
 	for _, p := range append(slices.Clone(d.scope), files...) {
 		if !ra.levelOnly(p) {
@@ -204,22 +216,27 @@ func (s *Service) canSeeDraftWith(ctx context.Context, tx q, c core.Caller, ra *
 }
 
 // canSeeDraftPaths is canSeeDraft before levels: ops and key paths only.
-func (s *Service) canSeeDraftPaths(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
+// files is the draft's paths when it had to read them, else nil.
+func (s *Service) canSeeDraftPaths(ctx context.Context, tx q, c core.Caller, d draftRow) (ok bool, files []string, err error) {
 	if hasOp(c, core.OpAdmin) {
-		return true, nil
+		return true, nil, nil
 	}
-	if ok, err := s.ownsDraft(ctx, tx, c, d); err != nil || ok {
-		return ok, err
+	if ok, files, err = s.ownsDraftFiles(ctx, tx, c, d); err != nil || ok {
+		return ok, files, err
 	}
 	if !hasOp(c, core.OpMerge) {
-		return false, nil
+		return false, nil, nil
 	}
-	files, err := s.draftPaths(ctx, tx, d.id)
-	if err != nil {
-		return false, err
+	if files == nil {
+		if files, err = s.draftPaths(ctx, tx, d.id); err != nil {
+			return false, nil, err
+		}
+		if files == nil {
+			files = []string{} // read, and empty: no second read
+		}
 	}
 	all := append(slices.Clone(d.scope), files...)
-	return auth.CheckPaths(scopeOf(c), auth.OpMerge, all...) == nil, nil
+	return auth.CheckPaths(scopeOf(c), auth.OpMerge, all...) == nil, files, nil
 }
 
 func (s *Service) refByName(ctx context.Context, tx q, name string) (int16, core.RefInfo, error) {
