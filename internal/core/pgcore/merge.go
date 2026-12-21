@@ -540,6 +540,11 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 			res.Seq, res.Unchanged, res.AutoMerged = h, true, []core.AutoMergedFile{}
 			return res, s.closeUnchanged(ctx, c, req, in, h, res)
 		}
+		if in.commit != nil {
+			if err := s.point(commitPointMerge); err != nil {
+				return core.MergeResult{}, err
+			}
+		}
 		ok, err := s.commitMerge(ctx, c, req, in, h, version, mustHash(hh), out, &res)
 		if err != nil {
 			return core.MergeResult{}, err

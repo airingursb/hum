@@ -27,6 +27,22 @@ import (
 // A draft for the scope that is no longer open therefore belongs to a
 // request whose idempotency record is gone (older than IdempotencyTTL, and
 // the key was used again): it is let go and the request starts over.
+// Crash points a test hook can stop POST /commit at (Service.commitHook).
+const (
+	commitPointOpening = "opening" // no draft found for the key, about to insert one
+	commitPointOpened  = "opened"  // the temporary draft is committed, nothing written
+	commitPointWritten = "written" // the revision is committed, not merged
+	commitPointMerge   = "merge"   // the merge decided everything, before its transaction
+)
+
+// point runs the test hook at a crash point; nil without a hook.
+func (s *Service) point(name string) error {
+	if s.commitHook == nil {
+		return nil
+	}
+	return s.commitHook(name)
+}
+
 func (s *Service) Commit(ctx context.Context, c core.Caller, req core.CommitRequest) (core.CommitResult, error) {
 	r, err := s.commit(ctx, c, req)
 	if err != nil {
@@ -90,11 +106,17 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 		return res, err
 	}
 	if !found {
+		if err := s.point(commitPointOpening); err != nil {
+			return res, err
+		}
 		if d, err = s.openCommitDraft(ctx, c, req, scope); err != nil {
 			return res, err
 		}
 	}
 	res.DraftID = d.id
+	if err := s.point(commitPointOpened); err != nil {
+		return res, err
+	}
 	cm := &commitMode{abandon: req.OnConflict == core.CommitAbandon, message: req.Message}
 	// The write and merge steps record the key on the revision and the
 	// audit row, but only the merge stores the result (saveIdem).
@@ -109,6 +131,9 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 			return res, s.failCommit(ctx, c, req, d.id, err)
 		}
 		rev = w.Rev
+		if err := s.point(commitPointWritten); err != nil {
+			return res, err
+		}
 	}
 	mreq := core.MergeRequest{DraftID: d.id, Rev: rev, Idem: req.Idem}
 	m, err := s.merge(ctx, c, mreq, cm)
