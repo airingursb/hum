@@ -29,7 +29,11 @@ const (
 type CreateRepoRequest struct {
 	Name         string // [a-z0-9][a-z0-9._-]{0,62}; prefix becomes /<name>/
 	ExportRemote string // optional git remote for exports
-	Idem         *Idempotency
+	// ExportMaxLevel is the highest level a git export of the repo may
+	// contain; an export is refused while any exported path is above it
+	// (D43). nil = deployment default.
+	ExportMaxLevel *Level
+	Idem           *Idempotency
 }
 
 type Repo struct {
@@ -44,6 +48,7 @@ type Repo struct {
 	CutoverSeq      int64
 	LastExportedSeq int64
 	LastExportedSHA *SHA1
+	ExportMaxLevel  *Level
 	CreatedAt       time.Time
 }
 
@@ -161,9 +166,15 @@ type VerifyFailure struct {
 // 12.4). Imports write straight onto lines without drafts, keeping the git
 // author and time; they are idempotent through git_map.
 type Bridge interface {
-	// PutBlob stores content at level 1 (v0.1) and registers it in blobs,
-	// computing sha256, git sha1 and text detection. Content-addressed.
-	PutBlob(ctx context.Context, size int64, body io.Reader) (BlobInfo, error)
+	// PutBlob stores content at level and registers it in blobs, computing
+	// sha256, git sha1 and text detection. Content-addressed within a
+	// level; no dedup across levels (13.4). From S-4 on the importer passes
+	// LevelOf of the path, so restricted content never lands at a lower
+	// level first; until then it always passes 1.
+	PutBlob(ctx context.Context, level Level, size int64, body io.Reader) (BlobInfo, error)
+
+	// LevelOf is the level of a path under the current policy of main.
+	LevelOf(ctx context.Context, path string) (Level, error)
 
 	// BlobInfo returns git sha1 and size for hashes, so export can build git
 	// trees without reading content.
@@ -181,8 +192,11 @@ type Bridge interface {
 
 	// SnapshotToMain writes the import snapshot on main: one changeset of kind
 	// import whose content equals the legacy head under the repo prefix, mapped
-	// one-to-one to the source head commit; sets repos.cutover_seq.
-	SnapshotToMain(ctx context.Context, c Caller, repo string, headGitSHA SHA1) (ChangesetRef, error)
+	// one-to-one to the source head commit; sets repos.cutover_seq. src is
+	// recorded in repos.remote_url/default_branch in the same transaction
+	// (empty fields leave the stored value alone); the zero ImportSource
+	// records nothing.
+	SnapshotToMain(ctx context.Context, c Caller, repo string, headGitSHA SHA1, src ImportSource) (ChangesetRef, error)
 
 	// ChangesetsSince lists main changesets after seq that touch prefix, in seq
 	// order, with files, for the exporter. It does not filter retention paths:
@@ -216,6 +230,15 @@ type ChangesetRef struct {
 	Ref  string
 	Seq  int64
 	Hash Hash
+}
+
+// ImportSource says where an import came from, so export can push back to
+// the branch that was imported (12.2 step 7, 12.4). Zero fields mean "do
+// not change": an empty RemoteURL or SourceBranch leaves repos.remote_url or
+// repos.default_branch as it is.
+type ImportSource struct {
+	RemoteURL    string // normalized remote address the history was fetched from
+	SourceBranch string // branch imported, without refs/heads/
 }
 
 // ImportedChangeset is one first-parent commit with its diff to the first

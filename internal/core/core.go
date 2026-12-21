@@ -34,6 +34,8 @@ type Service interface {
 	Repos
 	Audit
 	Bridge
+	PolicyReader
+	Reclassifier
 }
 
 // Hash is a raw sha256 (32 bytes). The API renders it as "sha256:<64 hex>".
@@ -98,6 +100,10 @@ type Caller struct {
 	Ticket       string
 	Labels       map[string]string
 	ExpiresAt    *time.Time
+
+	// MaxLevel is access_keys.max_level: the highest confidentiality level
+	// the key may read or write (13.4). OpAdmin does not raise it (D43).
+	MaxLevel Level
 }
 
 // Idempotency ties one write to the placeholder row that internal/api reserved
@@ -139,11 +145,17 @@ const (
 	MaxStackDepth       = 4                   // 7.6
 	MergeCASAttempts    = 5                   // 7.4 step 10
 	InlineContentLimit  = 1 << 20             // 1 MB: content_b64 and inline read bodies
-	MaxUploadSize       = 100 << 20           // v0.1 single PUT limit (no multipart)
+	MaxUploadSize       = 100 << 20           // single PUT and git import limit; bigger files use multipart
 	DefaultPageLimit    = 100
 	MaxPageLimit        = 1000
 	MaxTreeDepth        = 8 // 9.3
 	DownloadURLLifetime = 5 * time.Minute
+
+	// Multipart uploads (7.3 step 2, D46). Files above MaxUploadSize up to
+	// MaxMultipartSize go straight to the draft's staging area in parts.
+	MaxMultipartSize      int64 = 2 << 30         // 2 GiB per file (20 v0.2)
+	UploadPartURLLifetime       = 5 * time.Minute // a signed part URL (7.3); the client signs again when it ran out
+	MultipartUploadTTL          = 24 * time.Hour  // a receiving upload not completed by then becomes void
 )
 
 // Clock lets tests pin time; changeset created_at enters the chain hash.

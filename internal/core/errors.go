@@ -1,6 +1,10 @@
 package core
 
-import "github.com/airingursb/hum/internal/apierr"
+import (
+	"time"
+
+	"github.com/airingursb/hum/internal/apierr"
+)
 
 // Error is the only error type core returns for expected failures. The HTTP
 // layer renders it as {"error":{"code","message","next","details",...}} with
@@ -25,12 +29,22 @@ func (e *Error) Unwrap() error { return e.Cause }
 // (components/schemas/*Details); field names there are snake_case.
 
 // PathForbiddenDetails: PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED.
+//
+// NeedLevel and PathLevel are set only when a level check failed on a level
+// without Conceal (D43): PathLevel is the level of Path, NeedLevel the
+// max_level the key would need (for reads and writes the same as
+// PathLevel; when issuing a key, the max_level asked for, and PathLevel is
+// nil). A concealed level is answered NOT_FOUND without details on reads,
+// and PATH_FORBIDDEN without the two level fields on writes. Need stays an
+// Op.
 type PathForbiddenDetails struct {
-	Path     string
-	Need     Op
-	KeyID    string
-	KeyPaths []string
-	KeyOps   []Op
+	Path      string
+	Need      Op
+	KeyID     string
+	KeyPaths  []string
+	KeyOps    []Op
+	NeedLevel *Level
+	PathLevel *Level
 }
 
 // InvalidPathDetails: INVALID_PATH.
@@ -57,9 +71,23 @@ type RevMismatchDetails struct {
 	Current  int
 }
 
-// BlobMissingDetails: BLOB_MISSING.
+// BlobMissingDetails: BLOB_MISSING. A write or resolve that names content
+// not uploaded to the draft lists it in Missing. CompleteUpload with parts
+// the backend does not hold sets UploadID and MissingParts instead (D46).
 type BlobMissingDetails struct {
-	Missing []UploadProbe
+	Missing      []UploadProbe
+	UploadID     string
+	MissingParts []int
+}
+
+// UploadStateDetails: INVALID_ARGUMENT when a multipart call does not fit
+// the upload's state (signing or completing an upload that is no longer
+// receiving or is past expires_at, aborting an attached one; D46).
+type UploadStateDetails struct {
+	UploadID   string
+	State      int16
+	VoidReason UploadVoidReason
+	ExpiresAt  time.Time
 }
 
 // HashMismatchDetails: HASH_MISMATCH.
@@ -108,19 +136,23 @@ type RefMovedDetails struct {
 }
 
 // VersionPrunedDetails is the details object of VERSION_PRUNED (8.6) and the
-// per-item mark in batch reads. Defined in v0.1; first sent in v0.2.
+// per-item mark in batch reads. Sent from v0.2. Path and Version are always
+// set. Content read through a closed draft's revision or a draft diff has no
+// pruned_ranges row (D42): Pruned, OldestKept and Rule are then zero and are
+// left out of the JSON.
 type VersionPrunedDetails struct {
 	Path       string
-	Version    string // as requested, resolved: "main@1200"
-	Pruned     PrunedRange
-	OldestKept string // oldest version still readable for this path
+	Version    string      // as requested, resolved: "main@1200", "draft/d_...@r3"
+	Pruned     PrunedRange // zero when there is no pruned_ranges row
+	OldestKept string      // oldest version still readable for this path; "" when unknown
 	Rule       RetentionRuleRef
 }
 
 // ConfigInvalidDetails is the details object of INVALID_ARGUMENT when a merge carries
-// a broken .hum/merge.yaml (6.13): which file, line and field.
+// a broken .hum/merge.yaml (6.13) or .hum/policy.yaml (13.2): which file,
+// line and field.
 type ConfigInvalidDetails struct {
-	File   string // "/kb/.hum/merge.yaml"
+	File   string // "/kb/.hum/merge.yaml", "/kb/.hum/policy.yaml"
 	Line   int
 	Field  string // "retention[1].keep_versions"
 	Reason string // "missing_keep", "below_minimum", "bad_pattern", "unknown_field", ...
