@@ -110,13 +110,15 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 	if err != nil {
 		return res, err
 	}
-	var hs []core.Hash
-	for _, st := range states {
-		if st.exists {
-			hs = append(hs, st.blob)
+	// content is read from the row at the path's level (4.9 of #130),
+	// under the snapshot the read was decided on
+	var ats []blobAt
+	for _, p := range paths {
+		if st := states[ids[p]]; st.exists {
+			ats = append(ats, blobAt{st.blob, ra.fileLevel(p)})
 		}
 	}
-	metas, err := blobMetas(ctx, s.pool, hs)
+	metas, err := blobMetasAt(ctx, s.pool, ats)
 	if err != nil {
 		return res, err
 	}
@@ -129,9 +131,9 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 			res.Files = append(res.Files, fr)
 			continue
 		}
-		m := metas[st.blob]
-		fr.Exists, fr.Blob, fr.Mode, fr.Size, fr.IsText = true, st.blob, st.mode, m.size, m.isText
 		fr.Level = ra.fileLevel(p)
+		m := metas[blobAt{st.blob, fr.Level}]
+		fr.Exists, fr.Blob, fr.Mode, fr.Size, fr.IsText = true, st.blob, st.mode, m.size, m.isText
 		if len(spec.Lines) == 0 && m.size > core.InlineContentLimit {
 			url, err := s.objects.SignGet(ctx, blobKey(st.blob, m.level, m.compression), core.DownloadURLLifetime)
 			if err != nil {
@@ -365,7 +367,8 @@ func (s *Service) listDir(ctx context.Context, ra readAuth, v *view, dir string,
 	if v.overlay != nil {
 		removed := map[string]int{} // subdir -> deletions below it
 		added := map[string]bool{}
-		var sizes []core.Hash
+		snap := ra.snap
+		var sizes []blobAt
 		for p, o := range v.byPath {
 			if !strings.HasPrefix(p, dir) {
 				continue
@@ -384,15 +387,15 @@ func (s *Service) listDir(ctx context.Context, ra readAuth, v *view, dir string,
 				delete(byName, rest)
 				continue
 			}
-			sizes = append(sizes, *o.newBlob)
+			sizes = append(sizes, blobAt{*o.newBlob, snap.LevelOf(p)})
 			byName[rest] = &ent{e: core.TreeEntry{Name: rest, Type: entryType(o.newMode), Mode: o.newMode, Blob: *o.newBlob}, path: p}
 		}
-		metas, err := blobMetas(ctx, s.pool, sizes)
+		metas, err := blobMetasAt(ctx, s.pool, sizes)
 		if err != nil {
 			return nil, err
 		}
 		for _, e := range byName {
-			if m, ok := metas[e.e.Blob]; ok && e.e.Type != core.EntryDir {
+			if m, ok := metas[blobAt{e.e.Blob, snap.LevelOf(e.path)}]; ok && e.e.Type != core.EntryDir {
 				e.e.Size = m.size
 			}
 		}
