@@ -94,7 +94,7 @@ func TestRetentionReclaimSameHashTwoLevels(t *testing.T) {
 		e := newRetEnv(t)
 		e.upsert("/kb/one.txt", shared)
 		e.upsert("/kb/secret/two.txt", shared)
-		e.svc.levelPolicy = mapLevels{def: 1, paths: map[string]int16{"/kb/secret/two.txt": 2}}
+		e.secretAtTwo()
 		return e
 	}
 	// Copies at 0, 1 and 2: the copies at levels 1 and 2 are each
@@ -142,7 +142,7 @@ func TestRetentionReclaimUploadKeepsEveryLevel(t *testing.T) {
 		d.Draft.ID, hh[:], len(up), e.clock.Now(), e.clock.Now().Add(day))
 	must(t, err)
 	e.onlyRef(up, "uploads")
-	e.svc.levelPolicy = mapLevels{def: 1, paths: map[string]int16{"/kb/secret/x.txt": 2}}
+	e.secretAtTwo()
 	e.addLevel(up, 0)
 	e.addLevel(up, 2)
 	for _, l := range []int16{0, 1, 2} {
@@ -180,7 +180,6 @@ func TestRetentionReclaimPerLevelDraftTables(t *testing.T) {
 		}
 		e.wantCopies(content, copyWant{1, true}, copyWant{2, false})
 	}
-	policy := mapLevels{def: 1, paths: map[string]int16{"/kb/secret/r.txt": 2, "/kb/secret/c.txt": 2}}
 
 	// An open draft wrote rev 1 then replaced it in rev 2: only
 	// draft_file_revs still holds rev 1's content.
@@ -191,7 +190,7 @@ func TestRetentionReclaimPerLevelDraftTables(t *testing.T) {
 		w := e.write(e.admin, d.Draft.ID, 0, put("/kb/secret/r.txt", rev1))
 		e.write(e.admin, d.Draft.ID, w.Rev, modify("/kb/secret/r.txt", h(rev1), "rev 2\n"))
 		e.onlyRef(rev1, "draft_file_revs")
-		e.svc.levelPolicy = policy
+		e.secretAtTwo()
 		check(t, e, rev1)
 	})
 
@@ -207,7 +206,7 @@ func TestRetentionReclaimPerLevelDraftTables(t *testing.T) {
 		  VALUES ($1, $2, 0, 1, 'main@1', NULL, $3, NULL, $4)`, d.Draft.ID, e.pathID("/kb/secret/c.txt"), hh[:], e.clock.Now())
 		must(t, err)
 		e.onlyRef(target, "draft_conflicts")
-		e.svc.levelPolicy = policy
+		e.secretAtTwo()
 		check(t, e, target)
 	})
 }

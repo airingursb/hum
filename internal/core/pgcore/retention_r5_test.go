@@ -11,6 +11,7 @@ import (
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/core/policy"
 )
 
 // R5 (#145): the three points Airing raised in #hum-dev on R4, plus the
@@ -111,17 +112,21 @@ func TestRetentionAdminNoRepoProbe(t *testing.T) {
 	}
 }
 
-// mapLevels is a LevelPolicy from a table, def for the other paths.
-type mapLevels struct {
-	def   int16
-	paths map[string]int16
-}
+// blobLevel is the level of every path when no policy file sets one
+// (core.DefaultLevelConfig().Default).
+const blobLevel = 1
 
-func (m mapLevels) LevelOf(p string) int16 {
-	if l, ok := m.paths[p]; ok {
-		return l
-	}
-	return m.def
+// secretAtTwo puts /kb/secret/ at level 2 (restricted) and the rest of kb at
+// the default level 1, as a merged .hum/policy.yaml would; pinPolicy makes
+// it the policy at the current policy_head version.
+func (e *env) secretAtTwo() {
+	e.t.Helper()
+	two := core.Level(2)
+	snap, err := policy.Compile(core.DefaultLevelConfig(), 1, []core.HumPolicy{{Repo: "kb", Rules: []core.PolicyRule{
+		{Prefix: "/kb/secret/", Level: &two},
+	}}})
+	must(e.t, err)
+	e.pinPolicy(snap)
 }
 
 // markCopy sets reclaim_after of (content, level) to now, as a prune would
@@ -169,7 +174,7 @@ func TestRetentionReclaimPerLevel(t *testing.T) {
 	e.upsert("/kb/plain.txt", plain)
 	d := e.open(e.admin, "level 2 draft")
 	e.write(e.admin, d.Draft.ID, 0, put("/kb/secret/d.txt", drafted))
-	e.svc.levelPolicy = mapLevels{def: 1, paths: map[string]int16{"/kb/secret/a.txt": 2, "/kb/secret/b.txt": 2, "/kb/secret/d.txt": 2}}
+	e.secretAtTwo()
 
 	e.addLevel(moved, 2)
 	e.addLevel(drafted, 2)
@@ -223,15 +228,12 @@ func TestRetentionReclaimPerLevel(t *testing.T) {
 	}
 }
 
-// With the default uniform policy (every path at level 1, this branch) the
-// fast reference check is used and gives the same per-level answer: a stray
+// With no policy file (every path at level 1) the per-level answer is the
+// same: a stray
 // level 2 copy of content referenced only at level 1 is deleted, the level
 // 1 copy is kept; content with no reference goes at every level.
 func TestRetentionReclaimPerLevelUniform(t *testing.T) {
 	e := newRetEnv(t)
-	if _, ok := e.svc.levelPolicy.(uniformLevel); !ok {
-		t.Fatalf("default policy %T", e.svc.levelPolicy)
-	}
 	const used, gone = "used at level 1\n", "no reference left\n"
 	e.upsert("/kb/used.txt", used)
 	e.upsert("/kb/gone.txt", gone)

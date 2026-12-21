@@ -1061,44 +1061,26 @@ type blobRefs struct {
 
 // reclaimRefs re-checks the references of hs (the locked batch's hashes)
 // and returns, for each hash still referenced, the levels it is referenced
-// at: the current level (s.levelPolicy) of each path whose path_versions rows or
-// live drafts' blob columns hold it. A hash absent from the map has no
-// reference left.
+// at: the current level of each path whose path_versions rows or live
+// drafts' blob columns hold it (reclaimRefPathsSQL). A hash absent from the
+// map has no reference left.
 //
-// With a uniform policy every reference is at its one level, so the paths
-// are not needed: reclaimRefCheckSQL (one index probe per hash) answers.
-// Otherwise reclaimRefPathsSQL lists the paths.
-//
-// Levels are read from the policy here, in the job transaction after the
-// blobs rows are locked. This branch has no policy_head (levels are not
-// stored yet); once K-3 lands they come from s.policyOn(ctx, tx) with
-// policy_head pinned until commit (levels.go).
+// The levels come from the policy read in the job transaction, after the
+// blobs rows are locked, with policy_head held FOR SHARE until commit. A
+// policy change bumps policy_head, so it waits for this job: otherwise it
+// could commit while the job runs and move a referencing path to a level L'
+// with no (h, L') copy yet, after this job deleted copies by the levels it
+// read, and the regrade job, which writes (h, L') from the copy at the old
+// level, would find no source.
 func (s *Service) reclaimRefs(ctx context.Context, tx q, hs [][]byte, run core.RetentionRun) (map[string]*blobRefs, error) {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM policy_head WHERE one FOR SHARE`); err != nil {
+		return nil, internal(err, "pin policy head")
+	}
+	snap, err := s.policyOn(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
 	out := map[string]*blobRefs{}
-	at := func(sha []byte) *blobRefs {
-		r := out[string(sha)]
-		if r == nil {
-			r = &blobRefs{levels: map[int16]bool{}}
-			out[string(sha)] = r
-		}
-		return r
-	}
-	if u, ok := s.levelPolicy.(uniformLevel); ok {
-		rows, err := tx.Query(ctx, reclaimRefCheckSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
-		if err != nil {
-			return nil, internal(err, "check blob references")
-		}
-		used, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
-		if err != nil {
-			return nil, internal(err, "check blob references")
-		}
-		for _, sha := range used {
-			if sha != nil {
-				at(sha).levels[int16(u)] = true
-			}
-		}
-		return out, nil
-	}
 	rows, err := tx.Query(ctx, reclaimRefPathsSQL, hs, run.Now.Add(-draftRefWindow), run.Now)
 	if err != nil {
 		return nil, internal(err, "check blob references")
@@ -1113,12 +1095,16 @@ func (s *Service) reclaimRefs(ctx context.Context, tx q, hs [][]byte, run core.R
 		if sha == nil {
 			continue
 		}
-		r := at(sha)
+		r := out[string(sha)]
+		if r == nil {
+			r = &blobRefs{levels: map[int16]bool{}}
+			out[string(sha)] = r
+		}
 		if path == nil {
 			r.every = true
 			continue
 		}
-		r.levels[s.levelPolicy.LevelOf(*path)] = true
+		r.levels[int16(snap.LevelOf(*path))] = true
 	}
 	return out, internal(rows.Err(), "check blob references")
 }
