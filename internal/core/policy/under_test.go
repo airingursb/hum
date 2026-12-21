@@ -58,6 +58,13 @@ func TestCanReadSubtree(t *testing.T) {
 		{"session key with the labels, labels subtree", agent2lab, "/tn/meetings/", true},
 		{"session key with other labels", agent2bad, "/tn/meetings/", false},
 		{"session key, deny rule", agent3, "/tn/drafts/", false},
+		{"key on /tn/ only, the root", person1, "/", false},
+		{"session key, the root", agent3, "/", false},
+		{"repo without rules, public default", person1, "/pub/", false}, // person1's paths are /tn/ only
+		{"repo without rules, any key on /", person3, "/pub/", true},
+		{"repo without a policy at all", person3, "/other/", true},
+		{"not canonical", person3, "/tn/../tn/open/", false},
+		{"a name without /: the file and the directory of that name", person1, "/tn/vault", false},
 	} {
 		if got := CanReadSubtree(c.key, s, lc, c.dir); got != c.want {
 			t.Errorf("%s: CanReadSubtree(%s, %s) = %v, want %v", c.name, c.key.KeyID, c.dir, got, c.want)

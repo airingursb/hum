@@ -340,15 +340,20 @@ func TestEventsFilterActiveChangesSubtreeExact(t *testing.T) {
 	filterKey(t, db, "L1", "", core.KeyPerson, lvInternal, []string{"/"})
 	filterKey(t, db, "L3", "", core.KeyPerson, lvRestricted, []string{"/"})
 	filterKey(t, db, "SESS", "L3", core.KeySession, lvRestricted, []string{"/"})
+	filterKey(t, db, "DOCS", "", core.KeyPerson, lvRestricted, []string{"/kb/docs/"})
 	payload := `{"draft_id":"d_2","base_seq":1,"stacked_on":null,"paths":["/kb/"],"active_changes":[` +
 		`{"path":"/kb/docs/","draft_id":"d_d","title":"docs-title","how":"declared"},` +
-		`{"path":"/kb/","draft_id":"d_k","title":"kb-title","how":"declared"}]}`
+		`{"path":"/kb/","draft_id":"d_k","title":"kb-title","how":"declared"},` +
+		`{"path":"/","draft_id":"d_r","title":"root-title","how":"declared"}]}`
 	id := appendRaw(t, es, core.EventDraftCreated, payload, []string{"/kb/"}, nil)
 	kc := store.NewKeyCaller(db.Pool, store.WithClock(func() time.Time { return filterNow }))
 	want := map[string][]string{
 		"L1":   {"declared /kb/docs/"},
-		"L3":   {"declared /kb/docs/", "declared /kb/"},
+		"L3":   {"declared /kb/docs/", "declared /kb/", "declared /"},
 		"SESS": {"declared /kb/docs/"},
+		// A key on /kb/docs/ only gets the hint on that directory, never on
+		// /kb/ or /, which hold what it cannot read.
+		"DOCS": {"declared /kb/docs/"},
 	}
 	for key, w := range want {
 		c, err := kc.Caller(context.Background(), key)
