@@ -175,10 +175,12 @@ func (a *app) rm(ctx context.Context, cmd string, args []string) error {
 	req := client.ChangesRequest{ExpectedRev: r, Message: *msg}
 	for _, p := range paths {
 		f, err := c.ReadFile(ctx, client.ReadFileRequest{Path: p, Ref: "draft/" + id, Hints: &noHints})
-		if err != nil {
+		if err != nil && !isNotFound(err) {
 			return err
 		}
-		if !f.Exists {
+		// A single GET /files of a missing path is 404 NOT_FOUND; older
+		// servers said exists:false. Both get the same message and hint.
+		if err != nil || !f.Exists {
 			return localError(apierr.NotFound, p+" does not exist in "+id, "hum ls "+parentDir(p)+" --ref draft/"+id)
 		}
 		blob := f.Blob
@@ -194,6 +196,12 @@ func (a *app) rm(ctx context.Context, cmd string, args []string) error {
 	fmt.Fprintf(a.stdout, "removed %s in %s, now rev %d\n", strings.Join(paths, " "), res.DraftID, res.Rev)
 	a.printActive(res.ActiveChanges)
 	return nil
+}
+
+// isNotFound reports whether err is the server's 404 NOT_FOUND.
+func isNotFound(err error) bool {
+	ce, ok := client.AsError(err)
+	return ok && ce.Code == apierr.NotFound
 }
 
 func parentDir(p string) string {
