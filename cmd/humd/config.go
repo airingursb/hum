@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/airingursb/hum/internal/merge"
 )
 
 // Config is humd's deployment configuration, read from the environment so
@@ -64,8 +66,9 @@ import (
 // Merging:
 //
 //	HUM_MERGE_MAX_TEXT_BYTES the largest file a three-way text merge reads,
-//	                     default 16777216 (16 MiB); bigger files changed on
-//	                     both sides are a conflict, as with strategy none
+//	                     default 16777216 (16 MiB), at most merge.MaxTextBytes;
+//	                     bigger files changed on both sides are a conflict,
+//	                     as with strategy none
 //
 // Other:
 //
@@ -135,8 +138,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 	if v := getenv("HUM_MERGE_MAX_TEXT_BYTES"); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || n < 1 {
+		switch {
+		case err != nil || n < 1:
 			bad("HUM_MERGE_MAX_TEXT_BYTES", "must be a whole number of bytes >= 1")
+		case n > merge.MaxTextBytes:
+			// the line merge itself treats bigger sides as a whole-file
+			// conflict, so a higher value would only read more for nothing
+			bad("HUM_MERGE_MAX_TEXT_BYTES", fmt.Sprintf("must be at most %d, the largest file the line merge takes", merge.MaxTextBytes))
 		}
 		c.MergeMaxTextBytes = n
 	}

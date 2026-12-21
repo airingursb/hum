@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/airingursb/hum/internal/merge"
 )
 
 func env(m map[string]string) func(string) string {
@@ -30,6 +33,10 @@ func TestLoadConfigDefaults(t *testing.T) {
 	c, err = LoadConfig(env(map[string]string{"HUM_PG_DSN": "postgres://x", "HUM_FS_DIR": "/tmp/o", "HUM_MERGE_MAX_TEXT_BYTES": "1048576"}))
 	if err != nil || c.MergeMaxTextBytes != 1<<20 {
 		t.Fatalf("HUM_MERGE_MAX_TEXT_BYTES: %d %v", c.MergeMaxTextBytes, err)
+	}
+	_, err = LoadConfig(env(map[string]string{"HUM_PG_DSN": "postgres://x", "HUM_FS_DIR": "/tmp/o", "HUM_MERGE_MAX_TEXT_BYTES": strconv.Itoa(merge.MaxTextBytes + 1)}))
+	if err == nil || !strings.Contains(err.Error(), "HUM_MERGE_MAX_TEXT_BYTES") {
+		t.Fatalf("a limit over merge.MaxTextBytes was accepted: %v", err)
 	}
 }
 
