@@ -116,6 +116,9 @@ type Server struct {
 	webhooks Webhooks
 	jobs     Jobs
 	hookHTTP bool
+	// retention is Core's retention admin surface; nil until core has it
+	// (retentionAdminOf).
+	retention core.RetentionAdmin
 
 	limits *rateLimit // nil: rate limiting off
 }
@@ -143,6 +146,7 @@ func New(cfg Config) *Server {
 		jobs:     cfg.Jobs,
 		hookHTTP: cfg.WebhookAllowHTTP,
 
+		retention:     retentionAdminOf(cfg.Core),
 		policyTTL:     policyCacheTTL,
 		policyTimeout: policyLookupTimeout,
 		maskKey:       slices.Clone(cfg.LogMaskKey),
@@ -276,11 +280,9 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/exports", ops: A, write: (*reqCtx).startExport},
 		{method: "GET", path: "/exports/{job_id}", ops: A, read: (*reqCtx).getExport},
 
-		// Retention admin (#119 R1): placeholders that answer 503 until the
-		// handlers land with R7.
-		{method: "GET", path: "/admin/retention", ops: A, read: (*reqCtx).retentionOff},
-		{method: "POST", path: "/admin/retention:hold", ops: A, write: (*reqCtx).retentionWriteOff},
-		{method: "POST", path: "/admin/retention:release", ops: A, write: (*reqCtx).retentionWriteOff},
+		{method: "GET", path: "/admin/retention", ops: A, read: (*reqCtx).getRetentionStatus},
+		{method: "POST", path: "/admin/retention:hold", ops: A, write: (*reqCtx).holdRetention},
+		{method: "POST", path: "/admin/retention:release", ops: A, write: (*reqCtx).releaseRetention},
 
 		{method: "GET", path: "/audit", ops: A, read: (*reqCtx).listAudit},
 		{method: "POST", path: "/audit:verify", ops: A, read: (*reqCtx).verifyAudit, body: true},
