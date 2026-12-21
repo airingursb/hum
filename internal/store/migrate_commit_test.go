@@ -12,7 +12,7 @@ import (
 
 // TestMigrate0006UpDownUp: 0006 adds drafts.commit_scope, unique among
 // temporary drafts (kind = 2), and drafts.commit_request, both refused on
-// normal ones; its Down puts the schema back exactly as 0004 left it and
+// normal ones and set only together; its Down puts the schema back exactly as 0004 left it and
 // keeps the drafts.
 func TestMigrate0006UpDownUp(t *testing.T) {
 	ctx := context.Background()
@@ -55,8 +55,11 @@ func TestMigrate0006UpDownUp(t *testing.T) {
 	if err := draft("d_d", 1, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := draft("d_e", 2, nil, 4); err != nil { // no key: allowed, not unique
-		t.Fatal(err)
+	if err := draft("d_e", 2, nil, 4); err == nil || !strings.Contains(err.Error(), "drafts_commit_scope_kind") {
+		t.Fatalf("commit_request without a commit_scope: %v", err)
+	}
+	if err := draft("d_h", 2, []byte{5}); err == nil || !strings.Contains(err.Error(), "drafts_commit_scope_kind") {
+		t.Fatalf("commit_scope without a commit_request: %v", err)
 	}
 	if err := draft("d_f", 2, nil); err != nil {
 		t.Fatal(err)
@@ -69,7 +72,7 @@ func TestMigrate0006UpDownUp(t *testing.T) {
 		t.Fatalf("schema after down differs from 0004:\n%s\nvs\n%s", strings.Join(after, "\n"), strings.Join(before, "\n"))
 	}
 	var n int
-	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM drafts WHERE kind = 2`).Scan(&n); err != nil || n != 3 {
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM drafts WHERE kind = 2`).Scan(&n); err != nil || n != 2 {
 		t.Fatalf("temporary drafts after down = %d, %v", n, err)
 	}
 	if err := store.MigrateUpTo(ctx, db.Pool, 6); err != nil {

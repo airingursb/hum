@@ -1113,8 +1113,13 @@ paths:
         the key's record was released by a retryable error, or expired)
         does not go on with that draft: it is abandoned and a new one
         opened. When another request with the same key took over and moved
-        or closed the draft, this one answers IDEM_IN_PROGRESS (never 412
-        REV_MISMATCH); retrying with the key returns the stored result.
+        or closed the draft, or opened its own draft first while this one
+        was opening, this one answers IDEM_IN_PROGRESS (never 412
+        REV_MISMATCH) and leaves that draft alone; retrying with the key
+        returns the stored result. Once the key's record is gone (14 days),
+        the same request runs again with a new temporary draft: after a
+        merge it comes back `unchanged: true` when `base` is the version
+        the caller read, and 409 BASE_MISMATCH when `base` is the head.
         While the commit is in flight its draft is not an active change, and
         its expiry sends no event. Only the commit writes it then: changes,
         uploads, scope, rebase, resolve, merge, abandon or restore through
