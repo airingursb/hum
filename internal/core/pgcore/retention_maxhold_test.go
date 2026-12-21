@@ -26,7 +26,7 @@ func (e *env) holdRow(repo string) (until *time.Time, reason *string) {
 func (e *env) wantHoldRefused(until time.Time, limit string) {
 	e.t.Helper()
 	wantUntil, wantReason := e.holdRow("kb")
-	audits := e.count(`SELECT count(*) FROM audit_log`)
+	audits := e.count64(`SELECT count(*) FROM audit_log`)
 	_, err := e.svc.HoldRetention(e.ctx, e.admin, core.RetentionHoldRequest{Repo: "kb", Until: until, Reason: "too long"})
 	ce := wantCode(e.t, err, apierr.InvalidArgument)
 	if !strings.Contains(ce.Message, "HUM_RETENTION_MAX_HOLD") || !strings.Contains(ce.Message, limit) {
@@ -37,7 +37,7 @@ func (e *env) wantHoldRefused(until time.Time, limit string) {
 		(gotReason == nil) != (wantReason == nil) || (gotReason != nil && *gotReason != *wantReason) {
 		e.t.Fatalf("refused hold changed the repo: until %v reason %v, was %v %v", gotUntil, gotReason, wantUntil, wantReason)
 	}
-	if n := e.count(`SELECT count(*) FROM audit_log`); n != audits {
+	if n := e.count64(`SELECT count(*) FROM audit_log`); n != audits {
 		e.t.Fatalf("refused hold wrote %d audit rows", n-audits)
 	}
 }
@@ -68,12 +68,12 @@ func TestRetentionHoldMaxDefault(t *testing.T) {
 	e.wantHoldRefused(now.Add(30*day+time.Second), "30 days")
 	e.wantHoldRefused(now.Add(30*day+time.Microsecond), "30 days")
 	e.wantHoldRefused(now.Add(365*day), "30 days")
-	if n := e.count(`SELECT count(*) FROM repos WHERE retention_hold_until IS NOT NULL`); n != 0 {
+	if n := e.count64(`SELECT count(*) FROM repos WHERE retention_hold_until IS NOT NULL`); n != 0 {
 		t.Fatal("refused hold set a hold")
 	}
 
 	e.wantHoldOK(now.Add(30 * day))
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'retention.hold' AND result = 1`); n != 1 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action = 'retention.hold' AND result = 1`); n != 1 {
 		t.Fatalf("hold audit %d", n)
 	}
 
@@ -107,7 +107,7 @@ func TestRetentionHoldMaxConfigured(t *testing.T) {
 	e.wantHoldOK(now.Add(60 * day)) // over the default, under the configured cap
 	e.wantHoldOK(now.Add(90 * day))
 	e.wantHoldRefused(now.Add(90*day+time.Second), "90 days")
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'retention.hold'`); n != 3 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action = 'retention.hold'`); n != 3 {
 		t.Fatalf("hold audit %d, want 3 (accepted holds only)", n)
 	}
 	e.checkInvariants()
