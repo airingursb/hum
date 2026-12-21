@@ -129,7 +129,7 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 		return res, err
 	}
 	reqHash := commitRequestHash(req)
-	d, found, err := s.findCommitDraft(ctx, c, req.Idem, reqHash)
+	d, found, err := s.findCommitDraft(ctx, c, req.Idem, reqHash, false)
 	if err != nil {
 		return res, err
 	}
@@ -142,9 +142,10 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 				return res, err
 			}
 			// Another request with the key opened its draft between our
-			// look-up and insert; behind the API it has the same body, so
-			// go on with that draft.
-			if d, found, err = s.findCommitDraft(ctx, c, req.Idem, reqHash); err != nil {
+			// look-up and insert. With the same body, go on with that
+			// draft; with another body it is not ours to let go (the two
+			// would abandon each other's drafts), so IDEM_IN_PROGRESS.
+			if d, found, err = s.findCommitDraft(ctx, c, req.Idem, reqHash, true); err != nil {
 				return res, err
 			}
 			if !found {
@@ -235,7 +236,11 @@ func (s *Service) commitKeyDone(ctx context.Context, idem *core.Idempotency) err
 // Idempotency-Key. One with another request hash (or, defensively, one no
 // longer open) is let go (releaseCommitDraft). found is then false and the
 // caller opens a new draft.
-func (s *Service) findCommitDraft(ctx context.Context, c core.Caller, idem *core.Idempotency, reqHash []byte) (draftRow, bool, error) {
+//
+// raced is the look-up after losing the insert to another request with the
+// key: that request's draft is in flight right now, so one this request
+// cannot use is left alone and the answer is IDEM_IN_PROGRESS.
+func (s *Service) findCommitDraft(ctx context.Context, c core.Caller, idem *core.Idempotency, reqHash []byte, raced bool) (draftRow, bool, error) {
 	if idem == nil || len(idem.ScopeHash) == 0 {
 		return draftRow{}, false, nil
 	}
@@ -250,6 +255,9 @@ func (s *Service) findCommitDraft(ctx context.Context, c core.Caller, idem *core
 		return draftRow{}, false, internal(err, "find temporary draft")
 	}
 	if core.DraftState(state) != core.DraftOpen || !bytes.Equal(rh, reqHash) {
+		if raced {
+			return draftRow{}, false, errCommitBusy(id)
+		}
 		return draftRow{}, false, s.releaseCommitDraft(ctx, c, idem, id)
 	}
 	d, err := s.loadDraft(ctx, s.pool, id, false)
