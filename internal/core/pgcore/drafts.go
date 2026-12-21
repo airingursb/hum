@@ -182,6 +182,11 @@ func (s *Service) openDraft(ctx context.Context, c core.Caller, req core.OpenDra
 			if !live(p.state) {
 				return closedErr(p)
 			}
+			// Nothing stacks on a temporary draft still in flight (D45): the
+			// commit closes it quietly, without unstacking anything above.
+			if err := refuseInFlight(p); err != nil {
+				return err
+			}
 			n, err := s.stackDepth(ctx, tx, p)
 			if err != nil {
 				return err
@@ -656,6 +661,9 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	if !live(d.state) {
 		return res, closedErr(d)
 	}
+	if err := refuseInFlight(d); err != nil {
+		return res, err
+	}
 	buf, err := io.ReadAll(io.LimitReader(body, size+1))
 	if err != nil {
 		return res, cerr(apierr.InvalidArgument, "could not read upload body")
@@ -862,6 +870,11 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		}
 		if !live(d.state) {
 			return closedErr(d)
+		}
+		if !quiet { // the write step of the draft's own POST /commit
+			if err := refuseInFlight(d); err != nil {
+				return err
+			}
 		}
 		if len(d.scope) > 0 {
 			var out []string
@@ -1387,6 +1400,9 @@ func (s *Service) SetScope(ctx context.Context, c core.Caller, req core.ScopeReq
 		if !live(d.state) {
 			return closedErr(d)
 		}
+		if err := refuseInFlight(d); err != nil {
+			return err
+		}
 		if req.ExpectedRev != d.rev {
 			return withDetails(cerrf(apierr.RevMismatch, "draft %s is at rev %d, not %d", d.id, d.rev, req.ExpectedRev),
 				&core.RevMismatchDetails{DraftID: d.id, Expected: req.ExpectedRev, Current: d.rev})
@@ -1448,6 +1464,9 @@ func (s *Service) Abandon(ctx context.Context, c core.Caller, draftID string, id
 		} else if !ok {
 			return 0, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
 		}
+		if err := refuseInFlight(d); err != nil {
+			return 0, err
+		}
 		if !live(d.state) {
 			return 0, closedErr(d)
 		}
@@ -1463,6 +1482,9 @@ func (s *Service) Restore(ctx context.Context, c core.Caller, draftID string, id
 			return 0, err
 		} else if !ok {
 			return 0, cerrf(apierr.OpForbidden, "draft %s belongs to %s", d.id, d.owner)
+		}
+		if err := refuseInFlight(d); err != nil {
+			return 0, err
 		}
 		if (d.state != core.DraftAbandoned && d.state != core.DraftExpired) || d.closedAt == nil || s.now().After(d.closedAt.Add(core.DraftRestoreWindow)) {
 			return 0, closedErr(d)
@@ -1495,8 +1517,9 @@ func (s *Service) setState(ctx context.Context, c core.Caller, draftID string, i
 		if to != core.DraftOpen {
 			closed = &now
 		}
-		// Abandoning or restoring by hand ends any POST /commit the draft
-		// was part of (D45): the key's link to it goes.
+		// A draft still in flight in a POST /commit is refused above
+		// (refuseInFlight); clearing the key's link here too keeps a draft
+		// changed by hand from ever being found by the key again (D45).
 		if _, err := tx.Exec(ctx, `UPDATE drafts SET state = $2, closed_at = $3, last_active_at = $4, expires_at = $5, updated_at = $4,
 		    commit_scope = NULL, commit_request = NULL WHERE draft_id = $1`,
 			d.id, int16(to), closed, now, now.Add(core.DraftTTL)); err != nil {

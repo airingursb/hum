@@ -360,6 +360,11 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	if !live(d.state) {
 		return res, closedErr(d)
 	}
+	if cm == nil { // merge of the draft's own POST /commit
+		if err := refuseInFlight(d); err != nil {
+			return res, err
+		}
+	}
 	if d.rev != req.Rev {
 		return res, withDetails(cerrf(apierr.RevMismatch, "draft %s is at rev %d, not %d", d.id, d.rev, req.Rev),
 			&core.RevMismatchDetails{DraftID: d.id, Expected: req.Rev, Current: d.rev})
@@ -1075,6 +1080,9 @@ func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequ
 	if !live(d.state) {
 		return res, closedErr(d)
 	}
+	if err := refuseInFlight(d); err != nil {
+		return res, err
+	}
 	if req.ExpectedRev != d.rev {
 		return res, withDetails(cerrf(apierr.RevMismatch, "draft %s is at rev %d, not %d", d.id, d.rev, req.ExpectedRev),
 			&core.RevMismatchDetails{DraftID: d.id, Expected: req.ExpectedRev, Current: d.rev})
@@ -1322,6 +1330,9 @@ func (s *Service) Resolve(ctx context.Context, c core.Caller, req core.ResolveRe
 		}
 		if !live(d.state) {
 			return closedErr(d)
+		}
+		if err := refuseInFlight(d); err != nil {
+			return err
 		}
 		if req.ExpectedRev != d.rev {
 			return withDetails(cerrf(apierr.RevMismatch, "draft %s is at rev %d, not %d", d.id, d.rev, req.ExpectedRev),

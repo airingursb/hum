@@ -408,3 +408,24 @@ func (s *Service) failCommit(ctx context.Context, c core.Caller, req core.Commit
 	}
 	return cause
 }
+
+// refuseInFlight answers 423 FROZEN for a write into a temporary draft
+// whose POST /commit is still in flight (D45, design 7.8): only that
+// commit writes it (the write step of writeChanges with quiet set, and
+// merge with a commitMode). Every draft API that changes a draft calls it
+// once the caller is known to be allowed to touch the draft: changes,
+// upload, scope, rebase, resolve, merge, abandon and restore, and opening
+// a draft stacked on it. Once the
+// draft leaves the commit (a kept conflict handed to its owner) the
+// columns are cleared and these calls work again. A draft never goes back
+// into flight, so a check without the row lock cannot let a write through
+// that the lock would have stopped.
+func refuseInFlight(d draftRow) error {
+	if !d.inFlight {
+		return nil
+	}
+	e := withDetails(cerrf(apierr.Frozen, "draft %s is the temporary draft of a POST /commit still in flight; only that commit writes it", d.id),
+		map[string]any{"ref": "draft/" + d.id, "reason": "POST /commit in flight"})
+	e.Next = []string{"hum draft show " + d.id}
+	return e
+}
