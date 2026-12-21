@@ -1121,7 +1121,10 @@ paths:
         the draft routes, and opening a draft stacked on it, answer 423
         FROZEN (`details.ref` = `draft/<id>`) to every caller, the key that
         opened it included, and change nothing. Once the draft has left the
-        commit (a kept conflict) those routes work as for any draft. Events: `changeset.merged` (with
+        commit (a kept conflict) those routes work as for any draft.
+        Abandoning the earlier request's draft when the body changed writes
+        one audit entry, action `draft.abandon`, reason `request_changed`;
+        no event. Events: `changeset.merged` (with
         `draft_id`) on a merge, `draft.state_changed` when unchanged or
         abandoned, `draft.conflict` when kept with conflicts; never
         `draft.created` or `draft.revised`. One audit entry, action

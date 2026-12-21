@@ -29,7 +29,8 @@ type Committer interface {
 	// and the merge finds that draft and merges it once. Every way out of
 	// the commit (merged, unchanged, conflicted, abandoned, expired,
 	// restored) clears both columns in the same transaction. A request
-	// with the same key and another hash abandons the in-flight draft and
+	// with the same key and another hash abandons the in-flight draft (one
+	// "draft.abandon" audit entry, reason request_changed, no event) and
 	// opens a new one. While the commit is in flight only it writes the
 	// draft: every other draft write (changes, upload, scope, rebase,
 	// resolve, merge, abandon, restore, stacking on it) is FROZEN for
