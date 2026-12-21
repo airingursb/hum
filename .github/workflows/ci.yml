@@ -63,7 +63,9 @@ jobs:
         run: go build ./...
 
       - name: go test
-        run: go test ./...
+        # -count=1: no test cache, so a re-run of the same commit runs the
+        # concurrency tests again instead of printing (cached).
+        run: go test -count=1 ./...
         env:
           # A skipped acceptance row fails the run (tests/e2e); row 1 needs
           # docker compose and is covered by compose-smoke.yml.
@@ -121,3 +123,27 @@ jobs:
         env:
           REDOCLY_TELEMETRY: "off"
         run: npx --yes @redocly/cli lint api/openapi.yaml
+
+  web:
+    name: web (typecheck, test, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm --prefix web ci
+      - run: npm --prefix web run typecheck
+      - run: npm --prefix web test
+      - run: npm --prefix web run build
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: humd embeds the built UI
+        run: go test ./internal/webui && go build ./cmd/humd

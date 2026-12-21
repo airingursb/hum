@@ -73,12 +73,32 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 	if d := auth.CheckPaths(scopeOf(c), auth.OpRead, paths...); d != nil {
 		return res, denied(d)
 	}
+	// Level and agent condition (D43): on a concealed level the path is
+	// answered exactly like a missing one and nothing about it is looked up;
+	// on another level the whole call fails.
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return res, err
+	}
+	hidden := make([]bool, len(paths))
+	var visible []string
+	for i, p := range paths {
+		d := ra.file(p)
+		switch {
+		case d.OK:
+			visible = append(visible, p)
+		case d.Conceal:
+			hidden[i] = true
+		default:
+			return res, ra.deny(p, d)
+		}
+	}
 	v, err := s.openView(ctx, s.pool, c, req.Version)
 	if err != nil {
 		return res, err
 	}
 	res.Version = v.rv
-	ids, err := s.pathIDsOf(ctx, s.pool, paths)
+	ids, err := s.pathIDsOf(ctx, s.pool, visible)
 	if err != nil {
 		return res, err
 	}
@@ -90,14 +110,28 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 	if err != nil {
 		return res, err
 	}
-	var hs []core.Hash
-	for _, st := range states {
-		if st.exists {
-			hs = append(hs, st.blob)
+	// content is read from the row at the path's level (4.9 of #130),
+	// under the snapshot the read was decided on
+	var ats []blobAt
+	for _, p := range paths {
+		if st := states[ids[p]]; st.exists {
+			ats = append(ats, blobAt{st.blob, ra.fileLevel(p)})
 		}
 	}
-	metas, err := blobMetas(ctx, s.pool, hs)
+	metas, err := blobMetasAt(ctx, s.pool, ats)
 	if err != nil {
+		return res, err
+	}
+	// Pruned files share one lookup: repos, rule sets and oldest kept
+	// versions are read once for the batch, not once per file.
+	pl := s.newPrunedLookup(s.pool)
+	var prunedIDs []int64
+	for id, st := range states {
+		if st.pruned != nil {
+			prunedIDs = append(prunedIDs, id)
+		}
+	}
+	if err := pl.prefetchOldest(ctx, v.rv.RefID, v.rv.Ref, prunedIDs); err != nil {
 		return res, err
 	}
 	for i, spec := range req.Files {
@@ -105,11 +139,33 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		fr := core.FileResult{Path: p}
 		id, ok := ids[p]
 		st := states[id]
-		if !ok || !st.exists {
+		if hidden[i] || !ok {
 			res.Files = append(res.Files, fr)
 			continue
 		}
-		m := metas[st.blob]
+		if st.pruned != nil {
+			// The version is inside a pruned range (8.6): the file existed,
+			// its content is gone. GET /files answers 410, batchGet marks it.
+			if fr.Pruned, err = pl.details(ctx, v.rv, p, id, st.pruned); err != nil {
+				return res, err
+			}
+			fr.Exists, fr.Level = true, ra.fileLevel(p)
+			res.Files = append(res.Files, fr)
+			continue
+		}
+		if !st.exists {
+			res.Files = append(res.Files, fr)
+			continue
+		}
+		fr.Level = ra.fileLevel(p)
+		m := metas[blobAt{st.blob, fr.Level}]
+		if m.reclaimed {
+			// Content a closed draft's revision still names, deleted by
+			// retention (Q2, G9): no range explains it.
+			fr.Exists, fr.Pruned = true, reclaimedDetails(p, v.rv)
+			res.Files = append(res.Files, fr)
+			continue
+		}
 		fr.Exists, fr.Blob, fr.Mode, fr.Size, fr.IsText = true, st.blob, st.mode, m.size, m.isText
 		if len(spec.Lines) == 0 && m.size > core.InlineContentLimit {
 			url, err := s.objects.SignGet(ctx, blobKey(st.blob, m.level, m.compression), core.DownloadURLLifetime)
@@ -124,6 +180,14 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 			return res, cerrf(apierr.NotText, "%s is not a text file; read it whole", p)
 		}
 		content, err := s.readBlob(ctx, st.blob, m)
+		if isReclaimed(err) {
+			// Reclaimed after metas was read: marked like the case above,
+			// and so are later items naming the same content.
+			m.reclaimed = true
+			metas[blobAt{st.blob, fr.Level}] = m
+			res.Files = append(res.Files, core.FileResult{Path: p, Exists: true, Pruned: reclaimedDetails(p, v.rv)})
+			continue
+		}
 		if err != nil {
 			return res, err
 		}
@@ -169,7 +233,7 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		if v.draft != nil {
 			exclude = v.draft.id
 		}
-		res.Active, err = s.ActiveChanges(ctx, c, paths, exclude)
+		res.Active, err = s.activeChangesWith(ctx, s.pool, &ra, visible, exclude)
 		if err != nil {
 			return res, err
 		}
@@ -182,18 +246,6 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 type treeCursor struct {
 	V     string `json:"v"`
 	After string `json:"a"`
-}
-
-func dirVisible(c core.Caller, dir string) bool {
-	if auth.Covers(c.Paths, dir) {
-		return true
-	}
-	for _, p := range c.Paths {
-		if strings.HasPrefix(p, dir) {
-			return true
-		}
-	}
-	return false
 }
 
 func entryType(m core.Mode) core.EntryType {
@@ -225,8 +277,16 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 			return page, err
 		}
 	}
-	if !dirVisible(c, dir) {
-		return page, denied(auth.CheckPaths(scopeOf(c), auth.OpRead, dir))
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return page, err
+	}
+	// A directory on a concealed level the key may not read lists like one
+	// that does not exist: empty, no cursor (D43). Anything else it may not
+	// read is 403.
+	d := ra.dir(dir)
+	if !d.OK && !d.Conceal {
+		return page, ra.deny(dir, d)
 	}
 	version, after := req.Version, ""
 	if req.Page.Cursor != "" {
@@ -249,9 +309,13 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 		return page, err
 	}
 	page.Version, page.Path = v.rv, dir
+	if !d.OK {
+		page.Entries = []core.TreeEntry{}
+		return page, nil
+	}
 	limit := clampLimit(req.Page.Limit)
 	if v.overlay == nil && depth == 1 {
-		entries, more, err := s.pageLineDir(ctx, c, v, dir, after, limit)
+		entries, more, err := s.pageLineDir(ctx, ra, v, dir, after, limit)
 		if err != nil {
 			return page, err
 		}
@@ -265,7 +329,7 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 		}
 		return page, nil
 	}
-	entries, err := s.listDir(ctx, c, v, dir, depth)
+	entries, err := s.listDir(ctx, ra, v, dir, depth)
 	if err != nil {
 		return page, err
 	}
@@ -288,7 +352,7 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 
 // listDir returns the visible direct children of dir (and deeper levels up
 // to depth), sorted by name bytes.
-func (s *Service) listDir(ctx context.Context, c core.Caller, v *view, dir string, depth int) ([]core.TreeEntry, error) {
+func (s *Service) listDir(ctx context.Context, ra readAuth, v *view, dir string, depth int) ([]core.TreeEntry, error) {
 	type ent struct {
 		e    core.TreeEntry
 		path string
@@ -323,6 +387,29 @@ func (s *Service) listDir(ctx context.Context, c core.Caller, v *view, dir strin
 		if err := rows.Err(); err != nil {
 			return nil, internal(err, "list files")
 		}
+		// pruned files at this version (pr_dir), listed without hash or size
+		rows, err = s.pool.Query(ctx, `SELECT p.name, p.path, cf.new_mode FROM pruned_ranges pr JOIN paths p ON p.path_id = pr.path_id
+		  LEFT JOIN LATERAL (SELECT f.new_mode FROM changeset_files f WHERE f.path_id = pr.path_id AND f.ref_id = pr.ref_id AND f.seq <= $3
+		     ORDER BY f.seq DESC LIMIT 1) cf ON true
+		 WHERE pr.ref_id = $1 AND pr.parent_id = $2 AND pr.from_seq <= $3 AND pr.to_seq > $3`, v.rv.RefID, dirID, v.rv.Seq)
+		if err != nil {
+			return nil, internal(err, "list pruned files")
+		}
+		for rows.Next() {
+			var name, p string
+			var mode *int16
+			if err := rows.Scan(&name, &p, &mode); err != nil {
+				rows.Close()
+				return nil, internal(err, "scan pruned file")
+			}
+			if _, ok := byName[name]; !ok {
+				byName[name] = &ent{e: prunedEntry(name, mode), path: p}
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, internal(err, "list pruned files")
+		}
 		rows, err = s.pool.Query(ctx, `SELECT p.name, p.path FROM dir_versions dv JOIN paths p ON p.path_id = dv.dir_id
 		 WHERE dv.ref_id = $1 AND dv.parent_id = $2 AND dv.from_seq <= $3 AND (dv.to_seq IS NULL OR dv.to_seq > $3) AND dv.live_children > 0`, v.rv.RefID, dirID, v.rv.Seq)
 		if err != nil {
@@ -344,7 +431,8 @@ func (s *Service) listDir(ctx context.Context, c core.Caller, v *view, dir strin
 	if v.overlay != nil {
 		removed := map[string]int{} // subdir -> deletions below it
 		added := map[string]bool{}
-		var sizes []core.Hash
+		snap := ra.snap
+		var sizes []blobAt
 		for p, o := range v.byPath {
 			if !strings.HasPrefix(p, dir) {
 				continue
@@ -363,15 +451,15 @@ func (s *Service) listDir(ctx context.Context, c core.Caller, v *view, dir strin
 				delete(byName, rest)
 				continue
 			}
-			sizes = append(sizes, *o.newBlob)
+			sizes = append(sizes, blobAt{*o.newBlob, snap.LevelOf(p)})
 			byName[rest] = &ent{e: core.TreeEntry{Name: rest, Type: entryType(o.newMode), Mode: o.newMode, Blob: *o.newBlob}, path: p}
 		}
-		metas, err := blobMetas(ctx, s.pool, sizes)
+		metas, err := blobMetasAt(ctx, s.pool, sizes)
 		if err != nil {
 			return nil, err
 		}
 		for _, e := range byName {
-			if m, ok := metas[e.e.Blob]; ok && e.e.Type != core.EntryDir {
+			if m, ok := metas[blobAt{e.e.Blob, snap.LevelOf(e.path)}]; ok && e.e.Type != core.EntryDir {
 				e.e.Size = m.size
 			}
 		}
@@ -386,8 +474,10 @@ func (s *Service) listDir(ctx context.Context, c core.Caller, v *view, dir strin
 			}
 			sub := dir + name + "/"
 			var live int
-			if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
-			  WHERE pv.ref_id = $1 AND p.path LIKE $2 AND pv.from_seq <= $3 AND (pv.to_seq IS NULL OR pv.to_seq > $3)`,
+			if err := s.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
+			  WHERE pv.ref_id = $1 AND p.path LIKE $2 AND pv.from_seq <= $3 AND (pv.to_seq IS NULL OR pv.to_seq > $3))
+			  + (SELECT count(*) FROM pruned_ranges pr JOIN paths p ON p.path_id = pr.path_id
+			  WHERE pr.ref_id = $1 AND p.path LIKE $2 AND pr.from_seq <= $3 AND pr.to_seq > $3)`,
 				v.rv.RefID, likePrefix(sub), v.rv.Seq).Scan(&live); err != nil {
 				return nil, internal(err, "count directory")
 			}
@@ -398,19 +488,15 @@ func (s *Service) listDir(ctx context.Context, c core.Caller, v *view, dir strin
 	}
 	out := make([]core.TreeEntry, 0, len(byName))
 	for _, e := range byName {
-		if e.e.Type == core.EntryDir {
-			if !dirVisible(c, e.path) {
-				continue
-			}
-			if depth > 1 {
-				kids, err := s.listDir(ctx, c, v, e.path, depth-1)
-				if err != nil {
-					return nil, err
-				}
-				e.e.Children = kids
-			}
-		} else if !auth.Covers(c.Paths, e.path) {
+		if !visibleEntry(ra, e.path, &e.e) {
 			continue
+		}
+		if e.e.Type == core.EntryDir && depth > 1 {
+			kids, err := s.listDir(ctx, ra, v, e.path, depth-1)
+			if err != nil {
+				return nil, err
+			}
+			e.e.Children = kids
 		}
 		out = append(out, e.e)
 	}
@@ -429,6 +515,13 @@ func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRe
 	}
 	if d := auth.CheckPaths(scopeOf(c), auth.OpRead, p); d != nil {
 		return page, denied(d)
+	}
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return page, err
+	}
+	if d := ra.file(p); !d.OK {
+		return page, ra.deny(p, d)
 	}
 	rv, _, err := s.resolve(ctx, s.pool, c, req.Version)
 	if err != nil {
@@ -454,13 +547,49 @@ func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRe
 		return page, nil
 	}
 	limit := clampLimit(req.Page.Limit)
+	var ranges []core.PrunedRange
+	var spans [][2]int64 // [from, to) of each pruned range, newest first
+	if !req.Expand {
+		if ranges, spans, err = prunedRangesOf(ctx, s.pool, rv.RefID, rv.Ref, id, upTo); err != nil {
+			return page, err
+		}
+	}
+	// cursors[i] is where the page after entry i starts: its seq, or for a
+	// folded range its from_seq, so one range is never split over two pages.
+	var cursors []int64
+	for len(page.Entries) <= limit && upTo >= 1 {
+		n, next, err := s.historyRows(ctx, rv, id, upTo, limit+1-len(page.Entries), spans, ranges, &page, &cursors)
+		if err != nil {
+			return page, err
+		}
+		if n == 0 {
+			break
+		}
+		upTo = next
+	}
+	if len(page.Entries) > limit {
+		page.Entries = page.Entries[:limit]
+		page.NextCursor = strconv.FormatInt(cursors[limit-1], 10)
+	}
+	return page, nil
+}
+
+// historyRows reads up to want changes of a path at or before upTo, newest
+// first, and appends them to page. A change inside a pruned range (spans,
+// newest first; empty when Expand is set) is folded: the range is appended
+// once, as one HistoryPruned entry where its newest change would be, and the
+// read stops there. It returns how many rows it read and where the next read
+// starts (the range's from_seq - 1 after a fold).
+func (s *Service) historyRows(ctx context.Context, rv core.ResolvedVersion, id, upTo int64, want int, spans [][2]int64, ranges []core.PrunedRange,
+	page *core.HistoryPage, cursors *[]int64) (int, int64, error) {
 	rows, err := s.pool.Query(ctx, `SELECT `+changesetColumns+`, f.op, f.old_blob, f.new_blob
 	  FROM changeset_files f JOIN changesets c ON c.ref_id = f.ref_id AND c.seq = f.seq
-	 WHERE f.path_id = $1 AND f.ref_id = $2 AND f.seq <= $3 ORDER BY f.seq DESC LIMIT $4`, id, rv.RefID, upTo, limit+1)
+	 WHERE f.path_id = $1 AND f.ref_id = $2 AND f.seq <= $3 ORDER BY f.seq DESC LIMIT $4`, id, rv.RefID, upTo, want)
 	if err != nil {
-		return page, internal(err, "read history")
+		return 0, 0, internal(err, "read history")
 	}
 	defer rows.Close()
+	n, next := 0, int64(0)
 	for rows.Next() {
 		var op int16
 		var oldB, newB []byte
@@ -468,20 +597,53 @@ func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRe
 			return rows.Scan(append(dest, &op, &oldB, &newB)...)
 		}), rv.Ref)
 		if err != nil {
-			return page, internal(err, "scan history")
+			return 0, 0, internal(err, "scan history")
+		}
+		n++
+		next = cs.Seq - 1
+		if k := slices.IndexFunc(spans, func(sp [2]int64) bool { return sp[0] <= cs.Seq && cs.Seq < sp[1] }); k >= 0 {
+			pr := ranges[k]
+			page.Entries = append(page.Entries, core.HistoryEntry{Kind: core.HistoryPruned, Pruned: &pr, Ref: rv.Ref})
+			*cursors = append(*cursors, spans[k][0])
+			return n, spans[k][0] - 1, nil
 		}
 		page.Entries = append(page.Entries, core.HistoryEntry{Kind: core.HistoryChange, Ref: rv.Ref, Seq: cs.Seq,
 			Op: core.FileOp(op), OldBlob: toHash(oldB), NewBlob: toHash(newB), Message: cs.Message,
 			DraftID: cs.DraftID, DraftRev: cs.DraftRev, By: cs.By, CreatedAt: cs.CreatedAt})
+		*cursors = append(*cursors, cs.Seq)
 	}
 	if err := rows.Err(); err != nil {
-		return page, internal(err, "read history")
+		return 0, 0, internal(err, "read history")
 	}
-	if len(page.Entries) > limit {
-		page.Entries = page.Entries[:limit]
-		page.NextCursor = strconv.FormatInt(page.Entries[limit-1].Seq, 10)
+	if n < want {
+		return 0, 0, nil // no more rows: stop after this batch
 	}
-	return page, nil
+	return n, next, nil
+}
+
+// prunedRangesOf lists a path's pruned ranges on a line that start at or
+// before upTo, newest first (primary key prefix), as shown to callers and as
+// [from, to) spans.
+func prunedRangesOf(ctx context.Context, tx q, refID int16, ref string, id, upTo int64) ([]core.PrunedRange, [][2]int64, error) {
+	rows, err := tx.Query(ctx, `SELECT from_seq, to_seq, change_count, first_at, last_at FROM pruned_ranges
+	  WHERE ref_id = $1 AND path_id = $2 AND from_seq <= $3 ORDER BY from_seq DESC`, refID, id, upTo)
+	if err != nil {
+		return nil, nil, internal(err, "read pruned ranges")
+	}
+	defer rows.Close()
+	var out []core.PrunedRange
+	var spans [][2]int64
+	for rows.Next() {
+		var from, to int64
+		var r core.PrunedRange
+		if err := rows.Scan(&from, &to, &r.Changes, &r.FirstAt, &r.LastAt); err != nil {
+			return nil, nil, internal(err, "scan pruned range")
+		}
+		r.From, r.To = ref+"@"+strconv.FormatInt(from, 10), ref+"@"+strconv.FormatInt(to, 10)
+		r.FirstAt, r.LastAt = r.FirstAt.UTC(), r.LastAt.UTC()
+		out, spans = append(out, r), append(spans, [2]int64{from, to})
+	}
+	return out, spans, internal(rows.Err(), "read pruned ranges")
 }
 
 type scanFn func(dest ...any) error
@@ -508,16 +670,36 @@ func (s *Service) Changeset(ctx context.Context, c core.Caller, ref string, seq 
 		return core.Changeset{}, cerrf(apierr.NotFound, "changeset %s@%d not found", ref, seq)
 	}
 	cs := css[0]
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return core.Changeset{}, err
+	}
+	// Files lists what the caller may read. The counts leave out files on a
+	// concealed level the caller may not read, so a mixed changeset does
+	// not tell how many hidden files it touched (D43); a file denied for
+	// another reason still counts ("N of M files shown"), as it did before
+	// levels.
 	var files []core.ChangesetFile
+	concealed, concealedAuto := 0, 0
 	for _, f := range cs.Files {
-		if auth.Covers(c.Paths, f.Path) {
+		switch d := ra.file(f.Path); {
+		case d.OK:
 			files = append(files, f)
+		case d.Conceal:
+			concealed++
+			if f.MergeKind == core.MergeDiff3 || f.MergeKind == core.MergeAppend {
+				concealedAuto++
+			}
 		}
 	}
 	if len(files) == 0 && cs.FileCount > 0 {
-		return core.Changeset{}, cerrf(apierr.NotFound, "changeset %s@%d not found", ref, seq)
+		// The version number is visible anyway (refs); say only that there
+		// was a change the caller cannot see (13.4, D43 Q5).
+		return core.Changeset{Hidden: true, Ref: cs.Ref, Seq: cs.Seq, CreatedAt: cs.CreatedAt}, nil
 	}
 	cs.Files = files
+	cs.FileCount = max(cs.FileCount-concealed, len(files))
+	cs.AutoMergedFiles = max(cs.AutoMergedFiles-concealedAuto, 0)
 	if cs.GitCommits, err = changesetGitCommits(ctx, s.pool, refID, seq); err != nil {
 		return core.Changeset{}, err
 	}
@@ -567,6 +749,18 @@ func (s *Service) Diff(ctx context.Context, c core.Caller, req core.DiffRequest)
 			return res, err
 		}
 	}
+	// The prefix is decided like GET /tree or GET /files (D43): one the
+	// caller may not read on a concealed level diffs like a missing one
+	// (no entries); any other denial is 403, with the levels when the level
+	// is the reason.
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return res, err
+	}
+	d := ra.path(prefix)
+	if !d.OK && !d.Conceal {
+		return res, ra.deny(prefix, d)
+	}
 	from, err := s.openView(ctx, s.pool, c, req.From)
 	if err != nil {
 		return res, err
@@ -579,13 +773,19 @@ func (s *Service) Diff(ctx context.Context, c core.Caller, req core.DiffRequest)
 		return res, cerr(apierr.InvalidArgument, "diff between different lines is not supported")
 	}
 	res.From, res.To = from.rv, to.rv
-	res.Entries, err = s.diffViews(ctx, c, from, to, prefix)
+	if !d.OK {
+		res.Entries = []core.DiffEntry{}
+		return res, nil
+	}
+	res.Entries, err = s.diffViews(ctx, ra, from, to, prefix)
 	return res, err
 }
 
 // diffViews compares two views on the same line: candidate paths are those
 // touched by changesets between the two seqs plus both drafts' overlays.
-func (s *Service) diffViews(ctx context.Context, c core.Caller, from, to *view, prefix string) ([]core.DiffEntry, error) {
+// ra is the caller's read check, built once per request.
+func (s *Service) diffViews(ctx context.Context, ra readAuth, from, to *view, prefix string) ([]core.DiffEntry, error) {
+	var err error
 	lo, hi := from.rv.Seq, to.rv.Seq
 	if lo > hi {
 		lo, hi = hi, lo
@@ -618,11 +818,16 @@ func (s *Service) diffViews(ctx context.Context, c core.Caller, from, to *view, 
 			}
 		}
 	}
-	var ids []int64
-	for p, id := range cand {
-		if auth.Covers(c.Paths, p) {
-			ids = append(ids, id)
+	// Paths the caller may not read (paths, level, agent condition) are
+	// left out without a trace (D43).
+	for p := range cand {
+		if !ra.file(p).OK {
+			delete(cand, p)
 		}
+	}
+	var ids []int64
+	for _, id := range cand {
+		ids = append(ids, id)
 	}
 	a, err := from.states(ctx, s.pool, ids)
 	if err != nil {
@@ -633,12 +838,12 @@ func (s *Service) diffViews(ctx context.Context, c core.Caller, from, to *view, 
 		return nil, err
 	}
 	out := []core.DiffEntry{}
+	var hs []core.Hash
 	for p, id := range cand {
-		if !auth.Covers(c.Paths, p) {
-			continue
-		}
-		x, y := a[id], b[id]
-		e := core.DiffEntry{Path: p, OldBlob: x.blobPtr(), NewBlob: y.blobPtr()}
+		// A pruned side still has its hash (changeset_files, 8.6), so the
+		// net op stays right; the entry is marked and gets no line diff.
+		x, y := a[id].asOf(), b[id].asOf()
+		e := core.DiffEntry{Path: p, OldBlob: x.blobPtr(), NewBlob: y.blobPtr(), Pruned: x.pruned != nil || y.pruned != nil}
 		if x.exists {
 			e.OldMode = x.mode
 		}
@@ -659,7 +864,25 @@ func (s *Service) diffViews(ctx context.Context, c core.Caller, from, to *view, 
 		default:
 			continue
 		}
+		for _, bp := range []*core.Hash{e.OldBlob, e.NewBlob} {
+			if bp != nil {
+				hs = append(hs, *bp)
+			}
+		}
 		out = append(out, e)
+	}
+	// A side whose object retention deleted (a closed draft's content, Q2,
+	// G9) is marked the same way.
+	metas, err := blobMetas(ctx, s.pool, hs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		for _, bp := range []*core.Hash{out[i].OldBlob, out[i].NewBlob} {
+			if bp != nil && metas[*bp].reclaimed {
+				out[i].Pruned = true
+			}
+		}
 	}
 	slices.SortFunc(out, func(a, b core.DiffEntry) int { return strings.Compare(a.Path, b.Path) })
 	return out, nil
@@ -677,9 +900,11 @@ func (s *Service) ResolveGit(ctx context.Context, c core.Caller, repo string, gi
 		return res, cerr(apierr.InvalidArgument, "git sha must be 7 to 40 hex characters")
 	}
 	// A prefix is the byte range [prefix 00…, prefix ff…] on the primary key
-	// (repo_id, git_sha); two rows mean it is ambiguous.
+	// (repo_id, git_sha); two rows the caller may see mean it is ambiguous.
+	// All rows are read (a 7+ hex prefix matches few): a commit the caller
+	// may not see must not make the prefix ambiguous either.
 	rows, err := s.pool.Query(ctx, `SELECT r.prefix, g.git_sha, g.ref_id, g.seq, g.relation FROM repos r JOIN git_map g ON g.repo_id = r.repo_id
-	 WHERE r.name = $1 AND g.git_sha BETWEEN $2 AND $3 ORDER BY g.git_sha LIMIT 2`, name, lo, hi)
+	 WHERE r.name = $1 AND g.git_sha BETWEEN $2 AND $3 ORDER BY g.git_sha`, name, lo, hi)
 	if err != nil {
 		return res, internal(err, "resolve git")
 	}
@@ -705,13 +930,36 @@ func (s *Service) ResolveGit(ctx context.Context, c core.Caller, repo string, gi
 	// The repo's prefix is the same on every row, so one visibility check
 	// covers both: a caller who cannot see the repo learns nothing, not even
 	// that a prefix is ambiguous.
-	if len(hits) == 0 || (!hasOp(c, core.OpAdmin) && !canSeePrefix(c, hits[0].prefix)) {
+	if len(hits) == 0 {
 		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
 	}
-	if len(hits) > 1 {
-		return res, cerrf(apierr.InvalidArgument, "git sha %s matches more than one commit in repo %s; give more characters", gitSHA, name)
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return res, err
 	}
-	h := hits[0]
+	if !ra.repoVisible(hits[0].prefix) {
+		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
+	}
+	// A commit whose changeset touched only files on concealed levels the
+	// caller may not read is not known to it either: its seq and relation
+	// would place a hidden change (D43).
+	var seen []hit
+	for _, h := range hits {
+		hidden, err := s.changesetConcealed(ctx, ra, h.refID, h.seq)
+		if err != nil {
+			return res, err
+		}
+		if hidden {
+			continue
+		}
+		if seen = append(seen, h); len(seen) > 1 {
+			return res, cerrf(apierr.InvalidArgument, "git sha %s matches more than one commit in repo %s; give more characters", gitSHA, name)
+		}
+	}
+	if len(seen) == 0 {
+		return res, cerrf(apierr.NotFound, "git commit %s is not known in repo %s", gitSHA, name)
+	}
+	h := seen[0]
 	raw, refID, seq, rel := h.sha, h.refID, h.seq, h.relation
 	ref, err := s.refName(ctx, s.pool, refID)
 	if err != nil {
@@ -720,6 +968,32 @@ func (s *Service) ResolveGit(ctx context.Context, c core.Caller, repo string, gi
 	copy(res.GitSHA[:], raw)
 	res.Repo, res.Ref, res.Seq, res.Relation = name, ref, seq, core.GitRelation(rel)
 	return res, nil
+}
+
+// changesetConcealed reports whether ref_id@seq touched files and every one
+// of them is on a concealed level the caller may not read. A changeset with
+// no files, or with a file the caller is denied for another reason, is not
+// concealed: GET /changesets answers it (in full, in part or as the Hidden
+// placeholder).
+func (s *Service) changesetConcealed(ctx context.Context, ra readAuth, refID int16, seq int64) (bool, error) {
+	rows, err := s.pool.Query(ctx, `SELECT p.path FROM changeset_files f JOIN paths p ON p.path_id = f.path_id
+	 WHERE f.ref_id = $1 AND f.seq = $2`, refID, seq)
+	if err != nil {
+		return false, internal(err, "read changeset files")
+	}
+	defer rows.Close()
+	touched := false
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return false, internal(err, "scan changeset file")
+		}
+		if d := ra.file(p); d.OK || !d.Conceal {
+			return false, nil
+		}
+		touched = true
+	}
+	return touched, internal(rows.Err(), "read changeset files")
 }
 
 // ---------- active changes (7.9, Q7a/Q7b) ----------
@@ -734,6 +1008,19 @@ func (s *Service) ActiveChanges(ctx context.Context, c core.Caller, paths []stri
 }
 
 func (s *Service) activeChanges(ctx context.Context, tx q, c core.Caller, paths []string, excludeDraft string) ([]core.ActiveChange, error) {
+	if len(paths) == 0 {
+		return []core.ActiveChange{}, nil
+	}
+	ra, err := s.readAuthOn(ctx, tx, c)
+	if err != nil {
+		return nil, err
+	}
+	return s.activeChangesWith(ctx, tx, &ra, paths, excludeDraft)
+}
+
+// activeChangesWith is activeChanges with the caller's read check already
+// built, so a read that also returns hints builds the policy snapshot once.
+func (s *Service) activeChangesWith(ctx context.Context, tx q, ra *readAuth, paths []string, excludeDraft string) ([]core.ActiveChange, error) {
 	out := []core.ActiveChange{}
 	if len(paths) == 0 {
 		return out, nil
@@ -774,14 +1061,15 @@ func (s *Service) activeChanges(ctx context.Context, tx q, c core.Caller, paths 
 			if err := rows.Scan(&a.DraftID, &a.Title, &a.Owner, &a.AgentSession, &a.Ticket, &a.Rev, &state, &a.LastActiveAt, &a.Path, &a.Scope); err != nil {
 				return internal(err, "scan active change")
 			}
-			// Only drafts working inside what the caller can read (7.9): a
-			// changed file the key covers, or a declared scope that overlaps
-			// the key's paths. The requested path alone isn't enough: asking
-			// for "/" must not reveal scopes elsewhere.
-			if how == "modified" && !auth.Covers(c.Paths, a.Path) {
+			// Only drafts working inside what the caller can read (7.9, D43):
+			// a changed file the caller may read, or a declared scope it may
+			// read or list (paths, level and agent condition). The requested
+			// path alone isn't enough: asking for "/" must not reveal scopes
+			// elsewhere.
+			if how == "modified" && !ra.file(a.Path).OK {
 				continue
 			}
-			if how == "declared" && !auth.Covers(c.Paths, a.Scope) && !(strings.HasSuffix(a.Scope, "/") && dirVisible(c, a.Scope)) {
+			if how == "declared" && !ra.path(a.Scope).OK {
 				continue
 			}
 			k := a.DraftID + "\x00" + a.Path
@@ -822,7 +1110,55 @@ func (s *Service) activeChanges(ctx context.Context, tx q, c core.Caller, paths 
 	if err := add(rows, "declared"); err != nil {
 		return nil, err
 	}
-	return out, nil
+	// A draft that also works on paths above the caller's level is left
+	// out whole, as canSeeDraft hides it whole: its title, rev and
+	// last_active_at would otherwise move with the hidden files.
+	hidden := map[string]bool{}
+	kept := out[:0]
+	for _, a := range out {
+		h, ok := hidden[a.DraftID]
+		if !ok {
+			var err error
+			if h, err = s.draftAboveLevel(ctx, tx, *ra, a.DraftID); err != nil {
+				return nil, err
+			}
+			hidden[a.DraftID] = h
+		}
+		if !h {
+			kept = append(kept, a)
+		}
+	}
+	return kept, nil
+}
+
+// draftAboveLevel reports whether a draft's declared scope or changed
+// files include a path ra may not read for its level or agent condition.
+func (s *Service) draftAboveLevel(ctx context.Context, tx q, ra readAuth, id string) (bool, error) {
+	files, err := s.draftPaths(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
+	rows, err := tx.Query(ctx, `SELECT prefix FROM draft_scopes WHERE draft_id = $1`, id)
+	if err != nil {
+		return false, internal(err, "read draft scope")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return false, internal(err, "scan draft scope")
+		}
+		files = append(files, p)
+	}
+	if err := rows.Err(); err != nil {
+		return false, internal(err, "read draft scope")
+	}
+	for _, p := range files {
+		if !ra.levelOnly(p) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ---------- retention (6.13) ----------
@@ -834,7 +1170,16 @@ func (s *Service) Retention(ctx context.Context, c core.Caller, path string, ver
 	if err != nil {
 		return info, err
 	}
+	// Anything the caller may not read is 404 here, on every level (#9,
+	// 13.11): paths, level and agent condition alike.
 	if auth.CheckPaths(scopeOf(c), auth.OpRead, p) != nil {
+		return info, cerrf(apierr.NotFound, "%s not found", p)
+	}
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return info, err
+	}
+	if !ra.file(p).OK {
 		return info, cerrf(apierr.NotFound, "%s not found", p)
 	}
 	rv, _, err := s.resolve(ctx, s.pool, c, version)
@@ -856,7 +1201,7 @@ func (s *Service) Retention(ctx context.Context, c core.Caller, path string, ver
 		return info, err
 	}
 	info.RuleSetSeq = set.SourceSeq
-	if rule := (RetentionMatcher{}).Match(set, strings.TrimPrefix(p, r.prefix)); rule != nil {
+	if rule := matchRetention(set, *r, p); rule != nil {
 		info.Keep, info.Rule = "limited", rule
 	}
 	ids, err := s.pathIDsOf(ctx, s.pool, []string{p})
@@ -864,13 +1209,15 @@ func (s *Service) Retention(ctx context.Context, c core.Caller, path string, ver
 		return info, err
 	}
 	if id, ok := ids[p]; ok {
-		var first *int64
-		if err := s.pool.QueryRow(ctx, `SELECT min(from_seq) FROM path_versions WHERE ref_id = $1 AND path_id = $2`, rv.RefID, id).Scan(&first); err != nil {
-			return info, internal(err, "oldest version")
+		if info.OldestKept, err = oldestKept(ctx, s.pool, rv.RefID, rv.Ref, id); err != nil {
+			return info, err
 		}
-		if first != nil {
-			info.OldestKept = rv.Ref + "@" + strconv.FormatInt(*first, 10)
+		var changes int64
+		if err := s.pool.QueryRow(ctx, `SELECT count(*), COALESCE(sum(change_count), 0) FROM pruned_ranges WHERE ref_id = $1 AND path_id = $2`,
+			rv.RefID, id).Scan(&info.PrunedRanges, &changes); err != nil {
+			return info, internal(err, "count pruned ranges")
 		}
+		info.PrunedChanges = changes
 	}
 	return info, nil
 }
