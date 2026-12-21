@@ -144,6 +144,8 @@ type call struct {
 	path    string // under /api/v1, e.g. "/files"
 	query   url.Values
 	body    any    // JSON-encoded once; nil sends no body
+	raw     []byte // sent as is with rawType instead of body, when not nil
+	rawType string // Content-Type of raw
 	idemKey string // non-empty for writes
 	want    int    // expected success status; 0 means any 2xx
 }
@@ -211,7 +213,9 @@ func (c *Client) idemKey(given string) string {
 // decodes a successful body into out when out is not nil.
 func (c *Client) do(ctx context.Context, cl call, out any) (*result, error) {
 	var payload []byte
-	if cl.body != nil {
+	if cl.raw != nil {
+		payload = cl.raw
+	} else if cl.body != nil {
 		var err error
 		if payload, err = json.Marshal(cl.body); err != nil {
 			return nil, fmt.Errorf("encode request: %w", err)
@@ -292,7 +296,10 @@ func (c *Client) once(ctx context.Context, cl call, target string, payload []byt
 	if c.Key != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Key)
 	}
-	if payload != nil {
+	switch {
+	case cl.raw != nil:
+		req.Header.Set("Content-Type", cl.rawType)
+	case payload != nil:
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if cl.idemKey != "" {
