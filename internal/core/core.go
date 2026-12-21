@@ -34,6 +34,8 @@ type Service interface {
 	Repos
 	Audit
 	Bridge
+	PolicyReader
+	Reclassifier
 }
 
 // Hash is a raw sha256 (32 bytes). The API renders it as "sha256:<64 hex>".
@@ -98,6 +100,10 @@ type Caller struct {
 	Ticket       string
 	Labels       map[string]string
 	ExpiresAt    *time.Time
+
+	// MaxLevel is access_keys.max_level: the highest confidentiality level
+	// the key may read or write (13.4). OpAdmin does not raise it (D43).
+	MaxLevel Level
 }
 
 // Idempotency ties one write to the placeholder row that internal/api reserved

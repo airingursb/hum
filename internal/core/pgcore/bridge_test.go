@@ -12,21 +12,21 @@ import (
 func TestBridgeBlobs(t *testing.T) {
 	e := newEnv(t)
 	body := "hello\n"
-	info, err := e.svc.PutBlob(e.ctx, int64(len(body)), strings.NewReader(body))
+	info, err := e.svc.PutBlob(e.ctx, 1, int64(len(body)), strings.NewReader(body))
 	must(t, err)
 	// git hash-object of "hello\n"
 	if info.SHA256 != h(body) || info.Size != 6 || !info.IsText ||
 		hex.EncodeToString(info.GitSHA1[:]) != "ce013625030ba8dba906f756967f9e9ca394464a" {
 		t.Fatalf("blob %+v", info)
 	}
-	again, err := e.svc.PutBlob(e.ctx, int64(len(body)), strings.NewReader(body))
+	again, err := e.svc.PutBlob(e.ctx, 1, int64(len(body)), strings.NewReader(body))
 	must(t, err)
 	if again != info {
 		t.Fatalf("second put %+v", again)
 	}
-	_, err = e.svc.PutBlob(e.ctx, 3, strings.NewReader(body))
+	_, err = e.svc.PutBlob(e.ctx, 1, 3, strings.NewReader(body))
 	wantCode(t, err, apierr.InvalidArgument)
-	bin, err := e.svc.PutBlob(e.ctx, 3, strings.NewReader("a\x00b"))
+	bin, err := e.svc.PutBlob(e.ctx, 1, 3, strings.NewReader("a\x00b"))
 	must(t, err)
 	if bin.IsText {
 		t.Fatal("NUL content should not be text")

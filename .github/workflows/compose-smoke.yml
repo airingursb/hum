@@ -11,6 +11,7 @@ on:
       - Dockerfile
       - .dockerignore
       - cmd/**
+      - web/**
       - internal/**
       - migrations/**
       - go.mod
