@@ -426,6 +426,9 @@
   - **临时草稿不发 `draft.created`、`draft.revised`**；`GET /drafts` 不带 `kind` 时，已合入、已放弃的临时草稿不列，没终结的（比如留下来的冲突草稿）照常列；加 `kind` 参数（`draft`、`commit`）只列一种。草稿多一个 `kind` 字段。
   - **只收内联内容和 `copy_from`**（sosonawang 提，对上 D41）：临时草稿没有上传，`new_blob` 一律 422 `BLOB_MISSING`；不为 `/commit` 开"可以引用已归档哈希"的例外，那样会重新打开 D41 堵住的哈希探测。大文件走三步。
   - **不加错误码**；`ConflictDetails` 加可选的 `draft_state`，只有 `/commit` 填。`on_behalf_of` v0.2 不收。
+  - **`commit_request` 和什么时候清**（#84 评审补，做法参考 sosonawang 在 #210 里的实现）：`drafts` 再加 `commit_request bytea`（请求的 sha256），和 `commit_scope` 只在提交进行中有值，草稿离开这次提交的那个事务里一起清掉：合入、内容没变、合不上（留下或放弃）、出错放弃、过期、手动放弃或恢复。原来写的"同一个键再用时顺手清掉"不够：可重试的错误让接入层释放了幂等记录后，同一个键换了请求体会接着用老草稿、合进老内容；留下的冲突草稿被人解决后，键过期再用会把人的草稿合进去。现在同一个键、哈希不同就放弃老的进行中草稿（不发事件），另开一个。
+  - **进行中的临时草稿**（`commit_request` 有值）不进活跃改动提示，过期不发 `draft.state_changed`。`GET /drafts` 的默认列表不变，照上面一条列出来（要不要也藏起来，待 Airing 定）。
+  - **其它细则**：`resolve: true` 回 400 `INVALID_ARGUMENT`；另一个同键请求接手后草稿被推进或已关闭（`REV_MISMATCH`、`DRAFT_CLOSED`）回 `IDEM_IN_PROGRESS`，所以 `/commit` 不会回 412；幂等记录已有最终结果时什么都不建；`on_conflict: abandon` 的 `next` 是 `hum draft restore <草稿>`；出错被拒只记一条 `commit` 操作记录。
 - 迁移编号 0006：0005 是绿线（#201，D44）。goose 按编号顺序执行、不接受后补的小编号，所以 0005 要先合；万一 0006 先合，两张对调编号。
 - 影响：openapi（`POST /commit`、`CommitRequest`、`CommitResponse`、`DraftKind`、`Draft.kind`、`ConflictDetails.draft_state`、`GET /drafts?kind=`）、迁移 0006、`core.Committer` 在契约 PR 里一起改，路由先回 503；pgcore 实现和接入层（路由、`Client.Commit`、`hum commit`）随后。设计稿 6.6、7.8、9.2 随这一条改了。
 

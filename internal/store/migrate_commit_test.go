@@ -11,8 +11,9 @@ import (
 )
 
 // TestMigrate0006UpDownUp: 0006 adds drafts.commit_scope, unique among
-// temporary drafts (kind = 2) and refused on normal ones; its Down puts the
-// schema back exactly as 0004 left it and keeps the drafts.
+// temporary drafts (kind = 2), and drafts.commit_request, both refused on
+// normal ones; its Down puts the schema back exactly as 0004 left it and
+// keeps the drafts.
 func TestMigrate0006UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	db := pgtest.NewEmpty(t)
@@ -21,10 +22,14 @@ func TestMigrate0006UpDownUp(t *testing.T) {
 		_, err := db.Pool.Exec(ctx, sql, args...)
 		return err
 	}
-	draft := func(id string, kind int, scope []byte) error {
-		return exec(`INSERT INTO drafts (draft_id, ref_id, base_seq, base_from, state, owner, key_id, kind, commit_scope,
+	draft := func(id string, kind int, scope []byte, req ...byte) error {
+		var r []byte
+		if len(req) > 0 {
+			r = req
+		}
+		return exec(`INSERT INTO drafts (draft_id, ref_id, base_seq, base_from, state, owner, key_id, kind, commit_scope, commit_request,
 		    last_active_at, expires_at, created_at, updated_at)
-		  VALUES ($1, 1, 0, 1, 1, 'app:bot', 'k_x', $2, $3, now(), now(), now(), now())`, id, kind, scope)
+		  VALUES ($1, 1, 0, 1, 1, 'app:bot', 'k_x', $2, $3, $4, now(), now(), now(), now())`, id, kind, scope, r)
 	}
 
 	if err := store.MigrateUpTo(ctx, db.Pool, 4); err != nil {
@@ -35,7 +40,7 @@ func TestMigrate0006UpDownUp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := draft("d_a", 2, []byte{1}); err != nil {
+	if err := draft("d_a", 2, []byte{1}, 9); err != nil {
 		t.Fatal(err)
 	}
 	if err := draft("d_b", 2, []byte{1}); err == nil || !strings.Contains(err.Error(), "drafts_commit_scope") {
@@ -44,10 +49,13 @@ func TestMigrate0006UpDownUp(t *testing.T) {
 	if err := draft("d_c", 1, []byte{2}); err == nil || !strings.Contains(err.Error(), "drafts_commit_scope_kind") {
 		t.Fatalf("normal draft with a commit_scope: %v", err)
 	}
+	if err := draft("d_g", 1, nil, 3); err == nil || !strings.Contains(err.Error(), "drafts_commit_scope_kind") {
+		t.Fatalf("normal draft with a commit_request: %v", err)
+	}
 	if err := draft("d_d", 1, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := draft("d_e", 2, nil); err != nil { // no scope yet: allowed, not unique
+	if err := draft("d_e", 2, nil, 4); err != nil { // no key: allowed, not unique
 		t.Fatal(err)
 	}
 	if err := draft("d_f", 2, nil); err != nil {

@@ -1073,12 +1073,14 @@ paths:
         and has no uploads, so `new_blob` is always 422 BLOB_MISSING (D41).
         Send content inline (`content_b64`, <= 1 MB decoded per file, the
         whole body within the server's cap) or by `copy_from`; larger files
-        go the three-step way (open, upload, merge). `base_blob` is checked
-        against `base`, the version the caller read (default: the line
-        head): a mismatch is 409 BASE_MISMATCH and the temporary draft is
-        abandoned. Changes to main after `base` are merged as in any merge
-        (7.4), so a background program that read main@1030 does not fail
-        because someone edited another line of the same file since.
+        go the three-step way (open, upload, merge). `resolve: true` is 400
+        INVALID_ARGUMENT: the temporary draft has no conflicts to resolve.
+        `base_blob` is checked against `base`, the version the caller read
+        (default: the line head): a mismatch is 409 BASE_MISMATCH and the
+        temporary draft is abandoned. Changes to main after `base` are
+        merged as in any merge (7.4), so a background program that read
+        main@1030 does not fail because someone edited another line of the
+        same file since.
 
         Results:
         - Merged: 200, the merge result plus `draft_id`. The changeset
@@ -1090,16 +1092,27 @@ paths:
           `draft_state` says what became of the temporary draft. With
           `on_conflict: keep_draft` (default) it is `conflicted` and stays
           14 days like any draft: `hum conflicts`, `hum resolve`, `hum
-          submit` finish it. With `on_conflict: abandon` it is `abandoned`.
+          submit` finish it. With `on_conflict: abandon` it is `abandoned`
+          and `next` is `hum draft restore <id>`. Either way the draft has
+          left the commit: it is its owner's draft and reusing the key later
+          never reaches it.
         - Any other error before the merge commits leaves no temporary draft
           behind, or an abandoned one; the line does not move.
 
         Retries: one Idempotency-Key maps to one temporary draft, also when
         humd stopped between writing and merging; a retry finds it and
-        merges it once. Events: `changeset.merged` (with `draft_id`) on a
-        merge, `draft.state_changed` when unchanged or abandoned,
-        `draft.conflict` when kept with conflicts; never `draft.created` or
-        `draft.revised`. One audit entry, action `commit`.
+        merges it once. A request with the same key and another body (after
+        the key's record was released by a retryable error, or expired)
+        does not go on with that draft: it is abandoned and a new one
+        opened. When another request with the same key took over and moved
+        or closed the draft, this one answers IDEM_IN_PROGRESS (never 412
+        REV_MISMATCH); retrying with the key returns the stored result.
+        While the commit is in flight its draft is not an active change, and
+        its expiry sends no event. Events: `changeset.merged` (with
+        `draft_id`) on a merge, `draft.state_changed` when unchanged or
+        abandoned, `draft.conflict` when kept with conflicts; never
+        `draft.created` or `draft.revised`. One audit entry, action
+        `commit`, also when it is refused.
 
         `on_behalf_of` of design 7.8 needs the reserved `act_for` op and is
         not accepted in v0.2 (400 INVALID_ARGUMENT).
@@ -1126,7 +1139,6 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/MergeConflict' }
         '410': { $ref: '#/components/responses/Gone' }
-        '412': { $ref: '#/components/responses/PreconditionFailed' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '423': { $ref: '#/components/responses/Locked' }

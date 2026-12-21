@@ -4,7 +4,16 @@
 -- 0001), writes and merges it under one Idempotency-Key. Each step keeps
 -- its own transaction, so humd can stop between them; commit_scope ties the
 -- temporary draft to the key (idempotency_keys.scope_hash) so that a retry
--- finds the draft it already opened instead of opening another one.
+-- finds the draft it already opened instead of opening another one, and
+-- commit_request (sha256 of the request) keeps a later request that reuses
+-- the key with another body from going on with that draft.
+--
+-- Both columns are set only while the commit is in flight on the draft and
+-- are cleared in the transaction that takes the draft out of it: merged,
+-- unchanged, conflicted (kept or abandoned), abandoned after a final error,
+-- expired, or abandoned or restored by hand. A conflicted draft that was
+-- kept is then an ordinary draft of its owner; reusing the key later never
+-- reaches it.
 --
 -- Numbered after 0005 (green line, #201): goose applies files in order and
 -- refuses a lower number later, so 0005 must land first or the two swap
@@ -12,17 +21,20 @@
 
 -- +goose Up
 ALTER TABLE drafts ADD COLUMN commit_scope bytea;
+ALTER TABLE drafts ADD COLUMN commit_request bytea;
 ALTER TABLE drafts ADD CONSTRAINT drafts_commit_scope_kind
-  CHECK (commit_scope IS NULL OR kind = 2);
+  CHECK (kind = 2 OR (commit_scope IS NULL AND commit_request IS NULL));
 CREATE UNIQUE INDEX drafts_commit_scope ON drafts (commit_scope) WHERE kind = 2;
 
 COMMENT ON COLUMN drafts.kind IS '1 normal (POST /drafts), 2 temporary draft of POST /commit (7.8, D45).';
-COMMENT ON COLUMN drafts.commit_scope IS 'kind = 2 only: idempotency_keys.scope_hash of the POST /commit that opened the draft; a retry with the same key finds the draft by it (D45). Cleared when the key is used again after its record expired.';
+COMMENT ON COLUMN drafts.commit_scope IS 'kind = 2 only: idempotency_keys.scope_hash of the POST /commit whose commit is in flight on the draft; a retry with the same key finds the draft by it (D45). NULL when the request had no idempotency record. Cleared in the transaction that takes the draft out of the commit (merged, unchanged, conflicted, abandoned, expired, restored).';
+COMMENT ON COLUMN drafts.commit_request IS 'kind = 2 only: sha256 of the POST /commit request whose commit is in flight on the draft (D45). Non-NULL marks the draft as in flight: it is not an active change and its expiry sends no event. A request with the same key and another hash does not go on with the draft: it is abandoned and a new one opened. Cleared with commit_scope.';
 
 -- +goose Down
 -- Temporary drafts stay as kind = 2 rows (0001 already allows them); only
--- the link to their Idempotency-Key goes.
+-- the link to their Idempotency-Key and request goes.
 DROP INDEX drafts_commit_scope;
 ALTER TABLE drafts DROP CONSTRAINT drafts_commit_scope_kind;
+ALTER TABLE drafts DROP COLUMN commit_request;
 ALTER TABLE drafts DROP COLUMN commit_scope;
 COMMENT ON COLUMN drafts.kind IS '1 normal, 2 temporary draft created by POST /commit (reserved, after v0.1).';

@@ -93,6 +93,7 @@
 - `hum resolve --take file` 是命令行的写法，意思是「用我本地这个文件的内容」，到接口上是 `take: content`。接口里冲突的三方一律叫 `base`（共同祖先）、`target`（要合进去的那一边）、`draft`（草稿自己），不用 ours/theirs，见 D9。
 - `RATE_LIMITED`、`UNAVAILABLE`、`REF_MOVED`、`IDEM_IN_PROGRESS`、`HASH_MISMATCH`、`INTERNAL` 标了可以原样重发；其中 `INTERNAL` 只建议重发一次。
 - `MERGE_NOT_ALLOWED` 在 v0.1 只是拒绝，草稿不变；第 7.1 节写的「转成待评审」要等 v0.2 做评审时再加，见 D11。
+- `POST /commit`（v0.2，D45）不加新码。合不上时 `MERGE_CONFLICT` 的 details 另带 `draft_state`：`conflicted`（默认留着临时草稿，`next` 照常是 `hum conflicts`、`hum sync`）或 `abandoned`（`on_conflict: abandon`，`next` 是 `hum draft restore <草稿>`）。带 `new_blob` 回 422 `BLOB_MISSING`：临时草稿在请求之前不存在，没有上传过的内容（D41），大文件走开草稿 → 上传 → 交改动 → 合入。带 `resolve: true` 回 400 `INVALID_ARGUMENT`。没有 merge 的钥匙回 403 `MERGE_NOT_ALLOWED`，什么都不建。不回 412 `REV_MISMATCH`：另一个带同一个幂等键的请求接手了临时草稿时回 `IDEM_IN_PROGRESS`，用同一个键重发就拿到那次的结果。
 - 保密级别（v0.2，D43）不加新码，只用 `PATH_FORBIDDEN`、`NOT_FOUND`、`OP_FORBIDDEN`、`INVALID_ARGUMENT`、`REF_MOVED`。合入预检之后策略被另一次合入改了，回 `REF_MOVED`，用同一个幂等键重发即可。
 - `SECRET_NOT_REPLAYABLE` 是「同一个键、同样的请求体回当时的结果」的例外（第 9.6 节）：响应里带明文的两个创建接口，幂等记录只存去掉明文的结果，重放回 409 和第一次建出来的编号，好让调用方吊销或删掉它再重新建。重放时响应头一样带 `Idempotent-Replayed: true`。
 
@@ -147,6 +148,8 @@
   }]
 }
 ```
+
+`POST /commit` 的冲突另有 `"draft_state": "conflicted"` 或 `"abandoned"`（D45）；别的接口不带这个字段。
 
 `kind` 的取值：`both_modified`（两边改了同一处）、`modify_delete`（一边改一边删）、`add_add`（两边各自新建了同名文件、内容不同）、`binary`（二进制文件两边都改）、`mode`（权限位两边改得不一样）、`case_collision`、`file_dir`、`regenerate`（预留：生成文件要重新生成）、`stack_parent_gone`（下层草稿被放弃）。
 
