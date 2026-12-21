@@ -658,7 +658,7 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 	abandon := in.commit != nil && in.commit.abandon
 	newState := core.DraftConflicted
 	if abandon {
-		newState, next = core.DraftAbandoned, nil
+		newState, next = core.DraftAbandoned, []string{"hum draft restore " + in.d.id}
 	}
 	if in.commit != nil {
 		det.DraftState = newState
@@ -711,6 +711,9 @@ func (s *Service) recordMergeConflict(ctx context.Context, c core.Caller, req co
 		a := auditFor(c, now, in.auditAction(), "draft/"+in.d.id, req.Idem)
 		a.Result, a.ErrorCode = core.AuditDenied, string(apierr.MergeConflict)
 		a.Detail = map[string]any{"against": det.Against, "conflicts": len(cs)}
+		if in.commit != nil {
+			a.Detail["draft_state"] = wState(newState)
+		}
 		_, err = appendAudit(ctx, tx, a)
 		return err
 	})

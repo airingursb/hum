@@ -86,6 +86,9 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 			return res, err
 		}
 		paths[i] = p
+		if ch.Resolve {
+			return res, cerrf(apierr.InvalidArgument, "%s: resolve does not apply to POST /commit (the temporary draft has no conflicts yet)", p)
+		}
 		// D45: the temporary draft has no uploads, and /commit makes no
 		// exception for archived content (that would reopen the probe D41
 		// closed).
@@ -94,6 +97,16 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 		}
 	}
 	if err := needWrite(c, paths...); err != nil {
+		return res, err
+	}
+	// Levels and agent conditions (4.4 CanWrite), as for opening a draft:
+	// no temporary draft for paths the key may not write. The write and
+	// merge steps check again under the policy they run with.
+	snap, err := s.Policy(ctx)
+	if err != nil {
+		return res, err
+	}
+	if err := s.checkWrites(c, snap, paths...); err != nil {
 		return res, err
 	}
 	if len(missing) > 0 {

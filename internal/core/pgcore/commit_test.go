@@ -133,6 +133,7 @@ func TestCommitRefusals(t *testing.T) {
 		code apierr.Code
 	}{
 		{"new_blob", a, core.CommitRequest{Message: "m", Changes: []core.Change{{Path: "/kb/a.md", Op: core.OpAdd, NewBlob: &nb}}}, apierr.BlobMissing},
+		{"resolve", a, core.CommitRequest{Message: "m", Changes: []core.Change{{Path: "/kb/a.md", Op: core.OpAdd, Content: []byte("a"), Resolve: true}}}, apierr.InvalidArgument},
 		{"no merge op", e.writer("/kb/"), core.CommitRequest{Message: "m", Changes: []core.Change{put("/kb/a.md", "a\n")}}, apierr.MergeNotAllowed},
 		{"outside the key", a, core.CommitRequest{Message: "m", Changes: []core.Change{put("/other/a.md", "a\n")}}, apierr.PathForbidden},
 		{"other ref", a, core.CommitRequest{Ref: "dev", Message: "m", Changes: []core.Change{put("/kb/a.md", "a\n")}}, apierr.InvalidArgument},
@@ -189,16 +190,22 @@ func TestCommitConflict(t *testing.T) {
 			e.commit(a, put("/kb/a.md", "a\n"))
 			e.commit(a, modify("/kb/a.md", h("a\n"), "b\n"))
 			req := core.CommitRequest{Base: "main@1", Message: "m", Changes: []core.Change{modify("/kb/a.md", h("a\n"), "c\n")}, Idem: commitIdem(e, "k1")}
-			want, wantEvents := core.DraftConflicted, []string{"draft.conflict"}
+			want, wantEvents, wantNext := core.DraftConflicted, []string{"draft.conflict"}, "hum conflicts "
 			if abandon {
 				req.OnConflict = core.CommitAbandon
-				want, wantEvents = core.DraftAbandoned, []string{"draft.state_changed"}
+				want, wantEvents, wantNext = core.DraftAbandoned, []string{"draft.state_changed"}, "hum draft restore "
 			}
 			_, err := e.svc.Commit(e.ctx, a, req)
 			ce := wantCode(t, err, apierr.MergeConflict)
 			det := ce.Details.(*core.ConflictDetails)
 			if det.DraftState != want || len(det.Conflicts) != 1 {
 				t.Fatalf("details %+v", det)
+			}
+			if len(ce.Next) == 0 || ce.Next[0] != wantNext+det.DraftID {
+				t.Fatalf("next %v", ce.Next)
+			}
+			if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'commit' AND error_code = 'MERGE_CONFLICT' AND detail->>'draft_state' = $1`, wState(want)); n != 1 {
+				t.Fatalf("%d conflict audit rows with draft_state %s", n, wState(want))
 			}
 			d, err := e.svc.GetDraft(e.ctx, a, det.DraftID)
 			must(t, err)
@@ -285,4 +292,29 @@ func (e *env) writer(paths ...string) core.Caller {
 	e.t.Helper()
 	c, _ := e.key(core.IssueKeyRequest{Paths: paths, Ops: []core.Op{core.OpRead, core.OpWrite}})
 	return c
+}
+
+// The write policy (4.4 CanWrite) is checked before the temporary draft is
+// opened, as for POST /drafts: a key below the path's level gets 403
+// PATH_FORBIDDEN (no levels told, the level is concealed) and nothing is
+// created.
+func TestCommitWritePolicy(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	e.commit(e.agent("/kb/"), put("/kb/a.md", "a\n"))
+	e.setPolicy("kb", 1, true, nil, core.PolicyRule{Prefix: "/kb/s/", Level: lv(2)})
+	w1 := e.leveled(1, core.IssueKeyRequest{Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge}})
+	_, err := e.svc.Commit(e.ctx, w1, core.CommitRequest{Message: "x", Changes: []core.Change{put("/kb/s/a.md", "a\n")}})
+	wantWriteForbidden(t, err, "/kb/s/a.md", nil, nil)
+	if n := e.count(`SELECT count(*) FROM drafts WHERE kind = 2`); n != 0 {
+		t.Fatalf("%d temporary drafts", n)
+	}
+	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'commit' AND error_code = 'PATH_FORBIDDEN'`); n != 1 {
+		t.Fatalf("%d denied audit rows", n)
+	}
+	r, err := e.svc.Commit(e.ctx, w1, core.CommitRequest{Message: "y", Changes: []core.Change{put("/kb/b.md", "b\n")}})
+	must(t, err)
+	if r.Seq != 2 {
+		t.Fatalf("allowed path %+v", r)
+	}
 }

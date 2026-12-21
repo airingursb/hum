@@ -78,7 +78,7 @@ hum commit -m "kb: register design doc for HUM-12" --idempotency-key "kb-indexer
 
 - 同一件事重试用同一个 `--idempotency-key`：服务端在写和合之间重启过也只合一次。
 - 每个文件不超过 1 MB（内容内联发出去）；更大的走开草稿、`hum write`、`hum submit`。
-- 合不上默认留下临时草稿，`hum draft list --kind commit` 能看到，照常 `hum conflicts`、`hum resolve`、`hum submit`；加 `--abandon-on-conflict` 就直接放弃。
+- 合不上默认留下临时草稿，`hum draft list --kind commit` 能看到，照常 `hum conflicts`、`hum resolve`、`hum submit`；加 `--abandon-on-conflict` 就直接放弃（要找回用 `hum draft restore <草稿>`，冲突还在）。
 - 内容没变时返回 `unchanged: true`，主线不动。
 
 ## 四、常见错误怎么处理
