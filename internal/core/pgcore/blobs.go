@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -97,6 +98,7 @@ type blobMeta struct {
 	level       int16
 	compression int16
 	gitSHA1     []byte
+	reclaimed   bool  // reclaimed_at is set: retention deleted the object (G9)
 	storedSize  int64 // set by blobMetasAt only; 0 means size (uncompressed)
 }
 
@@ -114,7 +116,7 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 	for i := range hs {
 		raw[i] = append([]byte(nil), hs[i][:]...)
 	}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (sha256) sha256, size, is_text, line_count, level, compression, git_sha1
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (sha256) sha256, size, is_text, line_count, level, compression, git_sha1, reclaimed_at IS NOT NULL
 	  FROM blobs WHERE sha256 = ANY($1) ORDER BY sha256, (reclaimed_at IS NULL AND purged_at IS NULL) DESC, level`, raw)
 	if err != nil {
 		return nil, internal(err, "read blobs")
@@ -123,7 +125,7 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 	for rows.Next() {
 		var h []byte
 		var m blobMeta
-		if err := rows.Scan(&h, &m.size, &m.isText, &m.lineCount, &m.level, &m.compression, &m.gitSHA1); err != nil {
+		if err := rows.Scan(&h, &m.size, &m.isText, &m.lineCount, &m.level, &m.compression, &m.gitSHA1, &m.reclaimed); err != nil {
 			return nil, internal(err, "scan blob")
 		}
 		out[mustHash(h)] = m
@@ -160,7 +162,7 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 		}
 	}
 	rows, err := tx.Query(ctx, `SELECT sha256, size, stored_size, is_text, line_count, level, compression, git_sha1,
-	    reclaimed_at IS NULL AND purged_at IS NULL
+	    reclaimed_at IS NULL AND purged_at IS NULL, reclaimed_at IS NOT NULL
 	  FROM blobs WHERE sha256 = ANY($1)
 	  ORDER BY sha256, (reclaimed_at IS NULL AND purged_at IS NULL) DESC, level DESC`, raw)
 	if err != nil {
@@ -175,7 +177,7 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 	for rows.Next() {
 		var h []byte
 		var r row
-		if err := rows.Scan(&h, &r.m.size, &r.m.storedSize, &r.m.isText, &r.m.lineCount, &r.m.level, &r.m.compression, &r.m.gitSHA1, &r.live); err != nil {
+		if err := rows.Scan(&h, &r.m.size, &r.m.storedSize, &r.m.isText, &r.m.lineCount, &r.m.level, &r.m.compression, &r.m.gitSHA1, &r.live, &r.m.reclaimed); err != nil {
 			return nil, internal(err, "scan blob")
 		}
 		byHash[mustHash(h)] = append(byHash[mustHash(h)], r)
@@ -532,14 +534,18 @@ func (s *Service) noteLevels(ctx context.Context, tx q, lvs []core.Level) error 
 	return nil
 }
 
-// readBlob returns the whole content of an archived blob.
+// readBlob returns the whole content of an archived blob. An object deleted
+// by retention is not read: 410 VERSION_PRUNED, not a retryable 503 (G9).
 func (s *Service) readBlob(ctx context.Context, h core.Hash, m blobMeta) ([]byte, error) {
+	if m.reclaimed {
+		return nil, errReclaimed(h)
+	}
 	if s.objects == nil {
 		return nil, internal(fmt.Errorf("no object store configured"), "read blob")
 	}
 	rc, err := s.objects.Get(ctx, blobKey(h, m.level, m.compression))
 	if err != nil {
-		return nil, &core.Error{Code: apierr.Unavailable, Message: "object storage read failed", Cause: err}
+		return nil, s.objectReadFailed(ctx, h, m, err)
 	}
 	defer rc.Close()
 	if m.compression != 0 {
@@ -547,9 +553,30 @@ func (s *Service) readBlob(ctx context.Context, h core.Hash, m blobMeta) ([]byte
 	}
 	b, err := io.ReadAll(rc)
 	if err != nil {
-		return nil, &core.Error{Code: apierr.Unavailable, Message: "object storage read failed", Cause: err}
+		return nil, s.objectReadFailed(ctx, h, m, err)
 	}
 	return b, nil
+}
+
+// objectReadFailed is readBlob's answer when the object store read fails.
+// m was read before the reclaim job committed (reclaimed_at still empty)
+// and the object is gone now: the row says so once that commit is visible,
+// and the answer is 410 like any reclaimed content, not a 503 the caller
+// would retry for ever. Otherwise, including while the job's transaction
+// is still open, it is the retryable 503; the retry then sees the 410.
+func (s *Service) objectReadFailed(ctx context.Context, h core.Hash, m blobMeta, cause error) error {
+	var reclaimed bool
+	err := s.pool.QueryRow(ctx, `SELECT reclaimed_at IS NOT NULL FROM blobs WHERE sha256 = $1 AND level = $2`, h[:], m.level).Scan(&reclaimed)
+	if err == nil && reclaimed {
+		return errReclaimed(h)
+	}
+	return &core.Error{Code: apierr.Unavailable, Message: "object storage read failed", Cause: cause}
+}
+
+// isReclaimed reports whether err is readBlob's 410 for reclaimed content.
+func isReclaimed(err error) bool {
+	var ce *core.Error
+	return errors.As(err, &ce) && ce.Code == apierr.VersionPruned
 }
 
 // contentOf reads a blob by hash, looking up its metadata.
