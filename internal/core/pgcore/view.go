@@ -174,13 +174,22 @@ func (s *Service) ownsDraft(ctx context.Context, tx q, c core.Caller, d draftRow
 // see: its title and scope would tell where restricted work goes on. Admin
 // does not raise the level (Q4).
 func (s *Service) canSeeDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
+	return s.canSeeDraftWith(ctx, tx, c, nil, d)
+}
+
+// canSeeDraftWith is canSeeDraft with the caller's readAuth already built
+// (nil builds it), so a listing builds the policy snapshot once.
+func (s *Service) canSeeDraftWith(ctx context.Context, tx q, c core.Caller, ra *readAuth, d draftRow) (bool, error) {
 	ok, err := s.canSeeDraftPaths(ctx, tx, c, d)
 	if err != nil || !ok {
 		return false, err
 	}
-	ra, err := s.readAuthOn(ctx, tx, c)
-	if err != nil {
-		return false, err
+	if ra == nil {
+		a, err := s.readAuthOn(ctx, tx, c)
+		if err != nil {
+			return false, err
+		}
+		ra = &a
 	}
 	files, err := s.draftPaths(ctx, tx, d.id)
 	if err != nil {

@@ -886,3 +886,60 @@ func TestDiffPrefixByLevel(t *testing.T) {
 		t.Fatalf("level 1 diff of /kb/int/: %v", diffPaths(d))
 	}
 }
+
+// A draft that works on a visible file and a concealed one is left out of
+// the hints whole, as canSeeDraft hides it whole (#159 review): its title,
+// rev and activity would move with the concealed file.
+func TestActiveChangesHideMixedDraft(t *testing.T) {
+	f := newMaskFix(t)
+	d := f.open(f.m2, "mixed", "/kb/pub/", "/kb/secret/")
+	f.write(f.m2, d.Draft.ID, 0, put("/kb/pub/m.md", "m\n"), put("/kb/secret/m.md", "m\n"))
+	has := func(c core.Caller) bool {
+		t.Helper()
+		as, err := f.svc.ActiveChanges(f.ctx, c, []string{"/kb/pub/m.md", "/kb/pub/"}, "")
+		must(t, err)
+		for _, a := range as {
+			if a.DraftID == d.Draft.ID {
+				return true
+			}
+		}
+		return false
+	}
+	if has(f.r1) || has(f.r0) {
+		t.Fatal("a key below the secret level sees the mixed draft in hints")
+	}
+	if !has(f.r2) {
+		t.Fatal("level 2 misses the mixed draft")
+	}
+}
+
+// Filling a page past hidden drafts reads at most maxDraftScanBatches
+// batches; past that the page comes back short with a cursor, and paging
+// on still lists every visible draft once (#159 review).
+func TestListDraftsScanIsBounded(t *testing.T) {
+	f := newMaskFix(t)
+	for i := 0; i < 2*maxDraftScanBatches+5; i++ {
+		f.open(f.admin, "secret", "/kb/secret/")
+	}
+	p, err := f.svc.ListDrafts(f.ctx, f.admin, core.ListDraftsRequest{Page: core.Page{Limit: 1}})
+	must(t, err)
+	if len(p.Drafts) != 0 || p.NextCursor == "" {
+		t.Fatalf("first page %d drafts, cursor %q: want a short page with a cursor", len(p.Drafts), p.NextCursor)
+	}
+	var got []string
+	cursor := ""
+	for i := 0; i < 50; i++ {
+		p, err := f.svc.ListDrafts(f.ctx, f.admin, core.ListDraftsRequest{Page: core.Page{Limit: 1, Cursor: cursor}})
+		must(t, err)
+		for _, d := range p.Drafts {
+			got = append(got, d.ID)
+		}
+		if p.NextCursor == "" {
+			break
+		}
+		cursor = p.NextCursor
+	}
+	if !slices.Equal(got, []string{f.pubD}) {
+		t.Fatalf("paged %v, want only %s", got, f.pubD)
+	}
+}
