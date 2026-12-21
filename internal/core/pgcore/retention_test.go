@@ -109,7 +109,7 @@ func (e *env) intervals(p string) [][2]int64 {
 	return out
 }
 
-type prunedRow struct {
+type prunedRangeRow struct {
 	from, to, count int64
 	firstAt, lastAt time.Time
 	bytes, ruleSet  int64
@@ -118,15 +118,15 @@ type prunedRow struct {
 	nameFold        string
 }
 
-func (e *env) pruned(p string) []prunedRow {
+func (e *env) pruned(p string) []prunedRangeRow {
 	e.t.Helper()
 	rows, err := e.pool.Query(e.ctx, `SELECT from_seq, to_seq, change_count, first_at, last_at, reclaimed_bytes, rule_set_seq, pruned_at, parent_id, name_fold
 	  FROM pruned_ranges WHERE ref_id = 1 AND path_id = $1 ORDER BY from_seq`, e.pathID(p))
 	must(e.t, err)
 	defer rows.Close()
-	var out []prunedRow
+	var out []prunedRangeRow
 	for rows.Next() {
-		var r prunedRow
+		var r prunedRangeRow
 		must(e.t, rows.Scan(&r.from, &r.to, &r.count, &r.firstAt, &r.lastAt, &r.bytes, &r.ruleSet, &r.prunedAt, &r.parentID, &r.nameFold))
 		r.firstAt, r.lastAt, r.prunedAt = r.firstAt.UTC(), r.lastAt.UTC(), r.prunedAt.UTC()
 		out = append(out, r)

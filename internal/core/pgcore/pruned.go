@@ -12,9 +12,7 @@ import (
 
 // Reads of versions the retention prune job removed (8.6, #119 4.5, D42).
 
-// retentionMatcher is the one matcher the prune job, GET /retention and git
-// export agree on (D42): lowest Ord wins, a trailing ** needs a segment.
-var retentionMatcher core.RetentionMatcher = merge.RetentionMatcher{}
+// retentionMatcher (retention_plan.go) is the matcher used here too.
 
 // matchRetention returns the rule of set that applies to absolute path p
 // under repo r, or nil.
