@@ -330,9 +330,11 @@ func TestReclaimedDraftContent(t *testing.T) {
 		t.Fatalf("draft diff r1..r2 %+v", dd.Entries)
 	}
 	_, _, err = e.svc.contentOf(e.ctx, e.pool, gone)
+	// contentOf alone does not know the path; callers name it (#216).
 	if ce := wantCode(t, err, apierr.VersionPruned); ce.Details != nil {
 		t.Fatalf("contentOf details %+v", ce.Details)
 	}
+	wantPrunedAt(t, reclaimedAt(err, "/kb/x.md", r1), "/kb/x.md", r1)
 	d2 := e.open(a, "copy")
 	_, err = e.svc.WriteChanges(e.ctx, a, core.WriteChangesRequest{DraftID: d2.Draft.ID, Changes: []core.Change{
 		{Path: "/kb/y.md", Op: core.OpAdd, CopyFrom: &core.CopySource{Path: "/kb/x.md", Version: r1}}}})

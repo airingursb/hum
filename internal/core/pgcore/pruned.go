@@ -3,6 +3,7 @@ package pgcore
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"strconv"
 
 	"github.com/airingursb/hum/internal/apierr"
@@ -169,6 +170,28 @@ func reclaimedNext(rv core.ResolvedVersion, p string) []string {
 func prunedError(det *core.VersionPrunedDetails, next ...string) error {
 	return withDetails(&core.Error{Code: apierr.VersionPruned, Message: det.Path + " at " + det.Version + " was pruned by retention", Next: next}, det)
 }
+
+// reclaimedAt gives readBlob's bare 410 for reclaimed content (errReclaimed)
+// the path and version it was read for, so the answer carries the details
+// VERSION_PRUNED requires (#216). Any other error, or a 410 that already has
+// details, is returned as it is.
+func reclaimedAt(err error, p, version string, next ...string) error {
+	var ce *core.Error
+	if !errors.As(err, &ce) || ce.Code != apierr.VersionPruned || ce.Details != nil {
+		return err
+	}
+	if len(next) == 0 {
+		next = []string{"hum log " + p}
+	}
+	return prunedError(&core.VersionPrunedDetails{Path: p, Version: version}, next...)
+}
+
+// draftVersion names revision rev of draft id, as versionName does.
+func draftVersion(id string, rev int) string { return "draft/" + id + "@r" + strconv.Itoa(rev) }
+
+// draftNext is the next step for a draft whose content was reclaimed: look
+// at the draft, or at the path's history.
+func draftNext(id, p string) []string { return []string{"hum draft show " + id, "hum log " + p} }
 
 // errReclaimed is readBlob's answer for an object retention deleted (G9):
 // 410, not the retryable 503 a failed object read gives. The caller knows
