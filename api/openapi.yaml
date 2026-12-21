@@ -1116,7 +1116,10 @@ paths:
         or closed the draft, or opened its own draft first while this one
         was opening, this one answers IDEM_IN_PROGRESS (never 412
         REV_MISMATCH) and leaves that draft alone; retrying with the key
-        returns the stored result.
+        returns the stored result. Once the key's record is gone (14 days),
+        the same request runs again with a new temporary draft: after a
+        merge it comes back `unchanged: true` when `base` is the version
+        the caller read, and 409 BASE_MISMATCH when `base` is the head.
         While the commit is in flight its draft is not an active change, and
         its expiry sends no event. Only the commit writes it then: changes,
         uploads, scope, rebase, resolve, merge, abandon or restore through
