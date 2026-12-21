@@ -107,7 +107,7 @@ func TestRetentionAdminNoRepoProbe(t *testing.T) {
 	// A key covering the root still tells an unknown repo apart.
 	_, err := e.svc.RetentionStatus(e.ctx, e.admin, "nope")
 	wantCode(t, err, apierr.NotFound)
-	if n := e.count(`SELECT count(*) FROM repos WHERE retention_hold_until IS NOT NULL`); n != 0 {
+	if n := e.count64(`SELECT count(*) FROM repos WHERE retention_hold_until IS NOT NULL`); n != 0 {
 		t.Fatal("refused hold changed a repo")
 	}
 }

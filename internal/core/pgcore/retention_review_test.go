@@ -58,7 +58,7 @@ func TestRetentionMissingChangesetTime(t *testing.T) {
 	if n := len(e.intervals("/kb/state/a.json")); n != 5 {
 		t.Fatalf("a.json kept %d rows", n)
 	}
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'retention.prune'`); n != 1 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action = 'retention.prune'`); n != 1 {
 		t.Fatalf("audit rows %d (only b.json's batch)", n)
 	}
 }
@@ -105,8 +105,8 @@ func reclaimSetupRef(t *testing.T, ref func(e *env, v0 string)) (*env, string) {
 func (e *env) mustBeMarked(content string) {
 	e.t.Helper()
 	hh := h(content)
-	if n := e.count(`SELECT count(*) FROM blobs WHERE sha256 = $1 AND (reclaim_after IS NULL OR reclaimed_at IS NOT NULL)`, hh[:]); n != 0 ||
-		e.count(`SELECT count(*) FROM blobs WHERE sha256 = $1`, hh[:]) == 0 {
+	if n := e.count64(`SELECT count(*) FROM blobs WHERE sha256 = $1 AND (reclaim_after IS NULL OR reclaimed_at IS NOT NULL)`, hh[:]); n != 0 ||
+		e.count64(`SELECT count(*) FROM blobs WHERE sha256 = $1`, hh[:]) == 0 {
 		e.t.Fatalf("%q not marked for reclaim: %+v", content, e.blobRows(content))
 	}
 }
@@ -144,11 +144,11 @@ func (e *env) onlyRef(content, table string) {
 	since := e.clock.Now().Add(-core.DraftRestoreWindow - day) // the window plus the skew day
 	live := `draft_id IN (SELECT draft_id FROM drafts WHERE state BETWEEN 1 AND 4 OR (state IN (6, 7) AND closed_at > $2))`
 	counts := map[string]int64{
-		"path_versions":   e.count(`SELECT count(*) FROM path_versions WHERE blob = $1 AND $2::timestamptz IS NOT NULL`, hh[:], since),
-		"draft_files":     e.count(`SELECT count(*) FROM draft_files WHERE (base_blob = $1 OR new_blob = $1) AND `+live, hh[:], since),
-		"draft_file_revs": e.count(`SELECT count(*) FROM draft_file_revs WHERE (base_blob = $1 OR new_blob = $1) AND `+live, hh[:], since),
-		"draft_conflicts": e.count(`SELECT count(*) FROM draft_conflicts WHERE (base_blob = $1 OR target_blob = $1 OR draft_blob = $1) AND `+live, hh[:], since),
-		"uploads": e.count(`SELECT count(*) FROM uploads WHERE sha256 = $1 AND state BETWEEN 1 AND 4 AND expires_at > $3 AND `+live,
+		"path_versions":   e.count64(`SELECT count(*) FROM path_versions WHERE blob = $1 AND $2::timestamptz IS NOT NULL`, hh[:], since),
+		"draft_files":     e.count64(`SELECT count(*) FROM draft_files WHERE (base_blob = $1 OR new_blob = $1) AND `+live, hh[:], since),
+		"draft_file_revs": e.count64(`SELECT count(*) FROM draft_file_revs WHERE (base_blob = $1 OR new_blob = $1) AND `+live, hh[:], since),
+		"draft_conflicts": e.count64(`SELECT count(*) FROM draft_conflicts WHERE (base_blob = $1 OR target_blob = $1 OR draft_blob = $1) AND `+live, hh[:], since),
+		"uploads": e.count64(`SELECT count(*) FROM uploads WHERE sha256 = $1 AND state BETWEEN 1 AND 4 AND expires_at > $3 AND `+live,
 			hh[:], since, e.clock.Now()),
 	}
 	for tbl, n := range counts {
@@ -312,10 +312,10 @@ func TestRetentionPruneSecondBatchWaitsOnLease(t *testing.T) {
 	if first.Rows != 6 || first.Paths != 2 || second.Rows != 0 || second.Paths != 0 || !second.Drained {
 		t.Fatalf("first %+v second %+v", first, second)
 	}
-	if n := e.count(`SELECT count(*) FROM pruned_ranges`); n != 2 {
+	if n := e.count64(`SELECT count(*) FROM pruned_ranges`); n != 2 {
 		t.Fatalf("pruned ranges %d", n)
 	}
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'retention.prune'`); n != 1 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action = 'retention.prune'`); n != 1 {
 		t.Fatalf("audit rows %d", n)
 	}
 	e.checkInvariants()
@@ -348,7 +348,7 @@ func TestRetentionReclaimSecondCallWaitsOnLease(t *testing.T) {
 	if first.Deleted != 6 || second.Deleted+second.Kept+second.Failed != 0 {
 		t.Fatalf("first %+v second %+v", first, second)
 	}
-	if n := e.count(`SELECT count(*) FROM blobs WHERE reclaimed_at IS NOT NULL`); n != 6 {
+	if n := e.count64(`SELECT count(*) FROM blobs WHERE reclaimed_at IS NOT NULL`); n != 6 {
 		t.Fatalf("reclaimed rows %d", n)
 	}
 	e.checkInvariants()

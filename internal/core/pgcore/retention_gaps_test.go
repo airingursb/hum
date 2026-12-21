@@ -214,7 +214,7 @@ func TestRetentionReclaimDeleteFailsThenRetries(t *testing.T) {
 	if r.reclaimedAt != nil || r.reclaimAfter == nil || !r.reclaimAfter.Equal(due) || !e.objectExists(content(0)) {
 		t.Fatalf("failed row: reclaim_after %v (was %v) reclaimed_at %v object %v", r.reclaimAfter, due, r.reclaimedAt, e.objectExists(content(0)))
 	}
-	if n := e.count(`SELECT count(*) FROM blobs WHERE reclaimed_at IS NOT NULL`); n != 3 {
+	if n := e.count64(`SELECT count(*) FROM blobs WHERE reclaimed_at IS NOT NULL`); n != 3 {
 		t.Fatalf("reclaimed rows %d", n)
 	}
 

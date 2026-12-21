@@ -330,7 +330,7 @@ func TestRetentionPruneAuditAfterBlobLocks(t *testing.T) {
 	if rep.Rows != 6 {
 		t.Fatalf("prune %+v", rep)
 	}
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'retention.prune'`); n != 1 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action = 'retention.prune'`); n != 1 {
 		t.Fatalf("audit rows %d", n)
 	}
 	e.checkInvariants()

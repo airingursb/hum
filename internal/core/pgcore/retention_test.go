@@ -141,13 +141,6 @@ func (e *env) csTime(seq int64) time.Time {
 	return at.UTC()
 }
 
-func (e *env) count(sql string, args ...any) int64 {
-	e.t.Helper()
-	var n int64
-	must(e.t, e.pool.QueryRow(e.ctx, sql, args...).Scan(&n))
-	return n
-}
-
 func (e *env) queueRow(p string) (due time.Time, reason int16, ok bool) {
 	e.t.Helper()
 	err := e.pool.QueryRow(e.ctx, `SELECT due_at, reason FROM retention_queue WHERE path_id = $1`, e.pathID(p)).Scan(&due, &reason)
@@ -167,7 +160,7 @@ func (e *env) queueRow(p string) (due time.Time, reason int16, ok bool) {
 func (e *env) checkInvariants() {
 	e.t.Helper()
 	bad := func(sql string, what string) {
-		if n := e.count(sql); n != 0 {
+		if n := e.count64(sql); n != 0 {
 			e.t.Fatalf("invariant %s: %d violations", what, n)
 		}
 	}
@@ -270,10 +263,10 @@ func TestRetentionPruneKeepVersions(t *testing.T) {
 	if rep.Rows != 0 || !rep.Drained {
 		t.Fatalf("second prune %+v", rep)
 	}
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'retention.prune'`); n != 1 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action = 'retention.prune'`); n != 1 {
 		t.Fatalf("audit rows %d", n)
 	}
-	if n := e.count(`SELECT count(*) FROM outbox WHERE type = 'retention.pruned'`); n != 1 {
+	if n := e.count64(`SELECT count(*) FROM outbox WHERE type = 'retention.pruned'`); n != 1 {
 		t.Fatalf("events %d", n)
 	}
 	e.checkInvariants()
@@ -398,7 +391,7 @@ func TestRetentionHeadWithoutRule(t *testing.T) {
 	if _, _, ok := e.queueRow("/kb/state/a.json"); ok {
 		t.Fatal("queue row kept")
 	}
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'retention.prune'`); n != 0 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action = 'retention.prune'`); n != 0 {
 		t.Fatalf("audit %d", n)
 	}
 }
@@ -452,7 +445,7 @@ func TestRetentionEnqueueIncrementalAndSweep(t *testing.T) {
 	if last != head+1 {
 		t.Fatalf("last_seq %d", last)
 	}
-	total := int(e.count(`SELECT count(*) FROM paths WHERE NOT is_dir AND path LIKE '/kb/%'`))
+	total := int(e.count64(`SELECT count(*) FROM paths WHERE NOT is_dir AND path LIKE '/kb/%'`))
 	if total != 6 {
 		t.Fatalf("files %d", total)
 	}
@@ -493,7 +486,7 @@ func TestRetentionEnqueueIncrementalAndSweep(t *testing.T) {
 	if sweptSeq != head {
 		t.Fatalf("swept_rule_set_seq %d want %d", sweptSeq, head)
 	}
-	if n := e.count(`SELECT count(*) FROM retention_queue`); n != 5 {
+	if n := e.count64(`SELECT count(*) FROM retention_queue`); n != 5 {
 		t.Fatalf("queued %d", n)
 	}
 	// Idempotent: nothing new.
@@ -517,7 +510,7 @@ func TestRetentionEnqueueIncrementalAndSweep(t *testing.T) {
 	if sweptSeq != head3 || head3 <= head2 {
 		t.Fatalf("swept %d, rule sets %d %d", sweptSeq, head2, head3)
 	}
-	if n := e.count(`SELECT count(*) FROM retention_queue WHERE reason = 3`); n != 5 {
+	if n := e.count64(`SELECT count(*) FROM retention_queue WHERE reason = 3`); n != 5 {
 		t.Fatalf("swept queue rows %d", n)
 	}
 }
@@ -605,7 +598,7 @@ func TestRetentionLeaseLost(t *testing.T) {
 	// h1 lost the lease: every method refuses and changes nothing
 	e.upsert("/kb/state/a.json", "again\n")
 	e.advance(2 * day)
-	before := e.count(`SELECT count(*) FROM path_versions`)
+	before := e.count64(`SELECT count(*) FROM path_versions`)
 	_, err := e.svc.EnqueueRetention(e.ctx, e.run(), 0)
 	if !errors.Is(err, core.ErrRetentionLeaseLost) {
 		t.Fatalf("enqueue: %v", err)
@@ -622,7 +615,7 @@ func TestRetentionLeaseLost(t *testing.T) {
 	if !errors.Is(err, core.ErrRetentionLeaseLost) {
 		t.Fatalf("repos: %v", err)
 	}
-	if after := e.count(`SELECT count(*) FROM path_versions`); after != before {
+	if after := e.count64(`SELECT count(*) FROM path_versions`); after != before {
 		t.Fatalf("rows %d -> %d", before, after)
 	}
 	// h2 can go on
@@ -825,9 +818,9 @@ func TestRetentionHold(t *testing.T) {
 	if len(repos) != 0 {
 		t.Fatalf("held repo listed %v", repos)
 	}
-	before := e.count(`SELECT count(*) FROM path_versions`)
+	before := e.count64(`SELECT count(*) FROM path_versions`)
 	rep = e.prune()
-	if !rep.Held || rep.Rows != 0 || e.count(`SELECT count(*) FROM path_versions`) != before {
+	if !rep.Held || rep.Rows != 0 || e.count64(`SELECT count(*) FROM path_versions`) != before {
 		t.Fatalf("held prune %+v", rep)
 	}
 	e.advance(6 * day) // past grace, hold ended at +3d from the hold... re-hold
@@ -859,10 +852,10 @@ func TestRetentionHold(t *testing.T) {
 	// release with no hold: ok, audit held=false
 	_, err = e.svc.ReleaseRetention(e.ctx, e.admin, core.RetentionReleaseRequest{Repo: "kb"})
 	must(t, err)
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'retention.release' AND detail->>'held' = 'false'`); n != 1 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action = 'retention.release' AND detail->>'held' = 'false'`); n != 1 {
 		t.Fatalf("release audit %d", n)
 	}
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'retention.hold'`); n != 2 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action = 'retention.hold'`); n != 2 {
 		t.Fatalf("hold audit %d", n)
 	}
 	e.checkInvariants()
@@ -895,10 +888,10 @@ func TestRetentionHoldErrorsAndIdem(t *testing.T) {
 	wantCode(t, err, apierr.PathForbidden)
 	_, err = e.svc.HoldRetention(e.ctx, e.admin, core.RetentionHoldRequest{Repo: "nope", Until: now.Add(time.Hour)})
 	wantCode(t, err, apierr.NotFound)
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action IN ('retention.hold', 'retention.release') AND result = 2`); n != 3 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action IN ('retention.hold', 'retention.release') AND result = 2`); n != 3 {
 		t.Fatalf("denied audit rows %d", n)
 	}
-	if n := e.count(`SELECT count(*) FROM repos WHERE retention_hold_until IS NOT NULL`); n != 0 {
+	if n := e.count64(`SELECT count(*) FROM repos WHERE retention_hold_until IS NOT NULL`); n != 0 {
 		t.Fatal("refused hold changed the repo")
 	}
 	scope := sha256.Sum256([]byte("hold-1"))
@@ -927,7 +920,7 @@ func TestRetentionHoldErrorsAndIdem(t *testing.T) {
 	// the same key again (finished): refused, nothing written twice
 	_, err = e.svc.HoldRetention(e.ctx, e.admin, core.RetentionHoldRequest{Repo: "kb", Until: until.Add(time.Hour), Idem: idem})
 	wantCode(t, err, apierr.IdemInProgress)
-	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'retention.hold' AND result = 1`); n != 1 {
+	if n := e.count64(`SELECT count(*) FROM audit_log WHERE action = 'retention.hold' AND result = 1`); n != 1 {
 		t.Fatalf("hold audit %d", n)
 	}
 	var stored time.Time
@@ -981,4 +974,11 @@ func TestRetentionEventTruncated(t *testing.T) {
 		t.Fatalf("payload truncated=%v files=%d count=%d paths=%d", pl.FilesTruncated, len(pl.Files), pl.PathCount, len(paths))
 	}
 	e.checkInvariants()
+}
+
+// count64 is env.count as an int64, as the retention tests compare counts
+// with int64 values.
+func (e *env) count64(sql string, args ...any) int64 {
+	e.t.Helper()
+	return int64(e.count(sql, args...))
 }
