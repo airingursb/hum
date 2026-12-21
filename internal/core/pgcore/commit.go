@@ -51,14 +51,17 @@ func (s *Service) point(name string) error {
 }
 
 func (s *Service) Commit(ctx context.Context, c core.Caller, req core.CommitRequest) (core.CommitResult, error) {
-	r, err := s.commit(ctx, c, req)
-	if err != nil {
+	var audited bool
+	r, err := s.commit(ctx, c, req, &audited)
+	if err != nil && !audited {
 		s.auditDenied(ctx, c, "commit", "draft/-", req.Idem, err)
 	}
 	return r, err
 }
 
-func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequest) (core.CommitResult, error) {
+// commit sets *audited when a failed step already wrote the request's
+// "commit" audit row (failCommit), so Commit does not add a second one.
+func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequest, audited *bool) (core.CommitResult, error) {
 	var res core.CommitResult
 	if req.Ref != "" && req.Ref != "main" {
 		return res, cerrf(apierr.InvalidArgument, "ref %q is not supported in v0.2 (use main)", req.Ref)
@@ -139,7 +142,7 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 	if rev == 0 {
 		w, err := s.writeChanges(ctx, c, core.WriteChangesRequest{DraftID: d.id, ExpectedRev: 0, Message: req.Message, Changes: req.Changes, Idem: stepIdem}, true)
 		if err != nil {
-			return res, s.failCommit(ctx, c, req, d.id, err)
+			return res, s.failCommit(ctx, c, req, d.id, err, audited)
 		}
 		rev = w.Rev
 		if err := s.point(commitPointWritten); err != nil {
@@ -152,7 +155,7 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 		if coreCode(err) == apierr.MergeConflict {
 			return res, err // recorded with its result by recordMergeConflict
 		}
-		return res, s.failCommit(ctx, c, req, d.id, err)
+		return res, s.failCommit(ctx, c, req, d.id, err, audited)
 	}
 	res.MergeResult = m
 	return res, nil
@@ -310,7 +313,7 @@ func (s *Service) openCommitDraft(ctx context.Context, c core.Caller, req core.C
 // REV_MISMATCH means another request with the same key (one whose lease ran
 // out while it was still working) moved the draft: that request settles
 // it, this one answers IDEM_IN_PROGRESS.
-func (s *Service) failCommit(ctx context.Context, c core.Caller, req core.CommitRequest, draftID string, cause error) error {
+func (s *Service) failCommit(ctx context.Context, c core.Caller, req core.CommitRequest, draftID string, cause error, audited *bool) error {
 	if coreCode(cause) == apierr.RevMismatch {
 		return cerr(apierr.IdemInProgress, "another request with this idempotency key is working on draft "+draftID+"; retry later")
 	}
@@ -333,9 +336,20 @@ func (s *Service) failCommit(ctx context.Context, c core.Caller, req core.Commit
 		a := auditFor(c, now, "commit", "draft/"+draftID, req.Idem)
 		a.Result, a.ErrorCode = core.AuditDenied, string(coreCode(cause))
 		a.Detail = map[string]any{"draft": draftID, "abandoned": true}
-		_, err = appendAudit(ctx, tx, a)
-		return err
+		if ce, ok := cause.(*core.Error); ok {
+			if d, ok := ce.Details.(*core.PathForbiddenDetails); ok && d.Path != "" {
+				a.Detail["path"], a.Detail["need"] = d.Path, string(d.Need)
+			}
+		}
+		if _, err := appendAudit(ctx, tx, a); err != nil {
+			return err
+		}
+		*audited = true
+		return nil
 	})
+	if err != nil {
+		*audited = false
+	}
 	if err != nil && coreCode(err) == apierr.IdemInProgress {
 		return err
 	}

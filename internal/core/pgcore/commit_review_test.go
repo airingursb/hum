@@ -197,6 +197,44 @@ func TestCommitKeyReusedAfterExpiry(t *testing.T) {
 	}
 }
 
+// Changing the retention: section of .hum/merge.yaml needs admin (D30):
+// OP_FORBIDDEN from the merge step is final, the temporary draft is
+// abandoned, and the refusal is one "commit" audit row, not two.
+func TestCommitRetentionNeedsAdmin(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	cfg := "retention:\n  - paths: [\"state/**\"]\n    keep_versions: 3\n"
+	req := core.CommitRequest{Message: "cfg", Changes: []core.Change{put("/kb/.hum/merge.yaml", cfg)}, Idem: commitIdem(e, "cfg")}
+	_, err := e.svc.Commit(e.ctx, a, req)
+	ce := wantCode(t, err, apierr.OpForbidden)
+	if ce.Details.(*core.PathForbiddenDetails).Need != core.OpAdmin {
+		t.Fatalf("details %+v", ce.Details)
+	}
+	if n := e.count(`SELECT count(*) FROM drafts WHERE kind = 2 AND state = 6 AND commit_scope IS NULL AND commit_request IS NULL`); n != 1 {
+		t.Fatalf("%d abandoned temporary drafts", n)
+	}
+	if n := e.count(`SELECT count(*) FROM drafts WHERE state IN (1, 4)`); n != 0 {
+		t.Fatalf("%d drafts left open", n)
+	}
+	if n := e.count(`SELECT count(*) FROM audit_log WHERE action = 'commit'`); n != 1 {
+		t.Fatalf("%d commit audit rows, want 1", n)
+	}
+	if st, status, _ := idemRow(e, req.Idem); st != 2 || status != 403 {
+		t.Fatalf("idempotency record %d %d", st, status)
+	}
+	if head(e) != 0 {
+		t.Fatalf("head %d", head(e))
+	}
+	adm, _ := e.key(core.IssueKeyRequest{Paths: []string{"/"}, Ops: []core.Op{core.OpRead, core.OpWrite, core.OpMerge, core.OpAdmin}})
+	req.Idem = commitIdem(e, "cfg-admin")
+	r, err := e.svc.Commit(e.ctx, adm, req)
+	must(t, err)
+	if r.Seq != 1 {
+		t.Fatalf("admin commit %+v", r)
+	}
+}
+
 // Core called again with a key whose result is stored (the API replays it
 // instead): IDEM_IN_PROGRESS, and no temporary draft is opened.
 func TestCommitCalledAgainAfterDone(t *testing.T) {
