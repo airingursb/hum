@@ -121,10 +121,13 @@ type RefMovedDetails struct {
 // per-item mark in batch reads. Sent from v0.2. Path and Version are always
 // set. Content read through a closed draft's revision or a draft diff has no
 // pruned_ranges row (D42): Pruned, OldestKept and Rule are then zero and are
-// left out of the JSON.
+// left out of the JSON. With a pruned range, Version is the line version
+// the range covers: for a draft or one of its revisions whose base has the
+// path pruned, the main version it is based on, main@<base_seq>, not
+// draft/<id>@rN (D50).
 type VersionPrunedDetails struct {
 	Path       string
-	Version    string      // as requested, resolved: "main@1200", "draft/d_...@r3"
+	Version    string      // resolved: "main@1200"; "draft/d_...@r3" only for reclaimed revision content
 	Pruned     PrunedRange // zero when there is no pruned_ranges row
 	OldestKept string      // oldest version still readable for this path; "" when unknown
 	Rule       RetentionRuleRef
