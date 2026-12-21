@@ -284,6 +284,10 @@ func (s *Service) visibleDraft(ctx context.Context, tx q, c core.Caller, id stri
 	return d, nil
 }
 
+// maxDraftScanBatches caps the batches of limit+1 drafts ListDrafts reads
+// to fill one page past hidden drafts.
+const maxDraftScanBatches = 10
+
 func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDraftsRequest) (core.DraftPage, error) {
 	var page core.DraftPage
 	if err := needRead(c); err != nil {
@@ -330,9 +334,17 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 	// condition) are skipped while the page is filled, so a page is short
 	// only at the end of the list and the page size says nothing about
 	// hidden drafts. The cursor is the last draft returned; the next page
-	// skips the hidden ones after it again.
+	// skips the hidden ones after it again. At most maxDraftScanBatches
+	// batches are read per call, so many hidden drafts cost bounded time
+	// (and their number does not show in it): past that, the page returns
+	// what it has, with a cursor after the last draft read.
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return page, err
+	}
 	var visible []draftRow
-	for len(visible) <= limit {
+	var scanned *draftRow
+	for batch := 1; len(visible) <= limit; batch++ {
 		rows, err := s.pool.Query(ctx, sql, append(args, afterAt, afterID)...)
 		if err != nil {
 			return page, internal(err, "list drafts")
@@ -351,7 +363,7 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 			return page, internal(err, "list drafts")
 		}
 		for _, d := range ds {
-			ok, err := s.canSeeDraft(ctx, s.pool, c, d)
+			ok, err := s.canSeeDraftAuth(ctx, s.pool, c, d, &ra)
 			if err != nil {
 				return page, err
 			}
@@ -367,11 +379,20 @@ func (s *Service) ListDrafts(ctx context.Context, c core.Caller, req core.ListDr
 		last := ds[len(ds)-1]
 		t := last.lastActive
 		afterAt, afterID = &t, last.id
+		if batch >= maxDraftScanBatches && len(visible) <= limit {
+			scanned = &last
+			break
+		}
 	}
-	if len(visible) > limit {
+	cursor := func(d draftRow) string {
+		return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(d.lastActive.UnixMicro(), 10) + "|" + d.id))
+	}
+	switch {
+	case len(visible) > limit:
 		visible = visible[:limit]
-		last := visible[limit-1]
-		page.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(last.lastActive.UnixMicro(), 10) + "|" + last.id))
+		page.NextCursor = cursor(visible[limit-1])
+	case scanned != nil:
+		page.NextCursor = cursor(*scanned)
 	}
 	page.Drafts = []core.Draft{}
 	for _, d := range visible {
@@ -422,7 +443,11 @@ func (s *Service) DraftDiff(ctx context.Context, c core.Caller, req core.DraftDi
 		from = &view{rv: core.ResolvedVersion{Requested: "base", Kind: core.VersionRefSeq, Ref: ref, RefID: d.refID, Seq: to.rv.Seq}}
 	}
 	res.From, res.To = from.rv, to.rv
-	res.Entries, err = s.diffViews(ctx, c, from, to, "/")
+	ra, err := s.readAuth(ctx, c)
+	if err != nil {
+		return res, err
+	}
+	res.Entries, err = s.diffViews(ctx, ra, from, to, "/")
 	return res, err
 }
 
@@ -1139,6 +1164,9 @@ func (s *Service) checkNames(ctx context.Context, tx q, v *view, entries map[str
 			others = append(others, p)
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return internal(err, "check names")
+		}
 		for _, o := range others {
 			if ov, ok := v.byPath[o]; ok && ov.newBlob == nil {
 				continue // deleted in the draft

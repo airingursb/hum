@@ -35,7 +35,7 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 读 | `GET /blame` | 逐行来源：每行最后是哪个变更集、哪个会话、哪张单改的 | read | 后面 |
 | 读 | `GET /resolve` | 旧 git 提交号换变更集。参数 `repo`（仓名）、`git`（提交号，至少 7 位，在仓里要唯一） | read | 有 |
 | 读 | `GET /active-changes` | 活跃改动提示：给一组路径或前缀（`paths`，逗号分隔，最多 100 个），返回哪些进行中的草稿也在改它们；`exclude_draft` 排除自己的草稿（9.5） | read | 有 |
-| 读 | `GET /retention` | 查一个路径的保留策略（6.13）。参数 `path`、`ref`（默认 `main`）。返回：匹配的是哪个仓、哪一条（`pattern`、`keep_versions`、`keep_days`、`export`）、这套规则从第几版起生效（`rule_set_seq`）；最早还能读的版本 `oldest_kept`；被回收过几段、合计几次改动（v0.1 都是 0）。没匹配任何策略时返回 `{"path": …, "keep": "all"}`。命令行 `hum retention show <路径>` | read | 有（回收作业在 v0.2，v0.1 的 `oldest_kept` 就是这个路径的第一版） |
+| 读 | `GET /retention` | 查一个路径的保留策略（6.13）。参数 `path`、`ref`（默认 `main`）。返回：匹配的是哪个仓、哪一条（`pattern`、`keep_versions`、`keep_days`、`export`）、这套规则从第几版起生效（`rule_set_seq`）；最早还能读的版本 `oldest_kept`；被回收过几段、合计几次改动（v0.1 都是 0，v0.2 回收作业打开后是真实数字）。没匹配任何策略时返回 `{"path": …, "keep": "all"}`。命令行 `hum retention show <路径>` | read | 有（回收作业在 v0.2，v0.1 的 `oldest_kept` 就是这个路径的第一版） |
 | 读 | `GET /snapshots` | 某前缀最近的快照包（某个版本下这个前缀所有文件打成的一个压缩包）的下载地址，给沙箱和构建用 | read | 后面 |
 | 上传 | `POST /drafts/{id}/uploads:check` | 给一组 `{path, sha256, size}`，回每一个要不要上传（`need`）。只读的 POST，不用幂等键；钥匙要对每个路径有写权限。只按这个草稿回答，不跨草稿回答「服务端有没有这份内容」，防止拿哈希去探别人仓里有没有某个文件（见 D12、第十三节）。v0.1 只有一个保密级别，照实回答；以后受限目录永远回「请上传」 | write | 有 |
 | 上传 | `PUT /drafts/{id}/uploads/{sha256}` | 上传一份内容到这个草稿的暂存区（流式，100 MB 以内，必须带 `Content-Length`）。服务端边收边算哈希，对不上回 `HASH_MISMATCH`、什么都不留。按内容寻址，不用幂等键，同样内容再传一遍回 200。合入时才变成全局内容；草稿放弃时暂存区一起清掉 | write | 有 |
@@ -74,6 +74,8 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 管理 | `GET /audit` | 按编号往后翻操作记录（参数 `after`、`principal`、`action`、`limit`） | admin | 有 |
 | 管理 | `POST /audit:verify` | 从头重算操作记录的哈希链和各条线的变更集链，报出第一条对不上的。只读的 POST，不用幂等键 | admin | 有 |
 | 管理 | `POST /admin/purge` | 彻底删除某份内容（第十三节） | admin | 后面 |
+| 管理 | `GET /admin/retention` | 一个仓的回收作业状态（参数 `repo`）：部署打开了没有（`enabled`）、暂停到什么时候、有没有因为某个仓暂停而整体停删内容（`reclaim_held`）、队列里多少路径、回收了多少段和多少次改动、等宽限期的待删量（待删量是所有仓合计，按仓分不出来）。钥匙的 paths 要盖住整个仓前缀 `/<仓>/`，否则 403 `PATH_FORBIDDEN`。命令行 `hum retention status <仓>`（6.13，D42） | admin | v0.2 |
+| 管理 | `POST /admin/retention:hold`、`:release` | 暂停、恢复一个仓的回收（`{repo, until, reason}`、`{repo}`，要幂等键）。`until` 必须晚于现在，否则 400 `INVALID_ARGUMENT`。hold 返回时这个仓没有在途批次，之后这个仓不再回收；只要有一个仓在暂停，整个部署都不删对象（只推迟，不丢数据）。钥匙的 paths 要盖住整个仓前缀 `/<仓>/`，否则 403 `PATH_FORBIDDEN`。命令行 `hum retention hold <仓> --until … --reason …`、`hum retention release <仓>` | admin | v0.2 |
 | 读 | `GET /levels` | 这个部署的保密级别：每档的编号、名字、是否隐藏，以及路径和新钥匙的默认级别。其它接口里级别都是整数，名字从这里查（13.4） | read | v0.2 |
 | 管理 | `GET /admin/reclassifications` | 级别变更后的补存作业和进度。参数 `prefix`、`state`、`cursor`、`limit`（13.4） | admin | v0.2 |
 | 健康 | `GET /healthz`、`GET /readyz` | 活着没有；PG 和对象存储连得上没有 | 不要钥匙 | 有 |
@@ -462,6 +464,14 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 上传按字节计（`upload_bytes`，#92），不按次数计：`new_blob` 只认本草稿传过的内容以后，库里已有的内容也要重传（D41），按次数计会让正常的重传先撞上限流。遮蔽不影响计数。
 
 超限回 429 `RATE_LIMITED`，带 `Retry-After`；每个响应带 `RateLimit-Limit`、`RateLimit-Remaining`、`RateLimit-Reset` 头，客户端可以提前放慢。同一会话一小时内超限 10 次，暂停这个会话的写入并推一条事件通知钥匙主人（v0.1 只做到 429，暂停和 `SESSION_PAUSED` 后面做）。v0.1 按钥匙计数，计数放在单个 humd 进程的内存里；多实例以后改成放 PG 或 Redis，或按钥匙固定落到一个实例（待定，见 D26）。
+
+怎么计：
+
+- 上传（`PUT .../uploads/{sha256}`）按 `Content-Length` 计进上传额度。没有字节可计的上传（空文件、没带长度、长度超过上限，后两种会回 400 或 413）记 1 次写请求，不白送。计数在服务端看内容之前，所以这个草稿已经有的内容再传一遍（回 200）照样计。
+- 带同一个幂等键重发的写请求（9.6）也计 1 次写请求：限流在查幂等记录之前，服务端这时还不知道是不是重放。被限流的请求没占幂等键，等 `Retry-After` 后原样重发就行。
+- 只有短期会话钥匙会被暂停，而且只算这个会话自己额度的超限：因为「这个人合计」的额度满了而被拒，是同一个人别的会话用掉的，不算这个会话超限。人的钥匙和服务钥匙只限流、不暂停。
+- 长轮询（`GET /events?wait=`）在开始时计 1 次读，等多久都不再计。
+- 一个请求要扣好几个额度（会话、这个人合计；合入既算写请求也算合入），全扣得下才放行，扣不下就一个都不扣；`Retry-After` 取所有不够的额度里要等最久的那个。限流在读请求体之前，被拒的写请求不会先把请求体收完；`files:batchGet` 例外，要先读请求体才知道读几个文件。
 
 ### 接口版本
 

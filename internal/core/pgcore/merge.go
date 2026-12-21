@@ -145,7 +145,7 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 		if d.snap != nil {
 			lv = d.snap.LevelOf(d.path)
 		} else {
-			lvs, err := s.pathLevels(ctx, []string{d.path})
+			lvs, err := s.pathLevels(ctx, s.pool, []string{d.path})
 			if err != nil {
 				return d, err
 			}
@@ -318,7 +318,15 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	if err != nil {
 		return res, err
 	}
-	if ok, err := s.canSeeDraft(ctx, s.pool, c, d); err != nil {
+	// One policy read for the whole precheck: the draft visibility check and
+	// preparePolicy decide under the same version, which the transaction
+	// checks again (step 6).
+	pe, err := s.policyEntryOn(ctx, s.pool)
+	if err != nil {
+		return res, err
+	}
+	ra := readAuth{c: c, snap: pe.snap, lc: s.Levels()}
+	if ok, err := s.canSeeDraftAuth(ctx, s.pool, c, d, &ra); err != nil {
 		return res, err
 	} else if !ok {
 		return res, cerrf(apierr.NotFound, "draft %s not found", d.id)
@@ -371,7 +379,7 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 	}
 	// .hum/policy.yaml (4.2 steps 1, 2, 5 of #118): the policy after this
 	// merge, under which its paths are checked and archived.
-	if in.policy, err = s.preparePolicy(ctx, c, &in); err != nil {
+	if in.policy, err = s.preparePolicy(ctx, c, &in, pe); err != nil {
 		return res, err
 	}
 	// step 3: the write decision with levels and agent conditions

@@ -74,7 +74,10 @@ func (s *Service) ListReclassify(ctx context.Context, c core.Caller, req core.Li
 		}
 		for _, j := range batch {
 			after = j.JobID
-			if !policy.CanReadDir(c, snap, s.levels, j.Prefix).OK {
+			// The prefix itself, not CanReadDir: a key that reads only
+			// something below the prefix would otherwise see a job on the
+			// whole prefix (its levels and counts).
+			if !policy.CanRead(c, snap, s.levels, j.Prefix).OK {
 				continue
 			}
 			if page.Jobs = append(page.Jobs, j); len(page.Jobs) > limit {
