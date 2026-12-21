@@ -40,6 +40,7 @@ hum 自带建表：部署的人给一个空的 PG 库（或库里一个空 schem
 | 草稿 | `approvals` | 审批，绑在（草稿, 修订, 每个文件当时的内容哈希）上 | 每个修订几行 | 不建（第十四节，见 D25） |
 | 草稿 | `attestations` | 验证证据：跑了什么检查、在哪个修订和哪个基线版本上、结果在哪 | 每个修订几行 | 不建（字段在这里先定，见 D25） |
 | 接入和审计 | `access_keys` | 访问钥匙：路径范围、能做的操作、过期时间、谁签发、给哪个会话 | 几千行（短期会话钥匙过期后定期清） | 建、用 |
+| 接入和审计 | `write_pauses` | 写入暂停：一个 agent 会话（或没有会话号的会话钥匙）被限流暂停写入时记一行，解除时填解除时间和人（9.8） | 每个被暂停过的会话一行，很少 | v0.2 建（0008，D47） |
 | 接入和审计 | `idempotency_keys` | 幂等记录：按（人, 方法, 路径, 客户端给的键）定位，存请求体哈希和当时的结果 | 和写请求数同量级，保留 14 天 | 建、用 |
 | 接入和审计 | `audit_log` + `audit_chain_head` | 操作记录（写和管理操作），每条存前一条的哈希，串成一条链 | 和写请求数同量级；按月分区，长期保留 | 建、用（先不分区） |
 | 接入和审计 | `outbox` | 待发事件，和业务写入在同一个事务里写 | 和写请求数同量级，投递完保留 30 天 | 建、用 |
@@ -440,6 +441,22 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 
 钥匙在请求头里这样带：`Authorization: Bearer hum_…`。服务端不缓存钥匙，每个请求按 `secret_sha256` 查一次库（唯一索引，很便宜），撤销下一个请求就生效（D4）。量大以后要缓存，再按「最多缓存 30 秒、收到 `key.revoked` 事件就丢」加。第一把管理员钥匙不走接口，在服务器上跑 `humd bootstrap` 打出来（D7）。
 
+### write_pauses：写入暂停（v0.2）
+
+同一个 agent 会话一小时内撞上自己的限流额度 10 次，写入被暂停（9.8）；表在 `migrations/0008_write_pauses.sql`（D47）。
+
+| 字段 | 类型 | 约束 / 默认 | 说明 |
+|---|---|---|---|
+| subject | text | 主键 | 暂停记在谁身上：会话钥匙带会话号时是 `session:<principal>/<agent_session>`，同一个会话新签的钥匙也被盖住；否则是 `key:<key_id>`（`core.WritePauseSubject`）。只有会话钥匙会被暂停 |
+| key_id | text | 非空 | 触发暂停的那把钥匙，`SESSION_PAUSED` 的 `details.key_id` 就是它 |
+| reason | text | 非空 | 为什么暂停；v0.2 只有 `rate_limited` |
+| paused_at | timestamptz | 非空 | 这次（或最近一次）暂停从什么时候开始 |
+| resumed_at, resumed_by | timestamptz, text | 可空，两个一起空或一起有 | `hum key resume` 解除的时间和解除人（主体名）；为空表示还在暂停 |
+
+- 一个主体一行：解除过又被暂停，就覆盖这一行（`resumed_*` 清空）；每次暂停、解除都有操作记录（`key.pause`、`key.resume`），历史看操作记录。
+- `Authenticate` 查钥匙时用同一条查询按主键带出「还在暂停」的那一行，填进 `Caller.WritesPausedAt`，不多一次往返。
+- `access_keys` 不加列。方案里给服务钥匙单独配额度的 `access_keys.rate_limits` 先不加，等有了配置入口再说（D47）。
+
 ### idempotency_keys：幂等记录
 
 幂等（同一个请求重放多次，只生效一次）。记录按「人 + 方法 + 路径 + 客户端给的 Idempotency-Key」定位，请求体的哈希另存一列，用来判「同一个键配了不同的请求体」这种客户端 bug（回 422 `IDEM_KEY_REUSED`）。
@@ -464,7 +481,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | id | bigint | 主键 | 链上的序号，从 1 连续往上；从 `audit_chain_head` 锁住后取，不用自增序列 |
 | at | timestamptz | 非空 |  |
 | principal, key_id, on_behalf_of, agent_session | text | principal 非空 | 谁做的 |
-| action | text | 非空 | `draft.create`、`draft.changes`、`draft.scope`、`draft.rebase`、`draft.resolve`、`draft.merge`、`draft.abandon`、`draft.restore`、`key.issue`、`key.revoke`、`repo.create`、`import.start`、`export.start`、`webhook.create`、`ref.freeze`、`policy.change`、`blob.purge`、`retention.prune`… |
+| action | text | 非空 | `draft.create`、`draft.changes`、`draft.scope`、`draft.rebase`、`draft.resolve`、`draft.merge`、`draft.abandon`、`draft.restore`、`key.issue`、`key.revoke`、`key.pause`、`key.resume`、`repo.create`、`import.start`、`export.start`、`webhook.create`、`ref.freeze`、`policy.change`、`blob.purge`、`retention.prune`… |
 | target | text | 非空 | 对象：`draft/d_…`、`main@1043`、`key/k_…`、`repo/hum`、`webhook/wh_…` |
 | result | smallint | 非空 | 1 成功，2 被拒或失败（被拒的写操作也记，权限试探要能查到），3 无改动（写入被接受，但内容和当前版本一样，没出新版本，7.14、D29） |
 | error_code | text | 可空 | result 为 2 时的错误码 |
@@ -488,7 +505,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | 表.字段 | 类型 | 约束 / 默认 | 说明 |
 |---|---|---|---|
 | outbox.event_id | bigint | 主键，自增 | 事件游标；`GET /events` 和 webhook 都按它走 |
-| outbox.type | text | 非空 | `changeset.merged`、`draft.created`、`draft.revised`、`draft.conflict`、`draft.state_changed`、`draft.needs_review`、`pointer.moved`、`policy.changed`、`key.revoked`、`retention.pruned`…（全表在第十五节；v0.1 发前五种，见 D20） |
+| outbox.type | text | 非空 | `changeset.merged`、`draft.created`、`draft.revised`、`draft.conflict`、`draft.state_changed`、`draft.needs_review`、`pointer.moved`、`policy.changed`、`key.revoked`、`retention.pruned`、`session.paused`、`session.resumed`…（全表在第十五节；v0.1 发前五种，见 D20） |
 | outbox.schema | smallint | 非空，默认 1 | 载荷格式的版本号 |
 | outbox.ref_id, seq, draft_id | — | 可空 | 按这些过滤 |
 | outbox.prefixes | text[] | 非空，默认空 | 这个事件涉及的顶层到第二层目录，按前缀订阅用 |

@@ -50,8 +50,9 @@ type RateLimitConfig struct {
 	// PersonFactor sizes the principal bucket, shared by a person key and
 	// all session keys of that principal: Session × PersonFactor. 0 means 1.
 	PersonFactor int64
-	// Service is the rate of each service key. Per-key overrides need
-	// access_keys.rate_limits (contract PR), not built yet.
+	// Service is the rate of each service key. Per-key overrides wait
+	// until there is a way to set them (D47: no access_keys.rate_limits in
+	// the #83 contract).
 	Service Limits
 
 	// PauseAfter pauses a session's writes once it was limited this many
@@ -69,9 +70,9 @@ const MB = 1000 * 1000
 
 // DefaultRateLimit returns the initial values of 9.8 and issue #83: per
 // session 60 writes, 10 merges and 3,000 files read a minute and 200 MB of
-// uploads an hour; a person 5 times that; pause after 10 limits in an hour.
-// The merge rate and the service default (assumed: the same as a person)
-// are not decided yet. Pauser is left nil, so nothing pauses until humd
+// uploads an hour; a person 5 times that; a service key 5 times a session;
+// pause after 10 limits in an hour. The merge rate and the service default
+// are decided in D47. Pauser is left nil, so nothing pauses until humd
 // passes the core-backed one.
 func DefaultRateLimit() *RateLimitConfig {
 	session := Limits{WritePerMin: 60, MergePerMin: 10, ReadFilesPerMin: 3000, UploadBytesPerHour: 200 * MB}

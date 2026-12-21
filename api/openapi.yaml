@@ -66,6 +66,17 @@ info:
       check on a level without `conceal` adds `need_level` and
       `path_level` to the details; a failed agent condition never does.
       Writes are never concealed. `admin` does not raise a key's level.
+    - Rate limits (9.8): every authenticated request may answer 429
+      RATE_LIMITED (retry after `Retry-After` with the same
+      Idempotency-Key). From v0.2 an agent session whose own limit was hit
+      10 times within an hour (initial value) has its writes paused: every
+      operation that lists SESSION_PAUSED in `x-hum-errors` (all writes,
+      uploads and merges) then answers 429 SESSION_PAUSED until the key's
+      issuer chain or an admin calls POST /keys/{key_id}/resume; reads go
+      on. A pause is kept per agent session (principal + agent_session),
+      so a new key for the same session is paused too. Person and service
+      keys are only limited, never paused. Neither code is stored as an
+      idempotency result (D47).
 
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
     GET /snapshots, POST /blobs/{sha256}:uploadUrl (multipart > 100 MB),
@@ -523,7 +534,7 @@ paths:
         main head (v0.1 has no green line). `stacked_on` stacks the draft on
         another draft (7.6, at most 4 layers). Returns active-change hints.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -715,7 +726,7 @@ paths:
         HASH_MISMATCH and nothing is kept. Content-addressed, so no
         Idempotency-Key; re-uploading the same content returns 200.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, HASH_MISMATCH, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, HASH_MISMATCH, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - name: sha256
@@ -772,7 +783,7 @@ paths:
         job ran), or when a `copy_from` source version was reclaimed; `next`
         then suggests `hum sync <draft>`.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, VERSION_PRUNED, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, VERSION_PRUNED, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -812,7 +823,7 @@ paths:
         hints. Removing a prefix that still covers changed files is
         INVALID_ARGUMENT. Does not create a revision but CAS-es on `expected_rev`.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -850,7 +861,7 @@ paths:
         committed, the draft becomes `conflicted`, and the response is 409
         MERGE_CONFLICT with structured conflicts.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, MERGE_CONFLICT, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, MERGE_CONFLICT, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -889,7 +900,7 @@ paths:
         change on that path), `content` uses the supplied content. One new
         revision; when no conflicts remain the draft returns to `open`.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -950,7 +961,7 @@ paths:
         policy after this merge's precheck, the merge answers 409 REF_MOVED;
         retry with the same Idempotency-Key.
       x-hum-ops: [merge]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED, NOT_FOUND, BASE_TOO_OLD, MERGE_CONFLICT, CONFLICT_UNRESOLVED, REF_MOVED, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED, NOT_FOUND, BASE_TOO_OLD, MERGE_CONFLICT, CONFLICT_UNRESOLVED, REF_MOVED, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -987,7 +998,7 @@ paths:
       summary: Abandon a draft (restorable for 30 days)
       description: Owner only; admins may abandon anyone's draft.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1020,7 +1031,7 @@ paths:
       summary: Restore an abandoned or expired draft
       description: Within 30 days of closing. The base is unchanged; conflicts surface at merge or sync.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1116,7 +1127,7 @@ paths:
         first file is merged. `export_max_level` (v0.2) caps the levels a git
         export of the repo may contain.
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, ALREADY_EXISTS, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, ALREADY_EXISTS, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1203,7 +1214,7 @@ paths:
         every pair must be in the caller's labels, unless the caller has
         `admin`; else 403 OP_FORBIDDEN with `need: admin`.
       x-hum-ops: [issue]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1280,7 +1291,7 @@ paths:
       summary: Revoke a key and every key it issued
       description: Effective on the next request (no key cache). Allowed for the issuer chain and admins.
       x-hum-ops: [issue]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/KeyIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1290,6 +1301,54 @@ paths:
       responses:
         '200':
           description: Revoked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Key' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/keys/{key_id}/resume:
+    post:
+      tags: [admin]
+      operationId: resumeKeyWrites
+      summary: Lift the write pause that covers this key (v0.2)
+      description: |
+        `hum key resume <key_id>` (9.8, 10.1, D47). Lifts the pause the key
+        is under: the pause of its agent session (principal +
+        agent_session), so every key of that session can write again, or
+        the key's own pause for a session key without a session. The key
+        may be revoked or expired (per-turn keys of 15.7 often are by the
+        time someone resumes); the pause of its session is lifted all the
+        same. Returns the key as GET /keys/{key_id} would, now with
+        `writes_paused_at: null`.
+
+        Allowed for keys on the key's issuer chain and for admins, the same
+        check as DELETE /keys/{key_id}: a key the caller may not see is 404
+        NOT_FOUND. The key itself and other keys of the paused session may
+        not resume it (403 OP_FORBIDDEN); their writes, this call included,
+        answer SESSION_PAUSED anyway.
+
+        A key that is not paused answers 200 with the key unchanged; the
+        call is recorded in the audit log as `key.resume` with result
+        `unchanged` and sends no event. Otherwise one `key.resume` audit
+        record and one `session.resumed` event are written in the same
+        transaction. No request body.
+      x-hum-ops: [issue]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/KeyIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Resumed (or was not paused).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Key' }
@@ -1318,7 +1377,7 @@ paths:
         key's paths must cover the whole repo root `/<repo>/` (PATH_FORBIDDEN
         otherwise; checked again when the job runs, 12.12).
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, ALREADY_EXISTS, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, ALREADY_EXISTS, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1383,7 +1442,7 @@ paths:
         Restricted paths are not skipped: commit ids must not depend on the
         current policy (12.4).
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1547,7 +1606,7 @@ paths:
         The key's paths must cover the whole repo root `/<repo>/`
         (PATH_FORBIDDEN otherwise), as for POST /exports.
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1586,7 +1645,7 @@ paths:
         the whole repo root `/<repo>/` (PATH_FORBIDDEN otherwise), as for
         POST /exports.
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1671,7 +1730,7 @@ paths:
         second webhook and answers 409 SECRET_NOT_REPLAYABLE with
         `details.webhook_id`; delete that webhook and register again (D40).
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1718,7 +1777,7 @@ paths:
       operationId: deleteWebhook
       summary: Delete a push URL
       x-hum-ops: [admin]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, SESSION_PAUSED, INTERNAL, UNAVAILABLE]
       parameters:
         - name: hook_id
           in: path
@@ -2016,7 +2075,11 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     TooManyRequests:
-      description: RATE_LIMITED.
+      description: |
+        RATE_LIMITED (retry after Retry-After with the same Idempotency-Key),
+        or, from v0.2 on writes, uploads and merges, SESSION_PAUSED
+        (details: SessionPausedDetails; do not retry, wait for `hum key
+        resume`; Retry-After is not sent).
       headers:
         Retry-After: { $ref: '#/components/headers/RetryAfter' }
         RateLimit-Limit: { $ref: '#/components/headers/RateLimitLimit' }
@@ -2143,8 +2206,8 @@ components:
       enum: [main, release, legacy]
     EventType:
       type: string
-      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned]
-      description: '`retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43) are sent from v0.2.'
+      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned, session.paused, session.resumed]
+      description: '`retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43), `session.paused` and `session.resumed` (D47) are sent from v0.2.'
     ReclassifyState:
       type: string
       enum: [pending, running, done, superseded, failed]
@@ -2165,8 +2228,9 @@ components:
         OUT_OF_DRAFT_SCOPE, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE,
         SECRET_NOT_REPLAYABLE (409, D40).
         VERSION_PRUNED (410, sent from v0.2).
+        SESSION_PAUSED (429, sent from v0.2 on writes, uploads and merges; D47).
         Reserved: REVIEW_REQUIRED, CHECKS_REQUIRED, SECRET_BLOCKED, PURGED,
-        MOUNT_READ_ONLY, SESSION_PAUSED, CHILD_DRAFTS_OPEN, USE_FOLD.
+        MOUNT_READ_ONLY, CHILD_DRAFTS_OPEN, USE_FOLD.
 
     # ---------- errors ----------
     Error:
@@ -2194,7 +2258,8 @@ components:
             HashMismatchDetails; CASE_COLLISION / FILE_DIR_CONFLICT while
             writing into a draft -> CollisionDetails (at merge time they come
             inside ConflictDetails); STACK_NOT_READY -> StackDetails;
-            SECRET_NOT_REPLAYABLE -> SecretNotReplayableDetails.
+            SECRET_NOT_REPLAYABLE -> SecretNotReplayableDetails;
+            SESSION_PAUSED -> SessionPausedDetails.
           anyOf:
             - $ref: '#/components/schemas/PathForbiddenDetails'
             - $ref: '#/components/schemas/InvalidPathDetails'
@@ -2211,6 +2276,7 @@ components:
             - $ref: '#/components/schemas/CollisionDetails'
             - $ref: '#/components/schemas/StackDetails'
             - $ref: '#/components/schemas/SecretNotReplayableDetails'
+            - $ref: '#/components/schemas/SessionPausedDetails'
             - type: object
               additionalProperties: true
         request_id:
@@ -2362,6 +2428,18 @@ components:
       properties:
         key_id: { $ref: '#/components/schemas/KeyId' }
         webhook_id: { type: string, pattern: '^wh_[0-9A-HJKMNP-TV-Z]{26}$' }
+    SessionPausedDetails:
+      type: object
+      description: |
+        The write pause that stopped this request (9.8, D47). `key_id` is
+        the key whose request tipped the session over, which may be an
+        earlier key of the same session; pass it to `hum key resume`.
+      required: [key_id, agent_session, paused_at, reason]
+      properties:
+        key_id: { $ref: '#/components/schemas/KeyId' }
+        agent_session: { type: string, description: 'Empty for a session key without a session (the pause is then the key''s own).' }
+        paused_at: { $ref: '#/components/schemas/Timestamp' }
+        reason: { type: string, description: 'Why it was paused. v0.2 sends only `rate_limited`; accept unknown values.' }
     ConfigInvalidDetails:
       type: object
       description: |
@@ -3062,6 +3140,17 @@ components:
         expires_at: { type: [string, 'null'], format: date-time }
         revoked_at: { type: [string, 'null'], format: date-time }
         revoked_reason: { type: [string, 'null'] }
+        writes_paused_at:
+          type: [string, 'null']
+          format: date-time
+          description: |
+            v0.2 (9.8, D47). When the write pause that covers this key began:
+            the pause of its agent session (principal + agent_session), or
+            the key's own for a session key without a session. null = its
+            writes are not paused. Person and service keys are never paused.
+        writes_paused_reason:
+          type: [string, 'null']
+          description: 'v0.2. Why, while `writes_paused_at` is set: only `rate_limited` in v0.2. null otherwise.'
         last_used_at: { type: [string, 'null'], format: date-time }
         created_at: { $ref: '#/components/schemas/Timestamp' }
     KeyIssued:
@@ -3290,6 +3379,35 @@ components:
         job_id: { type: string, pattern: '^j_[0-9A-HJKMNP-TV-Z]{26}$' }
         prefix: { $ref: '#/components/schemas/DirPath' }
         to: { $ref: '#/components/schemas/Level' }
+    SessionPausedData:
+      type: object
+      description: |
+        v0.2 (9.8, D47). The server paused an agent session's writes after
+        its own rate limit was hit `count` times within an hour. Written by
+        the server, not by a key: `actor.principal` is `app:humd` and the
+        other actor fields are empty. Who receives it is pending (D47 open
+        item): these events name no path, so path filtering (D38) does not
+        decide it.
+      required: [key_id, agent_session, principal, class, count, reason]
+      properties:
+        key_id: { $ref: '#/components/schemas/KeyId', description: 'The key whose request tipped the session over.' }
+        agent_session: { type: [string, 'null'], description: 'null for a session key without a session (the pause is the key''s own).' }
+        principal: { $ref: '#/components/schemas/Principal' }
+        class: { type: string, description: 'Rate class of the last limit: `read_files`, `write`, `merge` or `upload_bytes`; accept unknown values.' }
+        count: { type: integer, minimum: 1, description: 'Limits of the session''s own bucket within the window (an hour).' }
+        reason: { type: string, description: 'Same as SessionPausedDetails.reason: `rate_limited` in v0.2.' }
+    SessionResumedData:
+      type: object
+      description: |
+        v0.2 (D47). POST /keys/{key_id}/resume lifted a pause. `actor` is
+        the key that resumed it. Same recipients as `session.paused`
+        (pending, D47).
+      required: [key_id, agent_session, principal, paused_at]
+      properties:
+        key_id: { $ref: '#/components/schemas/KeyId', description: 'The key named in the resume call; it may differ from the key that tipped the pause.' }
+        agent_session: { type: [string, 'null'] }
+        principal: { $ref: '#/components/schemas/Principal' }
+        paused_at: { $ref: '#/components/schemas/Timestamp', description: 'When the lifted pause began.' }
     Event:
       type: object
       description: Same envelope for webhooks and GET /events (15.3). No file contents, no secrets.
@@ -3310,6 +3428,8 @@ components:
             - $ref: '#/components/schemas/RetentionPrunedData'
             - $ref: '#/components/schemas/PolicyChangedData'
             - $ref: '#/components/schemas/ReclassifyDoneData'
+            - $ref: '#/components/schemas/SessionPausedData'
+            - $ref: '#/components/schemas/SessionResumedData'
     EventList:
       type: object
       required: [events, next_after]

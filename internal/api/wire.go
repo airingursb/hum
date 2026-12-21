@@ -854,8 +854,11 @@ type wireKey struct {
 	ExpiresAt     *string           `json:"expires_at"`
 	RevokedAt     *string           `json:"revoked_at"`
 	RevokedReason *string           `json:"revoked_reason"`
-	LastUsedAt    *string           `json:"last_used_at"`
-	CreatedAt     string            `json:"created_at"`
+	// Write pause (9.8, D47); null while the key's writes are not paused.
+	WritesPausedAt     *string `json:"writes_paused_at"`
+	WritesPausedReason *string `json:"writes_paused_reason"`
+	LastUsedAt         *string `json:"last_used_at"`
+	CreatedAt          string  `json:"created_at"`
 }
 
 func toKey(k core.KeyInfo) wireKey {
@@ -886,8 +889,11 @@ func toKey(k core.KeyInfo) wireKey {
 		ExpiresAt:     timePtr(k.ExpiresAt),
 		RevokedAt:     timePtr(k.RevokedAt),
 		RevokedReason: strPtr(k.RevokedReason),
-		LastUsedAt:    timePtr(k.LastUsedAt),
-		CreatedAt:     timeStr(k.CreatedAt),
+
+		WritesPausedAt:     timePtr(k.WritesPausedAt),
+		WritesPausedReason: strPtr(k.WritesPausedReason),
+		LastUsedAt:         timePtr(k.LastUsedAt),
+		CreatedAt:          timeStr(k.CreatedAt),
 	}
 }
 

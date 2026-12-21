@@ -128,6 +128,13 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 	}, nil
 }
 
+// resumeKeyWritesOff answers POST /keys/{key_id}/resume until the access
+// layer wires it to core.Keys.ResumeWrites (#83, D47). Like the retention
+// placeholders it fails before the Idempotency-Key is reserved.
+func (rc *reqCtx) resumeKeyWritesOff() (writeOp, error) {
+	return writeOp{}, featureOff("resuming key writes")
+}
+
 func (rc *reqCtx) revokeKey() (writeOp, error) {
 	reason := rc.r.URL.Query().Get("reason")
 	if utf8.RuneCountInString(reason) > MaxReasonLen {

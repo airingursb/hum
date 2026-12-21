@@ -40,8 +40,12 @@ v0.1 做到哪：待发事件表、webhook 推送和重试、按游标拉事件�
 | `blob.purged` | 彻底删除了一份内容 | 内容哈希、删除记录编号 | 各实例和客户端作废缓存 | 以后 |
 | `retention.pruned` | 回收作业回收了一批旧版本（6.13 回收第 3 步，一批一条） | 仓、用的规则集 `rule_set_seq`、整批的 `path_count`、`version_count`、`bytes`、版本范围 `from_seq`、`to_seq`、路径清单 `files`（最多 200 个）和必填的 `files_truncated`。按钥匙过滤时只删 `files` 里看不到的路径，数量和范围还是整批的（D38、D42） | 各实例和客户端丢掉这些路径旧版本的缓存 | v0.2 |
 | `key.revoked` | 钥匙被撤 | 钥匙编号、主体、原因 | 对接件同步状态 | 以后 |
+| `session.paused` | 一个 agent 会话一小时内撞上自己的限流额度 10 次，写入被暂停（9.8）。服务端发的，`actor` 是系统身份 `app:humd` | 触发暂停的钥匙 `key_id`、`agent_session`、`principal`、最后一次超的是哪类额度 `class`、一小时内超了几次 `count`、`reason` | 钥匙主人、对接件把消息送回会话或通知人 | v0.2（D47） |
+| `session.resumed` | `hum key resume` 解除了暂停（本来没在暂停的不发）。`actor` 是解除的那把钥匙 | 调用时给的 `key_id`、`agent_session`、`principal`、这次暂停从什么时候开始 `paused_at` | 同上 | v0.2（D47） |
 | `audit.anchor` | 每天一次：各线头哈希和操作记录链头（13.10） | 各线名、版本、哈希；操作记录最新编号、哈希 | 库外留一份锚点 | 以后 |
 | `import.completed` | git 导入一个仓完成 | 仓、导入了多少提交、校验结果 | 运维 | 以后 |
+
+**`session.paused`、`session.resumed` 推给谁还没定**（D47 待定）。别的事件按订阅钥匙现在能读的路径过滤（D38）；这两种不带路径，照现在的过滤只有路径范围盖住 `/` 的钥匙收得到。两个方案：（a）改成「被暂停钥匙签发链上的钥匙和管理员」收得到；（b）事件带上被暂停钥匙的路径前缀，能读这些路径的订阅都收到（同目录的同事也会看到谁被停了）。这是 `internal/store` 里事件可见性的规则，不改事件的形状，定了再做。
 
 ## 15.3 载荷长什么样
 

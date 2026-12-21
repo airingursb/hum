@@ -189,6 +189,16 @@ func (f *fakeCore) RevokeKey(_ context.Context, c core.Caller, id, reason string
 	return core.KeyInfo{KeyID: id, Kind: core.KeySession, Principal: c.Principal, RevokedAt: &t0, RevokedReason: reason, CreatedAt: t0}, nil
 }
 
+func (f *fakeCore) PauseWrites(_ context.Context, req core.PauseWritesRequest) error {
+	f.record("PauseWrites", nil)
+	return nil
+}
+
+func (f *fakeCore) ResumeWrites(_ context.Context, c core.Caller, id string, idem *core.Idempotency) (core.KeyInfo, error) {
+	f.record("ResumeWrites", idem)
+	return core.KeyInfo{KeyID: id, Kind: core.KeySession, Principal: c.Principal, CreatedAt: t0}, nil
+}
+
 func (f *fakeCore) ListKeys(_ context.Context, _ core.Caller, req core.ListKeysRequest) (core.KeyPage, error) {
 	f.record("ListKeys", nil)
 	return core.KeyPage{}, nil
