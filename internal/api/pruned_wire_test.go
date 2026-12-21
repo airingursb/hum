@@ -23,7 +23,8 @@ import (
 // retention, has no pruned range, so its details are exactly path and
 // version (openapi VersionPrunedDetails, required: [path, version]), with no
 // empty pruned or oldest_kept; a draft write on a base where the path is
-// pruned is a range on main and carries it whole.
+// pruned is a range on main and carries it whole, with version the draft's
+// main base (D50).
 func TestVersionPrunedWireFromCore(t *testing.T) {
 	dsn := os.Getenv("HUM_TEST_PG_DSN")
 	if dsn == "" {
@@ -158,9 +159,14 @@ func TestVersionPrunedWireFromCore(t *testing.T) {
 		t.Fatalf("pruned base details %v", det)
 	}
 	pr, _ := det["pruned"].(map[string]any)
-	// version names the view the write was decided on: the draft at r0
-	if det["path"] != "/kb/state/a.json" || det["version"] != "draft/"+d3.Draft.ID+"@r0" || det["oldest_kept"] != at(s2) ||
+	// version is the main version the draft is based on, not draft/<id>@r0
+	// (D50): version, pruned and oldest_kept all name versions on main
+	if det["path"] != "/kb/state/a.json" || det["version"] != at(s1) || det["oldest_kept"] != at(s2) ||
 		pr["from"] != at(s1) || pr["to"] != at(s2) || pr["changes"] != float64(1) {
 		t.Fatalf("pruned base details %v", det)
+	}
+	// the same details as reading main at the draft's base
+	if main := gone(do("GET", "/files?path=/kb/state/a.json&ref="+at(s1), "", nil)); !reflect.DeepEqual(det, main) {
+		t.Fatalf("draft base details %v, want the main read's %v", det, main)
 	}
 }

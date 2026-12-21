@@ -294,6 +294,53 @@ func TestPrunedDraftWriteAndCopy(t *testing.T) {
 	}
 }
 
+// D50 (review of #161): when a draft's base has the path pruned, the
+// details name the main version the draft is based on, not draft/<id>@rN,
+// and are otherwise the details of reading main at that base: the same
+// range, oldest kept version and rule. That holds for a write, a copy_from
+// whose source is the draft, a read of the draft and of one of its
+// revisions.
+func TestPrunedDraftBaseVersion(t *testing.T) {
+	f := newPruneFixture(t)
+	e := f.e
+	base := f.v(3)
+	main := e.read(f.a, base, prunePath).Pruned
+	if main == nil || main.Version != base || main.Pruned.From != f.v(2) || main.Pruned.To != f.v(4) || main.OldestKept != f.v(1) ||
+		main.Rule != (core.RetentionRuleRef{Repo: "/kb/", Pattern: "state/**", KeepVersions: 1}) {
+		t.Fatalf("main read at the base %+v", main)
+	}
+	d, err := e.svc.OpenDraft(e.ctx, f.a, core.OpenDraftRequest{Title: "old", Base: base})
+	must(t, err)
+	check := func(what string, det *core.VersionPrunedDetails) {
+		t.Helper()
+		if det == nil || *det != *main {
+			t.Fatalf("%s details\n got %+v\nwant %+v", what, det, *main)
+		}
+	}
+	// write at r0
+	_, err = e.svc.WriteChanges(e.ctx, f.a, core.WriteChangesRequest{DraftID: d.Draft.ID, Changes: []core.Change{put(prunePath, "new\n")}})
+	ce := wantCode(t, err, apierr.VersionPruned)
+	check("write", ce.Details.(*core.VersionPrunedDetails))
+	if want := prunePath + " at " + base + " was pruned by retention"; ce.Message != want || ce.Next[0] != "hum sync "+d.Draft.ID {
+		t.Fatalf("write message %q next %v", ce.Message, ce.Next)
+	}
+	// write at r1, after a revision that did not touch the path
+	e.write(f.a, d.Draft.ID, 0, put("/kb/state/c.json", "c\n"))
+	_, err = e.svc.WriteChanges(e.ctx, f.a, core.WriteChangesRequest{DraftID: d.Draft.ID, ExpectedRev: 1, Changes: []core.Change{put(prunePath, "new\n")}})
+	check("write at r1", wantCode(t, err, apierr.VersionPruned).Details.(*core.VersionPrunedDetails))
+	// reads of the draft and of its revision
+	check("draft read", e.read(f.a, "draft/"+d.Draft.ID, prunePath).Pruned)
+	check("revision read", e.read(f.a, "draft/"+d.Draft.ID+"@r1", prunePath).Pruned)
+	res, err := e.svc.ReadFiles(e.ctx, f.a, core.ReadFilesRequest{Version: "draft/" + d.Draft.ID, Files: []core.FileReadSpec{{Path: prunePath}}})
+	must(t, err)
+	check("batch read", res.Files[0].Pruned)
+	// copy_from another draft's view whose base has the source pruned
+	d2 := e.open(f.a, "copy")
+	_, err = e.svc.WriteChanges(e.ctx, f.a, core.WriteChangesRequest{DraftID: d2.Draft.ID, Changes: []core.Change{
+		{Path: "/kb/restored.json", Op: core.OpAdd, CopyFrom: &core.CopySource{Path: prunePath, Version: "draft/" + d.Draft.ID}}}})
+	check("copy_from the draft", wantCode(t, err, apierr.VersionPruned).Details.(*core.VersionPrunedDetails))
+}
+
 // G9: content a closed draft's revision names, deleted by retention, reads
 // as VERSION_PRUNED with only path and version (Q2), never as 503.
 func TestReclaimedDraftContent(t *testing.T) {

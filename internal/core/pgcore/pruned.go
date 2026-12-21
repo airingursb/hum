@@ -102,8 +102,13 @@ func (l *prunedLookup) prefetchOldest(ctx context.Context, refID int16, ref stri
 	return internal(rows.Err(), "oldest versions")
 }
 
+// details' Version is the line version pr covers, rv.Ref@rv.Seq, also when
+// rv is a draft or one of its revisions (D50): the range is on the line the
+// draft is based on, so Version names that base, main@<base_seq>, rather
+// than draft/<id>@rN, and Version, Pruned and OldestKept all name versions
+// on the same line.
 func (l *prunedLookup) details(ctx context.Context, rv core.ResolvedVersion, p string, id int64, pr *prunedRow) (*core.VersionPrunedDetails, error) {
-	det := &core.VersionPrunedDetails{Path: p, Version: versionName(rv),
+	det := &core.VersionPrunedDetails{Path: p, Version: rv.Ref + "@" + strconv.FormatInt(rv.Seq, 10),
 		Pruned: core.PrunedRange{
 			From:    rv.Ref + "@" + strconv.FormatInt(pr.from, 10),
 			To:      rv.Ref + "@" + strconv.FormatInt(pr.to, 10),
