@@ -158,36 +158,58 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 			raw = append(raw, append([]byte(nil), p.h[:]...))
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT sha256, size, stored_size, is_text, line_count, level, compression, git_sha1
+	rows, err := tx.Query(ctx, `SELECT sha256, size, stored_size, is_text, line_count, level, compression, git_sha1,
+	    reclaimed_at IS NULL AND purged_at IS NULL
 	  FROM blobs WHERE sha256 = ANY($1)
 	  ORDER BY sha256, (reclaimed_at IS NULL AND purged_at IS NULL) DESC, level DESC`, raw)
 	if err != nil {
 		return nil, internal(err, "read blobs")
 	}
 	defer rows.Close()
-	byHash := map[core.Hash][]blobMeta{}
+	type row struct {
+		m    blobMeta
+		live bool
+	}
+	byHash := map[core.Hash][]row{}
 	for rows.Next() {
 		var h []byte
-		var m blobMeta
-		if err := rows.Scan(&h, &m.size, &m.storedSize, &m.isText, &m.lineCount, &m.level, &m.compression, &m.gitSHA1); err != nil {
+		var r row
+		if err := rows.Scan(&h, &r.m.size, &r.m.storedSize, &r.m.isText, &r.m.lineCount, &r.m.level, &r.m.compression, &r.m.gitSHA1, &r.live); err != nil {
 			return nil, internal(err, "scan blob")
 		}
-		byHash[mustHash(h)] = append(byHash[mustHash(h)], m)
+		byHash[mustHash(h)] = append(byHash[mustHash(h)], r)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, internal(err, "read blobs")
 	}
+	// pick picks the first row (live first, then highest level) that ok
+	// accepts.
+	pick := func(rs []row, ok func(row) bool) (blobMeta, bool) {
+		for _, r := range rs {
+			if ok(r) {
+				return r.m, true
+			}
+		}
+		return blobMeta{}, false
+	}
 	for _, p := range ps {
-		ms := byHash[p.h]
-		if len(ms) == 0 {
+		rs := byHash[p.h]
+		if len(rs) == 0 {
 			continue
 		}
-		m := ms[0]
-		for _, x := range ms {
-			if core.Level(x.level) == p.lv {
-				m = x
-				break
-			}
+		exact := func(r row) bool { return core.Level(r.m.level) == p.lv }
+		// The live row at the level asked for, else any live row, else the
+		// row at that level even if reclaimed (its read then answers that),
+		// else whatever there is.
+		m, ok := pick(rs, func(r row) bool { return r.live && exact(r) })
+		if !ok {
+			m, ok = pick(rs, func(r row) bool { return r.live })
+		}
+		if !ok {
+			m, ok = pick(rs, exact)
+		}
+		if !ok {
+			m = rs[0].m
 		}
 		out[p] = m
 	}

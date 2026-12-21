@@ -347,6 +347,26 @@ func TestBlobMetasAtFallback(t *testing.T) {
 		t.Fatalf("metas %+v", ms)
 	}
 
+	// The row at the asked level is reclaimed: a live copy at another level
+	// answers (K-2 review), and the reclaimed row only when nothing lives.
+	hx := h(x)
+	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1 AND level = 0`, hx[:])
+	must(t, err)
+	ms, err = blobMetasAt(e.ctx, e.pool, []blobAt{{h(x), 0}})
+	must(t, err)
+	if ms[blobAt{h(x), 0}].level != 1 {
+		t.Fatalf("reclaimed exact row answered: level %d, want the live level 1", ms[blobAt{h(x), 0}].level)
+	}
+	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1`, hx[:])
+	must(t, err)
+	ms, err = blobMetasAt(e.ctx, e.pool, []blobAt{{h(x), 0}})
+	must(t, err)
+	if ms[blobAt{h(x), 0}].level != 0 {
+		t.Fatalf("nothing live: level %d, want the exact row 0", ms[blobAt{h(x), 0}].level)
+	}
+	_, err = e.pool.Exec(e.ctx, `UPDATE blobs SET reclaimed_at = NULL WHERE sha256 = $1`, hx[:])
+	must(t, err)
+
 	err = e.svc.promoteUploads(e.ctx, e.pool, "d_none", []blobAt{{h(x), 3}})
 	wantCode(t, err, apierr.Internal)
 	e.wantStored(h(x), x, 0, 1)
