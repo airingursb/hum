@@ -329,3 +329,40 @@ func TestEventsFilterActiveChangesRootAndFile(t *testing.T) {
 		}
 	}
 }
+
+// #218: the declared hint check is exact. A level 1 key gets the declared
+// hint on /kb/docs/, where nothing is above level 1, though the repo has a
+// restricted directory elsewhere; a session key gets it too, as no
+// agent_read rule sits below /kb/docs/. Neither gets /kb/, which holds
+// /kb/secret/ (restricted) and /kb/agents/ (agent_read: deny).
+func TestEventsFilterActiveChangesSubtreeExact(t *testing.T) {
+	a, es, db := newFilterAPI(t, kbPolicy(t))
+	filterKey(t, db, "L1", "", core.KeyPerson, lvInternal, []string{"/"})
+	filterKey(t, db, "L3", "", core.KeyPerson, lvRestricted, []string{"/"})
+	filterKey(t, db, "SESS", "L3", core.KeySession, lvRestricted, []string{"/"})
+	payload := `{"draft_id":"d_2","base_seq":1,"stacked_on":null,"paths":["/kb/"],"active_changes":[` +
+		`{"path":"/kb/docs/","draft_id":"d_d","title":"docs-title","how":"declared"},` +
+		`{"path":"/kb/","draft_id":"d_k","title":"kb-title","how":"declared"}]}`
+	id := appendRaw(t, es, core.EventDraftCreated, payload, []string{"/kb/"}, nil)
+	kc := store.NewKeyCaller(db.Pool, store.WithClock(func() time.Time { return filterNow }))
+	want := map[string][]string{
+		"L1":   {"declared /kb/docs/"},
+		"L3":   {"declared /kb/docs/", "declared /kb/"},
+		"SESS": {"declared /kb/docs/"},
+	}
+	for key, w := range want {
+		c, err := kc.Caller(context.Background(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e, ok := seen(t, a, c)[id]
+		if !ok {
+			t.Errorf("%s: event not delivered", key)
+			continue
+		}
+		got, _ := hintPaths(t, e.Data)
+		if !sameStrings(got, w...) {
+			t.Errorf("%s: active_changes %v, want %v", key, got, w)
+		}
+	}
+}
