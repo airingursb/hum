@@ -112,3 +112,67 @@ func TestSnapshotReclaimedMergeYAML(t *testing.T) {
 	_, err = e.svc.SnapshotToMain(e.ctx, e.admin, "kb", fakeSHA("c4"), core.ImportSource{})
 	wantPrunedAt(t, err, "/kb/.hum/merge.yaml", "legacy/kb@4")
 }
+
+// A stacked draft following the draft below (followStack) whose base, the
+// revision of the draft below it was opened on, was reclaimed: 410 naming
+// that revision.
+func TestFollowStackReclaimedBase(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	ag := e.agent("/kb/")
+	e.commit(ag, put("/kb/api.md", "l1\nl2\nl3\n"))
+	a := e.open(ag, "below")
+	A := a.Draft.ID
+	e.write(ag, A, 0, modify("/kb/api.md", h("l1\nl2\nl3\n"), "L1\nl2\nl3\n"))
+	b := e.stack(ag, A)
+	B := b.Draft.ID
+	e.write(ag, B, 0, modify("/kb/api.md", h("L1\nl2\nl3\n"), "L1\nl2\nL3\n"))
+	e.write(ag, A, 1, modify("/kb/api.md", h("L1\nl2\nl3\n"), "L1\nL2\nl3\n"))
+	e.reclaimAll("L1\nl2\nl3\n")
+	_, err := e.svc.Rebase(e.ctx, ag, core.RebaseRequest{DraftID: B, ExpectedRev: 1})
+	wantPrunedAt(t, err, "/kb/api.md", draftVersion(A, 1))
+}
+
+// The target side of a three-way merge reclaimed: 410 naming main's head.
+func TestMergeReclaimedTarget(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	e.commit(a, put("/kb/x.md", "one\ntwo\nthree\n"))
+	d := e.open(a, "mine")
+	w := e.write(a, d.Draft.ID, 0, modify("/kb/x.md", h("one\ntwo\nthree\n"), "ONE\ntwo\nthree\n"))
+	e.commit(a, modify("/kb/x.md", h("one\ntwo\nthree\n"), "one\ntwo\nTHREE\n"))
+	e.reclaimAll("one\ntwo\nTHREE\n")
+	_, err := e.svc.Merge(e.ctx, a, core.MergeRequest{DraftID: d.Draft.ID, Rev: w.Rev})
+	wantPrunedAt(t, err, "/kb/x.md", "main@2")
+}
+
+// A rebase onto main whose target content was reclaimed: 410 naming the
+// rebase target.
+func TestRebaseReclaimedTarget(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	e.commit(a, put("/kb/x.md", "one\ntwo\nthree\n"))
+	d := e.open(a, "mine")
+	e.write(a, d.Draft.ID, 0, modify("/kb/x.md", h("one\ntwo\nthree\n"), "ONE\ntwo\nthree\n"))
+	e.commit(a, modify("/kb/x.md", h("one\ntwo\nthree\n"), "one\ntwo\nTHREE\n"))
+	e.reclaimAll("one\ntwo\nTHREE\n")
+	_, err := e.svc.Rebase(e.ctx, a, core.RebaseRequest{DraftID: d.Draft.ID, ExpectedRev: 1})
+	wantPrunedAt(t, err, "/kb/x.md", "main@2")
+}
+
+// A rebase whose own draft content was reclaimed (rebase does not archive
+// first, as merge does): 410 naming the draft revision.
+func TestRebaseReclaimedMine(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	e.commit(a, put("/kb/x.md", "one\ntwo\nthree\n"))
+	d := e.open(a, "mine")
+	w := e.write(a, d.Draft.ID, 0, modify("/kb/x.md", h("one\ntwo\nthree\n"), "ONE\ntwo\nthree\n"))
+	e.commit(a, modify("/kb/x.md", h("one\ntwo\nthree\n"), "one\ntwo\nTHREE\n"))
+	e.reclaimAll("ONE\ntwo\nthree\n")
+	_, err := e.svc.Rebase(e.ctx, a, core.RebaseRequest{DraftID: d.Draft.ID, ExpectedRev: 1})
+	wantPrunedAt(t, err, "/kb/x.md", draftVersion(d.Draft.ID, w.Rev))
+}

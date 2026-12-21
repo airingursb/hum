@@ -587,13 +587,11 @@ func (s *Service) archiveOverlay(ctx context.Context, snap core.PolicySnapshot, 
 }
 
 // decisionVersions names the three sides decide reads for draft d merged
-// or rebased onto main@target: its base, the target and its revision.
+// or rebased onto main@target: its base, the target and its revision. Only
+// for drafts on main: a stacked draft cannot merge (STACK_NOT_READY) and is
+// rebased by followStack, which names its sides itself.
 func decisionVersions(d draftRow, target int64) [3]string {
-	base := "main@" + strconv.FormatInt(d.baseSeq, 10)
-	if d.stackedOn != "" {
-		base = draftVersion(d.stackedOn, d.stackedRev)
-	}
-	return [3]string{base, "main@" + strconv.FormatInt(target, 10), draftVersion(d.id, d.rev)}
+	return [3]string{"main@" + strconv.FormatInt(d.baseSeq, 10), "main@" + strconv.FormatInt(target, 10), draftVersion(d.id, d.rev)}
 }
 
 func touchedSince(ctx context.Context, tx q, ids []int64, after, upTo int64) ([]int64, error) {
