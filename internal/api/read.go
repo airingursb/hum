@@ -82,6 +82,14 @@ func (rc *reqCtx) readFile() (int, any, error) {
 		// 8.6: GET /files turns a pruned item into 410 VERSION_PRUNED.
 		return 0, nil, &core.Error{Code: apierr.VersionPruned, Message: f.Path + " at " + f.Pruned.Version + " was pruned by retention", Details: f.Pruned}
 	}
+	if !f.Exists {
+		// 9.7 / openapi getFile: a single read of a missing path is 404
+		// NOT_FOUND (batch reads keep exists:false). Core answers a path
+		// on a concealed level the key may not read with the same
+		// exists:false, so this one reply covers both and says nothing
+		// that tells them apart (13.4, D43).
+		return 0, nil, &core.Error{Code: apierr.NotFound, Message: path + " does not exist at " + versionPinned(res.Version)}
+	}
 	setVersionHeaders(rc.w, res.Version)
 	return http.StatusOK, wireFileResponse{
 		Ref:            versionRef(res.Version),
