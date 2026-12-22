@@ -3,6 +3,7 @@ package pgcore
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"regexp"
 	"slices"
 	"strconv"
@@ -16,12 +17,53 @@ import (
 
 const mainRefID int16 = 1
 
-// fileState is one file in a view; exists=false means absent.
+// fileState is one file in a view. A file has one of three states (8.6,
+// G4): present (exists), pruned (pruned != nil: the version is inside a
+// pruned_ranges row, so the file existed but its interval row was removed by
+// retention), or absent (neither). A pruned file has exists = false, so code
+// that only knows two states treats it as absent; every caller of lineStates
+// either handles pruned or treats it as an invariant break (failIfPruned).
 type fileState struct {
 	exists bool
 	blob   core.Hash
 	mode   core.Mode
 	size   int64
+	pruned *prunedRow
+}
+
+// prunedRow is the pruned_ranges row covering a version, plus the hash and
+// mode the file had at that version, taken from the last changeset_files row
+// at or before it (changesets are never pruned, 8.6). blob is nil only if
+// that row is missing, which the prune job never leaves behind.
+type prunedRow struct {
+	from, to   int64
+	changes    int
+	firstAt    time.Time
+	lastAt     time.Time
+	ruleSetSeq int64
+	blob       *core.Hash
+	mode       core.Mode
+}
+
+// asOf is the state a diff compares: a pruned file counts as present with
+// the hash it had at that version.
+func (f fileState) asOf() fileState {
+	if f.pruned != nil && f.pruned.blob != nil {
+		return fileState{exists: true, blob: *f.pruned.blob, mode: f.pruned.mode, pruned: f.pruned}
+	}
+	return f
+}
+
+// failIfPruned is for callers that only read versions the prune job keeps:
+// the head of a line, and the base of an open draft (6.13 step 2). A pruned
+// state there means the job removed a protected version.
+func failIfPruned(states map[int64]fileState, where string) error {
+	for id, st := range states {
+		if st.pruned != nil {
+			return internal(fmt.Errorf("path %d is pruned at a protected version (%s)", id, where), "read file versions")
+		}
+	}
+	return nil
 }
 
 func (f fileState) blobPtr() *core.Hash {
@@ -425,7 +467,58 @@ func lineStates(ctx context.Context, tx q, refID int16, seq int64, ids []int64) 
 		f.exists, f.blob, f.mode = true, mustHash(blob), core.Mode(mode)
 		out[id] = f
 	}
-	return out, internal(rows.Err(), "read file versions")
+	if err := rows.Err(); err != nil {
+		return nil, internal(err, "read file versions")
+	}
+	rows.Close()
+	var rest []int64
+	for _, id := range ids {
+		if _, ok := out[id]; !ok {
+			rest = append(rest, id)
+		}
+	}
+	if len(rest) == 0 {
+		return out, nil
+	}
+	pr, err := prunedAt(ctx, tx, refID, seq, rest)
+	if err != nil {
+		return nil, err
+	}
+	for id, r := range pr {
+		out[id] = fileState{pruned: r}
+	}
+	return out, nil
+}
+
+// prunedAt is the second lookup of 8.6: for files with no interval row at
+// refID@seq, the pruned_ranges row covering seq (a primary key range probe)
+// and the hash the file had then.
+func prunedAt(ctx context.Context, tx q, refID int16, seq int64, ids []int64) (map[int64]*prunedRow, error) {
+	out := map[int64]*prunedRow{}
+	rows, err := tx.Query(ctx, `SELECT pr.path_id, pr.from_seq, pr.to_seq, pr.change_count, pr.first_at, pr.last_at, pr.rule_set_seq, cf.new_blob, cf.new_mode
+	  FROM pruned_ranges pr
+	  LEFT JOIN LATERAL (SELECT f.new_blob, f.new_mode FROM changeset_files f
+	     WHERE f.path_id = pr.path_id AND f.ref_id = pr.ref_id AND f.seq <= $3 ORDER BY f.seq DESC LIMIT 1) cf ON true
+	 WHERE pr.ref_id = $1 AND pr.path_id = ANY($2) AND pr.from_seq <= $3 AND pr.to_seq > $3`, refID, ids, seq)
+	if err != nil {
+		return nil, internal(err, "read pruned ranges")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var r prunedRow
+		var blob []byte
+		var mode *int16
+		if err := rows.Scan(&id, &r.from, &r.to, &r.changes, &r.firstAt, &r.lastAt, &r.ruleSetSeq, &blob, &mode); err != nil {
+			return nil, internal(err, "scan pruned range")
+		}
+		r.firstAt, r.lastAt, r.blob = r.firstAt.UTC(), r.lastAt.UTC(), toHash(blob)
+		if mode != nil {
+			r.mode = core.Mode(*mode)
+		}
+		out[id] = &r
+	}
+	return out, internal(rows.Err(), "read pruned ranges")
 }
 
 // overlayRow is a draft's change to one path at some revision.

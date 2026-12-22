@@ -217,6 +217,9 @@ func (s *Service) appendImported(ctx context.Context, c core.Caller, req core.Im
 			ids[i] = entries[pathKey(w.path, false)].id
 		}
 		cur, err := lineStates(ctx, tx, *repo.legacyRefID, head, ids)
+		if err == nil {
+			err = failIfPruned(cur, "legacy head")
+		}
 		if err != nil {
 			return err
 		}
@@ -270,6 +273,32 @@ func (s *Service) appendImported(ctx context.Context, c core.Caller, req core.Im
 		  VALUES ($1, $2, $3, $4, 3, $5, $6, $7, $8, 4, $9, $10)`,
 			*repo.legacyRefID, seq, cs.Hash[:], headHash, cs.Message, cs.By.Author, cs.By.AuthorName, cs.By.AuthorEmail, len(files), at); err != nil {
 			return internal(err, "insert changeset")
+		}
+		// The reuse check (reviveBlobs): the blobs were stored with PutBlob
+		// in earlier calls, so the retention job may have marked or reclaimed
+		// them since. Any live copy backs the reference; content gone by now
+		// is BLOB_MISSING, and the importer stores it again.
+		var reused []reuse
+		var rpaths []string
+		for _, x := range ds {
+			if x.out.exists {
+				rpaths = append(rpaths, x.path)
+			}
+		}
+		lvs, err := s.pathLevels(ctx, tx, rpaths)
+		if err != nil {
+			return err
+		}
+		for _, x := range ds {
+			if !x.out.exists {
+				continue
+			}
+			reused = append(reused, reuse{at: blobAt{x.out.blob, lvs[len(reused)]}, anyLevel: true,
+				gone: withDetails(cerrf(apierr.BlobMissing, "content for %s was removed by retention; store it again with PutBlob", x.path),
+					&core.BlobMissingDetails{Missing: []core.UploadProbe{{Path: x.path, SHA256: x.out.blob}}})})
+		}
+		if err := s.reviveBlobs(ctx, tx, reused); err != nil {
+			return err
 		}
 		if err := s.writeLineFiles(ctx, tx, *repo.legacyRefID, head, seq, entries, ds); err != nil {
 			if ce, ok := err.(*core.Error); ok && ce.Code == apierr.CaseCollision {
