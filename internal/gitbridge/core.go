@@ -11,6 +11,7 @@ import (
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/merge"
 )
 
 // Core is what gitbridge needs from core: core.Bridge and core.PolicyReader
@@ -46,7 +47,9 @@ type Config struct {
 	Committer Identity
 	// Credentials for fetch and push (D22). Optional.
 	Credentials CredentialFunc
-	// Matcher decides which retention rule covers a path; default GlobMatcher.
+	// Matcher decides which retention rule covers a path; default
+	// merge.RetentionMatcher, the pattern semantics of .hum/merge.yaml (6.8,
+	// 6.13; #131).
 	Matcher core.RetentionMatcher
 	// Content opens file content for pushing blobs; default reads through
 	// core.Reader.ReadFiles (following DownloadURL for large files).
@@ -72,7 +75,7 @@ func (c *Config) withDefaults() Config {
 		out.WorkDir = os.TempDir()
 	}
 	if out.Matcher == nil {
-		out.Matcher = GlobMatcher{}
+		out.Matcher = merge.RetentionMatcher{}
 	}
 	if out.HTTPClient == nil {
 		out.HTTPClient = http.DefaultClient
@@ -172,13 +175,16 @@ func coreTree(ctx context.Context, cc Core, c core.Caller, version, prefix strin
 					}
 					continue
 				}
-				if e.Pruned {
-					return fmt.Errorf("gitbridge: %s%s pruned at %s", dir, e.Name, version)
-				}
 				p := dir + e.Name
 				rel := strings.TrimPrefix(p, prefix)
+				// Skip first: retention may reclaim a skipped path's history
+				// (6.13), and the export never needs it. A pruned path the
+				// export does need breaks the reclaim invariant.
 				if skip != nil && skip(rel) {
 					continue
+				}
+				if e.Pruned {
+					return fmt.Errorf("gitbridge: %s pruned at %s but not skipped by export", p, version)
 				}
 				files = append(files, item{rel: rel, mode: e.Mode, blob: e.Blob, path: p})
 			}
