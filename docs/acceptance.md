@@ -25,3 +25,12 @@
 | 18 | 周日下午起的改动都经 hum 合入再导出到 GitHub | 第 5、13 条的接口 | 同第 5、13 条 | — |
 | 19 | 几千个平铺目录不变慢：一个目录下 300 个和 3,000 个子目录时，各量几百次「写一个文件并合入」和「列这个大目录」，3,000 个时的 p99 不超过 300 个时的 1.5 倍（建议阈值） | `POST /drafts` → `POST /drafts/{id}/changes` → `POST /drafts/{id}/merge`；`GET /tree?path=<大目录>/` | `path_versions`（`pv_head_dir`、`pv_live_name`，以及新加的 `pv_blob` 写入代价）、`dir_versions`（`dv_head_dir`、`live_children`）、`paths` | `Merger.Merge`、`Reader.ListTree`。造数用 `tools/genrepo/` |
 | 20 | 照知识库仓的写法连续写 30 分钟：几类写入方同时写（高频改写配了保留策略的小 JSON、往追加文件末尾加行、偶尔整篇改文档、少量故意冲突、一部分内容和当前版本完全一样）。核：每个幂等键正好对应一个变更集或一次「无改动」、除故意冲突外没有草稿停在有冲突、追加文件每行都在、版本号连续、`hum audit verify` 通过、内容没变的写入回 `unchanged: true` 且版本号不加 | 第 5 条的接口；`POST /drafts/{id}/merge` 的 `unchanged`；`POST /audit:verify`；`GET /drafts?state=conflicted` | `idempotency_keys`、`changesets`、`drafts.merged_unchanged`、`audit_log.result = 3`（无改动）、`merge_rules`（只追加）、`retention_rules` | `MergeResult.Unchanged`、`StrategyAppend`、`MergeCASAttempts`。造数用 `tools/genrepo/` |
+
+## v0.2 加的行
+
+#119 第 6 节 R9。设计稿 19.7 只有 v0.1 的 20 条，这两条接着编号；e2e 里是 `TestRow21RetentionPrune`、`TestRow22RetentionOffByDefault`，各自起一个 `cmd/humd` 进程（见 [tests/e2e/README.md](../tests/e2e/README.md)）。
+
+| # | 验什么 | 接口 | 表 | 核心层 |
+|---|---|---|---|---|
+| 21 | 开了回收（`HUM_RETENTION=on`，很小的 `HUM_RETENTION_MIN_AGE`、`HUM_RETENTION_GRACE`），一个目录配 `keep_versions: 1`，合入多版后跑一轮：旧版本进 `pruned_ranges`，最新一版能读，没配规则的文件每版都在；`GET /retention` 的 `oldest_kept` 挪到最新一版、回收计数变大；读旧版本回 410 `VERSION_PRUNED`（R3）；`hum retention status` 能看到进度（R7） | `POST /drafts/{id}/merge`（改 `.hum/merge.yaml`）、`GET /retention`、`GET /files?ref=main@N`、`GET /admin/retention` | `retention_queue`、`retention_progress`、`pruned_ranges`、`path_versions`、`blobs.reclaim_after/reclaimed_at`、`leases`（`retention-prune`） | `RetentionJobs.EnqueueRetention`、`PruneBatch`、`ReclaimBlobs`；`Reader.Retention`；`RetentionAdmin.RetentionStatus` |
+| 22 | 不设 `HUM_RETENTION`（默认关，D42），同样的仓一版不删：没有队列、没有 `pruned_ranges`、没有标回收的内容、不拿 `retention-prune` 租约，每版都能按 `main@N` 读 | 同第 21 条 | 同第 21 条 | 同第 21 条 |

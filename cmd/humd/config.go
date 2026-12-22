@@ -61,6 +61,17 @@ import (
 //	                     link-local and other internal addresses (15.4);
 //	                     default refused
 //
+// Retention prune job (6.13, D42):
+//
+//	HUM_RETENTION        on | off (default): run the prune and reclaim loop.
+//	                     Off: no loop, the retention-prune lease is never taken
+//	HUM_RETENTION_MIN_AGE never prune a version replaced less than this ago,
+//	                     a Go duration; default 24h (D26)
+//	HUM_RETENTION_GRACE  interval rows deleted -> object deleted, a Go
+//	                     duration; default 168h (7 days, D26)
+//	HUM_RETENTION_SWEEP_PATHS paths one rule change sweep call reads;
+//	                     default 10000 (D26)
+//
 // Background jobs:
 //
 //	HUM_RECLASSIFY       "on" (default) runs the reclassify job, which copies
@@ -76,7 +87,7 @@ import (
 //
 // Other:
 //
-//	HUM_LOG_LEVEL        debug | info (default) | warn | error
+//	HUM_LOG_LEVEL       debug | info (default) | warn | error
 //	HUM_SHUTDOWN_TIMEOUT how long to drain on SIGTERM, default 20s
 type Config struct {
 	PGDSN      string
@@ -95,6 +106,7 @@ type Config struct {
 	WebhookAllowHTTP     bool
 	WebhookAllowInternal bool
 
+	Retention       RetentionEnv
 	Reclassify      bool          // HUM_RECLASSIFY
 	ReclassifyEvery time.Duration // HUM_RECLASSIFY_INTERVAL
 
@@ -115,6 +127,15 @@ type GitEnv struct {
 	CommitterName, CommitterEmail string
 	Host, Username, Password      string
 	SSHCommand                    string
+}
+
+// RetentionEnv is the retention part of Config. A zero duration or count
+// means "not set": pgcore then uses the D26 initial value.
+type RetentionEnv struct {
+	Enabled    bool
+	MinAge     time.Duration
+	Grace      time.Duration
+	SweepPaths int
 }
 
 // LoadConfig reads Config from getenv. Every problem is reported at once.
@@ -216,6 +237,32 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	// also let webhooks reach loopback, private or metadata addresses.
 	c.WebhookAllowInternal = getenv("HUM_WEBHOOK_ALLOW_INTERNAL") == "true"
 
+	switch v := or(getenv("HUM_RETENTION"), "off"); v {
+	case "on":
+		c.Retention.Enabled = true
+	case "off":
+	default:
+		bad("HUM_RETENTION", "must be on or off")
+	}
+	for _, d := range []struct {
+		name string
+		to   *time.Duration
+	}{{"HUM_RETENTION_MIN_AGE", &c.Retention.MinAge}, {"HUM_RETENTION_GRACE", &c.Retention.Grace}} {
+		if v := getenv(d.name); v != "" {
+			x, err := time.ParseDuration(v)
+			if err != nil || x <= 0 {
+				bad(d.name, "must be a positive duration like 24h")
+			}
+			*d.to = x
+		}
+	}
+	if v := getenv("HUM_RETENTION_SWEEP_PATHS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			bad("HUM_RETENTION_SWEEP_PATHS", "must be a whole number > 0")
+		}
+		c.Retention.SweepPaths = n
+	}
 	switch v := or(getenv("HUM_RECLASSIFY"), "on"); v {
 	case "on":
 	case "off":
