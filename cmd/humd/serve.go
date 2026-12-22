@@ -99,15 +99,7 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	svc, err := pgcore.New(pgcore.Config{
-		Pool: pool, Objects: objects, IDs: ids,
-		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
-		Notifier: feat.notify,
-		Retention: &pgcore.RetentionConfig{
-			Enabled: cfg.Retention.Enabled, MinAge: cfg.Retention.MinAge,
-			Grace: cfg.Retention.Grace, SweepPaths: cfg.Retention.SweepPaths,
-		},
-	})
+	svc, err := newService(cfg, pool, objects, ids, feat.notify)
 	if err != nil {
 		return err
 	}
@@ -132,6 +124,26 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	}
 	srv := api.New(apiCfg)
 	return runServer(ctx, cfg, log, srv.Handler(), objHandler, svc, pool, feat)
+}
+
+// newService is the core service serve runs.
+func newService(cfg Config, pool *pgxpool.Pool, objects core.ObjectStore, ids core.IDs, notify core.Notifier) (*pgcore.Service, error) {
+	return pgcore.New(pgcore.Config{
+		Pool: pool, Objects: objects, IDs: ids,
+		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
+		Notifier:  notify,
+		Retention: retentionConfig(cfg.Retention),
+	})
+}
+
+// retentionConfig is pgcore's view of the HUM_RETENTION_* settings. Every
+// field is passed on, MaxHold included: HoldRetention checks it in pgcore,
+// so a setting dropped here would silently fall back to the default.
+func retentionConfig(r RetentionEnv) *pgcore.RetentionConfig {
+	return &pgcore.RetentionConfig{
+		Enabled: r.Enabled, MinAge: r.MinAge, Grace: r.Grace,
+		SweepPaths: r.SweepPaths, MaxHold: r.MaxHold,
+	}
 }
 
 // backgroundCore is what humd's own background loops call on core.
