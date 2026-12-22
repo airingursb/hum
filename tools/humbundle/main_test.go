@@ -111,19 +111,6 @@ func TestParseUsage(t *testing.T) {
 	}
 }
 
-func TestLikePrefix(t *testing.T) {
-	for in, want := range map[string]string{
-		"/cli/":    "/cli/%",
-		"/a_b/":    `/a\_b/%`,
-		"/100%/":   `/100\%/%`,
-		`/back\x/`: `/back\\x/%`,
-	} {
-		if got := likePrefix(in); got != want {
-			t.Errorf("likePrefix(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 // raiseToLevel2 stores the current content of path at level 2 as well: a
 // second blobs row (sha256, 2) and the object copied to its level 2 key,
 // which the router puts in level 2's backend.
@@ -591,9 +578,10 @@ func TestRunKeyNamesRepo(t *testing.T) {
 	}
 }
 
-// repoLevel: the highest level over every line's interval rows under the
-// prefix (a legacy line counts too), the default without any row, and
-// path_versions is read through its primary key, not scanned.
+// The level humbundle bundles at (store.RepoLevel) on content written by
+// real merges: the highest level over every line's interval rows under the
+// prefix (a legacy line counts too), the default without any row. The
+// query's own cases and its plan are tested in internal/store.
 func TestRepoLevelQuery(t *testing.T) {
 	e := newRunEnv(t)
 	ctx := context.Background()
@@ -602,7 +590,7 @@ func TestRepoLevelQuery(t *testing.T) {
 	pool := e.db.Pool
 	level := func(prefix string) core.Level {
 		t.Helper()
-		l, err := repoLevel(ctx, pool, prefix, 7)
+		l, err := store.RepoLevel(ctx, pool, prefix, 7)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -629,42 +617,5 @@ func TestRepoLevelQuery(t *testing.T) {
 	}
 	if l := level("/q/"); l != 2 {
 		t.Fatalf("/q/ with a level 2 row on another line: level %d", l)
-	}
-
-	tx, err := pool.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // read only
-	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := tx.Query(ctx, "EXPLAIN "+repoLevelSQL, likePrefix("/q/"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var plan []string
-	for rows.Next() {
-		var s string
-		if err := rows.Scan(&s); err != nil {
-			t.Fatal(err)
-		}
-		plan = append(plan, s)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	// The probe of path_versions_pkey must have ref_id, its first column, in
-	// its condition: with path_id alone the whole index is read.
-	p := strings.Join(plan, "\n")
-	probe := false
-	for i, s := range plan {
-		if strings.Contains(s, "using path_versions_pkey") && i+1 < len(plan) &&
-			strings.Contains(plan[i+1], "Index Cond:") && strings.Contains(plan[i+1], "ref_id") && strings.Contains(plan[i+1], "path_id") {
-			probe = true
-		}
-	}
-	if !probe || strings.Contains(p, "Seq Scan on path_versions") {
-		t.Fatalf("path_versions not probed by (ref_id, path_id) on its primary key:\n%s", p)
 	}
 }
