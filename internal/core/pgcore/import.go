@@ -540,7 +540,7 @@ func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string
 			if x.out.exists {
 				b, _, err := s.contentOf(ctx, tx, x.out.blob)
 				if err != nil {
-					return err
+					return reclaimedAt(err, x.path, legacyName+"@"+strconv.FormatInt(legacyHead, 10))
 				}
 				parsed, err := s.parser.Parse(r.prefix, b)
 				if err != nil {
