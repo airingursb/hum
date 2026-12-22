@@ -103,6 +103,10 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 		Pool: pool, Objects: objects, IDs: ids,
 		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
 		Notifier: feat.notify,
+		Retention: &pgcore.RetentionConfig{
+			Enabled: cfg.Retention.Enabled, MinAge: cfg.Retention.MinAge,
+			Grace: cfg.Retention.Grace, SweepPaths: cfg.Retention.SweepPaths,
+		},
 	})
 	if err != nil {
 		return err
@@ -110,6 +114,7 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	if err := feat.addGit(cfg, pool, svc, ids); err != nil {
 		return err
 	}
+	feat.addRetention(cfg, pool, svc, log)
 
 	apiCfg := api.Config{
 		Core: svc, Idem: store.NewIdemStore(pool), Version: version, Logger: log,
