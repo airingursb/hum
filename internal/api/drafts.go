@@ -101,6 +101,9 @@ type changesReq struct {
 }
 
 func (rc *reqCtx) writeChanges() (writeOp, error) {
+	// VERSION_PRUNED here (a touched path or a copy source pruned from the
+	// draft's base view) answers "hum sync <draft>" (versionPrunedNext).
+	rc.ec.draftWrite = true
 	var req changesReq
 	if err := rc.decodeBody(&req); err != nil {
 		return writeOp{}, err
