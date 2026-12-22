@@ -23,7 +23,7 @@ hum 自带建表：部署的人给一个空的 PG 库（或库里一个空 schem
 | 分组 | 表 | 放什么 | 量级（估算） | v0.1 |
 |---|---|---|---|---|
 | 版本线和变更日志 | `refs` | 每条线的头版本号、头哈希、比较并交换用的版本计数、冻结标记 | 几十行 | 建、用（只有 main 和导入的旧历史线） |
-| 版本线和变更日志 | `pointers` | 绿线 `main-green` 指向的主线版本，预留标签 | 几十到几千行 | 不建，v0.2 由迁移 0005 创建（D44） |
+| 版本线和变更日志 | `pointers` | 每个仓的绿线 `main-green` 指向的主线版本，预留标签 | 几十到几千行 | 不建，v0.2 由迁移 0005 创建（D44） |
 | 版本线和变更日志 | `changesets` | 变更集元数据、来源（人、钥匙、会话、模型、工单）、链式哈希 | 每次合入一行 | 建、用 |
 | 版本线和变更日志 | `changeset_files` | 每个变更集改了哪些文件、改前改后的内容哈希、是不是自动合出来的 | 合入次数 × 平均每次改的文件数 | 建、用 |
 | 文件状态 | `paths` | 路径登记（文件和目录），带「折叠大小写后的名字」 | 和主干文件数同量级（百万级） | 建、用 |
@@ -95,18 +95,19 @@ hum 自带建表：部署的人给一个空的 PG 库（或库里一个空 schem
 
 ### pointers：绿线和标签
 
-> v0.1 不建表，开草稿指定 `main-green` 或 `tag/*` 返回 `INVALID_ARGUMENT`（D3、D25）。v0.2 的[迁移 0005](../../migrations/0005_green_line.sql)创建空表。绿线（`kind = 1`）的 `name` 只能是 `main-green`，由后台作业首次推进时插入。`seq` 是主线版本号，`version` 用于比较并交换，`reason` 中的 `attestations` 列出本次推进依据的证据编号。`kind = 2` 预留给 `tag/` 后带名称的标签，v0.2 不写入。
+> v0.1 不建表，开草稿指定 `main-green` 或 `tag/*` 返回 `INVALID_ARGUMENT`（D3、D25）。v0.2 的[迁移 0005](../../migrations/0005_green_line.sql)创建空表。每个仓各有一条绿线（`kind = 1`），`name` 只能是 `main-green`，由后台作业首次推进这个仓时插入。`seq` 是主线版本号，`version` 用于比较并交换，`reason` 中的 `attestations` 列出本次推进依据的证据编号。`kind = 2` 预留给 `tag/` 后带名称的标签，v0.2 不写入。
 
 绿线（`main-green`）指「最近一个通过检查的主线版本」，标签指一个固定版本。它们不是线，自己没有变更集，只是指向某条线的某个版本，所以单独一张表，不塞进 `refs`。
 
 | 字段 | 类型 | 约束 / 默认 | 说明 |
 |---|---|---|---|
-| name | text | 主键 | `main-green`、`tag/v0.1` |
+| repo_id | smallint | 非空，和 name 一起做主键 | 指针属于哪个仓。绿线按仓各算一条（14.2，D44） |
+| name | text | 非空，和 repo_id 一起做主键 | `main-green`、`tag/v0.1` |
 | kind | smallint | 非空 | 1 绿线（只能往前挪），2 标签（建了不能挪） |
 | ref_id | smallint | 非空 | 指向哪条线 |
 | seq | bigint | 非空 | 指向这条线的哪个版本 |
 | version | bigint | 非空，默认 0 | 挪绿线时比较并交换用，防两个后台任务同时挪 |
-| moved_by | text | 非空 | 谁挪的（后台任务名或人） |
+| moved_by | text | 非空 | 谁挪的。绿线只有后台作业 `app:humd` 能挪，管理员也不能手动改（D44） |
 | reason | jsonb | 可空 | 凭哪几条验证证据挪的（attestation_id 列表） |
 | moved_at | timestamptz | 非空 |  |
 
@@ -396,19 +397,20 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 |---|---|---|---|
 | attestation_id | text | 主键 | `at_` + ULID |
 | subject_kind | smallint | 非空 | 1 草稿修订本身（草稿的视图），2 主线的某个版本，3 合并结果（草稿修订合到主线某版之后的样子，需人审和高风险目录用） |
+| repo_id | smallint | 非空 | `watch_prefixes` 全部所在的仓，服务端填。跨仓的上报回 `INVALID_ARGUMENT`。这个仓的绿线只用这个仓的证据（D44） |
 | draft_id, draft_rev | text, int | 可空 | subject_kind 为 1、3 时填 |
 | ref_id | smallint | 非空 |  |
 | base_seq | bigint | 非空 | 1：草稿这个修订的基线版本；2：被检查的主线版本；3：合并时主线的版本 |
 | check_name | text | 非空 | 检查的名字，如 `go-test`、`lint` |
 | watch_prefixes | text[] | 非空 | 这项检查关心哪些路径（推进绿线时用：这些路径之后没变，结论就还成立） |
 | status | smallint | 非空 | 1 通过，2 失败，3 出错（检查本身没跑成），4 跳过 |
-| view_hash | bytea | 可空 | 被检查内容的指纹：watch_prefixes 下所有（路径, 内容哈希）按路径排序后的 sha256；有它就能核对「确实是在这份内容上跑的」 |
+| view_hash | bytea | 可空 | 被检查内容的指纹：watch_prefixes 下每个文件编码成「UTF-8 绝对路径 + `0x00` + 32 字节内容哈希」，按路径字节序拼接后算 sha256（14.6）；有它就能核对「确实是在这份内容上跑的」 |
 | reporter, key_id | text | 非空 | 谁报的；钥匙要有 `attest` 操作 |
 | self_reported | boolean | 非空 | true = agent 在本机自己跑的、交改动时顺手附上的；评审规则可以只认 CI 报的 |
 | url, summary | text | 可空 | 结果链接、一句话结论 |
 | created_at | timestamptz | 非空 |  |
 
-索引：`(draft_id, draft_rev)`；`(check_name, ref_id, base_seq) WHERE subject_kind = 2`（推进绿线，7.10）。CI 在主线某版本上的结果不另建一张表，就是 subject_kind = 2 的证据。
+索引：`(draft_id, draft_rev)`；`(repo_id, check_name, ref_id, base_seq) WHERE subject_kind = 2`（按仓推进绿线，7.10）。CI 在主线某版本上的结果不另建一张表，就是 subject_kind = 2 的证据。
 
 ## 6.7 钥匙、幂等、操作记录、事件
 

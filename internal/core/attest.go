@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"sort"
 	"time"
 )
 
@@ -14,10 +16,17 @@ import (
 // pgcore must implement in full, and a contract that only adds interfaces
 // must not break its build.
 
-// PointerMainGreen is the name of the green line: the newest main version on
-// which every required green check passed (7.10). It is a pointers row, not
-// a line, and only moves forward.
+// PointerMainGreen is the name of a repo's green line: the newest main
+// version on which every required green check of that repo passed (7.10).
+// Every repo has its own (pointers is keyed by repo and name, D44 decision
+// 2): a red check in one repo does not hold back the others. It is a
+// pointers row, not a line, and only moves forward.
 const PointerMainGreen = "main-green"
+
+// GreenVersionPrefix starts the version string naming one repo's green
+// line: "main-green/<repo>" (like "legacy/<repo>"). Plain "main-green" is
+// accepted only where a path names the repo (Reader.ResolveVersion).
+const GreenVersionPrefix = PointerMainGreen + "/"
 
 // HumReviewFile is the repo-relative path of the review config (14.2). In
 // v0.2 only its green_checks section is read, by the green-advance job; the
@@ -58,6 +67,7 @@ const (
 type Attestation struct {
 	ID       string // at_ + ULID
 	Subject  AttestSubject
+	Repo     string // repo every Watch entry lies in; only its green line uses the row
 	DraftID  string // "" for AttestRefSeq
 	DraftRev int    // 0 for AttestRefSeq
 	Ref      string // "main"
@@ -82,17 +92,46 @@ type Attestation struct {
 	Current bool
 }
 
+// ViewFile is one file under a check's Watch: its absolute path and the
+// sha256 of its content.
+type ViewFile struct {
+	Path string
+	Blob Hash
+}
+
+// ViewHashOf is the view_hash of a set of files (14.6, D44 decision 4): the
+// files are sorted by the bytes of their absolute paths; each is encoded as
+// its path in UTF-8, one 0x00 byte and its 32-byte content hash; the
+// encodings are concatenated and hashed with SHA-256. Only files count:
+// directories, and paths absent from the checked content, add nothing. An
+// empty set hashes the empty input. The input slice is not modified.
+func ViewHashOf(files []ViewFile) Hash {
+	sorted := append([]ViewFile(nil), files...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	h := sha256.New()
+	for _, f := range sorted {
+		h.Write([]byte(f.Path))
+		h.Write([]byte{0})
+		h.Write(f.Blob[:])
+	}
+	var out Hash
+	h.Sum(out[:0])
+	return out
+}
+
 // AttestDraftRequest is POST /drafts/{id}/attestations (9.2, 14.8 step 2).
 type AttestDraftRequest struct {
 	DraftID string
 	// Rev is the revision the check ran on. Required: CI may finish after
 	// the draft got a newer revision, and the evidence must stay bound to
 	// what was checked. A revision the draft does not have is NOT_FOUND.
-	Rev      int
-	Check    string
-	Status   AttestStatus
+	Rev    int
+	Check  string
+	Status AttestStatus
+	// Watch entries must all lie in one repo, which becomes the row's
+	// Repo; entries in two repos are INVALID_ARGUMENT {field: watch}.
 	Watch    []string
-	ViewHash *Hash // optional; verified against the revision's view when given
+	ViewHash *Hash // optional; verified against the revision's view when given (ViewHashOf)
 	URL      string
 	Summary  string
 }
@@ -126,12 +165,18 @@ type VersionAttestationsRequest struct {
 // Attestations records and lists verification evidence (14.6).
 //
 // Writes need op attest (OP_FORBIDDEN otherwise) and key paths covering
-// every Watch entry (PATH_FORBIDDEN otherwise); each write is one
-// transaction that inserts the row, one attestation.added event, one audit
-// entry (action attestation.add) and the idempotency record. Created rows
-// are never changed. If ViewHash is given and differs from the hash the
-// server computes over Watch on the subject's content, the write fails with
-// INVALID_ARGUMENT (no new error code, D44) and nothing is stored.
+// every Watch entry (PATH_FORBIDDEN otherwise); all Watch entries must lie
+// in one repo (INVALID_ARGUMENT otherwise), the row's repo. Each write is
+// one transaction that inserts the row, one attestation.added event, one
+// audit entry (action attestation.add) and the idempotency record. Created
+// rows are never changed. If ViewHash is given and differs from ViewHashOf
+// over Watch on the subject's content, the write fails with
+// INVALID_ARGUMENT {field: view_hash} (no new error code, D44) and nothing
+// is stored.
+//
+// Build keys (v0.4, D44 decision 5) are bound to one draft revision when
+// issued: besides op attest and Watch, the write must name that draft and
+// revision (AttestDraft only), else OP_FORBIDDEN.
 type Attestations interface {
 	// AttestDraft records evidence on a draft revision; BaseSeq is copied
 	// from draft_revisions.base_seq of req.Rev. A merged, abandoned or
@@ -163,6 +208,7 @@ const (
 
 // Pointer is one pointers row as shown to callers.
 type Pointer struct {
+	Repo    string // the repo it belongs to
 	Name    string // "main-green"
 	Kind    PointerKind
 	Ref     string // "main"
@@ -175,12 +221,16 @@ type Pointer struct {
 }
 
 // Pointers reads pointers (GET /pointers, op read). There is no write
-// endpoint in v0.2: only GreenJobs moves main-green (D44). Before the first
-// move the list has no main-green, and resolving the version "main-green"
-// (Reader.ResolveVersion, OpenDraft base) is NOT_FOUND with details
-// {kind: "pointer", id: "main-green"}, never a fallback to main (8.1).
+// endpoint: only GreenJobs moves main-green, an admin cannot move it by hand
+// either (D44 decision 6). ListPointers lists one main-green per repo whose
+// green line has moved, ordered by repo; repo != "" keeps only that repo
+// (NOT_FOUND when no such repo). Repos where the key can read no path are
+// left out. Before a repo's first move it has no entry, and resolving its
+// green line (Reader.ResolveVersion, OpenDraft base) is NOT_FOUND with
+// details {kind: "pointer", id: "main-green/<repo>"}, never a fallback to
+// main (8.1).
 type Pointers interface {
-	ListPointers(ctx context.Context, c Caller) ([]Pointer, error)
+	ListPointers(ctx context.Context, c Caller, repo string) ([]Pointer, error)
 }
 
 // GreenCheck is one entry of green_checks in .hum/review.yaml (14.2, 7.10).
@@ -189,7 +239,8 @@ type GreenCheck struct {
 	Watch []string // absolute prefixes under the repo; the validity of a pass is computed on these
 }
 
-// ReviewConfig is the part of /<repo>/.hum/review.yaml v0.2 reads.
+// ReviewConfig is the part of /<repo>/.hum/review.yaml v0.2 reads; it
+// drives that repo's green line only.
 type ReviewConfig struct {
 	GreenChecks []GreenCheck
 }
@@ -209,19 +260,25 @@ type ReviewConfigParser interface {
 // lease "green-advance" for run.Holder; otherwise it rolls back and returns
 // ErrGreenLeaseLost.
 //
-// Rule (7.10, 14.7): required checks are the union of green_checks of every
-// repo at the main head. For each check, a CI pass (status pass,
-// self_reported false) on main@p is valid from p up to the version before
-// the next changeset touching the check's configured Watch; a fail on a
-// version ends validity before it. When the same check has several results
-// on one version, the newest decides. error and skipped results neither
-// extend nor end validity. The new green is the largest version in
-// (current green, main head] inside every check's valid range. When it is
-// newer, the pointers row is updated with CAS on pointers.version (created
-// on the first move), reason lists the attestations relied on, and one
-// ref.green_advanced event and one audit entry (action pointer.move,
-// principal app:humd) are written. With no green check configured the
-// green line does not move.
+// Rule (7.10, 14.7), for every repo on its own (D44 decision 2): the
+// required checks are the green_checks of /<repo>/.hum/review.yaml at the
+// main head, and only that repo's evidence (attestations.repo_id) counts.
+// For each check, a CI pass (status pass, self_reported false) on main@p is
+// valid from p up to the version before the next changeset touching the
+// check's configured Watch; a fail on a version ends validity before it.
+// When the same check has several results on one version, the newest
+// decides, and both rows stay (D44 decision 3). error and skipped results
+// neither extend nor end validity. The repo's new green is the largest
+// version in (its current green, main head] inside every check's valid
+// range. When it is newer, that repo's pointers row is updated with CAS on
+// pointers.version (created on the first move), reason lists the
+// attestations relied on, and one ref.green_advanced event and one audit
+// entry (action pointer.move, principal app:humd) are written per repo
+// moved. A repo with no green check configured has no green line.
+//
+// Order of work (D44 decision 7): the retention job (6.13) must protect the
+// version each repo's main-green points at before this job is switched on,
+// so a version the green line can name is never pruned.
 type GreenJobs interface {
 	AdvanceGreen(ctx context.Context, run GreenRun) (GreenReport, error)
 }
@@ -237,9 +294,16 @@ type GreenRun struct {
 // Nothing changed. Plain sentinel, never reaches the API.
 var ErrGreenLeaseLost = errors.New("core: green-advance lease lost")
 
-// GreenReport says what one AdvanceGreen call did.
+// GreenReport says what one AdvanceGreen call did, one entry per repo with
+// at least one green check, ordered by repo.
 type GreenReport struct {
-	From   int64 // main-green before the call; 0 when it did not exist
+	Repos []GreenRepoReport
+}
+
+// GreenRepoReport is one repo's part of a GreenReport.
+type GreenRepoReport struct {
+	Repo   string
+	From   int64 // the repo's main-green before the call; 0 when it did not exist
 	To     int64 // after the call; equal to From when it did not move
 	Moved  bool
 	Checks int // required checks considered
@@ -253,6 +317,7 @@ type GreenReport struct {
 type AttestationAddedData struct {
 	AttestationID string
 	Subject       AttestSubject
+	Repo          string
 	DraftID       string // "" for AttestRefSeq
 	DraftRev      int
 	Ref           string
@@ -264,8 +329,11 @@ type AttestationAddedData struct {
 	Watch         []string
 }
 
-// RefGreenAdvancedData is the data of ref.green_advanced (14.7, 15.2).
+// RefGreenAdvancedData is the data of ref.green_advanced (14.7, 15.2): one
+// repo's green line moved. The event carries the repo's prefix, so it is
+// delivered like other events of that repo (D38).
 type RefGreenAdvancedData struct {
+	Repo         string
 	Pointer      string // "main-green"
 	Ref          string // "main"
 	FromSeq      int64  // 0 on the first move

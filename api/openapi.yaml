@@ -70,10 +70,12 @@ info:
       D44): CI reports check results with a key holding `attest`, on a draft
       revision (POST /drafts/{id}/attestations) or on `main@N` (POST
       /attestations). Evidence on a draft counts only while its revision is
-      the draft's current one. The green-advance job moves `main-green`
-      (GET /pointers, version `main-green`) forward to the newest main
-      version where every `green_checks` entry of `.hum/review.yaml` has a
-      valid CI pass; a failed version is never reached. Events
+      the draft's current one. Every repo has its own green line: the
+      green-advance job moves that repo's `main-green` (GET /pointers,
+      version `main-green/<repo>`) forward to the newest main version where
+      every `green_checks` entry of the repo's `.hum/review.yaml` has a
+      valid CI pass from that repo's evidence; a failed version is never
+      reached. Events
       `attestation.added`, `ref.green_advanced`.
 
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
@@ -166,14 +168,21 @@ paths:
       operationId: listPointers
       summary: List pointers (the green line)
       description: |
-        v0.2 (6.3, 7.10, 14.7, D44). Named pointers at a version of a line:
-        `main-green`, the newest main version on which every required green
-        check passed. Only the green-advance job moves it, forward only;
-        there is no endpoint to move it. Before its first move the list has
-        no `main-green` and the version `main-green` is NOT_FOUND. Tags
+        v0.2 (6.3, 7.10, 14.7, D44). Named pointers at a version of a line,
+        per repo: each repo's `main-green`, the newest main version on which
+        every required green check of that repo passed. Only the
+        green-advance job moves it, forward only; there is no endpoint to
+        move it, not even for an admin. A repo's `main-green` is listed after
+        its first move; before that the version `main-green/<repo>` is
+        NOT_FOUND. Repos where the key can read no path are left out. Tags
         (`kind: tag`) are later.
       x-hum-ops: [read]
-      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: repo
+          in: query
+          description: Only this repo's pointers (NOT_FOUND when there is no such repo).
+          schema: { type: string, minLength: 1 }
       responses:
         '200':
           description: Pointers.
@@ -182,6 +191,7 @@ paths:
               schema: { $ref: '#/components/schemas/PointerList' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -557,9 +567,11 @@ paths:
       description: |
         Declares the paths the draft will change (checked against the key
         right away) and pins the base. Without `base` the draft starts from the
-        main head; from v0.2 `base: main-green` starts from the green line
-        (NOT_FOUND before it first moves). Whether the default becomes the
-        green line is open (D44). `stacked_on` stacks the draft on
+        main head, also in v0.2 (D44). From v0.2 `base: main-green` starts
+        from the green line of the repo every declared path lies in
+        (INVALID_ARGUMENT when they span repos), `main-green/<repo>` from
+        that repo's (INVALID_ARGUMENT when a declared path is outside it);
+        NOT_FOUND before that green line first moves. `stacked_on` stacks the draft on
         another draft (7.6, at most 4 layers). Returns active-change hints.
       x-hum-ops: [write]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
@@ -1091,8 +1103,9 @@ paths:
         from that revision and sets `self_reported` from the key kind
         (person and session keys true, service and build keys false); the
         request cannot set either. The key needs `attest` and paths covering
-        every `watch` entry. `rev` is required; a revision the draft does
-        not have is NOT_FOUND. Evidence on a revision older than the current
+        every `watch` entry; the entries must all lie in one repo, the
+        evidence's `repo` (INVALID_ARGUMENT otherwise). `rev` is required; a
+        revision the draft does not have is NOT_FOUND. Evidence on a revision older than the current
         one is stored for the record and returned with `current: false`: it
         counts for nothing, as does all evidence once the draft gets a new
         revision (a rebase is a new revision too). A closed draft is
@@ -1170,9 +1183,9 @@ paths:
         v0.2 (14.9, 7.10, D44). A post-merge check result on `main@N`
         (subject `ref_seq`). `version` must be `main@N` with an explicit seq;
         a seq beyond the main head is NOT_FOUND. The key needs `attest` and
-        paths covering every `watch` entry; `self_reported` comes from the
-        key kind, and only CI evidence (`self_reported: false`) can move the
-        green line. A `fail` on main@N keeps the green line from reaching N.
+        paths covering every `watch` entry, all in one repo (INVALID_ARGUMENT
+        otherwise); `self_reported` comes from the key kind, and only CI
+        evidence (`self_reported: false`) can move that repo's green line. A `fail` on main@N keeps the green line from reaching N.
         `view_hash`, when given, must match main@N under `watch`
         (INVALID_ARGUMENT otherwise). Writes one `attestation.added` event.
       x-hum-ops: [attest]
@@ -2262,10 +2275,13 @@ components:
       type: string
       description: |
         `main`, `main@N`, `legacy/<repo>`, `legacy/<repo>@N`, `draft/d_...`,
-        `draft/d_...@rN`, `git:<7-40 hex>`. From v0.2 also `main-green`: the
-        main version the green line points at (it moves; NOT_FOUND before its
-        first move, never a fallback to main; D44). Tags and release lines
-        are rejected (INVALID_ARGUMENT).
+        `draft/d_...@rN`, `git:<7-40 hex>`. From v0.2 also
+        `main-green/<repo>`: the main version that repo's green line points
+        at (it moves; NOT_FOUND before its first move, never a fallback to
+        main; D44). Plain `main-green` means the green line of the repo the
+        request's path lies in, so only calls that carry a path accept it
+        (INVALID_ARGUMENT elsewhere, and when the paths span repos). Tags and
+        release lines are rejected (INVALID_ARGUMENT).
       examples: [main, 'main@1236', 'draft/d_01JFR2K9Q8AB3CD4EF5GH6JK7M@r3', 'git:4b1d2c3']
     LineSpec:
       type: string
@@ -3402,9 +3418,10 @@ components:
       type: string
       pattern: '^sha256:[0-9a-f]{64}$'
       description: |
-        sha256 over the (path, content hash) pairs under `watch`, sorted by
-        path (14.6). The exact byte encoding is fixed in 14.6 by the
-        implementing issue before the server checks it (D44).
+        sha256 of the checked content under `watch` (14.6, D44): for every
+        file, its absolute path in UTF-8, one 0x00 byte and its 32-byte
+        content hash, concatenated in byte order of the paths. A mismatch is
+        INVALID_ARGUMENT with `field: view_hash`.
     AttestDraftRequest:
       type: object
       required: [rev, check, status, watch]
@@ -3438,10 +3455,11 @@ components:
         summary: { type: string, maxLength: 200 }
     Attestation:
       type: object
-      required: [attestation_id, subject, ref, base_seq, check, status, watch, reporter, key_id, self_reported, current, created_at]
+      required: [attestation_id, subject, repo, ref, base_seq, check, status, watch, reporter, key_id, self_reported, current, created_at]
       properties:
         attestation_id: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' }
         subject: { $ref: '#/components/schemas/AttestSubject' }
+        repo: { type: string, description: 'Repo every `watch` entry lies in; only its green line uses this evidence.' }
         draft_id: { oneOf: [{ $ref: '#/components/schemas/DraftId' }, { type: 'null' }] }
         rev: { type: [integer, 'null'] }
         ref: { type: string, examples: [main] }
@@ -3469,8 +3487,9 @@ components:
         attestations: { type: array, items: { $ref: '#/components/schemas/Attestation' } }
     Pointer:
       type: object
-      required: [name, kind, ref, seq, moved_by, attestations, moved_at]
+      required: [repo, name, kind, ref, seq, moved_by, attestations, moved_at]
       properties:
+        repo: { type: string, description: 'The repo the pointer belongs to; every repo has its own main-green.' }
         name: { type: string, examples: [main-green] }
         kind: { type: string, enum: [green, tag], description: 'v0.2 produces green; tag is reserved.' }
         ref: { type: string, examples: [main] }
@@ -3589,10 +3608,11 @@ components:
       description: |
         v0.2 (14.6, D44). One new attestations row. Sent only to keys that
         may read every `watch` entry (D38).
-      required: [attestation_id, subject, ref, base_seq, check, status, self_reported, watch]
+      required: [attestation_id, subject, repo, ref, base_seq, check, status, self_reported, watch]
       properties:
         attestation_id: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' }
         subject: { $ref: '#/components/schemas/AttestSubject' }
+        repo: { type: string }
         draft: { type: [object, 'null'], properties: { id: { type: string }, rev: { type: integer } } }
         ref: { type: string }
         base_seq: { type: integer, format: int64 }
@@ -3603,9 +3623,10 @@ components:
         watch: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
     RefGreenAdvancedData:
       type: object
-      description: v0.2 (7.10, 14.7, D44). The green-advance job moved main-green. Not filtered by path.
-      required: [pointer, ref, from_seq, to_seq, attestations]
+      description: v0.2 (7.10, 14.7, D44). The green-advance job moved one repo's main-green. Delivered like the repo's other events (its prefix, D38).
+      required: [repo, pointer, ref, from_seq, to_seq, attestations]
       properties:
+        repo: { type: string }
         pointer: { type: string, examples: [main-green] }
         ref: { type: string, examples: [main] }
         from_seq: { type: integer, format: int64, description: '0 on the first move.' }

@@ -156,7 +156,7 @@ Idempotency-Key: s_7f3a:12:1
 |---|---|---|
 | 1 | 验钥匙；来源（人、会话、模型、工单、标签）从钥匙上取，请求体里的 `ticket` 只在钥匙没带时才用 | 401 `UNAUTHENTICATED` / `KEY_EXPIRED` |
 | 2 | 声明的范围必须落在钥匙能写的路径里（按当前规则） | 403 `PATH_FORBIDDEN` |
-| 3 | 定基线。没写或写 `main` 取主线头，`main@N` 取指定版本，`stacked_on` 沿用底下草稿的基线（7.6）。v0.2 起，`base: "main-green"` 取开草稿时绿线指向的主线版本（7.10）。绿线尚未推进过就报错，不改用主线头（D3、D44） | v0.1 指定绿线回 400 `INVALID_ARGUMENT`。v0.2 绿线尚不存在、指定版本或底下的草稿不存在回 404 `NOT_FOUND`。底下的草稿已关回 409 `DRAFT_CLOSED` |
+| 3 | 定基线。没写或写 `main` 取主线头，`main@N` 取指定版本，`stacked_on` 沿用底下草稿的基线（7.6）。v0.2 起，`base: "main-green"` 取声明路径所在仓的绿线指向的主线版本（7.10），声明的路径跨仓回 `INVALID_ARGUMENT`；`main-green/<仓>` 取指定仓的绿线。绿线尚未推进过就报错，不改用主线头。省略 `base` 仍取主线头（D3、D44） | v0.1 指定绿线回 400 `INVALID_ARGUMENT`。v0.2 绿线尚不存在、指定版本或底下的草稿不存在回 404 `NOT_FOUND`。底下的草稿已关回 409 `DRAFT_CLOSED` |
 | 4 | 写 `drafts`、`draft_scopes`、操作记录、幂等记录 | — |
 | 5 | 按声明的范围查活跃改动提示（7.9），放进响应 | 查不出来不影响开草稿 |
 
@@ -644,15 +644,16 @@ Idempotency-Key: kb-indexer:wq_88213
 
 | 项 | 做法 |
 |---|---|
-| 必需检查在哪配 | 作业读取主线头上各仓 `.hum/review.yaml` 的 `green_checks`，取所有仓列出的检查的并集。每项检查有名称和关注的路径。没有配置任何检查时，绿线不动 |
+| 必需检查在哪配 | 每个仓各算一条绿线。作业读取主线头上这个仓的 `.hum/review.yaml` 的 `green_checks`，每项检查有名称和关注的路径。没有配置检查的仓没有绿线 |
 | 写入证据 | `POST /drafts/{draft_id}/attestations` 指定受检修订 `rev`，服务端从该修订取基线。`POST /attestations` 指定受检版本 `main@N`。两者都要求 `Idempotency-Key`。钥匙缺少 `attest` 返回 403 `OP_FORBIDDEN`，有任一 `watch` 项超出钥匙范围就返回 403 `PATH_FORBIDDEN` |
 | 写入事务 | 提供了 `view_hash` 就核对受检内容（14.6）。校验通过后，在同一个事务里插入证据、`attestation.added` 事件、`attestation.add` 操作记录和幂等记录 |
-| 哪些结果能推进绿线 | 只看主线版本上的 CI 结果（`subject_kind = 2` 且 `self_reported = false`）。同一版本同一检查有多次结果时取最新一条。`error` 和 `skipped` 既不延长也不截短有效区间 |
+| 哪些结果能推进绿线 | 只看这个仓在主线版本上的 CI 结果（`repo_id` 是这个仓、`subject_kind = 2` 且 `self_reported = false`）。同一版本同一检查有多次结果时取最新一条，记录都保留。`error` 和 `skipped` 既不延长也不截短有效区间 |
 | 通过结果在哪些版本有效 | 从检查通过的版本起，到下次修改该检查配置所列路径的前一版为止。若期间该检查在 `main@N` 判为 `fail`，上次通过的有效区间就截止在 N 的前一版。即使路径没变，N 也不能成为绿线 |
 | 何时计算 | 主线新增证据或变更集后，humd 调用 `AdvanceGreen`。事务开始时先续租 `green-advance`，失去租约就回滚，向作业返回 `ErrGreenLeaseLost` |
-| 怎样推进 | 把各项必需检查的有效区间取交集。在交集里选出比当前绿线新且不超过主线头的最大版本。没有这样的版本就不动。首次推进插入 `pointers` 行，以后按 `version` 比较并交换。事务同时在 `reason` 中记录证据编号，写入 `ref.green_advanced` 事件和 `app:humd` 的 `pointer.move` 操作记录 |
+| 怎样推进 | 每个仓分别把各项必需检查的有效区间取交集。在交集里选出比这个仓当前绿线新且不超过主线头的最大版本。没有这样的版本就不动。首次推进插入这个仓的 `pointers` 行，以后按 `version` 比较并交换。事务同时在 `reason` 中记录证据编号，每推进一个仓写一条 `ref.green_advanced` 事件和 `app:humd` 的 `pointer.move` 操作记录。只有这个作业能推进，管理员也不能手动改 |
+| 和回收的先后 | 推进作业上线之前，6.13 的回收作业要先能保护各仓绿线指向的版本 |
 | 失败了怎么办 | 某项检查在 main@N 失败、上一次通过是 main@M：在 M 和 N 之间、碰了它关心路径的变更集上二分，找出第一个坏的；再按目录配置生成回滚草稿或通知作者的会话（第十四节） |
-| 草稿怎么用绿线 | 开草稿时 `base: "main-green"`；合入时照常对主线头合并（7.4），绿线只是开工的起点 |
+| 草稿怎么用绿线 | 开草稿时 `base: "main-green"`（声明路径所在仓的绿线）或 `main-green/<仓>`；合入时照常对主线头合并（7.4），绿线只是开工的起点 |
 
 > v0.1 不建这两张表（D25），传 `main-green` 返回 400 `INVALID_ARGUMENT`（D3）。v0.2 的[契约草案](../DECISIONS.md#d44-绿线与验证证据v02)只约定证据读写和绿线推进，自动二分与回滚另见 14.9。
 

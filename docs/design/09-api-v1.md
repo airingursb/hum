@@ -55,11 +55,11 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 草稿 | `POST /drafts/{id}/fork` | 从这个草稿的某个修订派生一个平行草稿（想试两种做法时用） | write | 后面 |
 | 草稿 | `POST /drafts/{id}/children` | 开子草稿：子草稿合入时合进父草稿，不进主线 | write | 后面 |
 | 草稿 | `POST /drafts/{id}/fold` | 把子草稿收回父草稿 | write | 后面 |
-| 草稿 | `POST /drafts/{draft_id}/attestations` | 提交 `rev`、`check`、`status`、`watch`。服务端取该修订的基线。修订不存在返回 404 `NOT_FOUND`，草稿已关闭返回 409 `DRAFT_CLOSED` | attest，覆盖全部 `watch` | v0.2（[D44](../DECISIONS.md#d44-绿线与验证证据v02)） |
+| 草稿 | `POST /drafts/{draft_id}/attestations` | 提交 `rev`、`check`、`status`、`watch`，`watch` 全部在同一个仓里。服务端取该修订的基线。修订不存在返回 404 `NOT_FOUND`，草稿已关闭返回 409 `DRAFT_CLOSED` | attest，覆盖全部 `watch` | v0.2（[D44](../DECISIONS.md#d44-绿线与验证证据v02)） |
 | 草稿 | `GET /drafts/{draft_id}/attestations` | 查当前修订的证据。可用 `rev` 指定修订，或用 `all=true` 查全部修订。每条结果带 `current` | read，能读该草稿 | v0.2 |
-| 主线 | `POST /attestations` | 提交 `version`、`check`、`status`、`watch`。`version` 只接受 `main@N`，传 `main` 返回 400 `INVALID_ARGUMENT`，N 超过主线头返回 404 `NOT_FOUND` | attest，覆盖全部 `watch` | v0.2 |
+| 主线 | `POST /attestations` | 提交 `version`、`check`、`status`、`watch`，`watch` 全部在同一个仓里。`version` 只接受 `main@N`，传 `main` 返回 400 `INVALID_ARGUMENT`，N 超过主线头返回 404 `NOT_FOUND` | attest，覆盖全部 `watch` | v0.2 |
 | 主线 | `GET /attestations?version=main@N` | 查指定版本的证据，可按 `check` 过滤。两种证据查询都按时间从新到旧返回 | read，只列能读全 `watch` 的记录 | v0.2 |
-| 读 | `GET /pointers` | 列出 `main-green` 指向的版本、推进者、推进时间和所用的证据编号。首次推进前列表为空 | read | v0.2 |
+| 读 | `GET /pointers` | 每个仓一条：`main-green` 指向的版本、推进者、推进时间和所用的证据编号。仓的绿线首次推进前不列出。可用 `repo` 只查一个仓 | read | v0.2 |
 | 直接写 | `POST /commit` | 后台程序一次请求完成写入：建临时草稿 → 写入 → 按规则自动放行 → 合入 | write + merge，且规则允许免评审 | 后面 |
 | 直接写 | `POST /revert` | 给指定变更集生成回滚草稿 | write | 后面 |
 | 评审 | `POST /drafts/{id}/approvals` | 批准或要求修改，绑定修订号和当时那些文件的内容哈希 | review | 后面 |

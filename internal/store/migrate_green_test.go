@@ -10,8 +10,9 @@ import (
 )
 
 // TestMigrate0005UpDownUp: 0005 adds pointers and attestations with the
-// constraints D44 relies on, its Down refuses while either table has rows,
-// and once both are empty Down puts the schema back exactly as 0004 left it.
+// constraints D44 relies on (one main-green per repo), its Down refuses while
+// either table has rows, and once both are empty Down puts the schema back
+// exactly as 0004 left it.
 func TestMigrate0005UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	db := pgtest.NewEmpty(t)
@@ -42,7 +43,7 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 	up := schemaShape(t, db)
 	for _, want := range []string{
 		"table pointers -- Named pointers",
-		"constraint pointers.pointers_pkey PRIMARY KEY (name)",
+		"constraint pointers.pointers_pkey PRIMARY KEY (repo_id, name)",
 		"index pointers_target CREATE INDEX pointers_target ON",
 		"table attestations -- Verification evidence",
 		"constraint attestations.attestations_pkey PRIMARY KEY (attestation_id)",
@@ -63,41 +64,51 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 		t.Fatalf("pointers rows after up = %d, %v; want 0", n, err)
 	}
 
-	mustExec(`INSERT INTO pointers (name, kind, ref_id, seq, moved_by, reason, moved_at)
-	          VALUES ('main-green', 1, 1, 7, 'app:humd', '{"attestations":["at_1"]}', now())`)
-	mustExec(`INSERT INTO attestations (attestation_id, subject_kind, draft_id, draft_rev, ref_id, base_seq,
+	// Each repo has its own main-green (D44 decision 2).
+	mustExec(`INSERT INTO pointers (repo_id, name, kind, ref_id, seq, moved_by, reason, moved_at)
+	          VALUES (1, 'main-green', 1, 1, 7, 'app:humd', '{"attestations":["at_1"]}', now())`)
+	mustExec(`INSERT INTO pointers (repo_id, name, kind, ref_id, seq, moved_by, reason, moved_at)
+	          VALUES (2, 'main-green', 1, 1, 5, 'app:humd', '{"attestations":["at_2"]}', now())`)
+	if err := exec(`INSERT INTO pointers (repo_id, name, kind, ref_id, seq, moved_by, moved_at)
+	          VALUES (1, 'main-green', 1, 1, 9, 'app:humd', now())`); err == nil || !strings.Contains(err.Error(), "pointers_pkey") {
+		t.Errorf("second main-green in repo 1: %v; want a primary key violation", err)
+	}
+	mustExec(`INSERT INTO attestations (attestation_id, subject_kind, repo_id, draft_id, draft_rev, ref_id, base_seq,
 	          check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
-	          VALUES ('at_1', 1, 'd_1', 2, 1, 7, 'ci:unit', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`)
-	mustExec(`INSERT INTO attestations (attestation_id, subject_kind, ref_id, base_seq,
+	          VALUES ('at_1', 1, 1, 'd_1', 2, 1, 7, 'ci:unit', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`)
+	mustExec(`INSERT INTO attestations (attestation_id, subject_kind, repo_id, ref_id, base_seq,
 	          check_name, watch_prefixes, status, view_hash, reporter, key_id, self_reported, created_at)
-	          VALUES ('at_2', 2, 1, 7, 'ci:unit', '{/hum/}', 2, $1, 'app:ci', 'k_1', false, now())`, make([]byte, 32))
+	          VALUES ('at_2', 2, 1, 1, 7, 'ci:unit', '{/hum/}', 2, $1, 'app:ci', 'k_1', false, now())`, make([]byte, 32))
 
 	for _, bad := range []struct{ what, sql string }{
-		{"green kind with another name", `INSERT INTO pointers (name, kind, ref_id, seq, moved_by, moved_at) VALUES ('green2', 1, 1, 1, 'app:humd', now())`},
-		{"tag without tag/ prefix", `INSERT INTO pointers (name, kind, ref_id, seq, moved_by, moved_at) VALUES ('v1', 2, 1, 1, 'user:a', now())`},
-		{"unknown pointer kind", `INSERT INTO pointers (name, kind, ref_id, seq, moved_by, moved_at) VALUES ('tag/x', 3, 1, 1, 'user:a', now())`},
-		{"pointer at seq 0", `INSERT INTO pointers (name, kind, ref_id, seq, moved_by, moved_at) VALUES ('tag/x', 2, 1, 0, 'user:a', now())`},
-		{"draft evidence without draft", `INSERT INTO attestations (attestation_id, subject_kind, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
-		  VALUES ('at_x', 1, 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
-		{"main evidence with a draft", `INSERT INTO attestations (attestation_id, subject_kind, draft_id, draft_rev, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
-		  VALUES ('at_x', 2, 'd_1', 1, 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
-		{"draft without rev", `INSERT INTO attestations (attestation_id, subject_kind, draft_id, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
-		  VALUES ('at_x', 1, 'd_1', 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
-		{"rev 0", `INSERT INTO attestations (attestation_id, subject_kind, draft_id, draft_rev, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
-		  VALUES ('at_x', 1, 'd_1', 0, 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
-		{"unknown status", `INSERT INTO attestations (attestation_id, subject_kind, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
-		  VALUES ('at_x', 2, 1, 7, 'c', '{/hum/}', 5, 'app:ci', 'k_1', false, now())`},
-		{"unknown subject", `INSERT INTO attestations (attestation_id, subject_kind, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
-		  VALUES ('at_x', 4, 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
-		{"empty check name", `INSERT INTO attestations (attestation_id, subject_kind, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
-		  VALUES ('at_x', 2, 1, 7, '', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
-		{"no watch prefixes", `INSERT INTO attestations (attestation_id, subject_kind, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
-		  VALUES ('at_x', 2, 1, 7, 'c', '{}', 1, 'app:ci', 'k_1', false, now())`},
-		{"short view hash", `INSERT INTO attestations (attestation_id, subject_kind, ref_id, base_seq, check_name, watch_prefixes, status, view_hash, reporter, key_id, self_reported, created_at)
-		  VALUES ('at_x', 2, 1, 7, 'c', '{/hum/}', 1, '\x01'::bytea, 'app:ci', 'k_1', false, now())`},
+		{"green kind with another name", `INSERT INTO pointers (repo_id, name, kind, ref_id, seq, moved_by, moved_at) VALUES (1, 'green2', 1, 1, 1, 'app:humd', now())`},
+		{"tag without tag/ prefix", `INSERT INTO pointers (repo_id, name, kind, ref_id, seq, moved_by, moved_at) VALUES (1, 'v1', 2, 1, 1, 'user:a', now())`},
+		{"unknown pointer kind", `INSERT INTO pointers (repo_id, name, kind, ref_id, seq, moved_by, moved_at) VALUES (1, 'tag/x', 3, 1, 1, 'user:a', now())`},
+		{"pointer at seq 0", `INSERT INTO pointers (repo_id, name, kind, ref_id, seq, moved_by, moved_at) VALUES (1, 'tag/x', 2, 1, 0, 'user:a', now())`},
+		{"draft evidence without draft", `INSERT INTO attestations (attestation_id, subject_kind, repo_id, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
+		  VALUES ('at_x', 1, 1, 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
+		{"main evidence with a draft", `INSERT INTO attestations (attestation_id, subject_kind, repo_id, draft_id, draft_rev, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
+		  VALUES ('at_x', 2, 1, 'd_1', 1, 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
+		{"draft without rev", `INSERT INTO attestations (attestation_id, subject_kind, repo_id, draft_id, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
+		  VALUES ('at_x', 1, 1, 'd_1', 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
+		{"rev 0", `INSERT INTO attestations (attestation_id, subject_kind, repo_id, draft_id, draft_rev, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
+		  VALUES ('at_x', 1, 1, 'd_1', 0, 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
+		{"unknown status", `INSERT INTO attestations (attestation_id, subject_kind, repo_id, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
+		  VALUES ('at_x', 2, 1, 1, 7, 'c', '{/hum/}', 5, 'app:ci', 'k_1', false, now())`},
+		{"unknown subject", `INSERT INTO attestations (attestation_id, subject_kind, repo_id, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
+		  VALUES ('at_x', 4, 1, 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
+		{"empty check name", `INSERT INTO attestations (attestation_id, subject_kind, repo_id, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
+		  VALUES ('at_x', 2, 1, 1, 7, '', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
+		{"no watch prefixes", `INSERT INTO attestations (attestation_id, subject_kind, repo_id, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
+		  VALUES ('at_x', 2, 1, 1, 7, 'c', '{}', 1, 'app:ci', 'k_1', false, now())`},
+		{"pointer without repo", `INSERT INTO pointers (name, kind, ref_id, seq, moved_by, moved_at) VALUES ('main-green', 1, 1, 1, 'app:humd', now())`},
+		{"evidence without repo", `INSERT INTO attestations (attestation_id, subject_kind, ref_id, base_seq, check_name, watch_prefixes, status, reporter, key_id, self_reported, created_at)
+		  VALUES ('at_x', 2, 1, 7, 'c', '{/hum/}', 1, 'app:ci', 'k_1', false, now())`},
+		{"short view hash", `INSERT INTO attestations (attestation_id, subject_kind, repo_id, ref_id, base_seq, check_name, watch_prefixes, status, view_hash, reporter, key_id, self_reported, created_at)
+		  VALUES ('at_x', 2, 1, 1, 7, 'c', '{/hum/}', 1, '\x01'::bytea, 'app:ci', 'k_1', false, now())`},
 	} {
-		if err := exec(bad.sql); err == nil || !strings.Contains(err.Error(), "violates check constraint") {
-			t.Errorf("%s: %v; want a check constraint violation", bad.what, err)
+		if err := exec(bad.sql); err == nil || !(strings.Contains(err.Error(), "violates check constraint") || strings.Contains(err.Error(), "violates not-null constraint")) {
+			t.Errorf("%s: %v; want a check or not-null constraint violation", bad.what, err)
 		}
 	}
 

@@ -133,7 +133,7 @@ var tables = []tableSpec{
 	// Green line and verification evidence (0005, 16.3). main-green is
 	// protected from retention like a draft base, so it must survive a
 	// restore; evidence rows are the record of what was checked.
-	{"pointers", ModeSnapshot, "name"},
+	{"pointers", ModeSnapshot, "repo_id, name"},
 	{"attestations", ModeSnapshot, "attestation_id"},
 }
 
