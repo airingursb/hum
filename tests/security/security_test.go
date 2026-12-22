@@ -234,7 +234,9 @@ func TestNoNamesLeak(t *testing.T) {
 		{"GET", "/api/v1/tree?path=" + q("/kb/") + "&depth=8&ref=" + q("draft/"+e.draftID), nil, "", denied},
 		{"GET", "/api/v1/history?path=" + q("/kb/docs/c.md"), nil, "", ok},
 		{"GET", "/api/v1/history?path=" + q(secretPath), nil, secretPath, denied},
-		{"GET", fmt.Sprintf("/api/v1/changesets/%d", e.secretSq), nil, "", denied},
+		// A changeset with no file the key can read is a 200 HiddenChangeset
+		// (D43 Q5); its keys are checked below.
+		{"GET", fmt.Sprintf("/api/v1/changesets/%d", e.secretSq), nil, "", ok},
 		{"GET", fmt.Sprintf("/api/v1/changesets/%d", e.mixedSq), nil, "", ok},
 		{"GET", "/api/v1/diff?from=" + q("main@0") + "&to=main&prefix=" + q("/kb/"), nil, "", ok},
 		{"GET", "/api/v1/diff?from=" + q("main@0") + "&to=main&prefix=" + q("/kb/") + "&format=unified", nil, "", ok},
@@ -269,6 +271,23 @@ func TestNoNamesLeak(t *testing.T) {
 		}
 		if !bad {
 			t.Logf("%s %s -> %d, no leak", p.method, p.path, r.status)
+		}
+	}
+	// The secret-only changeset is the HiddenChangeset placeholder: only
+	// hidden, ref, seq and created_at.
+	if r := e.do("GET", fmt.Sprintf("/api/v1/changesets/%d", e.secretSq), e.docsKey, nil); r.status == http.StatusOK {
+		var m map[string]any
+		if err := json.Unmarshal(r.body, &m); err != nil {
+			t.Errorf("hidden changeset: %v: %s", err, r.body)
+		} else {
+			for k := range m {
+				if k != "hidden" && k != "ref" && k != "seq" && k != "created_at" {
+					t.Errorf("hidden changeset carries %q: %s", k, r.body)
+				}
+			}
+			if m["hidden"] != true {
+				t.Errorf("changeset of secret files only is not hidden: %s", r.body)
+			}
 		}
 	}
 	// The mixed changeset shows its docs file.
