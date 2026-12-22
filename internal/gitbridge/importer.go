@@ -172,6 +172,7 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 	defer cat.Close()
 
 	im := &importer{ctx: ctx, b: b, c: c, g: g, dir: dir, cat: cat, prefix: repo.Prefix, repo: req.Repo, blobs: map[levelBlob]core.Hash{}}
+	names := im.newNameCheck()
 	start := 0
 	model := NewTree()
 	prevTree := EmptyTreeSHA
@@ -210,6 +211,18 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 	}
 	if hit != nil {
 		return res, policyRefused(hit, repo.Prefix)
+	}
+	// Every name, and every pair of names core would take for one
+	// (CASE_COLLISION), is checked before the first write (EnsureLegacyRef), so a
+	// rejected source leaves nothing behind in core. On a resume the resume
+	// commit's whole tree is checked first: it is the base the next commits
+	// are diffed against.
+	checkFrom := start
+	if req.Resume != nil {
+		checkFrom = start - 1
+	}
+	if err := names.commits(EmptyTreeSHA, chain[checkFrom:]); err != nil {
+		return res, err
 	}
 
 	legacy, err := b.core.EnsureLegacyRef(ctx, c, req.Repo)
