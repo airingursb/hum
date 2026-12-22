@@ -1,6 +1,6 @@
-# tests/e2e：v0.1 验收清单第 1～17 条，v0.2 保密级别第 23～25、27～29 条
+# tests/e2e：v0.1 验收清单第 1～17 条，v0.2 回收第 21、22 条，保密级别第 23～25、27～29 条
 
-设计稿 19.7 的第 1～17 条，一条一个 Go 测试（`TestRow01Deploy` … `TestRow17AuditTamper`），一条命令跑完，每条输出打勾、失败原因或跳过原因。每条用到的接口和表见 [docs/acceptance.md](../../docs/acceptance.md)。第 18 条（自举）靠人看；第 19、20 条（压测）另有命令（issue #32）。第 21、22 条是 v0.2 保留策略回收（#165）。v0.2 加的第 23～25 条（保密级别，#118 第 7 节）见下面「v0.2 保密级别的三条」；第 27～29 条（级别遮蔽探测）见「v0.2 级别遮蔽探测」。
+设计稿 19.7 的第 1～17 条，一条一个 Go 测试（`TestRow01Deploy` … `TestRow17AuditTamper`），一条命令跑完，每条输出打勾、失败原因或跳过原因。每条用到的接口和表见 [docs/acceptance.md](../../docs/acceptance.md)。第 18 条（自举）靠人看；第 19、20 条（压测）另有命令（issue #32）。v0.2 加的第 21、22 条（保留策略回收，#119 R9）见下面「v0.2 回收的两条」。v0.2 加的第 23～25 条（保密级别，#118 第 7 节）见下面「v0.2 保密级别的三条」；第 27～29 条（级别遮蔽探测）见「v0.2 级别遮蔽探测」。
 
 ## 怎么跑
 
@@ -29,9 +29,21 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 | `HUM_TEST_PG_DSN` | 在这个 PG 上建一个新库 `hum_e2e_<随机>`，进程内起 humd（`internal/testserver`），跑完删库 |
 | 都没设 | `run.sh` 用 `scripts/dev-pg.sh` 起临时 PG：端口 `HUM_DEV_PG_PORT`（默认 55441），目录 `HUM_DEV_PG_DIR`（默认 `/tmp/hum-e2e-pg`），跑完停掉；设 `HUM_E2E_KEEP_PG=1` 不停 |
 
-其它变量：`HUM_BIN` 用现成的 `hum` 二进制（默认现编 `./cmd/hum`）；`HUM_E2E_IMPORT_REPO` 给第 3 条换一个本地 git 仓当导入源（要完整历史，比如 hum 自己的克隆；默认在临时目录造一个小仓）；`HUM_E2E_IMPORT_BRANCH` 指定第 3 条导入源的哪个分支（不设就导源仓的默认分支；源仓 HEAD 是游离的，比如 CI 里的检出，没有默认分支，要设这个）；`HUM_E2E_SERVER_LOG=1` 把进程内服务端的日志打到 stderr；`HUM_E2E_LEVELS=required` 是保密级别的严格模式（见下面「严格模式」）；`HUM_E2E_REPORT` 是结果表写到哪个文件（`run.sh` 自己设）。`HUM_E2E_STRICT=1` 时有一条跳过就算整次失败（不然 go test 把跳过当通过，CI 会在没跑的条目上变绿），`HUM_E2E_ALLOW_SKIP` 列可以跳过的条号（逗号分隔，CI 里是 `1,23,24,25,27,28,29`：进程内没有 docker compose，第 1 条由 compose smoke 那个工作流跑；第 23～25、27～29 条在级别实现做完前记缺口 skip，也列在里面，打开 `HUM_E2E_LEVELS=required` 时从 CI 里去掉）。
+其它变量：`HUM_BIN` 用现成的 `hum` 二进制（默认现编 `./cmd/hum`）；`HUM_E2E_IMPORT_REPO` 给第 3 条换一个本地 git 仓当导入源（要完整历史；不设就导仓根下 hum 自己的完整历史，见下文）；`HUM_E2E_IMPORT_BRANCH` 指定第 3 条导入源的哪个分支（不设就导源仓的默认分支；源仓 HEAD 是游离的，比如 CI 里的检出，没有默认分支，要设这个）；`HUM_E2E_SERVER_LOG=1` 把进程内服务端的日志打到 stderr；`HUM_E2E_LEVELS=required` 是保密级别的严格模式（见下面「严格模式」）；`HUM_E2E_REPORT` 是结果表写到哪个文件（`run.sh` 自己设）。`HUM_E2E_STRICT=1` 时有一条跳过就算整次失败（不然 go test 把跳过当通过，CI 会在没跑的条目上变绿），`HUM_E2E_ALLOW_SKIP` 列可以跳过的条号（逗号分隔，CI 里是 `1,23,24,25,27,28,29`：进程内没有 docker compose，第 1 条由 compose smoke 那个工作流跑；第 23～25、27～29 条在级别实现做完前记缺口 skip，也列在里面，打开 `HUM_E2E_LEVELS=required` 时从 CI 里去掉）。
 
-直接 `go test ./tests/e2e/` 也行：不设上面任何一个变量，所有条都跳过，不连库、不编 `hum`。
+第 3 条默认导入仓根下 hum 自己的完整 git 历史（`git rev-parse --is-shallow-repository` 为 `false`）。浅克隆或没有 git 仓时，在临时目录造一个 4 提交的小仓，照样跑完全部检查，但 `note:` 注明退回原因，并记一条缺口「hum 自己的完整历史」，这一条的结果是 partial，不是 ok。显式设置 `HUM_E2E_IMPORT_REPO` 优先于默认选择。CI 的 checkout 用 `fetch-depth: 0`；若 HEAD 是游离的，测试会把当前 HEAD 的全部可达历史拉到临时裸仓的 `e2e-import` 分支，再交给只接受分支名的导入器，无需设置 `HUM_E2E_IMPORT_BRANCH`，源仓不增加分支。
+
+提交核对按 hum 存下来的映射做，不只比导入结果里的计数：首父链提交数等于导入变更集数；之后对源头可达的每个提交调一次 `GET /resolve`，首父提交要 `one_to_one`、`seq` 沿首父链严格递增，旁支提交要 `side_merge`、`seq` 等于合并它的那个首父合并提交的变更集（git 侧用 `git rev-list <其余父> ^<首父>` 独立算）；首父数加旁支数要等于 `git rev-list --count <源提交>`，也等于导入结果里的 `side_commits_mapped`。导入器逐个首父提交从核心重算树哈希，测试保持 `tree_mismatches = 0` 的断言。文件读回经 HTTP 按 `git:<sha>` 读：首个提交全量核；之后每个首父提交只核相对上一个首父提交变了的路径（`git diff-tree -r --name-only -z`），在该提交里已删掉的路径要读成不存在；最后对源头提交全量核 `git:<head>` 和 `main` 两遍。git 那边的内容由一个常驻的 `git cat-file --batch` 供给，路径一律用 `-z` 列、按 NUL 切，非 ASCII 和带空格的文件名不会被转义。结果还记录导入任务用时、文件读回用时与整条用时。
+
+在开发机上验证指定的完整克隆（源仓的 remote 可以是本机裸仓，测试只读取本地历史）：
+
+```sh
+export HUM_TEST_PG_DSN="$(cat ~/.hum-pg-dsn)"
+HUM_E2E_IMPORT_REPO="$HOME/hum" go test -count=1 -v ./tests/e2e/ -run '^TestRow03Import$'
+go test -count=1 ./...
+```
+
+直接 `go test ./tests/e2e/` 也行：不设上面任何一个变量，所有验收条都跳过，不连库、不编 `hum`；源仓选择回归测试仍会运行。
 
 ## 三种结果怎么读
 
@@ -44,6 +56,13 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 `internal/testserver` 把现有的包按 humd 的样子接起来：`store.Open` + `store.Migrate`（新库）→ `store.FSStore`（临时目录，`/_objects/` 下发签名下载）→ `store.ULIDs` → `merge.Merger` → `events.Dispatcher`（核心层提交后叫醒它，`store.Listener` 听 `hum_events` 也叫醒它；推送前按订阅钥匙的路径过滤，`store.KeyAccess`）→ `store.EventsAPI`（`GET /events`、`/webhooks`）→ `gitbridge.Runner` 加 `store.JobStore`（`/imports`、`/exports`，任务存 `bridge_jobs`）→ `pgcore.Service` → `api.Server` 挂在 `httptest.Server` 上，第一把管理员钥匙用 `Bootstrap` 发。它不是 `cmd/humd`（issue #23）。三处只适合测试：webhook 签名密钥明文存（`store.PlainSecrets`，humd 用 `HUM_MASTER_KEY` 的密钥盒）；webhook 地址允许 http；每次一个新库，关的时候删掉。
 
 第 3、13 条的导入导出在服务端跑（`POST /imports`、`POST /exports`），源仓和导出用的裸仓都在本机临时目录，所以对着外部 humd 跑时，那个 humd 要能读写这台机器的这些目录。第 3、13、16 条没有对应的 `hum` 命令时会记一条 `note:`，直接调接口。
+
+## v0.2 回收的两条（第 21、22 条）
+
+回收作业只在 `cmd/humd` 里跑（R6），`internal/testserver` 不跑它，所以这两条各自现编一个 `./cmd/humd`（`HUM_HUMD_BIN` 用现成的），在 `HUM_TEST_PG_DSN` 上建一个自己的库 `hum_e2e_r2x_<随机>`，`humd migrate`、`humd bootstrap` 之后起 `humd serve`，跑完停掉、删库（`DROP DATABASE ... WITH (FORCE)`，要 PostgreSQL 13 及以上）。只设了 `HUM_E2E_URL` 时这两条跳过（外部 humd 改不了它的 `HUM_RETENTION`）。humd 的日志在临时目录的 `humd-r2x-*/humd.log`。
+
+- **21**：先不开回收起 humd，合入 `.hum/merge.yaml`（`state/**` 只留 1 版）后把 `state/s.json` 合 4 版、`docs/a.md`（没规则）合 2 版，核 `GET /retention` 还没回收过。然后带 `HUM_RETENTION=on`、`HUM_RETENTION_MIN_AGE=1ms`、`HUM_RETENTION_GRACE=1ms` 重启 humd（一开始就开回收的话，建仓期间的定时轮次可能先剪掉版本）。回收循环启动时跑一轮、之后每分钟一轮（`core.RetentionTick`，不能配），重启后马上跑一轮，最多等 90 秒。核：`pruned_ranges` 记下丢掉的 3 版；最新一版能读；`GET /retention` 的 `oldest_kept` 挪到最新一版；`docs/a.md` 两版都能读。`GET /retention` 的 `pruned_ranges`/`pruned_changes` 和表里一致算过；还是 0/0 算缺口（这两个数归 R3，`Reader.Retention` 还没查 `pruned_ranges`），不是 0 又对不上算失败。读丢掉的旧版本：回 410 `VERSION_PRUNED` 算过，读出来像文件不存在算缺口（R3 还没合）；读出旧内容算失败。`GET /admin/retention`、`hum retention status` 还没有时算缺口（R7）：路由不存在（404 `no such endpoint`）或回 503 `UNAVAILABLE`（#135 的占位路由，按错误码判断）都算还没有；其它非 200 算失败。
+- **22**：不设 `HUM_RETENTION`（默认关），同样的仓，重启后等 3 秒。核：`pruned_ranges`、`retention_queue` 都是空的，没有 `blobs` 被标回收，`leases` 里没有 `retention-prune`；4 版 `state/s.json` 都能按 `main@N` 读出原内容；`GET /retention` 的 `oldest_kept` 还是第一版、回收计数 0；`GET /admin/retention` 回 200 时要 `enabled=false`；路由不存在或回 503 `UNAVAILABLE` 时不核（R7 还没做），其它非 200 算失败。
 
 ## v0.2 保密级别的三条（第 23～25 条）
 
