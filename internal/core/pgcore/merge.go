@@ -313,6 +313,16 @@ type mergeInput struct {
 type commitMode struct {
 	abandon bool   // on_conflict: abandon
 	message string // the request's message, used for the changeset
+	ticket  string // the request's ticket, used for the changeset when the key has none
+}
+
+// ticket is the merged changeset's ticket: the key's, or for POST /commit
+// the request's when the key has none.
+func (in *mergeInput) ticket(c core.Caller) string {
+	if c.Ticket == "" && in.commit != nil {
+		return in.commit.ticket
+	}
+	return c.Ticket
 }
 
 // reply is what the idempotency record stores for a successful merge.
@@ -793,7 +803,7 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	cs := core.Changeset{Ref: "main", Seq: seq, ParentHash: headHash, Kind: core.ChangesetNormal, Message: in.message,
 		By: core.Provenance{Author: c.Principal, AuthorName: c.AuthorName, AuthorEmail: c.AuthorEmail, ActorKind: c.ActorKind, KeyID: c.KeyID,
-			AgentSession: c.AgentSession, AgentRuntime: c.AgentRuntime, AgentModel: c.AgentModel, Ticket: c.Ticket, Labels: c.Labels},
+			AgentSession: c.AgentSession, AgentRuntime: c.AgentRuntime, AgentModel: c.AgentModel, Ticket: in.ticket(c), Labels: c.Labels},
 		DraftID: in.d.id, DraftRev: in.d.rev, AutoMergedFiles: len(auto), FileCount: len(files), Files: files, CreatedAt: now}
 	cs.Hash = changesetHash(headHash, cs)
 	lost := false
@@ -826,7 +836,7 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 		    auto_merged_files, file_count, created_at)
 		  VALUES (1, $1, $2, $3, 1, $4, $5, $6, $7, NULL, $8, $9, $10, $11, $12, $13, $14::jsonb, $15, $16, $17, $18, $19)`,
 			seq, cs.Hash[:], headHash[:], cs.Message, c.Principal, c.AuthorName, c.AuthorEmail, int16(c.ActorKind), nullStr(c.KeyID),
-			nullStr(c.AgentSession), nullStr(c.AgentRuntime), nullStr(c.AgentModel), nullStr(c.Ticket), labels, in.d.id, in.d.rev,
+			nullStr(c.AgentSession), nullStr(c.AgentRuntime), nullStr(c.AgentModel), nullStr(cs.By.Ticket), labels, in.d.id, in.d.rev,
 			len(auto), len(files), now); err != nil {
 			return internal(err, "insert changeset")
 		}

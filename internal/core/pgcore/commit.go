@@ -157,7 +157,7 @@ func (s *Service) commit(ctx context.Context, c core.Caller, req core.CommitRequ
 	if err := s.point(commitPointOpened); err != nil {
 		return res, err
 	}
-	cm := &commitMode{abandon: req.OnConflict == core.CommitAbandon, message: req.Message}
+	cm := &commitMode{abandon: req.OnConflict == core.CommitAbandon, message: req.Message, ticket: req.Ticket}
 	// The write and merge steps record the key on the revision and the
 	// audit row, but only the merge stores the result (saveIdem).
 	var stepIdem *core.Idempotency

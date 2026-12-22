@@ -178,3 +178,32 @@ func TestCommitSameBodyAfterRecordGone(t *testing.T) {
 		}
 	}
 }
+
+// The changeset carries the request's ticket when the key has none, and
+// the key's ticket when it has one (openapi POST /commit), in the stored
+// row and in what the changeset hash covers.
+func TestCommitTicketOnChangeset(t *testing.T) {
+	for _, tc := range []struct{ name, key, req, want string }{
+		{"key without ticket", "", "HUM-12", "HUM-12"},
+		{"key with ticket", "HUM-9", "HUM-12", "HUM-9"},
+		{"neither", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.repo("kb")
+			a := e.agent("/kb/")
+			a.Ticket = tc.key
+			r, err := e.svc.Commit(e.ctx, a, core.CommitRequest{Message: "kb: register", Ticket: tc.req, Idem: commitIdem(e, "k1"),
+				Changes: []core.Change{put("/kb/a.md", "a\n")}})
+			must(t, err)
+			cs, err := e.svc.Changeset(e.ctx, a, "main", r.Seq)
+			must(t, err)
+			if cs.By.Ticket != tc.want {
+				t.Fatalf("changeset ticket %q, want %q", cs.By.Ticket, tc.want)
+			}
+			if got := changesetHash(cs.ParentHash, cs); got != cs.Hash || got != r.ChangesetHash {
+				t.Fatalf("changeset hash %x does not cover the stored row (%x)", cs.Hash, got)
+			}
+		})
+	}
+}
