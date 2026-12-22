@@ -24,9 +24,11 @@ import (
 // unset, until both are in):
 //   - R3 (Airing): reads of a pruned version answer 410 VERSION_PRUNED.
 //     Before R3 a read of a pruned interval looks like "file absent".
-//   - R4 (Airing): a writer that reuses a blob whose reclaim_after or
-//     reclaimed_at is set locks the blobs rows in hash order, re-puts the
-//     object and clears both columns. ReclaimBlobs locks the rows it deletes
+//   - R4 (Airing; reviveBlobs in reuse.go): a writer that reuses a blob
+//     whose reclaim_after or reclaimed_at is set locks the blobs rows in
+//     (sha256, level) order and, under the lock, makes sure the object is
+//     there (storing it again if it holds the content) before it clears the
+//     columns. ReclaimBlobs locks the rows it deletes
 //     (FOR UPDATE SKIP LOCKED) and re-checks every reference inside that
 //     transaction, so a reference committed before the check always keeps
 //     the content. A writer that reuses the row without R4's lock, and
