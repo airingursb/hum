@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -209,6 +210,52 @@ func requireAdmin(c core.Caller) error {
 		Details: &core.PathForbiddenDetails{Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops}}
 }
 
+// refuseSession refuses an import or export by a session key. Both read the
+// repo through core as the caller, and a session key's reads also hide
+// paths whose policy rule has an agent condition it fails (13.3, DenyAgent).
+// checkCallerLevel rules out hiding by level only; core.Bridge has no way to
+// list the agent rules of a repo, so a hidden file would be left out of an
+// export's commits, or stored by an import and then reported as a tree
+// mismatch. Until the bridge can check that, session keys are refused.
+func refuseSession(c core.Caller) error {
+	if c.Kind != core.KeySession {
+		return nil
+	}
+	return &core.Error{Code: apierr.OpForbidden,
+		Message: "imports and exports are not open to session keys: their reads may hide files by the agent condition of the policy"}
+}
+
+// checkCallerLevel refuses an import or export when the caller's max_level
+// is below the highest level the repo's policy uses: its classification and
+// the level of every rule, or the deployment default level when the repo
+// has no policy. Both read the repo through core as the caller (the export
+// to build its trees, the import to verify them), and reads hide paths
+// under a prefix above the caller's max_level (K-3): an export would leave
+// them out of its commits, an import would store them and then report a
+// tree mismatch. No path of the repo is above that level, so a caller at it
+// sees the whole repo. A caller below the highest level of the level config
+// is fine as long as this repo uses no such level (the default deployment:
+// levels 0/1/2, keys at 1, no policy).
+//
+// That level is LevelOf of /<repo>/.hum/policy.yaml: core.PolicySnapshot
+// defines it as the highest level the repo's current policy file names, and
+// never below what the rules give (D43 Q2). core.Bridge has no listing of a
+// repo's rules, so this is the one question that answers it. The error
+// names only levels and the repo, never a path. what is "import" or
+// "export".
+func checkCallerLevel(ctx context.Context, cc Core, c core.Caller, repo core.Repo, what string) error {
+	need, err := cc.LevelOf(ctx, "/"+repo.Name+"/"+core.HumPolicyFile)
+	if err != nil {
+		return err
+	}
+	if c.MaxLevel < need {
+		return &core.Error{Code: apierr.PathForbidden,
+			Message: fmt.Sprintf("%s refused: caller max_level %d is below %d, the highest level the policy of repo %s uses; "+
+				"the %s reads the repo as the caller and must see every file", what, c.MaxLevel, need, repo.Name, what)}
+	}
+	return nil
+}
+
 // requireRepoScope refuses an import or export unless the caller's paths
 // cover the whole repo root "/<repo>/" (12.12). Both read the repo through
 // core as the caller: a key limited to part of it (say /hum/docs/) would see
@@ -229,6 +276,9 @@ func requireRepoScope(c core.Caller, repo core.Repo) error {
 
 func (r *Runner) create(ctx context.Context, c core.Caller, kind JobKind, repo string, params any, rep IdemReply) (Job, error) {
 	if err := requireAdmin(c); err != nil {
+		return Job{}, err
+	}
+	if err := refuseSession(c); err != nil {
 		return Job{}, err
 	}
 	rp, err := findRepo(ctx, r.bridge.core, c, repo)
