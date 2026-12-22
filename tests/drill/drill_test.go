@@ -979,7 +979,13 @@ func TestRestoreDrill(t *testing.T) {
 		start = time.Now()
 		var total int64
 		for _, repo := range repoNames {
-			res, err := side.h.bridge.Bundle(ctx, side.h.root, objects, gb.BundleRequest{Repo: repo, Key: "drill/" + side.name + "/" + repo + ".bundle"})
+			// Bundles need the level whose storage holds them, and a key
+			// under backup/bundles/l{level}/<repo>/ (#166, #168). The drill
+			// writes every repo at the deployment's default level. The file
+			// name keeps the source and restored bundles apart.
+			level := core.DefaultLevelConfig().Default
+			key := fmt.Sprintf("backup/bundles/l%d/%s/drill-%s.bundle", level, repo, side.name)
+			res, err := side.h.bridge.Bundle(ctx, side.h.root, objects, gb.BundleRequest{Repo: repo, Level: &level, Key: key})
 			if err != nil {
 				rep.step("4 bundle "+side.name, start, false, repo+": "+err.Error())
 				t.Fatalf("bundle %s from %s: %v", repo, side.name, err)
