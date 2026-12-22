@@ -435,12 +435,14 @@ type wireTreeEntry struct {
 	Size     *int64          `json:"size,omitempty"`
 	Children []wireTreeEntry `json:"children,omitempty"`
 	Pruned   bool            `json:"pruned,omitempty"`
+	// Level is sent for every entry: 0 is a real level (public).
+	Level int `json:"level"`
 }
 
 func toTreeEntries(in []core.TreeEntry) []wireTreeEntry {
 	out := make([]wireTreeEntry, 0, len(in))
 	for _, e := range in {
-		w := wireTreeEntry{Name: e.Name, Type: string(e.Type), Pruned: e.Pruned}
+		w := wireTreeEntry{Name: e.Name, Type: string(e.Type), Pruned: e.Pruned, Level: int(e.Level)}
 		if e.Type != core.EntryDir {
 			w.Mode = modeOmit(e.Mode)
 			if !e.Pruned {
@@ -481,6 +483,9 @@ type wireFileResult struct {
 	Truncated   bool                  `json:"truncated,omitempty"`
 	Error       string                `json:"error,omitempty"`
 	Pruned      *wireVersionPrunedDet `json:"pruned,omitempty"`
+	// Level is set when Exists (also when pruned); a missing or concealed
+	// file has none, so the two stay indistinguishable.
+	Level *int `json:"level,omitempty"`
 }
 
 func toFileResult(f core.FileResult, withLines bool) wireFileResult {
@@ -488,6 +493,8 @@ func toFileResult(f core.FileResult, withLines bool) wireFileResult {
 	if !f.Exists {
 		return w
 	}
+	level := int(f.Level)
+	w.Level = &level
 	if f.Pruned != nil {
 		w.Error = "VERSION_PRUNED"
 		p := toVersionPruned(*f.Pruned)
@@ -853,6 +860,7 @@ type wireKey struct {
 	AgentModel    *string           `json:"agent_model"`
 	Ticket        *string           `json:"ticket"`
 	Labels        map[string]string `json:"labels,omitempty"`
+	MaxLevel      int               `json:"max_level"`
 	ExpiresAt     *string           `json:"expires_at"`
 	RevokedAt     *string           `json:"revoked_at"`
 	RevokedReason *string           `json:"revoked_reason"`
@@ -885,6 +893,7 @@ func toKey(k core.KeyInfo) wireKey {
 		AgentModel:    strPtr(k.AgentModel),
 		Ticket:        strPtr(k.Ticket),
 		Labels:        k.Labels,
+		MaxLevel:      int(k.MaxLevel),
 		ExpiresAt:     timePtr(k.ExpiresAt),
 		RevokedAt:     timePtr(k.RevokedAt),
 		RevokedReason: strPtr(k.RevokedReason),
