@@ -223,7 +223,8 @@ func (s *Service) followStack(ctx context.Context, c core.Caller, id string, ide
 			if cr, ok := conf[o.path]; ok && cr.targetState().same(now) {
 				continue
 			}
-			x, err := s.decide(ctx, pathStrategy(repos, rules, o.path), decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: now, mine: o.state()})
+			x, err := s.decide(ctx, pathStrategy(repos, rules, o.path), decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: now, mine: o.state(),
+				versions: [3]string{draftVersion(d.stackedOn, d.stackedRev), against, draftVersion(d.id, d.rev)}})
 			if err != nil {
 				return err
 			}

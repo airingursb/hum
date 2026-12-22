@@ -76,11 +76,11 @@ func normPath(p string, dir bool) (string, error) {
 	return n, nil
 }
 
-var folder = cases.Fold()
-
 // nameFold is NFC(casefold(NFC(name))) (6.2), stored in paths.name_fold.
+// It builds a new Caser per call: cases.Caser may be stateful and must not be
+// shared between goroutines (#128).
 func nameFold(name string) string {
-	return norm.NFC.String(folder.String(norm.NFC.String(name)))
+	return norm.NFC.String(cases.Fold().String(norm.NFC.String(name)))
 }
 
 // baseName is the last segment of a path without a trailing slash.
