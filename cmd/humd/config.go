@@ -89,6 +89,19 @@ import (
 //	HUM_RECLASSIFY_INTERVAL how often an idle instance looks for jobs,
 //	                     default 30s
 //
+// Background jobs:
+//
+//	HUM_RECLASSIFY       "on" (default) runs the reclassify job, which copies
+//	                     history and drafts under a prefix to its new level
+//	                     after a .hum/policy.yaml change (13.4); "off" stops
+//	                     it on this instance. Reads are decided by the new
+//	                     level either way; until the job ran, content is
+//	                     read from its old level and a draft whose content
+//	                     sits only above its path's new level cannot merge.
+//	                     One instance at a time runs it (the reclassify lease).
+//	HUM_RECLASSIFY_INTERVAL how often an idle instance looks for jobs,
+//	                     default 30s
+//
 // Other:
 //
 //	HUM_LOG_LEVEL       debug | info (default) | warn | error
