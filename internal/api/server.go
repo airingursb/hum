@@ -222,6 +222,7 @@ func (s *Server) table() []route {
 	M := []core.Op{core.OpMerge}
 	I := []core.Op{core.OpIssue}
 	A := []core.Op{core.OpAdmin}
+	T := []core.Op{core.OpAttest}
 	return []route{
 		{method: "GET", path: "/refs", ops: R, read: (*reqCtx).listRefs},
 		{method: "GET", path: "/tree", ops: R, read: (*reqCtx).listTree},
@@ -234,6 +235,8 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/active-changes", ops: R, read: (*reqCtx).activeChanges},
 		{method: "GET", path: "/retention", ops: R, read: (*reqCtx).getRetention},
 		{method: "GET", path: "/levels", ops: R, read: (*reqCtx).listLevels},
+		// Green line (D44): placeholder that answers 503 until implemented.
+		{method: "GET", path: "/pointers", ops: R, read: (*reqCtx).greenLineOff},
 
 		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
 		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},
@@ -249,6 +252,13 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/merge", ops: M, write: (*reqCtx).mergeDraft, cost: costMerge},
 		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
 		{method: "POST", path: "/drafts/{draft_id}/restore", ops: W, write: (*reqCtx).restoreDraft},
+
+		// Verification evidence (D44): placeholders that answer 503 until
+		// the handlers land.
+		{method: "POST", path: "/drafts/{draft_id}/attestations", ops: T, write: (*reqCtx).attestationsWriteOff},
+		{method: "GET", path: "/drafts/{draft_id}/attestations", ops: R, read: (*reqCtx).attestationsOff},
+		{method: "POST", path: "/attestations", ops: T, write: (*reqCtx).attestationsWriteOff},
+		{method: "GET", path: "/attestations", ops: R, read: (*reqCtx).attestationsOff},
 
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
