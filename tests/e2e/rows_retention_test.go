@@ -469,15 +469,20 @@ func TestRow21RetentionPrune(t *testing.T) {
 	// Turn retention on: the new process runs a round at start-up; the
 	// wait also covers a tick.
 	h.restart(r, map[string]string{
-		"HUM_RETENTION": "on", "HUM_RETENTION_MIN_AGE": "1ms", "HUM_RETENTION_GRACE": "1ms"})
+		// Grace is humd's floor (1m): a smaller one is refused at start-up.
+		// This row checks the prune step only, not the object deletion the
+		// grace delays.
+		"HUM_RETENTION": "on", "HUM_RETENTION_MIN_AGE": "1ms", "HUM_RETENTION_GRACE": "1m"})
 	const want = retStateVersions - 1
 	pruned := func() (rows, changes int64) {
 		return h.count(r, `SELECT count(*) FROM pruned_ranges`),
 			h.count(r, `SELECT coalesce(sum(change_count), 0) FROM pruned_ranges`)
 	}
+	// The two counts are separate statements, so the prune can commit
+	// between them (rows 0, changes 3): wait until both show it.
 	deadline := time.Now().Add(90 * time.Second)
 	rows, changes := pruned()
-	for changes < want && time.Now().Before(deadline) {
+	for (changes < want || rows < 1) && time.Now().Before(deadline) {
 		time.Sleep(250 * time.Millisecond)
 		rows, changes = pruned()
 	}
@@ -485,7 +490,7 @@ func TestRow21RetentionPrune(t *testing.T) {
 		r.Fatalf("after a retention round: pruned_ranges has %d rows dropping %d versions, want %d versions of %s; humd log: %s",
 			rows, changes, want, rr.state, h.logTail())
 	}
-	r.ok("HUM_RETENTION=on (min age 1ms, grace 1ms): one round after a restart wrote %d pruned_ranges row(s) dropping %d of %d versions of state/s.json", rows, changes, retStateVersions)
+	r.ok("HUM_RETENTION=on (min age 1ms, grace 1m): one round after a restart wrote %d pruned_ranges row(s) dropping %d of %d versions of state/s.json", rows, changes, retStateVersions)
 	if !h.logHas("retention: pruned") {
 		r.note("humd log has no \"retention: pruned\" line (%s)", h.logPath)
 	}

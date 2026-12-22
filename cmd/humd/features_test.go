@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/airingursb/hum/internal/client"
+	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/merge"
 )
 
 // The real server (not internal/testserver) serves the git bridge and
@@ -235,5 +237,22 @@ func writeFile(t *testing.T, path, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The git bridge gets merge.RetentionMatcher, the matcher the prune job and
+// GET /retention use, not its own GlobMatcher default: "docs/**" must not
+// cover a file named docs (#131), or export and prune disagree on it.
+func TestGitBridgeUsesRetentionMatcher(t *testing.T) {
+	m := gitBridgeConfig(Config{}).Matcher
+	if _, ok := m.(merge.RetentionMatcher); !ok {
+		t.Fatalf("bridge matcher %T, want merge.RetentionMatcher", m)
+	}
+	set := core.RetentionRuleSet{Rules: []core.RetentionRule{{Ord: 1, Pattern: "docs/**", KeepVersions: 1}}}
+	if r := m.Match(set, "docs"); r != nil {
+		t.Fatalf("docs/** matched a file named docs: %+v", r)
+	}
+	if r := m.Match(set, "docs/a.md"); r == nil {
+		t.Fatalf("docs/** did not match docs/a.md")
 	}
 }
