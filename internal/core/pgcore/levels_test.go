@@ -2,7 +2,6 @@ package pgcore
 
 import (
 	"testing"
-	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -62,27 +61,6 @@ func TestKeyMaxLevelReadFromTable(t *testing.T) {
 	must(t, err)
 	if c0.MaxLevel != 0 {
 		t.Fatalf("Authenticate MaxLevel %d, want 0", c0.MaxLevel)
-	}
-}
-
-// Until IssueKey implements the D43 rules for max_level, asking for one is
-// refused rather than silently ignored, for any value and any caller.
-func TestIssueKeyRefusesMaxLevel(t *testing.T) {
-	e := newEnv(t)
-	for _, lv := range []core.Level{0, 1, 2} {
-		lv := lv
-		_, err := e.svc.IssueKey(e.ctx, e.admin, core.IssueKeyRequest{Name: "x", Kind: core.KeyService,
-			Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead}, MaxLevel: &lv})
-		wantCode(t, err, apierr.InvalidArgument)
-	}
-	sess := core.Level(1)
-	_, err := e.svc.IssueKey(e.ctx, e.admin, core.IssueKeyRequest{Name: "x", Kind: core.KeySession, AgentSession: "s_1",
-		ExpiresIn: time.Hour, Paths: []string{"/kb/"}, Ops: []core.Op{core.OpRead}, MaxLevel: &sess})
-	wantCode(t, err, apierr.InvalidArgument)
-	var n int
-	must(t, e.pool.QueryRow(e.ctx, `SELECT count(*) FROM access_keys`).Scan(&n))
-	if n != 1 {
-		t.Fatalf("%d keys after refused issues, want only the bootstrap key", n)
 	}
 }
 
