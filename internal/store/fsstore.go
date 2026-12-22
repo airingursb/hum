@@ -141,6 +141,21 @@ func (s *FSStore) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	return f, nil
 }
 
+// GetSized is Get plus the object's length, for LevelRouter's cross-backend
+// Copy.
+func (s *FSStore) GetSized(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	f, err := s.open(ctx, key)
+	if err != nil {
+		return nil, 0, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, 0, fmt.Errorf("store: get %s: %w", key, err)
+	}
+	return f, st.Size(), nil
+}
+
 // GetRange reads [offset, offset+length), cut at the end of the object; an
 // offset at or past the end gives an empty body.
 func (s *FSStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
