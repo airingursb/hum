@@ -34,3 +34,9 @@
 |---|---|---|---|---|
 | 21 | 开了回收（`HUM_RETENTION=on`，很小的 `HUM_RETENTION_MIN_AGE`，`HUM_RETENTION_GRACE` 取 humd 允许的最小值 1m），一个目录配 `keep_versions: 1`，合入多版后跑一轮：旧版本进 `pruned_ranges`，最新一版能读，没配规则的文件每版都在；`GET /retention` 的 `oldest_kept` 挪到最新一版、回收计数变大；读旧版本回 410 `VERSION_PRUNED`（R3）；`hum retention status` 能看到进度（R7） | `POST /drafts/{id}/merge`（改 `.hum/merge.yaml`）、`GET /retention`、`GET /files?ref=main@N`、`GET /admin/retention` | `retention_queue`、`retention_progress`、`pruned_ranges`、`path_versions`、`blobs.reclaim_after/reclaimed_at`、`leases`（`retention-prune`） | `RetentionJobs.EnqueueRetention`、`PruneBatch`、`ReclaimBlobs`；`Reader.Retention`；`RetentionAdmin.RetentionStatus` |
 | 22 | 不设 `HUM_RETENTION`（默认关，D42），同样的仓一版不删：没有队列、没有 `pruned_ranges`、没有标回收的内容、不拿 `retention-prune` 租约，每版都能按 `main@N` 读 | 同第 21 条 | 同第 21 条 | 同第 21 条 |
+
+#85、#181 第 7 节（路线图 20.2「上传 2 GB 文件时 humd 内存峰值不随文件大小涨」）。e2e 里是 `TestRow30UploadMemory`，起自己的 `cmd/humd` 进程。
+
+| # | 验什么 | 接口 | 表 | 核心层 |
+|---|---|---|---|---|
+| 30 | 8、32、96 MiB 三档上传（都在单次 `PUT` 的 100 MB 以内），每档用一个新起的 humd，各传两次，每次走完上传、写进草稿、合入、按下载链接读回并核对哈希；每 10 ms 读一次 humd 的 `VmRSS`，各档峰值减去该进程的空闲基线。最大一档比最小一档多出的峰值不超过 32 MiB。2 GB 那一档要走分片直传，接口和实现（#207 等）做完前记缺口 | `PUT /drafts/{id}/uploads/{sha256}`、`POST /drafts/{id}/changes`、`POST /drafts/{id}:merge`、`GET /files` 和下载链接 | `uploads`、`blobs` | `Upload` 边收边算哈希、直接写对象存储 |
