@@ -185,7 +185,7 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 			// and so are later items naming the same content.
 			m.reclaimed = true
 			metas[blobAt{st.blob, fr.Level}] = m
-			res.Files = append(res.Files, core.FileResult{Path: p, Exists: true, Pruned: reclaimedDetails(p, v.rv)})
+			res.Files = append(res.Files, core.FileResult{Path: p, Exists: true, Level: fr.Level, Pruned: reclaimedDetails(p, v.rv)})
 			continue
 		}
 		if err != nil {
