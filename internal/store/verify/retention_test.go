@@ -85,18 +85,27 @@ func noProblem(t *testing.T, rep verify.Report, kinds ...string) {
 // Well-formed prunes pass every check in both modes: one range on
 // /kb/docs/b.md split in two adjacent rows (to_seq of one = from_seq of the
 // next), one on /kb/docs/deep/c.md ending at its delete (a delete at to_seq
-// is outside the range). The reclaimed b1 and c1 are no longer named by any
-// path_versions row and are not reported (regression: a reclaimed blob with
-// no reference is fine).
+// is outside the range). Each keeps the file's latest version: b.md's live
+// [modify2, now), and c.md's [readd2, now) after it comes back (without
+// that, its pruned [add, delete) would be its latest version). The
+// reclaimed b1 and c1 are no longer named by any path_versions row and are
+// not reported (regression: a reclaimed blob with no reference is fine).
 func TestRetentionWellFormedPasses(t *testing.T) {
 	e := newEnv(t)
 	s := e.history()
+	readd2 := e.commit(add("/kb/docs/deep/c.md", "c2\n"))
 	e.prune("/kb/docs/b.md", s["add"], s["modify2"], 0) // rows below replace this one
 	bID, _, _ := e.fileRow("/kb/docs/b.md")
 	e.exec(`DELETE FROM pruned_ranges WHERE path_id = $1`, bID)
 	e.addRange("/kb/docs/b.md", s["add"], s["chmod"], 1)
 	e.addRange("/kb/docs/b.md", s["chmod"], s["modify2"], 1)
 	e.prune("/kb/docs/deep/c.md", s["add"], s["delete"], 1)
+	cID, _, _ := e.fileRow("/kb/docs/deep/c.md")
+	var n int
+	if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM path_versions
+	  WHERE ref_id = 1 AND path_id = $1 AND from_seq = $2 AND to_seq IS NULL`, cID, readd2).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("want c.md's live interval from %d, got %d (%v)", readd2, n, err)
+	}
 	e.reclaim("b1\n")
 	e.reclaim("c1\n")
 	e.wantCleanEverywhere("main")
@@ -189,6 +198,127 @@ func TestPrunedRangeHasDelete(t *testing.T) {
 		t.Fatalf("detail %q", p.Detail)
 	}
 	noProblem(t, rep, verify.ProblemPrunedCount)
+}
+
+// 2e. A range holds the file's latest version (6.13 step 2 always keeps it).
+// Review of #142: every interval row of b.md deleted, one range
+// [add, head+1) recorded with the right change_count, b1 and b2 reclaimed.
+// Nothing else is wrong (the rebuild does not expect a pruned file, no row
+// names the reclaimed content, the content sample skips reclaimed rows), so
+// before this check `--full` passed with b.md's head content gone.
+func TestPrunedLatestVersionPastHead(t *testing.T) {
+	e := newEnv(t)
+	s := e.history()
+	bID, _, _ := e.fileRow("/kb/docs/b.md")
+	e.exec(`DELETE FROM path_versions WHERE ref_id = 1 AND path_id = $1`, bID)
+	e.addRange("/kb/docs/b.md", s["add"], e.head+1, 3) // add, chmod, modify2
+	e.reclaim("b1\n")
+	e.reclaim("b2\n")
+
+	for _, opts := range []verify.Options{
+		{Full: true, Seed: 5},                           // humverify --full
+		{Full: true, Versions: -1, Seed: 5},             // every version rebuilt
+		{Ref: "main", Full: true, Versions: 1, Seed: 5}, // head only
+	} {
+		rep := e.run(opts)
+		p := wantProblem(t, rep, verify.ProblemPrunedLatest, "main", s["add"], "/kb/docs/b.md")
+		want := fmt.Sprintf("pruned range %d to %d runs past head %d, so it holds the latest version", s["add"], e.head+1, e.head)
+		if p.Detail != want {
+			t.Fatalf("detail %q, want %q", p.Detail, want)
+		}
+		// It is the only problem: the other checks do not see it.
+		for _, c := range rep.Checks {
+			for _, q := range c.Problems {
+				if q.Kind != verify.ProblemPrunedLatest {
+					t.Fatalf("versions=%d: unexpected %s:\n%s", opts.Versions, q.Kind, dump(t, rep))
+				}
+			}
+		}
+	}
+	// Not a whole-table check in sample mode.
+	noProblem(t, e.run(verify.Options{Seed: 5, Checks: []string{verify.CheckTree}}), verify.ProblemPrunedLatest)
+}
+
+// 2e, inside the head: a range ending at or before head_seq with no interval
+// of the file from its to_seq on. c.md is deleted at delete and never added
+// back, so its closed [add, delete) is its latest version and pruning it is
+// reported; once c.md comes back (an interval from a later version) the
+// same range is fine. b.md: pruning [add, modify2) keeps the live
+// [modify2, now); pruning [modify2, head] too (the live row removed, range
+// to head+1) is past the head.
+func TestPrunedLatestVersionClosed(t *testing.T) {
+	e := newEnv(t)
+	s := e.history()
+	e.prune("/kb/docs/deep/c.md", s["add"], s["delete"], 1)
+	rep := e.fullTree()
+	p := wantProblem(t, rep, verify.ProblemPrunedLatest, "main", s["add"], "/kb/docs/deep/c.md")
+	want := fmt.Sprintf("pruned range %d to %d: no interval of the file from %d on, so it holds the latest version", s["add"], s["delete"], s["delete"])
+	if p.Detail != want {
+		t.Fatalf("detail %q, want %q", p.Detail, want)
+	}
+	if n := len(rep.Check(verify.CheckTree).Problems); n != 1 {
+		t.Fatalf("want only that problem, got %d:\n%s", n, dump(t, rep))
+	}
+
+	e.commit(add("/kb/docs/deep/c.md", "c2\n"))
+	wantOK(t, e.fullTree())
+
+	// b.md: the earlier range keeps the live interval and passes.
+	e.prune("/kb/docs/b.md", s["add"], s["modify2"], 2)
+	wantOK(t, e.fullTree())
+}
+
+// 2e, per line: legacy/kb's a.md has a range [1, 2) and its live interval
+// from 2 on that line; main's a.md intervals do not count for legacy. With
+// legacy's live row gone, the range holds legacy's latest version even
+// though main's a.md has an interval from 2 (modify) on.
+func TestPrunedLatestVersionPerLine(t *testing.T) {
+	e := newEnv(t)
+	if s := e.history(); s["modify"] != 2 {
+		t.Fatalf("history: main's a2 interval must start at 2, starts at %d", s["modify"])
+	}
+	if _, err := e.svc.EnsureLegacyRef(e.ctx, e.admin, "kb"); err != nil {
+		t.Fatalf("legacy ref: %v", err)
+	}
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for i, content := range []string{"legacy 1\n", "legacy 2\n"} {
+		info, err := e.svc.PutBlob(e.ctx, 1, int64(len(content)), strings.NewReader(content))
+		if err != nil {
+			t.Fatalf("put blob: %v", err)
+		}
+		op := core.OpAdd
+		if i > 0 {
+			op = core.OpModify
+		}
+		msg := fmt.Sprintf("l%d", i+1)
+		req := core.ImportedChangeset{Repo: "kb", GitSHA: gitSHA(msg), TreeSHA: gitSHA("tree " + msg),
+			AuthorName: "Ann", AuthorEmail: "ann@example.com", AuthorTime: at, CommitterName: "Ann", CommitterEmail: "ann@example.com",
+			CommitterTime: at, RawMessage: []byte(msg + "\n"),
+			Files: []core.ImportedFile{{Path: "/kb/a.md", Op: op, Blob: &info.SHA256, Mode: core.ModeFile}}}
+		if i > 0 {
+			req.Parents = []core.SHA1{gitSHA(fmt.Sprintf("l%d", i))}
+		}
+		if _, err := e.svc.AppendImported(e.ctx, e.admin, req); err != nil {
+			t.Fatalf("import %s: %v", msg, err)
+		}
+	}
+	var legacy int16
+	if err := e.pool.QueryRow(e.ctx, `SELECT ref_id FROM refs WHERE name = 'legacy/kb'`).Scan(&legacy); err != nil {
+		t.Fatalf("legacy ref_id: %v", err)
+	}
+	aID, _, _ := e.fileRow("/kb/a.md")
+	e.exec(`DELETE FROM path_versions WHERE ref_id = $1 AND path_id = $2 AND from_seq = 1 AND to_seq = 2`, legacy, aID)
+	e.addRangeOn(legacy, "/kb/a.md", 1, 2, 1)
+	wantOK(t, e.fullTree())
+
+	// legacy's live a.md row gone (its content is no longer shown there, but
+	// the range is what matters): reported on legacy, nothing on main.
+	e.exec(`DELETE FROM path_versions WHERE ref_id = $1 AND path_id = $2 AND from_seq = 2`, legacy, aID)
+	rep := e.fullTree()
+	wantProblem(t, rep, verify.ProblemPrunedLatest, "legacy/kb", 1, "/kb/a.md")
+	if ps := findProblem(rep, verify.CheckTree, verify.ProblemPrunedLatest, func(p verify.Problem) bool { return p.Chain != "legacy/kb" }); len(ps) != 0 {
+		t.Fatalf("reported off legacy:\n%s", dump(t, rep))
+	}
 }
 
 // 3. Content named by a path_versions row is reclaimed at every level: the
