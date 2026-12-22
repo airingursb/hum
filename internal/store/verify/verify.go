@@ -158,6 +158,11 @@ const (
 	ProblemPrunedDelete   = "pruned_range_has_delete"  // the change log deletes the file inside the range (Full)
 	ProblemPrunedLatest   = "pruned_latest_version"    // a pruned range holds the file's latest version on its line (Full)
 	ProblemBlobReclaimed  = "blob_reclaimed"           // path_versions names a blob whose every blobs row is reclaimed
+	// A draft that still counts (open, or closed within the restore window
+	// + 1 day), or an unexpired upload of one, names a blob whose every
+	// blobs row is reclaimed (Full). Chain is "draft/<id>", Seq the row's
+	// draft revision (0 for an upload); see draftRefsSQL.
+	ProblemBlobReclaimedDraft = "blob_reclaimed_draft_ref"
 )
 
 // Problem is one thing that did not match.

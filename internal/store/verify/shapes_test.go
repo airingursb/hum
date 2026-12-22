@@ -55,6 +55,10 @@ func TestRenamePasses(t *testing.T) {
 
 func gitSHA(s string) core.SHA1 { return sha1.Sum([]byte(s)) }
 
+// testBlobLevel is the level tests store content at: core keeps only
+// level 1 until content is stored per level (#130 K-2).
+const testBlobLevel core.Level = 1
+
 // An imported line (refs.kind 3, changesets.kind 3) written through core's
 // import interface, then the import snapshot onto main (also kind 3).
 func TestImportLinePasses(t *testing.T) {

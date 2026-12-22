@@ -97,12 +97,14 @@ check):
 | `pruned_change_count` | `--full`, every line | `change_count` is not the number of `changeset_files` rows of the file with `seq` in `[from_seq, to_seq)` |
 | `pruned_range_has_delete` | `--full`, every line | the file is deleted (`op = 3`) inside the range; a delete at `to_seq` is fine |
 | `pruned_latest_version` | `--full`, every line | the range holds the file's latest version on its line, which 6.13 step 2 always keeps (open or closed): no `path_versions` row of the same file on the same line has `from_seq >= to_seq`, or `to_seq` is past the line's `head_seq`. A file deleted at `to_seq` and never added back counts: its closed interval up to the delete is its latest version. `detail` gives the range and which of the two it is |
+| `blob_reclaimed_draft_ref` | `--full`, every draft | content still used outside `path_versions` was reclaimed (6.13 step 4), "reclaimed" meaning the same as for `blob_reclaimed`. The users that count are the ones the reclaim job counts: drafts in state 1–4 (open, in review, mergeable, conflicted), and abandoned/expired drafts (6/7) whose `closed_at` is within the 30-day restore window **plus one day** (the job's clock-skew margin); through those drafts, `draft_files.base_blob` / `new_blob`, `draft_file_revs.base_blob` / `new_blob`, `draft_conflicts.base_blob` / `target_blob` / `draft_blob`, and `uploads.sha256` of uploads in state 1–4 whose `expires_at` has not passed. Merged and folded drafts, drafts closed longer ago, voided or expired uploads do not count. `chain` is `draft/<id>`, `seq` the row's draft revision (0 for an upload), `path` the file (empty for an upload); `detail` starts with the table and column (or `uploads.sha256 of <upload_id> (state, expires)`) and gives the draft's state |
 
 The `--full` ones are not limited to `--ref`: their problems name the line in
-`chain` (summary: `kind line@seq path`). `seq` is the offending row's
-`from_seq`, or the delete's version. In the summary line a `blob_reclaimed`
-with a line name shows no hash; the hash is in the problem's `blob` in the
-JSON report.
+`chain` (summary: `kind line@seq path`), or the draft as `draft/<id>` for
+`blob_reclaimed_draft_ref` (summary: `kind draft/<id>@rev path`). `seq` is the
+offending row's `from_seq`, or the delete's version. In the summary line a
+`blob_reclaimed` or `blob_reclaimed_draft_ref` with a line or draft name shows
+no hash; the hash is in the problem's `blob` in the JSON report.
 
 `--full` runs its queries one after another, not in one snapshot. If the
 retention prune or reclaim job runs at the same time, a check can see one
@@ -118,12 +120,6 @@ acting on a retention problem.
 These retention rules (6.13) are not checked; a run can pass with them
 broken:
 
-- **Content still used outside `path_versions` was not reclaimed** (6.13
-  step 4): content named by an open draft, a draft still in its recovery
-  window, or an upload reference that has not expired must not be reclaimed.
-  `blob_reclaimed` only looks at `path_versions`; `draft_files`,
-  `draft_file_revs`, `draft_conflicts` and the upload staging area are not
-  checked yet. To be added.
 - **Content is deleted only after the grace period**: the reclaim clears
   `reclaim_after` when it sets `reclaimed_at`, so afterwards there is nothing
   left to compare the reclaim time against.
@@ -143,7 +139,13 @@ under `--full` scans `blobs` in full (there is no index on
 each one up in `path_versions` through `pv_blob`. On a large database a
 partial index such as
 `CREATE INDEX … ON blobs (sha256) WHERE reclaimed_at IS NOT NULL` would avoid
-that scan; this build does not add one.
+that scan; this build does not add one. `blob_reclaimed_draft_ref` does the
+same `blobs` scan once more, reads every draft in state 1–4 or 6/7 through
+`drafts_expiry` (the `closed_at` window is a filter, so every abandoned or
+expired draft ever is read, one small row each), and reaches `draft_files`,
+`draft_file_revs`, `draft_conflicts` and `uploads` of the drafts that count
+through their `draft_id` keys: the working set of open drafts plus 31 days of
+closed ones, not the tables' history.
 
 ## Levels
 

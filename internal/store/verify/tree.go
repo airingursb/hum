@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path"
 	"sort"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,14 +43,18 @@ type treeCheck struct {
 // path_versions there (retention removed those rows, 6.13); blobs reclaimed
 // by retention keep their blobs row and so are still registered, but a file
 // whose blob has only reclaimed, unpurged rows is blob_reclaimed. With Full it also
-// runs retentionChecks over every line.
+// runs retentionChecks over every line, and draftRefs over every draft that
+// still counts for the reclaim.
 func checkTree(ctx context.Context, pool *pgxpool.Pool, opts Options, c *checker) error {
 	t := &treeCheck{pool: pool, c: c, names: map[int64]string{}, reclaimedSeen: blobPaths{}}
 	if err := t.line(ctx, opts); err != nil {
 		return err
 	}
 	if opts.Full {
-		return t.retention(ctx)
+		if err := t.retention(ctx); err != nil {
+			return err
+		}
+		return t.draftRefs(ctx, time.Now())
 	}
 	return nil
 }
