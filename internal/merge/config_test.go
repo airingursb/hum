@@ -2,6 +2,7 @@ package merge
 
 import (
 	"errors"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -151,6 +152,10 @@ func TestParseValidForms(t *testing.T) {
 			rules: []core.MergeRule{{Pattern: "文档/**", Strategy: core.StrategyText, AllowAutoMerge: true}}},
 		{name: "only keep_days", in: "retention:\n  - paths: [\"logs/**\"]\n    keep_days: 3\n    export: skip\n",
 			ret: []core.RetentionRule{{Ord: 1, Pattern: "logs/**", KeepDays: 3, Export: core.ExportSkip, Line: 2}}},
+		{name: "keep_days at MaxKeepDays", in: "retention:\n  - paths: [a]\n    keep_days: 36500\n",
+			ret: []core.RetentionRule{{Ord: 1, Pattern: "a", KeepDays: MaxKeepDays, Export: core.ExportSkip, Line: 2}}},
+		{name: "keep_versions MaxInt32", in: "retention:\n  - paths: [a]\n    keep_versions: 2147483647\n",
+			ret: []core.RetentionRule{{Ord: 1, Pattern: "a", KeepVersions: math.MaxInt32, Export: core.ExportSkip, Line: 2}}},
 		{name: "ord counts patterns", in: "retention:\n  - paths: [a, b]\n    keep_versions: 1\n  - paths: [c]\n    keep_versions: 2\n",
 			ret: []core.RetentionRule{
 				{Ord: 1, Pattern: "a", KeepVersions: 1, Export: core.ExportSkip, Line: 2},
@@ -219,6 +224,10 @@ func TestParseErrors(t *testing.T) {
 		{"keep_versions quoted", "retention:\n  - paths: [a]\n    keep_versions: \"5\"\n", 3, "retention[0].keep_versions", "bad_value"},
 		{"keep_versions fraction", "retention:\n  - paths: [a]\n    keep_versions: 1.5\n", 3, "retention[0].keep_versions", "bad_value"},
 		{"keep_days too large", "retention:\n  - paths: [a]\n    keep_days: 99999999999\n", 3, "retention[0].keep_days", "bad_value"},
+		{"keep_days above MaxKeepDays", "retention:\n  - paths: [a]\n    keep_days: 36501\n", 3, "retention[0].keep_days", "bad_value"},
+		{"keep_days 200000", "retention:\n  - paths: [a]\n    keep_versions: 1\n    keep_days: 200000\n", 4, "retention[0].keep_days", "bad_value"},
+		{"keep_days MaxInt32", "retention:\n  - paths: [a]\n    keep_days: 2147483647\n", 3, "retention[0].keep_days", "bad_value"},
+		{"keep_versions above MaxInt32", "retention:\n  - paths: [a]\n    keep_versions: 2147483648\n", 3, "retention[0].keep_versions", "bad_value"},
 		{"export other value", "retention:\n  - paths: [a]\n    keep_days: 1\n    export: full\n", 4, "retention[0].export", "bad_value"},
 		{"retention unknown field", "retention:\n  - paths: [a]\n    keep: 3\n", 3, "retention[0].keep", "unknown_field"},
 		{"retention bad pattern", "retention:\n  - paths: [\"a//b\"]\n    keep_days: 1\n", 2, "retention[0].paths[0]", "bad_pattern"},

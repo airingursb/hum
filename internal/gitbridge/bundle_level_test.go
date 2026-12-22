@@ -55,6 +55,37 @@ func TestBundleKeyFormat(t *testing.T) {
 	}
 }
 
+// Bundle checks a key's level with BundleKeyLevel and then leaves the
+// routing to store.LevelRouter, which reads the level with store.KeyLevel:
+// the two must agree on every bundle key, or a bundle checked as level 2
+// could land on the main backend.
+func TestBundleKeyLevelMatchesRouter(t *testing.T) {
+	day := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	for _, key := range []string{
+		gb.BundleKey(0, "kb", day),
+		gb.BundleKey(2, "kb", day),
+		gb.BundleKey(1, "l2", day),
+		gb.LegacyBundleKey("kb", day),
+		gb.LegacyBundleKey("l2", day),
+		"backup/bundles/l32767/kb/x/d.bundle",
+		"backup/bundles/l2/kb/",
+		"backup/bundles/l2",
+		"backup/bundles/l2/",
+		"backup/bundles/lx/kb/d.bundle",
+		"backup/bundles/lunch/a/b",
+		"backup/bundles/l01/kb/d.bundle",
+		"backup/bundles/l32768/kb/d.bundle",
+		"backup/bundles/l1x/kb/d.bundle",
+		"backup/bundles/l-1/kb/d.bundle",
+	} {
+		gl, gok, gerr := gb.BundleKeyLevel(key)
+		sl, sok, serr := store.KeyLevel(key)
+		if gl != sl || gok != sok || (gerr != nil) != (serr != nil) {
+			t.Errorf("%q: gitbridge %d, %v, %v; store %d, %v, %v", key, gl, gok, gerr, sl, sok, serr)
+		}
+	}
+}
+
 // levelDirs is a router like humbundle's with HUM_LEVELS_FILE giving level
 // 2 its own directory (and a prefix): main holds levels 0 and 1.
 type levelDirs struct {
