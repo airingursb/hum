@@ -29,9 +29,21 @@ tests/e2e/run.sh -race              # 进程内的服务端开竞争检测
 | `HUM_TEST_PG_DSN` | 在这个 PG 上建一个新库 `hum_e2e_<随机>`，进程内起 humd（`internal/testserver`），跑完删库 |
 | 都没设 | `run.sh` 用 `scripts/dev-pg.sh` 起临时 PG：端口 `HUM_DEV_PG_PORT`（默认 55441），目录 `HUM_DEV_PG_DIR`（默认 `/tmp/hum-e2e-pg`），跑完停掉；设 `HUM_E2E_KEEP_PG=1` 不停 |
 
-其它变量：`HUM_BIN` 用现成的 `hum` 二进制（默认现编 `./cmd/hum`）；`HUM_E2E_IMPORT_REPO` 给第 3 条换一个本地 git 仓当导入源（要完整历史，比如 hum 自己的克隆；默认在临时目录造一个小仓）；`HUM_E2E_IMPORT_BRANCH` 指定第 3 条导入源的哪个分支（不设就导源仓的默认分支；源仓 HEAD 是游离的，比如 CI 里的检出，没有默认分支，要设这个）；`HUM_E2E_SERVER_LOG=1` 把进程内服务端的日志打到 stderr；`HUM_E2E_LEVELS=required` 是保密级别的严格模式（见下面「严格模式」）；`HUM_E2E_REPORT` 是结果表写到哪个文件（`run.sh` 自己设）。`HUM_E2E_STRICT=1` 时有一条跳过就算整次失败（不然 go test 把跳过当通过，CI 会在没跑的条目上变绿），`HUM_E2E_ALLOW_SKIP` 列可以跳过的条号（逗号分隔，CI 里是 `1,23,24,25,27,28,29`：进程内没有 docker compose，第 1 条由 compose smoke 那个工作流跑；第 23～25、27～29 条在级别实现做完前记缺口 skip，也列在里面，打开 `HUM_E2E_LEVELS=required` 时从 CI 里去掉）。
+其它变量：`HUM_BIN` 用现成的 `hum` 二进制（默认现编 `./cmd/hum`）；`HUM_E2E_IMPORT_REPO` 给第 3 条换一个本地 git 仓当导入源（要完整历史；不设就导仓根下 hum 自己的完整历史，见下文）；`HUM_E2E_IMPORT_BRANCH` 指定第 3 条导入源的哪个分支（不设就导源仓的默认分支；源仓 HEAD 是游离的，比如 CI 里的检出，没有默认分支，要设这个）；`HUM_E2E_SERVER_LOG=1` 把进程内服务端的日志打到 stderr；`HUM_E2E_LEVELS=required` 是保密级别的严格模式（见下面「严格模式」）；`HUM_E2E_REPORT` 是结果表写到哪个文件（`run.sh` 自己设）。`HUM_E2E_STRICT=1` 时有一条跳过就算整次失败（不然 go test 把跳过当通过，CI 会在没跑的条目上变绿），`HUM_E2E_ALLOW_SKIP` 列可以跳过的条号（逗号分隔，CI 里是 `1,23,24,25,27,28,29`：进程内没有 docker compose，第 1 条由 compose smoke 那个工作流跑；第 23～25、27～29 条在级别实现做完前记缺口 skip，也列在里面，打开 `HUM_E2E_LEVELS=required` 时从 CI 里去掉）。
 
-直接 `go test ./tests/e2e/` 也行：不设上面任何一个变量，所有条都跳过，不连库、不编 `hum`。
+第 3 条默认导入仓根下 hum 自己的完整 git 历史（`git rev-parse --is-shallow-repository` 为 `false`）。浅克隆或没有 git 仓时，在临时目录造一个 4 提交的小仓，照样跑完全部检查，但 `note:` 注明退回原因，并记一条缺口「hum 自己的完整历史」，这一条的结果是 partial，不是 ok。显式设置 `HUM_E2E_IMPORT_REPO` 优先于默认选择。CI 的 checkout 用 `fetch-depth: 0`；若 HEAD 是游离的，测试会把当前 HEAD 的全部可达历史拉到临时裸仓的 `e2e-import` 分支，再交给只接受分支名的导入器，无需设置 `HUM_E2E_IMPORT_BRANCH`，源仓不增加分支。
+
+提交核对按 hum 存下来的映射做，不只比导入结果里的计数：首父链提交数等于导入变更集数；之后对源头可达的每个提交调一次 `GET /resolve`，首父提交要 `one_to_one`、`seq` 沿首父链严格递增，旁支提交要 `side_merge`、`seq` 等于合并它的那个首父合并提交的变更集（git 侧用 `git rev-list <其余父> ^<首父>` 独立算）；首父数加旁支数要等于 `git rev-list --count <源提交>`，也等于导入结果里的 `side_commits_mapped`。导入器逐个首父提交从核心重算树哈希，测试保持 `tree_mismatches = 0` 的断言。文件读回经 HTTP 按 `git:<sha>` 读：首个提交全量核；之后每个首父提交只核相对上一个首父提交变了的路径（`git diff-tree -r --name-only -z`），在该提交里已删掉的路径要读成不存在；最后对源头提交全量核 `git:<head>` 和 `main` 两遍。git 那边的内容由一个常驻的 `git cat-file --batch` 供给，路径一律用 `-z` 列、按 NUL 切，非 ASCII 和带空格的文件名不会被转义。结果还记录导入任务用时、文件读回用时与整条用时。
+
+在开发机上验证指定的完整克隆（源仓的 remote 可以是本机裸仓，测试只读取本地历史）：
+
+```sh
+export HUM_TEST_PG_DSN="$(cat ~/.hum-pg-dsn)"
+HUM_E2E_IMPORT_REPO="$HOME/hum" go test -count=1 -v ./tests/e2e/ -run '^TestRow03Import$'
+go test -count=1 ./...
+```
+
+直接 `go test ./tests/e2e/` 也行：不设上面任何一个变量，所有验收条都跳过，不连库、不编 `hum`；源仓选择回归测试仍会运行。
 
 ## 三种结果怎么读
 
