@@ -9,11 +9,12 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-// TestMigrate0005UpDownUp: 0005 adds pointers and attestations with the
+// TestMigrate0006UpDownUp: 0006 adds pointers and attestations with the
 // constraints D44 relies on (one main-green per repo), its Down refuses while
 // either table has rows, and once both are empty Down puts the schema back
-// exactly as 0004 left it.
-func TestMigrate0005UpDownUp(t *testing.T) {
+// exactly as it was before. The test migrates to 5 first: that is 0004
+// while #203 (POST /commit, 0005) is not merged, 5 after: it holds either way.
+func TestMigrate0006UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	db := pgtest.NewEmpty(t)
 	exec := func(sql string, args ...any) error {
@@ -28,17 +29,17 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 		}
 	}
 
-	if err := store.MigrateUpTo(ctx, db.Pool, 4); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 5); err != nil {
 		t.Fatal(err)
 	}
 	before := schemaShape(t, db)
 	for _, tbl := range []string{"pointers", "attestations"} {
 		if hasLine(before, "table "+tbl+" ") {
-			t.Fatalf("%s exists before 0005", tbl)
+			t.Fatalf("%s exists before 0006", tbl)
 		}
 	}
-	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 5 {
-		t.Fatalf("up = %d, %v; want 5", v, err)
+	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 6 {
+		t.Fatalf("up = %d, %v; want 6", v, err)
 	}
 	up := schemaShape(t, db)
 	for _, want := range []string{
@@ -126,21 +127,21 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 		}
 	}
 
-	// Down refuses while either table has rows, and leaves the schema at 0005.
+	// Down refuses while either table has rows, and leaves the schema at 0006.
 	for _, tbl := range []string{"attestations", "pointers"} {
-		if err := store.MigrateDown(ctx, db.Pool, 4); err == nil || !strings.Contains(err.Error(), "0005 down refused") {
+		if err := store.MigrateDown(ctx, db.Pool, 5); err == nil || !strings.Contains(err.Error(), "0006 down refused") {
 			t.Fatalf("down with %s rows: %v; want refused", tbl, err)
 		}
 		sameShape(t, "after refused down", up, schemaShape(t, db))
 		mustExec(`DELETE FROM ` + tbl)
 	}
 
-	if err := store.MigrateDown(ctx, db.Pool, 4); err != nil {
+	if err := store.MigrateDown(ctx, db.Pool, 5); err != nil {
 		t.Fatal(err)
 	}
 	sameShape(t, "after down", before, schemaShape(t, db))
 
-	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 5 {
+	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 6 {
 		t.Fatalf("up again = %d, %v", v, err)
 	}
 	sameShape(t, "after up again", up, schemaShape(t, db))

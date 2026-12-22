@@ -1,4 +1,4 @@
--- hum migration 0005: green line and verification evidence (6.3, 6.6, 7.10,
+-- hum migration 0006: green line and verification evidence (6.3, 6.6, 7.10,
 -- 14.6, 14.7, 20 v0.2; DECISIONS D44).
 --
 -- 0001 left both tables out (D25). This migration adds them with the
@@ -99,13 +99,13 @@ CREATE INDEX att_ref   ON attestations (repo_id, check_name, ref_id, base_seq) W
 
 -- +goose Down
 -- Refused once any main-green has moved or any evidence exists: code before
--- 0005 rejects main-green, so drafts based on it would lose the meaning of
+-- 0006 rejects main-green, so drafts based on it would lose the meaning of
 -- their base, and the evidence would be lost with the table.
 -- +goose StatementBegin
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pointers) OR EXISTS (SELECT 1 FROM attestations) THEN
-    RAISE EXCEPTION 'migration 0005 down refused: pointers or attestations has rows; export them first and empty both tables to roll back';
+    RAISE EXCEPTION 'migration 0006 down refused: pointers or attestations has rows; export them first and empty both tables to roll back';
   END IF;
 END
 $$;

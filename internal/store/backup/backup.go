@@ -130,7 +130,7 @@ var tables = []tableSpec{
 	{"policy_head", ModeSnapshot, "one"},
 	{"levels_used", ModeSnapshot, "level"},
 	{"reclassify_jobs", ModeSnapshot, "job_id"},
-	// Green line and verification evidence (0005, 16.3). main-green is
+	// Green line and verification evidence (0006, 16.3). main-green is
 	// protected from retention like a draft base, so it must survive a
 	// restore; evidence rows are the record of what was checked.
 	{"pointers", ModeSnapshot, "repo_id, name"},
