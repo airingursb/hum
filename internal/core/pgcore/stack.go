@@ -81,11 +81,19 @@ func (s *Service) draftViewAt(ctx context.Context, tx q, rv core.ResolvedVersion
 
 // belowStates is what a draft's new rows are based on: the view of the
 // draft below for a stacked draft, else the line at the draft's base.
+// It is only called for live drafts, whose bases the prune job keeps.
 func (s *Service) belowStates(ctx context.Context, tx q, v *view, d draftRow, ids []int64) (map[int64]fileState, error) {
+	var out map[int64]fileState
+	var err error
 	if v.below != nil {
-		return v.below.states(ctx, tx, ids)
+		out, err = v.below.states(ctx, tx, ids)
+	} else {
+		out, err = lineStates(ctx, tx, d.refID, d.baseSeq, ids)
 	}
-	return lineStates(ctx, tx, d.refID, d.baseSeq, ids)
+	if err != nil {
+		return nil, err
+	}
+	return out, failIfPruned(out, "draft base")
 }
 
 // stackDepth counts the layers of d (1 = based on the line).
@@ -176,6 +184,9 @@ func (s *Service) followStack(ctx context.Context, c core.Caller, id string, ide
 			ids = append(ids, o.pathID)
 		}
 		cur, err := below.states(ctx, tx, ids)
+		if err == nil {
+			err = failIfPruned(cur, "draft below")
+		}
 		if err != nil {
 			return err
 		}
@@ -203,6 +214,7 @@ func (s *Service) followStack(ctx context.Context, c core.Caller, id string, ide
 		cids, modes := map[string]int64{}, map[string]core.Mode{}
 		var rows []overlayRow
 		var drops []bool
+		var decided []decision
 		for _, o := range own {
 			now := cur[o.pathID]
 			if now.same(o.baseState()) {
@@ -215,6 +227,7 @@ func (s *Service) followStack(ctx context.Context, c core.Caller, id string, ide
 			if err != nil {
 				return err
 			}
+			decided = append(decided, x)
 			clear = append(clear, o.pathID)
 			fr.paths = append(fr.paths, o.path)
 			if x.conflict != nil {
@@ -242,6 +255,12 @@ func (s *Service) followStack(ctx context.Context, c core.Caller, id string, ide
 		}
 		if len(rows) == 0 {
 			rev = d.rev
+		}
+		// Three-way results decide archived (on the pool, while this holds
+		// the stacked draft's row: no holder of a blobs row lock waits on a
+		// draft row it does not already hold, so that cannot deadlock).
+		if err := s.reviveBlobs(ctx, tx, mergedReuses(decided)); err != nil {
+			return err
 		}
 		for i, n := range rows {
 			if err := putDraftFile(ctx, tx, d.id, n, drops[i]); err != nil {
@@ -420,6 +439,9 @@ func (s *Service) unstackGone(ctx context.Context, tx pgx.Tx, st *txState, c cor
 	}
 	sort.Strings(reverted)
 	target, err := lineStates(ctx, tx, d.refID, head, ids)
+	if err == nil {
+		err = failIfPruned(target, "line head")
+	}
 	if err != nil {
 		return err
 	}
