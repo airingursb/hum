@@ -69,6 +69,14 @@ func TestMergerTrivial(t *testing.T) {
 	}
 }
 
+func TestMergerUnknownStrategy(t *testing.T) {
+	for _, sides := range [][3]string{{"a\n", "a\n", "b\n"}, {"a\n", "b\n", "c\n"}} {
+		if _, _, _, err := (Merger{}).Merge3(core.Strategy(99), []byte(sides[0]), []byte(sides[1]), []byte(sides[2])); err == nil {
+			t.Fatalf("%q: unknown strategy accepted", sides)
+		}
+	}
+}
+
 func TestMergerText(t *testing.T) {
 	out, ok, _ := m3(t, core.StrategyText, "a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n")
 	if !ok || out != "A\nb\nC\n" {
@@ -136,6 +144,28 @@ func TestMergerAppend(t *testing.T) {
 	out, ok, _ = m3(t, core.StrategyAppend, "", "t\n", "d\n")
 	if !ok || out != "t\nd\n" {
 		t.Fatalf("append to empty: %q %v", out, ok)
+	}
+	// The draft already has main's addition, then more: kept once.
+	out, ok, _ = m3(t, core.StrategyAppend, "a\n", "a\nt\n", "a\nt\nd\n")
+	if !ok || out != "a\nt\nd\n" {
+		t.Fatalf("append with main's addition in the draft: %q %v", out, ok)
+	}
+	// ... only on whole lines: a partial line of main's is not swallowed.
+	out, ok, _ = m3(t, core.StrategyAppend, "a\n", "a\nt", "a\ntd\n")
+	if !ok || out != "a\nt\ntd\n" {
+		t.Fatalf("append with a partial line: %q %v", out, ok)
+	}
+	// Base not ending in a newline: not append-only, falls back to text.
+	if _, ok, _ := m3(t, core.StrategyAppend, "a", "a t\n", "a d\n"); ok {
+		t.Fatal("unterminated base should fall back to text and conflict")
+	}
+	// Binary or oversized sides are a whole-file conflict, appends or not.
+	if _, ok, hunks := m3(t, core.StrategyAppend, "a\n", "a\nt\x00\n", "a\nd\n"); ok || hunks != nil {
+		t.Fatalf("binary append merged: %v %v", ok, hunks)
+	}
+	big := strings.Repeat("x\n", MaxTextBytes/2)
+	if _, ok, hunks := m3(t, core.StrategyAppend, big, big+"t\n", big+"d\n"); ok || hunks != nil {
+		t.Fatalf("oversized append merged: %v %v", ok, hunks)
 	}
 	// Not append-only (draft edited an old line): falls back to text and merges.
 	out, ok, _ = m3(t, core.StrategyAppend, "a\nb\nc\n", "a\nb\nc\nt\n", "A\nb\nc\n")

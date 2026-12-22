@@ -69,6 +69,21 @@ humd 的全部配置见 `cmd/humd/config.go` 开头。
 
 GitHub Actions 的 `compose smoke` 每次改到相关代码都跑它。
 
+## 升级
+
+从只拒 https 带查询串、片段的旧版本升上来：旧版本会放过 `ssh://…?token=…`、`git@host:x.git?token=…`、`ssh://…#…` 这类地址（#155），已经存进 `repos.export_remote` 的不会自动清掉，`GET /repos` 照样回显。升级后查一遍，有就改掉（令牌已经外露的话顺手作废）：
+
+```sql
+SELECT repo_id, name, export_remote FROM repos WHERE export_remote ~ '[?#]';
+-- 去掉 ? 或 # 及之后的部分；或者直接置空，之后重新登记
+UPDATE repos SET export_remote = regexp_replace(export_remote, '[?#].*$', '')
+WHERE export_remote ~ '[?#]';
+```
+
 ## 备份
 
 只要备份两个卷：`pgdata` 和 `s3data`。humd 本身不存东西，删了重建就行。
+
+## 保留策略回收
+
+v0.2 的回收作业会删掉保留规则之外的旧版本，默认关。打开前、以及规则配错后怎么恢复，见 [retention.md](./retention.md)：对象存储旧版本的生命周期规则、恢复区间行的 SQL、打开前的检查清单。
