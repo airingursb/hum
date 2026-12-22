@@ -15,6 +15,7 @@ import (
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/events"
 	"github.com/airingursb/hum/internal/gitbridge"
+	"github.com/airingursb/hum/internal/merge"
 	"github.com/airingursb/hum/internal/store"
 )
 
@@ -32,6 +33,7 @@ type features struct {
 	notify     store.Notifiers    // what core and the LISTEN loop wake
 	runner     *gitbridge.Runner  // git jobs
 	jobsAPI    gitbridge.APIJobs  // POST /imports, /exports
+	retention  *retentionLoop     // nil unless HUM_RETENTION=on
 	// policy is what eventsAPI and the dispatcher filter by (levels, agent
 	// conditions). Core is built after them, so addGit sets it; until then
 	// every event read or delivery fails closed.
@@ -100,10 +102,21 @@ func (f *features) addGit(cfg Config, pool *pgxpool.Pool, svc core.Service, ids 
 		WorkDir:     cfg.Git.WorkDir,
 		Committer:   gitbridge.Identity{Name: cfg.Git.CommitterName, Email: cfg.Git.CommitterEmail},
 		Credentials: gitCredentials(cfg.Git),
+		// The same matcher as the prune job and GET /retention, so export
+		// skips exactly the paths retention limits (D42).
+		Matcher: merge.RetentionMatcher{},
 	})
 	f.runner = gitbridge.NewRunner(bridge, store.NewJobStore(pool, 0), ids, store.NewKeyCaller(pool).JobCaller(), nil)
 	f.jobsAPI = gitbridge.APIJobs{Runner: f.runner}
 	return nil
+}
+
+// addRetention builds the prune loop when HUM_RETENTION=on. Off, nothing
+// is built: no loop runs and the retention-prune lease is never touched.
+func (f *features) addRetention(cfg Config, pool *pgxpool.Pool, jobs core.RetentionJobs, log *slog.Logger) {
+	if cfg.Retention.Enabled {
+		f.retention = newRetentionLoop(jobs, store.NewLeases(pool), log)
+	}
 }
 
 // gitCredentials hands credentials to git only for the configured host over
@@ -145,8 +158,11 @@ func (f *features) run(pool *pgxpool.Pool, log *slog.Logger, goJob func(string, 
 	if f.runner != nil {
 		goJob("git jobs", func(ctx context.Context) error { return f.runner.Run(ctx, jobPoll) })
 	}
+	if f.retention != nil {
+		goJob("retention", f.retention.Run)
+	}
 }
 
 func (f *features) String() string {
-	return fmt.Sprintf("webhooks=%t git=%t", f.webhooks, f.runner != nil)
+	return fmt.Sprintf("webhooks=%t git=%t retention=%t", f.webhooks, f.runner != nil, f.retention != nil)
 }
