@@ -21,6 +21,7 @@ import (
 	"github.com/airingursb/hum/internal/core/pgcore"
 	"github.com/airingursb/hum/internal/merge"
 	"github.com/airingursb/hum/internal/store"
+	"github.com/airingursb/hum/internal/webui"
 )
 
 // objectsPath is where local-directory objects are served for signed URLs.
@@ -98,17 +99,14 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	svc, err := pgcore.New(pgcore.Config{
-		Pool: pool, Objects: objects, IDs: ids,
-		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
-		Notifier: feat.notify,
-	})
+	svc, err := newService(cfg, pool, objects, ids, feat.notify)
 	if err != nil {
 		return err
 	}
 	if err := feat.addGit(cfg, pool, svc, ids); err != nil {
 		return err
 	}
+	feat.addRetention(cfg, pool, svc, log)
 
 	apiCfg := api.Config{
 		Core: svc, Idem: store.NewIdemStore(pool), Version: version, Logger: log,
@@ -128,11 +126,42 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	return runServer(ctx, cfg, log, srv.Handler(), objHandler, svc, pool, feat)
 }
 
+// newService is the core service serve runs.
+func newService(cfg Config, pool *pgxpool.Pool, objects core.ObjectStore, ids core.IDs, notify core.Notifier) (*pgcore.Service, error) {
+	return pgcore.New(pgcore.Config{
+		Pool: pool, Objects: objects, IDs: ids,
+		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
+		Notifier:  notify,
+		Retention: retentionConfig(cfg.Retention),
+	})
+}
+
+// retentionConfig is pgcore's view of the HUM_RETENTION_* settings. Every
+// field is passed on, MaxHold included: HoldRetention checks it in pgcore,
+// so a setting dropped here would silently fall back to the default.
+func retentionConfig(r RetentionEnv) *pgcore.RetentionConfig {
+	return &pgcore.RetentionConfig{
+		Enabled: r.Enabled, MinAge: r.MinAge, Grace: r.Grace,
+		SweepPaths: r.SweepPaths, MaxHold: r.MaxHold,
+	}
+}
+
+// backgroundCore is what humd's own background loops call on core.
+type backgroundCore interface {
+	core.Drafts
+	core.Reclassifier
+}
+
 // runServer serves HTTP and runs the background jobs until ctx ends, then drains.
 func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, objHandler http.Handler,
-	svc core.Drafts, pool *pgxpool.Pool, feat *features) error {
+	svc backgroundCore, pool *pgxpool.Pool, feat *features) error {
 	mux := http.NewServeMux()
-	mux.Handle("/", apiHandler)
+	// The API owns /api/, the health checks and its own 404s there; every
+	// other path is the browser UI (internal/webui).
+	mux.Handle("/api/", apiHandler)
+	mux.Handle("/healthz", apiHandler)
+	mux.Handle("/readyz", apiHandler)
+	mux.Handle("/", webui.Handler())
 	if objHandler != nil {
 		mux.Handle(objectsPath, http.StripPrefix(objectsPath[:len(objectsPath)-1], objHandler))
 	}
@@ -161,6 +190,9 @@ func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, ob
 	}
 	feat.run(pool, log, goJob)
 	goJob("expire drafts", func(ctx context.Context) error { return expireLoop(ctx, svc, log) })
+	if job := reclassifyJob(cfg, svc, log); job != nil {
+		goJob("reclassify", job)
+	}
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- hs.Serve(ln) }()
@@ -198,6 +230,47 @@ func expireLoop(ctx context.Context, svc core.Drafts, log *slog.Logger) error {
 			case n > 0:
 				log.Info("drafts expired", "count", n)
 			}
+		}
+	}
+}
+
+// reclassifyBudget is the (content, level) pairs one reclassify step looks
+// at (pgcore.ReclassifyBatch).
+const reclassifyBudget = pgcore.ReclassifyBatch
+
+// reclassifyJob is the reclassify loop, or nil when HUM_RECLASSIFY=off.
+func reclassifyJob(cfg Config, r core.Reclassifier, log *slog.Logger) func(context.Context) error {
+	if !cfg.Reclassify {
+		log.Info("reclassify job off on this instance (HUM_RECLASSIFY=off)")
+		return nil
+	}
+	return func(ctx context.Context) error { return reclassifyLoop(ctx, r, cfg.ReclassifyEvery, log) }
+}
+
+// reclassifyLoop runs reclassify steps back to back while there is work
+// (ReclassifyStep not done), then waits every before it looks again. A
+// failed step is logged and retried after the wait; the job resumes from
+// its cursor.
+func reclassifyLoop(ctx context.Context, r core.Reclassifier, every time.Duration, log *slog.Logger) error {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		for ctx.Err() == nil {
+			done, err := r.ReclassifyStep(ctx, time.Now(), reclassifyBudget)
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Warn("reclassify step failed", "err", err)
+				}
+				break
+			}
+			if done {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
 		}
 	}
 }

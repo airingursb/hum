@@ -138,6 +138,9 @@ func (s *Service) appendImported(ctx context.Context, c core.Caller, req core.Im
 		if seen[p] {
 			return out, cerrf(apierr.InvalidArgument, "commit %s lists %s twice", shaHex(req.GitSHA), p)
 		}
+		if p == repo.prefix+core.HumPolicyFile && f.Op != core.OpDelete {
+			return out, importPolicyRefused("commit " + shaHex(req.GitSHA) + " adds or changes " + p)
+		}
 		seen[p] = true
 		w := want{path: p}
 		if f.Op != core.OpDelete {
@@ -214,6 +217,9 @@ func (s *Service) appendImported(ctx context.Context, c core.Caller, req core.Im
 			ids[i] = entries[pathKey(w.path, false)].id
 		}
 		cur, err := lineStates(ctx, tx, *repo.legacyRefID, head, ids)
+		if err == nil {
+			err = failIfPruned(cur, "legacy head")
+		}
 		if err != nil {
 			return err
 		}
@@ -268,6 +274,32 @@ func (s *Service) appendImported(ctx context.Context, c core.Caller, req core.Im
 			*repo.legacyRefID, seq, cs.Hash[:], headHash, cs.Message, cs.By.Author, cs.By.AuthorName, cs.By.AuthorEmail, len(files), at); err != nil {
 			return internal(err, "insert changeset")
 		}
+		// The reuse check (reviveBlobs): the blobs were stored with PutBlob
+		// in earlier calls, so the retention job may have marked or reclaimed
+		// them since. Any live copy backs the reference; content gone by now
+		// is BLOB_MISSING, and the importer stores it again.
+		var reused []reuse
+		var rpaths []string
+		for _, x := range ds {
+			if x.out.exists {
+				rpaths = append(rpaths, x.path)
+			}
+		}
+		lvs, err := s.pathLevels(ctx, tx, rpaths)
+		if err != nil {
+			return err
+		}
+		for _, x := range ds {
+			if !x.out.exists {
+				continue
+			}
+			reused = append(reused, reuse{at: blobAt{x.out.blob, lvs[len(reused)]}, anyLevel: true,
+				gone: withDetails(cerrf(apierr.BlobMissing, "content for %s was removed by retention; store it again with PutBlob", x.path),
+					&core.BlobMissingDetails{Missing: []core.UploadProbe{{Path: x.path, SHA256: x.out.blob}}})})
+		}
+		if err := s.reviveBlobs(ctx, tx, reused); err != nil {
+			return err
+		}
 		if err := s.writeLineFiles(ctx, tx, *repo.legacyRefID, head, seq, entries, ds); err != nil {
 			if ce, ok := err.(*core.Error); ok && ce.Code == apierr.CaseCollision {
 				ce.Message = "commit " + shaHex(req.GitSHA) + ": " + ce.Message
@@ -297,6 +329,17 @@ func (s *Service) appendImported(ctx context.Context, c core.Caller, req core.Im
 		return nil
 	})
 	return out, err
+}
+
+// importPolicyRefused is the error for a git import that carries
+// /<repo>/.hum/policy.yaml. Until git import compiles policy files into the
+// policy tables (4.2 of #118), such an import would put a policy file on main
+// that no level check follows, so both AppendImported (any commit that adds
+// or changes the file) and SnapshotToMain (a legacy head that has it) refuse
+// it before writing anything. Deleting it on the legacy line is allowed.
+func importPolicyRefused(what string) error {
+	return cerrf(apierr.InvalidArgument, "%s: git imports that carry %s are not supported yet; "+
+		"import a history without it and add the policy through a normal draft and merge instead", what, core.HumPolicyFile)
 }
 
 // importedRef answers a repeated AppendImported: relation 1 rows return
@@ -338,8 +381,14 @@ func insertGitCommit(ctx context.Context, tx q, repoID int16, m core.GitCommitMe
 // row is written for main: (repo, headGitSHA) is already the legacy head's
 // relation-1 row (12.13). Calling it again for the same head returns the
 // existing snapshot.
-func (s *Service) SnapshotToMain(ctx context.Context, c core.Caller, repo string, headGitSHA core.SHA1) (core.ChangesetRef, error) {
-	r, err := s.snapshotToMain(ctx, c, repo, headGitSHA)
+//
+// src records where the import came from in repos.remote_url and
+// default_branch (empty fields keep the stored value; the zero value records
+// nothing), so export pushes back to the imported branch (12.4). It is
+// written in the snapshot's transaction, also when an existing snapshot is
+// returned.
+func (s *Service) SnapshotToMain(ctx context.Context, c core.Caller, repo string, headGitSHA core.SHA1, src core.ImportSource) (core.ChangesetRef, error) {
+	r, err := s.snapshotToMain(ctx, c, repo, headGitSHA, src)
 	if err != nil {
 		s.auditDenied(ctx, c, "import.snapshot", "repo/"+strings.Trim(repo, "/"), nil, err)
 	}
@@ -376,7 +425,7 @@ func liveUnderPrefix(ctx context.Context, tx q, refID int16, prefix string) (map
 	return out, internal(rows.Err(), "list head files")
 }
 
-func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string, headGitSHA core.SHA1) (core.ChangesetRef, error) {
+func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string, headGitSHA core.SHA1, source core.ImportSource) (core.ChangesetRef, error) {
 	var out core.ChangesetRef
 	if err := requireAdmin(c); err != nil {
 		return out, err
@@ -433,6 +482,17 @@ func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string
 		if frozen {
 			return cerrf(apierr.Frozen, "main is frozen: %s", strOr(reason))
 		}
+		// Recorded before the same-tree check below on purpose: calling again
+		// for the same head (resync, which returns the existing snapshot)
+		// still writes the source, so a re-run import with another branch or
+		// address takes effect. Refused calls roll back with the transaction.
+		if source.RemoteURL != "" || source.SourceBranch != "" {
+			if _, err := tx.Exec(ctx, `UPDATE repos SET remote_url = COALESCE(NULLIF($2, ''), remote_url),
+			    default_branch = COALESCE(NULLIF($3, ''), default_branch) WHERE repo_id = $1`,
+				r.id, source.RemoteURL, source.SourceBranch); err != nil {
+				return internal(err, "record import source")
+			}
+		}
 		src, err := liveUnderPrefix(ctx, tx, *r.legacyRefID, r.prefix)
 		if err != nil {
 			return err
@@ -440,6 +500,15 @@ func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string
 		cur, err := liveUnderPrefix(ctx, tx, mainRefID, r.prefix)
 		if err != nil {
 			return err
+		}
+		// The snapshot cannot carry the policy file, and cannot drop one that
+		// a normal merge put on main either: neither would reach the policy
+		// tables (importPolicyRefused).
+		if pf := r.prefix + core.HumPolicyFile; src[pf].st.exists {
+			return importPolicyRefused(legacyName + "@" + strconv.FormatInt(legacyHead, 10) + " has " + pf)
+		} else if cur[pf].st.exists {
+			return cerrf(apierr.InvalidArgument, "the import snapshot of %s would delete %s on main: git imports do not apply .hum/policy.yaml yet; "+
+				"remove the policy through a normal draft and merge before the snapshot, and add it again the same way after it", r.prefix, pf)
 		}
 		entries := map[string]pathEntry{}
 		var ds []decision

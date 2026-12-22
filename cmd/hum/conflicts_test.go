@@ -137,4 +137,41 @@ func TestRm(t *testing.T) {
 	if r.code != apierr.ExitNotFound {
 		t.Fatalf("rm missing: exit %d: %s", r.code, r.stdout)
 	}
+	wantMissingHint(t, r, "/hum/a.md does not exist in "+id, "hum ls /hum/ --ref draft/"+id)
+	if body := srv.Requests()[len(srv.Requests())-1]; body.Method != "GET" {
+		t.Fatalf("rm of a missing path wrote: %s %s", body.Method, body.Path)
+	}
+
+	// A path on a concealed level reads as missing: same reply. A path
+	// above the key's level without conceal stays 403 PATH_FORBIDDEN.
+	srv.SetLevel("/hum/", clienttest.LevelRestricted)
+	r = run(t, srv, env{"HUM_DRAFT": id}, "", "rm", "/hum/c.md")
+	if r.code != apierr.ExitNotFound {
+		t.Fatalf("rm concealed: exit %d: %s", r.code, r.stdout)
+	}
+	wantMissingHint(t, r, "/hum/c.md does not exist in "+id, "hum ls /hum/ --ref draft/"+id)
+	srv.SetLevel("/hum/", clienttest.LevelInternal)
+	srv.MaxLevel = clienttest.LevelPublic
+	r = run(t, srv, env{"HUM_DRAFT": id}, "", "rm", "/hum/c.md")
+	if r.errCode(t) != "PATH_FORBIDDEN" {
+		t.Fatalf("rm above level: exit %d: %s", r.code, r.stdout)
+	}
+}
+
+// wantMissingHint checks the error hum prints when a path is not in the
+// draft: its own message and a hum ls hint on the draft, whether the server
+// said 404 NOT_FOUND or exists:false.
+func wantMissingHint(t *testing.T, r result, msg, next string) {
+	t.Helper()
+	if r.errCode(t) != "NOT_FOUND" {
+		t.Fatalf("code: %s", r.stdout)
+	}
+	e := r.out(t)["error"].(map[string]any)
+	if e["message"] != msg {
+		t.Fatalf("message %q, want %q", e["message"], msg)
+	}
+	hints, _ := e["next"].([]any)
+	if len(hints) != 1 || hints[0] != next {
+		t.Fatalf("next %v, want [%q]", hints, next)
+	}
 }

@@ -63,7 +63,7 @@ func TestMerge3RejectsTooManyLines(t *testing.T) {
 	}
 }
 
-// A realistic large text file (8 MiB, ~100k lines) with scattered edits on
+// A realistic large text file (MaxTextBytes, 16 MiB, ~230k lines) with scattered edits on
 // both sides stays fast and small.
 func TestMerge3LargeFileScatteredEdits(t *testing.T) {
 	if testing.Short() {

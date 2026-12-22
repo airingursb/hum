@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -28,32 +29,54 @@ func TestAgainstRealHumd(t *testing.T) {
 	t.Run("flat", func(t *testing.T) {
 		out := filepath.Join(t.TempDir(), "flat.json")
 		// Tiny sizes are all noise, so the threshold only has to keep the
-		// mechanics honest here; real runs use the default 1.5.
+		// mechanics honest here; real runs use the default 1.5. The full
+		// listing takes a few milliseconds here, so a floor no tiny run can
+		// reach makes 19.list.full skip every time rather than only when
+		// the machine happens to be fast; --allow-skip lets the rest pass.
 		code, stdout, stderr := h.genrepo(ctx, "flat", "--small", "10", "--large", "40", "--files-per-dir", "2",
-			"--batch", "15", "--batches-per-draft", "2", "--samples", "10", "--warmup", "2", "--threshold", "50", "--out", out)
+			"--batch", "15", "--batches-per-draft", "2", "--samples", "10", "--warmup", "2", "--full-page-limit", "7",
+			"--full-list-runs", "3", "--full-list-min-ms", "600000", "--threshold", "50", "--allow-skip", "--out", out)
 		if code != 0 {
 			t.Fatalf("flat exit %d\n%s\n%s", code, stdout, stderr)
 		}
 		rep := readReport(t, out)
-		if !rep.Pass {
-			t.Fatalf("report does not pass: %s", stdout)
+		if !rep.Pass || len(rep.Skipped) != 1 || rep.Skipped[0] != "19.list.full" || !strings.Contains(stdout, "not a full acceptance run") {
+			t.Fatalf("report must pass with only 19.list.full skipped: pass %v, skipped %v\n%s", rep.Pass, rep.Skipped, stdout)
+		}
+		for _, c := range rep.Checks {
+			switch {
+			case c.ID == "19.list.full":
+				if c.Status != Skipped || !strings.Contains(c.Detail, "below --full-list-min-ms 600000.00") {
+					t.Fatalf("19.list.full must skip with the reason: %+v", c)
+				}
+			case c.Status != Pass:
+				t.Errorf("%s %s: %s %s %v", c.ID, c.Name, c.Status, c.Detail, c.Evidence)
+			}
 		}
 		var d flatData
 		remarshal(t, rep.Data, &d)
 		if d.Small.Subdirs != 10 || d.Large.Subdirs != 40 || d.Small.Write.Count != 10 || d.Large.ListFirstPage.Count != 10 ||
-			d.Large.FullListCount != 40 || d.Small.SeedMerges != 1 || d.Large.SeedMerges != 2 {
+			d.Large.FullListCount != 40 || d.Small.SeedMerges != 1 || d.Large.SeedMerges != 2 ||
+			d.Small.FullListPages != 2 || d.Large.FullListPages != 6 || d.Small.FullListPerEntryMS <= 0 || d.Large.FullListPerEntryMS <= 0 {
 			t.Fatalf("unexpected numbers: %+v", d)
 		}
-		if !strings.Contains(stdout, "acceptance row 19") || !strings.Contains(stdout, "| 40 |") {
+		if !strings.Contains(stdout, "acceptance row 19") || !strings.Contains(stdout, "| 40 |") ||
+			!strings.Contains(stdout, "ms/entry") || !strings.Contains(stdout, "19.list.full") {
 			t.Fatalf("summary: %s", stdout)
 		}
+		t.Logf("full listing: %d subdirs %.6f ms/entry; %d subdirs %.6f ms/entry; ratio %.6f",
+			d.Small.Subdirs, d.Small.FullListPerEntryMS, d.Large.Subdirs, d.Large.FullListPerEntryMS, d.FullListRatio)
 	})
 
 	t.Run("soak", func(t *testing.T) {
 		out := filepath.Join(t.TempDir(), "soak.json")
+		// The initial header alone reaches this limit, so even the first
+		// append exercises rotation. A 4s run under load need not fill 1500
+		// bytes per slot; keep the rotation assertion independent of rate.
+		appendMaxBytes := strconv.Itoa(len(appendHeader(0, 0)))
 		code, stdout, stderr := h.genrepo(ctx, "soak", "--duration", "4s", "--pg-dsn", h.dsn,
 			"--json-writers", "2", "--json-files", "4", "--json-rate", "10",
-			"--appenders", "3", "--append-files", "2", "--append-rate", "8", "--append-max-bytes", "1500",
+			"--appenders", "3", "--append-files", "2", "--append-rate", "8", "--append-max-bytes", appendMaxBytes,
 			"--doc-writers", "1", "--doc-files", "2", "--doc-rate", "2",
 			"--conflict-writers", "1", "--conflict-files", "2", "--conflict-rate", "2",
 			"--unchanged-writers", "1", "--unchanged-rate", "4", "--replay-sample", "20", "--allow-skip", "--out", out)
@@ -82,6 +105,48 @@ func TestAgainstRealHumd(t *testing.T) {
 		logData, err := os.ReadFile(rep.OutcomeLog)
 		if err != nil || bytes.Count(logData, []byte("\n")) != d.Ops {
 			t.Fatalf("outcome log %s: %v, %d lines for %d ops", rep.OutcomeLog, err, bytes.Count(logData, []byte("\n")), d.Ops)
+		}
+	})
+
+	t.Run("append rotation threshold", func(t *testing.T) {
+		// Drive two writes explicitly: the first reads a file below the
+		// limit, the next reads it above the limit and must rotate. This
+		// covers the boundary without depending on wall time or throughput.
+		o := soakOpts{commonOpts: commonOpts{server: h.base, keyFile: h.keyFile, repo: "demo", dir: "rotation", httpTimeout: time.Minute},
+			appenders: 1, appendFiles: 1, appendMaxBytes: len(appendHeader(0, 0)) + 1, keepVersions: 20}
+		k, err := dial(&o.commonOpts, func(string) string { return "" }, newRunID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := &soakRun{o: o, k: k, log: &outcomeLog{w: &bytes.Buffer{}}}
+		if err := s.setup(ctx); err != nil {
+			t.Fatal(err)
+		}
+		s.appendWrite(ctx, "append0", 0)
+		if len(s.appendPaths) != 1 {
+			t.Fatalf("rotated below the limit: %v", s.appendPaths)
+		}
+		s.appendWrite(ctx, "append0", 1)
+		if len(s.appendPaths) != 2 {
+			t.Fatalf("did not rotate above the limit: %v", s.appendPaths)
+		}
+		outs := s.log.all()
+		if c := checkKeys(outs); c.Status != Pass {
+			t.Fatalf("write outcomes: %s", status(c))
+		}
+		content := map[string]string{}
+		for _, p := range s.appendPaths {
+			f, _, err := k.read(ctx, p, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			content[p], err = fileText(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c := checkAppendLines(outs, content); c.Status != Pass {
+			t.Fatalf("lines after rotation: %s", status(c))
 		}
 	})
 
