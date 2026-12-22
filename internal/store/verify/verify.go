@@ -28,10 +28,18 @@ const (
 	CheckContent = "content"
 	CheckAudit   = "audit"
 	CheckTree    = "tree"
+	CheckLevels  = "level_coverage"
 )
 
 // AllChecks is the default order of the checks.
+//
+// CheckLevels is not in it yet: it runs only when Options.Checks names it
+// (humverify --checks content,audit,tree,level_coverage). It joins the default
+// once tools/humverify's tests stop pinning the default to three checks.
 var AllChecks = []string{CheckContent, CheckAudit, CheckTree}
+
+// KnownChecks are the values Options.Checks accepts.
+var KnownChecks = []string{CheckContent, CheckAudit, CheckTree, CheckLevels}
 
 // Defaults for zero Options fields.
 const (
@@ -79,6 +87,19 @@ type Options struct {
 	// MaxProblems caps the problems listed per check (the rest are counted in
 	// Check.Truncated); 0 means DefaultMaxProblems.
 	MaxProblems int
+	// Levels is the deployment level config the level_coverage check
+	// compiles the policy with; nil means core.DefaultLevelConfig(), and then
+	// the check ends with an error when levels_used names a level that config
+	// does not know (a deployment with its own levels file). It must be the
+	// config humd runs with (HUM_LEVELS_FILE). There is no store.LoadLevels on
+	// this branch yet; when it lands, humverify should load the same file and
+	// pass it here.
+	Levels *core.LevelConfig
+	// LevelsStatementTimeout is the statement_timeout the level_coverage
+	// transaction sets for itself (SET LOCAL, overriding the connection's);
+	// 0 means DefaultLevelsStatementTimeout, < 0 keeps the connection's. A
+	// statement that runs past it ends the check with an error.
+	LevelsStatementTimeout time.Duration
 }
 
 // Status of one check.
@@ -118,6 +139,9 @@ const (
 	ProblemDirOverlap     = "dir_interval_overlap"    // (Full)
 	ProblemRefMissing     = "ref_missing"
 	ProblemContentChanged = string(core.VerifyContentChanged)
+	// level_coverage: Path's content (Blob) has no live blobs row at a level
+	// >= the path's level under the current policy.
+	ProblemLevelNotCovered = "level_not_covered"
 )
 
 // Retention problem kinds (6.13), part of the tree check. blob_reclaimed is
@@ -163,8 +187,12 @@ type Check struct {
 	Versions  []int64   `json:"versions,omitempty"` // tree: the versions rebuilt
 	Problems  []Problem `json:"problems,omitempty"`
 	Truncated int       `json:"truncated,omitempty"` // problems found beyond MaxProblems
-	Note      string    `json:"note,omitempty"`
-	Error     string    `json:"error,omitempty"`
+	// Pending are level_coverage problems under a prefix whose reclassify job
+	// has not finished: listed, but they do not fail the check (at most
+	// MaxProblems; Note gives the total).
+	Pending []Problem `json:"pending,omitempty"`
+	Note    string    `json:"note,omitempty"`
+	Error   string    `json:"error,omitempty"`
 }
 
 // Report is the outcome of Run.
@@ -227,9 +255,9 @@ func (o *Options) normalize() error {
 	}
 	for _, c := range o.Checks {
 		switch c {
-		case CheckContent, CheckAudit, CheckTree:
+		case CheckContent, CheckAudit, CheckTree, CheckLevels:
 		default:
-			return fmt.Errorf("verify: unknown check %q (want %s)", c, strings.Join(AllChecks, ", "))
+			return fmt.Errorf("verify: unknown check %q (want %s)", c, strings.Join(KnownChecks, ", "))
 		}
 	}
 	return nil
@@ -264,6 +292,8 @@ func Run(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, opts
 			err = checkAudit(ctx, pool, opts, c)
 		case CheckTree:
 			err = checkTree(ctx, pool, opts, c)
+		case CheckLevels:
+			err = checkLevels(ctx, pool, opts, c)
 		}
 		rep.Checks = append(rep.Checks, c.finish(err))
 	}
@@ -344,6 +374,12 @@ func summary(r Report) string {
 			s += fmt.Sprintf(" [%d entries]", c.Checked)
 		case CheckTree:
 			s += fmt.Sprintf(" [%d of %d versions]", c.Checked, c.Total)
+		case CheckLevels:
+			s += fmt.Sprintf(" [%d of %d references", c.Checked, c.Total)
+			if len(c.Pending) > 0 {
+				s += fmt.Sprintf(", %d pending reclassify", len(c.Pending))
+			}
+			s += "]"
 		}
 		parts = append(parts, s)
 	}
@@ -366,6 +402,8 @@ func summary(r Report) string {
 func where(p Problem) string {
 	loc := p.Kind
 	switch {
+	case p.Kind == ProblemLevelNotCovered:
+		loc += " " + p.Path + " " + p.Blob
 	case p.Chain != "" && p.AuditID == 0:
 		// a line's changeset chain, or a retention problem on some line
 		loc += fmt.Sprintf(" %s@%d", p.Chain, p.Seq)
