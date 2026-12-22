@@ -67,7 +67,9 @@ func TestImportLinePasses(t *testing.T) {
 		t.Fatalf("legacy ref: %v", err)
 	}
 	blob := func(content string) *core.Hash {
-		info, err := e.svc.PutBlob(e.ctx, testBlobLevel, int64(len(content)), strings.NewReader(content))
+		// Level 1 (internal) is the default level and what the git
+		// importer stores at.
+		info, err := e.svc.PutBlob(e.ctx, 1, int64(len(content)), strings.NewReader(content))
 		if err != nil {
 			t.Fatalf("put blob: %v", err)
 		}

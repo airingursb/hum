@@ -12,6 +12,7 @@
 //	events.Dispatcher           -> webhook delivery, woken by core and by store.Listener,
 //	                               filtered by the hook key's paths (store.KeyAccess)
 //	store.EventsAPI             -> api.Events, api.Webhooks (GET /events, /webhooks)
+//	store.LatePolicy            -> the event filters' policy, set to pgcore.Service
 //	gitbridge.Runner            -> api.Jobs (POST /imports, /exports) via gitbridge.APIJobs,
 //	                               jobs in bridge_jobs (store.JobStore), run as their key
 //	                               (store.KeyCaller)
@@ -177,10 +178,13 @@ func Start(ctx context.Context, opt Options) (srv *Server, err error) {
 		poll = 500 * time.Millisecond
 	}
 	secrets := store.PlainSecrets{} // test only: plaintext secrets
+	// Both event readers filter by the key's level and agent condition with
+	// core's policy, set below once core exists (as humd does).
+	pol := &store.LatePolicy{}
 	s.Dispatcher, err = events.New(events.Config{
 		Store:      s.Events,
 		OpenSecret: secrets.Open,
-		Access:     store.NewKeyAccess(s.Pool),
+		Access:     store.NewKeyAccess(s.Pool, store.WithPolicy(pol), store.WithLogger(log)),
 		// Receivers in end-to-end tests are httptest servers on
 		// http://127.0.0.1, which the default policy refuses (15.4).
 		AllowHTTP:     true,
@@ -197,7 +201,7 @@ func Start(ctx context.Context, opt Options) (srv *Server, err error) {
 
 	ids := store.NewULIDs(time.Now, rand.Reader)
 	s.EventsAPI, err = store.NewEventsAPI(store.EventsAPIConfig{Store: s.Events, Secrets: secrets, IDs: ids,
-		AllowHTTP: true, Poll: poll})
+		AllowHTTP: true, Poll: poll, Policy: pol, Logger: log})
 	if err != nil {
 		return nil, err
 	}
@@ -214,6 +218,7 @@ func Start(ctx context.Context, opt Options) (srv *Server, err error) {
 	if err != nil {
 		return nil, err
 	}
+	pol.Set(s.Core)
 
 	issued, err := s.Core.Bootstrap(ctx, core.BootstrapRequest{Principal: "user:e2e-admin",
 		AuthorName: "E2E Admin", AuthorEmail: "e2e-admin@example.com", Name: "e2e bootstrap"})
