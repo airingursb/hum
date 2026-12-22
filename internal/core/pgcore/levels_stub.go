@@ -1,0 +1,26 @@
+package pgcore
+
+import (
+	"context"
+
+	"github.com/airingursb/hum/internal/core"
+)
+
+// Placeholders for the level interfaces added to core.Service by #130 C-0,
+// so the package builds before the implementation lands (K-0 to K-5). They
+// describe the state before any policy is enforced: no policy_rules rows
+// are written yet, so every path is at the config's default level (1 by
+// default, which is what v0.1 stores everything at). Replace this file with
+// the real implementation.
+
+// LevelOf is the level of a path under the current policy.
+func (s *Service) LevelOf(ctx context.Context, path string) (core.Level, error) {
+	snap, err := s.Policy(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return snap.LevelOf(path), nil
+}
+
+// Levels is the deployment level config (Config.Levels).
+func (s *Service) Levels() core.LevelConfig { return s.levels }
