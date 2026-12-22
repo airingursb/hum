@@ -13,11 +13,13 @@ import (
 	"github.com/airingursb/hum/internal/core"
 )
 
-// Core is what gitbridge needs from core: core.Bridge, plus ListTree,
-// ReadFiles and ResolveGit from core.Reader and ListRepos from core.Repos.
-// core.Service satisfies it.
+// Core is what gitbridge needs from core: core.Bridge and core.PolicyReader
+// (the policy version, to cache path levels during an export), plus
+// ListTree, ReadFiles and ResolveGit from core.Reader and ListRepos from
+// core.Repos. core.Service satisfies it.
 type Core interface {
 	core.Bridge
+	core.PolicyReader
 	ListTree(ctx context.Context, c core.Caller, req core.ListTreeRequest) (core.TreePage, error)
 	ReadFiles(ctx context.Context, c core.Caller, req core.ReadFilesRequest) (core.ReadFilesResult, error)
 	ResolveGit(ctx context.Context, c core.Caller, repo string, gitSHA string) (core.GitResolution, error)

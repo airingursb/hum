@@ -59,9 +59,16 @@ type Config struct {
 	// Rand is the randomness source for key secrets and ids. nil means
 	// crypto/rand.
 	Rand io.Reader
+	// Retention configures the v0.2 prune job (6.13, D42). nil means
+	// DefaultRetentionConfig(): job off, D26 initial values.
+	Retention *RetentionConfig
 	// Levels is the deployment level config (HUM_LEVELS_FILE, 13.4). nil
 	// means core.DefaultLevelConfig.
 	Levels *core.LevelConfig
+	// LeaseHolder names this instance in the leases table for background
+	// jobs run through core (the reclassify job). "" means a name made of
+	// the host name and a random suffix, unique per process.
+	LeaseHolder string
 }
 
 // Service implements core.Service.
@@ -74,6 +81,13 @@ type Service struct {
 	notify  core.Notifier
 	clock   core.Clock
 	rand    io.Reader
+	ret     RetentionConfig
+	// retentionHook runs inside PruneBatch ("prune:locked") and ReclaimBlobs
+	// ("reclaim:locked") after their locking reads (tests).
+	retentionHook func(stage string)
+	// reuseHook runs inside reviveBlobs once the reused blobs rows are
+	// locked ("reuse:locked", tests).
+	reuseHook func(stage string)
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
@@ -86,6 +100,18 @@ type Service struct {
 	// levelsUsed caches levels known to be in levels_used (core.Level ->
 	// true), so each level is inserted once per process (blobs.go).
 	levelsUsed sync.Map
+	// afterMergePrecheck, when set (tests only), runs once a merge's
+	// precheck is done, before its CAS loop.
+	afterMergePrecheck func()
+
+	// holder is this instance in the leases table (Config.LeaseHolder).
+	holder string
+	// afterReclassifyCopy, when set (tests only), runs once a reclassify
+	// batch has copied its objects, before its transaction.
+	afterReclassifyCopy func()
+	// afterReclassifyLock, when set (tests only), runs inside a reclassify
+	// batch transaction once it holds its source rows, before it inserts.
+	afterReclassifyLock func()
 }
 
 var _ core.Service = (*Service)(nil)
@@ -113,6 +139,17 @@ func New(cfg Config) (*Service, error) {
 	}
 	if s.parser == nil {
 		s.parser = ConfigParser{}
+	}
+	s.ret = DefaultRetentionConfig()
+	if cfg.Retention != nil {
+		s.ret = withRetentionDefaults(*cfg.Retention)
+		if s.ret.MinAge < 0 || s.ret.Grace < 0 || s.ret.MaxHold < 0 {
+			return nil, errors.New("pgcore: Config.Retention durations must not be negative")
+		}
+	}
+	s.holder = cfg.LeaseHolder
+	if s.holder == "" {
+		s.holder = defaultHolder(s.rand)
 	}
 	s.levels = core.DefaultLevelConfig()
 	if cfg.Levels != nil {
@@ -216,7 +253,11 @@ type txState struct {
 // emitted (flushOutbox, under the outbox lock) and commits. fn's error
 // rolls back. After commit the Notifier hears about outbox rows.
 func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, st *txState) error) error {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	// READ COMMITTED written out, whatever default_transaction_isolation
+	// says: the write path's row locks rely on it. A writer waiting on a
+	// blobs row the reclaim job holds (reviveBlobs) must read the row as the
+	// job committed it; under REPEATABLE READ it would fail with 40001.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return internal(err, "begin")
 	}
