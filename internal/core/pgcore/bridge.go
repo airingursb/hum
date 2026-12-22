@@ -17,8 +17,13 @@ import (
 // AppendImported and SnapshotToMain are in import.go, RecordExport in
 // export.go.
 
-// PutBlob stores content at level 1 and registers it in blobs.
-func (s *Service) PutBlob(ctx context.Context, size int64, body io.Reader) (core.BlobInfo, error) {
+// PutBlob stores content at level and registers it in blobs (13.4: per
+// level, no dedup across levels). A level not in the level config is
+// INVALID_ARGUMENT.
+func (s *Service) PutBlob(ctx context.Context, level core.Level, size int64, body io.Reader) (core.BlobInfo, error) {
+	if _, ok := s.levelDef(level); !ok {
+		return core.BlobInfo{}, cerrf(apierr.InvalidArgument, "level %d is not in the level config", level)
+	}
 	if size < 0 {
 		return core.BlobInfo{}, cerr(apierr.InvalidArgument, "size must not be negative")
 	}
@@ -33,20 +38,17 @@ func (s *Service) PutBlob(ctx context.Context, size int64, body io.Reader) (core
 	if n != size {
 		return core.BlobInfo{}, cerrf(apierr.InvalidArgument, "blob body has %d bytes, size says %d", n, size)
 	}
-	var info core.BlobInfo
-	err = s.inTx(ctx, func(tx pgx.Tx, _ *txState) error {
-		h, m, err := s.putBlob(ctx, tx, buf.Bytes())
-		if err != nil {
-			return err
-		}
-		info = blobInfoOf(h, m)
-		return nil
-	})
-	return info, err
+	h, m, err := s.putBlob(ctx, s.pool, buf.Bytes(), level)
+	if err != nil {
+		return core.BlobInfo{}, err
+	}
+	return blobInfoOf(h, m), nil
 }
 
 // BlobInfo returns metadata for the hashes that are registered; unknown
-// hashes are left out of the map.
+// hashes are left out of the map. The interface carries no path, so no
+// level: size and git sha1 are the same at every level, and blobMetas
+// answers from a row whose object is still there. No content is read.
 func (s *Service) BlobInfo(ctx context.Context, hashes []core.Hash) (map[core.Hash]core.BlobInfo, error) {
 	metas, err := blobMetas(ctx, s.pool, hashes)
 	if err != nil {

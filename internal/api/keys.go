@@ -13,6 +13,13 @@ import (
 // chain, admin, narrower-than-parent) is core's (Keys comments); the HTTP
 // layer checks only x-hum-ops.
 
+// MaxKeyExpiresIn caps expires_in at 36500 days, in seconds. The value is
+// multiplied into a time.Duration, which overflows past about 292 years;
+// without a cap a huge expires_in wraps into a short or negative TTL
+// (issue #150). api/openapi.yaml gives no maximum yet; hum key create uses
+// the same cap.
+const MaxKeyExpiresIn = 36500 * 24 * 60 * 60
+
 func (rc *reqCtx) whoami() (int, any, error) {
 	k, err := rc.s.core.GetKey(rc.r.Context(), rc.caller, rc.caller.KeyID)
 	if err != nil {
@@ -60,6 +67,7 @@ type issueKeyReq struct {
 	AgentModel   string            `json:"agent_model"`
 	Ticket       string            `json:"ticket"`
 	Labels       map[string]string `json:"labels"`
+	MaxLevel     *int64            `json:"max_level"`
 }
 
 func (rc *reqCtx) issueKey() (writeOp, error) {
@@ -100,9 +108,22 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 		AgentSession: req.AgentSession, AgentRuntime: req.AgentRuntime, AgentModel: req.AgentModel,
 		Ticket: req.Ticket, Labels: req.Labels,
 	}
+	if req.MaxLevel != nil {
+		// openapi Level: an integer id from GET /levels. Whether the
+		// level is configured and not above the caller's is core's
+		// (IssueKey: 400 above the highest level, 403 above the caller's).
+		if *req.MaxLevel < 0 || *req.MaxLevel > MaxLevelID {
+			return writeOp{}, badArg("max_level must be a level id from 0 to 32767 (GET /levels)")
+		}
+		l := core.Level(*req.MaxLevel)
+		in.MaxLevel = &l
+	}
 	if req.ExpiresIn != nil {
 		if *req.ExpiresIn < MinKeyExpiresIn {
 			return writeOp{}, badArg("expires_in must be at least 60 seconds")
+		}
+		if *req.ExpiresIn > MaxKeyExpiresIn {
+			return writeOp{}, badArg("expires_in must be at most 3153600000 seconds (36500 days)")
 		}
 		in.ExpiresIn = time.Duration(*req.ExpiresIn) * time.Second
 	}

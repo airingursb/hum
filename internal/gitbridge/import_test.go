@@ -13,7 +13,9 @@ import (
 	"github.com/airingursb/hum/internal/core"
 )
 
-var admin = core.Caller{KeyID: "k_test", Principal: "user:test", Ops: []core.Op{core.OpAdmin, core.OpRead}, Paths: []string{"/"}}
+// admin is at max_level 1, the KeyDefault of core.DefaultLevelConfig: what a
+// key gets in the default deployment when it does not ask for a level.
+var admin = core.Caller{KeyID: "k_test", Principal: "user:test", Ops: []core.Op{core.OpAdmin, core.OpRead}, Paths: []string{"/"}, MaxLevel: 1}
 
 // buildSourceRepo makes a repo exercising the import edge cases of 12.2:
 // exec bit flips, symlinks, empty commits, file <-> directory, a gitlink, a

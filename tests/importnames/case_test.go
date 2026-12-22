@@ -183,7 +183,7 @@ func (e *env) pgImportFrom(t *testing.T, repo string, src *srcRepo, from string,
 			if mode != 0o160000 {
 				body = src.git(nil, "cat-file", "blob", meta[3]) + "\n"
 			}
-			info, err := e.svc.PutBlob(e.ctx, int64(len(body)), strings.NewReader(body))
+			info, err := e.svc.PutBlob(e.ctx, 1, int64(len(body)), strings.NewReader(body))
 			if err != nil {
 				t.Fatal(err)
 			}
