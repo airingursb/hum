@@ -68,23 +68,57 @@ func StagingLevelKey(level core.Level, draftID, uploadID string) string {
 	return fmt.Sprintf("staging/l%d/%s/%s", level, draftID, uploadID)
 }
 
-// KeyLevel reads the level segment of a key: blobs/l{n}/... and
-// staging/l{n}/... give (n, true, nil). Other keys, including staging keys
-// written before levels (staging/{draft_id}/...), give ok = false. A blobs/
-// key without a level segment, or a level segment that is not a plain
-// non-negative decimal int16 (l01, l-1, l99999), is ErrBadKey.
+// bundlesRoot is where the git bundles of the cold backup go (#148):
+// backup/bundles/<repo>/<file> before levels, BundleLevelKey after.
+const bundlesRoot = "backup/bundles/"
+
+// BundleLevelKey is where a cold-backup git bundle of a repo whose content
+// reaches level goes: backup/bundles/l{level}/{repo}/{file}. LevelRouter
+// sends it to that level's backend like a blob. repo and file must each be
+// one non-empty key segment; the router only reads the level segment when
+// at least two segments follow it, so the key stays apart from the
+// pre-level backup/bundles/{repo}/{file} even for a repo named "l2".
+func BundleLevelKey(level core.Level, repo, file string) string {
+	return fmt.Sprintf("%sl%d/%s/%s", bundlesRoot, level, repo, file)
+}
+
+// KeyLevel reads the level segment of a key: blobs/l{n}/...,
+// staging/l{n}/... and backup/bundles/l{n}/A/B... (at least two segments
+// after the level) give (n, true, nil). Other keys give ok = false,
+// including staging keys written before levels (staging/{draft_id}/...)
+// and bundles written before levels (backup/bundles/{repo}/{file}, also
+// when the repo is named like a level, as in backup/bundles/l2/x.bundle).
+// A blobs/ key without a level segment, or a level segment that is not a
+// plain non-negative decimal int16 (l01, l-1, l99999), is ErrBadKey.
 func KeyLevel(key string) (level core.Level, ok bool, err error) {
+	if rest, found := strings.CutPrefix(key, bundlesRoot); found {
+		seg, tail, _ := strings.Cut(rest, "/")
+		if !strings.Contains(tail, "/") || !looksLikeLevel(seg) {
+			return 0, false, nil // backup/bundles/{repo}/{file}
+		}
+		return parseLevelSeg(key, seg)
+	}
 	root, rest, found := strings.Cut(key, "/")
 	if !found || (root != "blobs" && root != "staging") {
 		return 0, false, nil
 	}
 	seg, _, _ := strings.Cut(rest, "/")
-	if len(seg) < 2 || seg[0] != 'l' || seg[1] < '0' || seg[1] > '9' {
+	if !looksLikeLevel(seg) {
 		if root == "blobs" {
 			return 0, false, fmt.Errorf("%w: %q has no level segment", ErrBadKey, key)
 		}
 		return 0, false, nil // staging/{draft_id}/...: draft ids start with "d_"
 	}
+	return parseLevelSeg(key, seg)
+}
+
+// looksLikeLevel: seg is "l" and a digit, then anything; parseLevelSeg
+// decides whether it is a well-formed level.
+func looksLikeLevel(seg string) bool {
+	return len(seg) >= 2 && seg[0] == 'l' && seg[1] >= '0' && seg[1] <= '9'
+}
+
+func parseLevelSeg(key, seg string) (core.Level, bool, error) {
 	n, perr := strconv.ParseUint(seg[1:], 10, 15)
 	if perr != nil || (len(seg) > 2 && seg[1] == '0') {
 		return 0, false, fmt.Errorf("%w: %q has a bad level segment", ErrBadKey, key)

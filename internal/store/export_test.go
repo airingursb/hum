@@ -27,6 +27,12 @@ func MigrateUpTo(ctx context.Context, pool *pgxpool.Pool, version int64) error {
 	return nil
 }
 
+// LikePrefix exposes likePrefix to the external tests.
+var LikePrefix = likePrefix
+
+// RepoLevelSQL exposes RepoLevel's query to the external tests (EXPLAIN).
+const RepoLevelSQL = repoLevelSQL
+
 // TestNoPolicy is a core.PolicyReader with no policy file and the built-in
 // level config: every path at core.DefaultLevelConfig().Default. Test-only;
 // production has no such fallback (an unset policy fails closed).
