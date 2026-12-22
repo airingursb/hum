@@ -475,9 +475,11 @@ func TestRow21RetentionPrune(t *testing.T) {
 		return h.count(r, `SELECT count(*) FROM pruned_ranges`),
 			h.count(r, `SELECT coalesce(sum(change_count), 0) FROM pruned_ranges`)
 	}
+	// The two counts are separate statements, so the prune can commit
+	// between them (rows 0, changes 3): wait until both show it.
 	deadline := time.Now().Add(90 * time.Second)
 	rows, changes := pruned()
-	for changes < want && time.Now().Before(deadline) {
+	for (changes < want || rows < 1) && time.Now().Before(deadline) {
 		time.Sleep(250 * time.Millisecond)
 		rows, changes = pruned()
 	}
