@@ -807,7 +807,8 @@ func TestOtherReads(t *testing.T) {
 	entries := m["entries"].([]any)
 	dir, file := entries[0].(map[string]any), entries[1].(map[string]any)
 	if r.status != 200 || r.header.Get("X-Hum-Seq") != "" || m["next_cursor"] != nil || m["seq"] != float64(1236) ||
-		len(dir) != 2 || file["blob"] != hashStr(hashOf(4)) || file["size"] != float64(312) || file["mode"] != "file" {
+		len(dir) != 3 || dir["level"] != float64(0) || file["level"] != float64(1) ||
+		file["blob"] != hashStr(hashOf(4)) || file["size"] != float64(312) || file["mode"] != "file" {
 		t.Fatalf("tree: %d %v %s", r.status, r.header, r.body)
 	}
 	h.do("GET", "/api/v1/tree?path=/hum/&depth=9", secretReadOnly, "", nil).errObj(t, 400, apierr.InvalidArgument)

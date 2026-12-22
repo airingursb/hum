@@ -2,8 +2,11 @@ package gitbridge
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -84,21 +87,48 @@ type ExportParams struct {
 	Remote string `json:"remote,omitempty"`
 }
 
+// ErrLeaseLost: the job's lease (leases row "bridge:<job_id>", 6.8) is no
+// longer held by the caller, because it ran out and another instance took
+// the job over. The caller must stop working on the job and must not write
+// its progress or result.
+var ErrLeaseLost = errors.New("gitbridge: job lease lost")
+
+// JobLeaseName is the leases row that says which runner owns a running job.
+func JobLeaseName(jobID string) string { return "bridge:" + jobID }
+
 // JobStore persists jobs (bridge_jobs in PG; MemJobStore for tests and a
 // single process). Implementations must make ClaimJob safe across
 // instances: hand out at most one running job per repo, and give a running
-// job back only when its owner is gone (e.g. updated_at older than a lease),
-// so a restarted process resumes it.
+// job back only when its owner's lease has run out, so a restarted process
+// resumes it. A running job belongs to the holder that claimed it: renewing,
+// recording progress and finishing all name that holder and fail with
+// ErrLeaseLost once someone else holds the job.
 type JobStore interface {
 	CreateJob(ctx context.Context, j Job) error
 	// GetJob returns NOT_FOUND (*core.Error) for an unknown id.
 	GetJob(ctx context.Context, id string) (Job, error)
-	// ClaimJob moves the oldest runnable job to running and returns it;
-	// ok = false when there is none.
-	ClaimJob(ctx context.Context, now time.Time) (j Job, ok bool, err error)
-	UpdateProgress(ctx context.Context, id string, progress json.RawMessage, now time.Time) error
-	FinishJob(ctx context.Context, id string, state JobState, result json.RawMessage, code apierr.Code, msg string, now time.Time) error
+	// ClaimJob moves the oldest runnable job to running, gives holder its
+	// lease and returns it; ok = false when there is none.
+	ClaimJob(ctx context.Context, now time.Time, holder string) (j Job, ok bool, err error)
+	// RenewJob extends holder's lease on a running job (ErrLeaseLost if it
+	// is someone else's now, NOT_FOUND for an unknown job).
+	RenewJob(ctx context.Context, id, holder string, now time.Time) error
+	// UpdateProgress renews the lease and records progress, atomically.
+	UpdateProgress(ctx context.Context, id, holder string, progress json.RawMessage, now time.Time) error
+	// FinishJob records the outcome and drops the lease, atomically; a
+	// holder that lost the lease changes nothing.
+	FinishJob(ctx context.Context, id, holder string, state JobState, result json.RawMessage, code apierr.Code, msg string, now time.Time) error
 }
+
+// LeaseTTLer is a JobStore that says how long a lease lasts, so the Runner
+// renews in time. Without it the Runner renews every DefaultLeaseRenew.
+type LeaseTTLer interface {
+	LeaseTTL() time.Duration
+}
+
+// DefaultLeaseRenew is how often a Runner renews a job's lease when the
+// store does not say how long leases last.
+const DefaultLeaseRenew = time.Minute
 
 // IdemJobStore is a JobStore that can also store the reply to the request
 // that queues a job in the same transaction as the job's insert (D21), so a
@@ -144,6 +174,10 @@ type Runner struct {
 	// wake tells Run that a job was queued by this process, so it starts
 	// without waiting for the poll interval.
 	wake chan struct{}
+	// holder names this Runner in job leases; random per process.
+	holder string
+	// renewEvery is how often a running job's lease is renewed.
+	renewEvery time.Duration
 }
 
 var _ Jobs = (*Runner)(nil)
@@ -153,8 +187,18 @@ func NewRunner(b *Bridge, store JobStore, ids core.IDs, caller CallerFunc, now f
 	if now == nil {
 		now = time.Now
 	}
-	return &Runner{bridge: b, store: store, ids: ids, caller: caller, now: now, wake: make(chan struct{}, 1)}
+	renew := DefaultLeaseRenew
+	if lt, ok := store.(LeaseTTLer); ok && lt.LeaseTTL() >= 3*time.Millisecond {
+		renew = lt.LeaseTTL() / 3
+	}
+	var rb [8]byte
+	_, _ = rand.Read(rb[:])
+	return &Runner{bridge: b, store: store, ids: ids, caller: caller, now: now, wake: make(chan struct{}, 1),
+		holder: "runner:" + hex.EncodeToString(rb[:]), renewEvery: renew}
 }
+
+// Holder is the name this Runner uses in job leases.
+func (r *Runner) Holder() string { return r.holder }
 
 func requireAdmin(c core.Caller) error {
 	for _, op := range c.Ops {
@@ -164,6 +208,52 @@ func requireAdmin(c core.Caller) error {
 	}
 	return &core.Error{Code: apierr.OpForbidden, Message: "imports and exports need the admin op",
 		Details: &core.PathForbiddenDetails{Need: core.OpAdmin, KeyID: c.KeyID, KeyPaths: c.Paths, KeyOps: c.Ops}}
+}
+
+// refuseSession refuses an import or export by a session key. Both read the
+// repo through core as the caller, and a session key's reads also hide
+// paths whose policy rule has an agent condition it fails (13.3, DenyAgent).
+// checkCallerLevel rules out hiding by level only; core.Bridge has no way to
+// list the agent rules of a repo, so a hidden file would be left out of an
+// export's commits, or stored by an import and then reported as a tree
+// mismatch. Until the bridge can check that, session keys are refused.
+func refuseSession(c core.Caller) error {
+	if c.Kind != core.KeySession {
+		return nil
+	}
+	return &core.Error{Code: apierr.OpForbidden,
+		Message: "imports and exports are not open to session keys: their reads may hide files by the agent condition of the policy"}
+}
+
+// checkCallerLevel refuses an import or export when the caller's max_level
+// is below the highest level the repo's policy uses: its classification and
+// the level of every rule, or the deployment default level when the repo
+// has no policy. Both read the repo through core as the caller (the export
+// to build its trees, the import to verify them), and reads hide paths
+// under a prefix above the caller's max_level (K-3): an export would leave
+// them out of its commits, an import would store them and then report a
+// tree mismatch. No path of the repo is above that level, so a caller at it
+// sees the whole repo. A caller below the highest level of the level config
+// is fine as long as this repo uses no such level (the default deployment:
+// levels 0/1/2, keys at 1, no policy).
+//
+// That level is LevelOf of /<repo>/.hum/policy.yaml: core.PolicySnapshot
+// defines it as the highest level the repo's current policy file names, and
+// never below what the rules give (D43 Q2). core.Bridge has no listing of a
+// repo's rules, so this is the one question that answers it. The error
+// names only levels and the repo, never a path. what is "import" or
+// "export".
+func checkCallerLevel(ctx context.Context, cc Core, c core.Caller, repo core.Repo, what string) error {
+	need, err := cc.LevelOf(ctx, "/"+repo.Name+"/"+core.HumPolicyFile)
+	if err != nil {
+		return err
+	}
+	if c.MaxLevel < need {
+		return &core.Error{Code: apierr.PathForbidden,
+			Message: fmt.Sprintf("%s refused: caller max_level %d is below %d, the highest level the policy of repo %s uses; "+
+				"the %s reads the repo as the caller and must see every file", what, c.MaxLevel, need, repo.Name, what)}
+	}
+	return nil
 }
 
 // requireRepoScope refuses an import or export unless the caller's paths
@@ -186,6 +276,9 @@ func requireRepoScope(c core.Caller, repo core.Repo) error {
 
 func (r *Runner) create(ctx context.Context, c core.Caller, kind JobKind, repo string, params any, rep IdemReply) (Job, error) {
 	if err := requireAdmin(c); err != nil {
+		return Job{}, err
+	}
+	if err := refuseSession(c); err != nil {
 		return Job{}, err
 	}
 	rp, err := findRepo(ctx, r.bridge.core, c, repo)
@@ -268,18 +361,68 @@ func (r *Runner) Job(ctx context.Context, c core.Caller, id string) (Job, error)
 
 // RunOnce claims and runs one job. ran = false when the queue is empty. The
 // job's own failure is recorded on the job, not returned.
+//
+// While the job runs, a separate goroutine renews its lease every
+// renewEvery, so a fetch or push that makes no progress for longer than the
+// lease does not get the job taken over. If the lease is lost anyway (this
+// process stalled past it), the job's context is cancelled, nothing more is
+// written for it, and RunOnce returns ErrLeaseLost: the new holder owns the
+// job and its result.
 func (r *Runner) RunOnce(ctx context.Context) (ran bool, err error) {
-	j, ok, err := r.store.ClaimJob(ctx, r.now().UTC())
+	j, ok, err := r.store.ClaimJob(ctx, r.now().UTC(), r.holder)
 	if err != nil || !ok {
 		return false, err
 	}
-	result, jerr := r.execute(ctx, j)
+	jctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var lost sync.Once
+	lostCh := make(chan struct{})
+	onLost := func() { lost.Do(func() { close(lostCh); cancel() }) }
+	renewDone := make(chan struct{})
+	go func() {
+		defer close(renewDone)
+		r.keepLease(jctx, j.ID, onLost)
+	}()
+
+	result, jerr := r.executeLeased(jctx, j, onLost)
+	cancel()
+	<-renewDone
+	select {
+	case <-lostCh:
+		return true, ErrLeaseLost
+	default:
+	}
 	now := r.now().UTC()
 	if jerr != nil {
 		code, msg := jobError(jerr)
-		return true, r.store.FinishJob(ctx, j.ID, JobFailed, result, code, msg, now)
+		return true, r.store.FinishJob(ctx, j.ID, r.holder, JobFailed, result, code, msg, now)
 	}
-	return true, r.store.FinishJob(ctx, j.ID, JobSucceeded, result, "", "", now)
+	return true, r.store.FinishJob(ctx, j.ID, r.holder, JobSucceeded, result, "", "", now)
+}
+
+// keepLease renews the job's lease until ctx ends; on ErrLeaseLost it calls
+// lost and stops. Other errors (store briefly down) are retried next tick.
+//
+// On shutdown (ctx cancelled) the lease is not released: the job is
+// handed out again once it runs out, as with updated_at before leases.
+func (r *Runner) keepLease(ctx context.Context, id string, lost func()) {
+	every := r.renewEvery
+	if every <= 0 {
+		every = DefaultLeaseRenew
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if err := r.store.RenewJob(ctx, id, r.holder, r.now().UTC()); errors.Is(err, ErrLeaseLost) {
+				lost()
+				return
+			}
+		}
+	}
 }
 
 // Run processes jobs until ctx is done. When idle it waits for a job queued
@@ -287,8 +430,9 @@ func (r *Runner) RunOnce(ctx context.Context) (ran bool, err error) {
 func (r *Runner) Run(ctx context.Context, interval time.Duration) error {
 	for {
 		ran, err := r.RunOnce(ctx)
-		if err != nil && ctx.Err() == nil {
-			// Store trouble: back off and try again.
+		if err != nil && ctx.Err() == nil && !errors.Is(err, ErrLeaseLost) {
+			// Store trouble: back off and try again. A lost lease is not:
+			// another instance has the job, so look for the next one now.
 			ran = false
 		}
 		if ran {
@@ -304,13 +448,21 @@ func (r *Runner) Run(ctx context.Context, interval time.Duration) error {
 }
 
 func (r *Runner) execute(ctx context.Context, j Job) (json.RawMessage, error) {
+	return r.executeLeased(ctx, j, nil)
+}
+
+// executeLeased runs j; lost (may be nil) is called when recording progress
+// finds the lease gone.
+func (r *Runner) executeLeased(ctx context.Context, j Job, lost func()) (json.RawMessage, error) {
 	c, err := r.caller(ctx, j)
 	if err != nil {
 		return nil, err
 	}
 	progress := func(v any) {
 		if raw, err := json.Marshal(v); err == nil {
-			_ = r.store.UpdateProgress(ctx, j.ID, raw, r.now().UTC())
+			if err := r.store.UpdateProgress(ctx, j.ID, r.holder, raw, r.now().UTC()); errors.Is(err, ErrLeaseLost) && lost != nil {
+				lost()
+			}
 		}
 	}
 	switch j.Kind {
@@ -357,13 +509,53 @@ func jobError(err error) (apierr.Code, string) {
 }
 
 // MemJobStore is an in-memory JobStore for tests and single-process setups.
+// Leases work as in the PG store, with TTL as their length.
 type MemJobStore struct {
-	mu   sync.Mutex
-	jobs map[string]*Job
+	mu     sync.Mutex
+	jobs   map[string]*Job
+	leases map[string]memJobLease
+	// TTL is how long a lease lasts; DefaultMemLeaseTTL when zero.
+	TTL time.Duration
 }
 
+type memJobLease struct {
+	holder string
+	until  time.Time
+}
+
+// DefaultMemLeaseTTL is MemJobStore's lease length when TTL is zero.
+const DefaultMemLeaseTTL = 10 * time.Minute
+
 // NewMemJobStore returns an empty store.
-func NewMemJobStore() *MemJobStore { return &MemJobStore{jobs: map[string]*Job{}} }
+func NewMemJobStore() *MemJobStore {
+	return &MemJobStore{jobs: map[string]*Job{}, leases: map[string]memJobLease{}}
+}
+
+// LeaseTTL: see LeaseTTLer.
+func (m *MemJobStore) LeaseTTL() time.Duration {
+	if m.TTL > 0 {
+		return m.TTL
+	}
+	return DefaultMemLeaseTTL
+}
+
+// live reports whether job id has an unexpired lease at now. Caller holds mu.
+func (m *MemJobStore) live(id string, now time.Time) bool {
+	l, ok := m.leases[id]
+	return ok && now.Before(l.until)
+}
+
+// held checks that holder holds job id's lease (expired or not, as long as
+// nobody took it over). Caller holds mu.
+func (m *MemJobStore) held(id, holder string) error {
+	if _, ok := m.jobs[id]; !ok {
+		return &core.Error{Code: apierr.NotFound, Message: "job not found"}
+	}
+	if l, ok := m.leases[id]; !ok || l.holder != holder {
+		return ErrLeaseLost
+	}
+	return nil
+}
 
 func (m *MemJobStore) CreateJob(_ context.Context, j Job) error {
 	m.mu.Lock()
@@ -386,16 +578,17 @@ func (m *MemJobStore) GetJob(_ context.Context, id string) (Job, error) {
 	return *j, nil
 }
 
-func (m *MemJobStore) ClaimJob(_ context.Context, now time.Time) (Job, bool, error) {
+func (m *MemJobStore) ClaimJob(_ context.Context, now time.Time, holder string) (Job, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	busy := map[string]bool{}
 	var queued []*Job
 	for _, j := range m.jobs {
-		switch j.State {
-		case JobRunning:
+		switch {
+		case j.State == JobRunning && m.live(j.ID, now):
 			busy[j.Repo] = true
-		case JobQueued:
+		case j.State == JobQueued, j.State == JobRunning:
+			// a running job whose lease ran out is runnable again
 			queued = append(queued, j)
 		}
 	}
@@ -410,33 +603,48 @@ func (m *MemJobStore) ClaimJob(_ context.Context, now time.Time) (Job, bool, err
 			continue
 		}
 		j.State = JobRunning
-		t := now
-		j.StartedAt = &t
+		if j.StartedAt == nil {
+			t := now
+			j.StartedAt = &t
+		}
 		j.UpdatedAt = now
+		m.leases[j.ID] = memJobLease{holder: holder, until: now.Add(m.LeaseTTL())}
 		return *j, true, nil
 	}
 	return Job{}, false, nil
 }
 
-func (m *MemJobStore) UpdateProgress(_ context.Context, id string, progress json.RawMessage, now time.Time) error {
+func (m *MemJobStore) RenewJob(_ context.Context, id, holder string, now time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	j, ok := m.jobs[id]
-	if !ok {
-		return &core.Error{Code: apierr.NotFound, Message: "job not found"}
+	if err := m.held(id, holder); err != nil {
+		return err
 	}
+	m.leases[id] = memJobLease{holder: holder, until: now.Add(m.LeaseTTL())}
+	return nil
+}
+
+func (m *MemJobStore) UpdateProgress(_ context.Context, id, holder string, progress json.RawMessage, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.held(id, holder); err != nil {
+		return err
+	}
+	m.leases[id] = memJobLease{holder: holder, until: now.Add(m.LeaseTTL())}
+	j := m.jobs[id]
 	j.Progress = append(json.RawMessage(nil), progress...)
 	j.UpdatedAt = now
 	return nil
 }
 
-func (m *MemJobStore) FinishJob(_ context.Context, id string, state JobState, result json.RawMessage, code apierr.Code, msg string, now time.Time) error {
+func (m *MemJobStore) FinishJob(_ context.Context, id, holder string, state JobState, result json.RawMessage, code apierr.Code, msg string, now time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	j, ok := m.jobs[id]
-	if !ok {
-		return &core.Error{Code: apierr.NotFound, Message: "job not found"}
+	if err := m.held(id, holder); err != nil {
+		return err
 	}
+	delete(m.leases, id)
+	j := m.jobs[id]
 	j.State, j.Result, j.ErrorCode, j.Error = state, result, code, msg
 	t := now
 	j.FinishedAt = &t
@@ -444,12 +652,13 @@ func (m *MemJobStore) FinishJob(_ context.Context, id string, state JobState, re
 	return nil
 }
 
-// Requeue puts a running job back in the queue, as a PG store would after
-// its owner's lease ran out (used in tests of resume).
+// Requeue makes a running job's lease run out now, as if its owner had
+// stopped renewing (used in tests of resume and takeover).
 func (m *MemJobStore) Requeue(id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if j, ok := m.jobs[id]; ok && j.State == JobRunning {
-		j.State = JobQueued
+	if l, ok := m.leases[id]; ok {
+		l.until = time.Time{}
+		m.leases[id] = l
 	}
 }
