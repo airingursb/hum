@@ -357,30 +357,40 @@ func TestExpireDraftsSkipsLocked(t *testing.T) {
 	}
 }
 
-// ** is matched without backtracking blow-up.
-func TestGlobManyDoubleStars(t *testing.T) {
+// Merge rules match with merge's patterns (merge.StrategyFor), the same
+// semantics as retention rules (D42): a trailing ** needs a segment, ? and
+// [ are literal, and ** does not blow up.
+func TestMergeRulePatterns(t *testing.T) {
+	repos := []repoRow{{id: 1, name: "kb", prefix: "/kb/"}}
+	rules := map[int16][]core.MergeRule{1: {
+		{Pattern: "logs/**", Strategy: core.StrategyAppend},
+		{Pattern: "a/**/c", Strategy: core.StrategyNone},
+		{Pattern: "**/*.md", Strategy: core.StrategyNone},
+		{Pattern: "q?.txt", Strategy: core.StrategyAppend},
+	}}
 	cases := []struct {
-		p, s string
-		ok   bool
+		p    string
+		want core.Strategy
 	}{
-		{"**", "a/b/c", true},
-		{"a/**", "a", true},
-		{"a/**/c", "a/c", true},
-		{"a/**/c", "a/x/y/c", true},
-		{"a/**/c", "a/x/y/d", false},
-		{"**/*.md", "x/y.md", true},
-		{"*.md", "x/y.md", false},
+		{"/kb/logs/x.log", core.StrategyAppend},
+		{"/kb/logs", core.StrategyText}, // a file named logs
+		{"/kb/a/c", core.StrategyNone},
+		{"/kb/a/x/y/c", core.StrategyNone},
+		{"/kb/a/x/y/d", core.StrategyText},
+		{"/kb/x/y.md", core.StrategyNone},
+		{"/kb/q?.txt", core.StrategyAppend},
+		{"/kb/q1.txt", core.StrategyText},
+		{"/other/logs/x.log", core.StrategyText},
 	}
 	for _, c := range cases {
-		if got := globMatch(c.p, c.s); got != c.ok {
-			t.Errorf("globMatch(%q, %q) = %v", c.p, c.s, got)
+		if got := pathStrategy(repos, rules, c.p); got != c.want {
+			t.Errorf("pathStrategy(%q) = %v, want %v", c.p, got, c.want)
 		}
 	}
-	p := strings.Repeat("**/", 8) + "nomatch"
-	s := strings.Repeat("d/", 24) + "file"
+	deep := map[int16][]core.MergeRule{1: {{Pattern: strings.Repeat("**/", 8) + "nomatch", Strategy: core.StrategyNone}}}
 	start := time.Now()
-	if globMatch(p, s) {
-		t.Fatal("matched")
+	if got := pathStrategy(repos, deep, "/kb/"+strings.Repeat("d/", 24)+"file"); got != core.StrategyText {
+		t.Fatalf("matched: %v", got)
 	}
 	if d := time.Since(start); d > 100*time.Millisecond {
 		t.Fatalf("took %v", d)
