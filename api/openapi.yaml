@@ -181,8 +181,8 @@ paths:
       parameters:
         - name: repo
           in: query
-          description: Only this repo's pointers (NOT_FOUND when there is no such repo).
-          schema: { type: string, minLength: 1 }
+          description: Only this repo's pointers. NOT_FOUND when there is no such repo or the key can read no path in it (the same answer, D44).
+          schema: { $ref: '#/components/schemas/RepoName' }
       responses:
         '200':
           description: Pointers.
@@ -2280,8 +2280,9 @@ components:
         at (it moves; NOT_FOUND before its first move, never a fallback to
         main; D44). Plain `main-green` means the green line of the repo the
         request's path lies in, so only calls that carry a path accept it
-        (INVALID_ARGUMENT elsewhere, and when the paths span repos). Tags and
-        release lines are rejected (INVALID_ARGUMENT).
+        (INVALID_ARGUMENT elsewhere, and when the paths span repos);
+        `main-green/<repo>` with a path outside that repo is INVALID_ARGUMENT.
+        Tags and release lines are rejected (INVALID_ARGUMENT).
       examples: [main, 'main@1236', 'draft/d_01JFR2K9Q8AB3CD4EF5GH6JK7M@r3', 'git:4b1d2c3']
     LineSpec:
       type: string
@@ -3459,7 +3460,7 @@ components:
       properties:
         attestation_id: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' }
         subject: { $ref: '#/components/schemas/AttestSubject' }
-        repo: { type: string, description: 'Repo every `watch` entry lies in; only its green line uses this evidence.' }
+        repo: { $ref: '#/components/schemas/RepoName' }
         draft_id: { oneOf: [{ $ref: '#/components/schemas/DraftId' }, { type: 'null' }] }
         rev: { type: [integer, 'null'] }
         ref: { type: string, examples: [main] }
@@ -3489,7 +3490,7 @@ components:
       type: object
       required: [repo, name, kind, ref, seq, moved_by, attestations, moved_at]
       properties:
-        repo: { type: string, description: 'The repo the pointer belongs to; every repo has its own main-green.' }
+        repo: { $ref: '#/components/schemas/RepoName' }
         name: { type: string, examples: [main-green] }
         kind: { type: string, enum: [green, tag], description: 'v0.2 produces green; tag is reserved.' }
         ref: { type: string, examples: [main] }
@@ -3612,7 +3613,7 @@ components:
       properties:
         attestation_id: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' }
         subject: { $ref: '#/components/schemas/AttestSubject' }
-        repo: { type: string }
+        repo: { $ref: '#/components/schemas/RepoName' }
         draft: { type: [object, 'null'], properties: { id: { type: string }, rev: { type: integer } } }
         ref: { type: string }
         base_seq: { type: integer, format: int64 }
@@ -3623,10 +3624,10 @@ components:
         watch: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
     RefGreenAdvancedData:
       type: object
-      description: v0.2 (7.10, 14.7, D44). The green-advance job moved one repo's main-green. Delivered like the repo's other events (its prefix, D38).
+      description: v0.2 (7.10, 14.7, D44). The green-advance job moved one repo's main-green. Its prefix is `/<repo>/`, so by D38 a key that can read any path in the repo gets it.
       required: [repo, pointer, ref, from_seq, to_seq, attestations]
       properties:
-        repo: { type: string }
+        repo: { $ref: '#/components/schemas/RepoName' }
         pointer: { type: string, examples: [main-green] }
         ref: { type: string, examples: [main] }
         from_seq: { type: integer, format: int64, description: '0 on the first move.' }

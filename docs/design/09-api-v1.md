@@ -188,7 +188,7 @@ Idempotency-Key: sess-7f3a:turn-4:1
 ```
 
 - `paths` 是这个草稿打算改的路径范围（学 Lit 的「先声明意图」），文件或以 `/` 结尾的目录前缀，不支持通配符，最多 200 个。开的时候就对着钥匙查一遍权限，范围外的路径直接 403，不用等写到一半才发现；也靠它算活跃改动提示。之后往范围外写回 422 `OUT_OF_DRAFT_SCOPE`，要扩范围就再开草稿或用 `hum draft scope --add`（对应 `POST /drafts/{id}/scope`，会重新查权限、重新给提示）。
-- `base` 不填时用主线最新版，`base.requested` 记着客户端要的是什么（没传就是 `main`），`base.seq` 是实际用的版本号。v0.1 没有检查结果，也就没有绿线，传 `main-green` 回 400 `INVALID_ARGUMENT`；v0.2 加绿线时默认值要不要改成绿线再定（见 D3、第二十三节）。
+- `base` 不填时用主线最新版，`base.requested` 记着客户端要的是什么（没传就是 `main`），`base.seq` 是实际用的版本号。v0.1 没有检查结果，也就没有绿线，传 `main-green` 回 400 `INVALID_ARGUMENT`；v0.2 已定默认仍是主线最新版，绿线要显式传 `main-green` 或 `main-green/<仓>`（见 D3、D44、第二十三节）。
 - `stacked_on` 填另一个草稿号就是叠草稿：基线跟着那个草稿的最新修订走（这时 `base` 不看），那个草稿没合入之前这个草稿不能合入（第七节）。最多叠 4 层。
 - `ticket` 只在钥匙上没带工单号时才用；来源以钥匙为准。
 - 草稿 14 天没有动静就过期（`expires_at`），过期或放弃后 30 天内能恢复。

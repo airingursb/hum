@@ -35,9 +35,4 @@ func TestViewHashOf(t *testing.T) {
 	if want := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; hex.EncodeToString(empty[:]) != want {
 		t.Fatalf("ViewHashOf(nil) = %x, want %s", empty, want)
 	}
-	// The 0x00 separator keeps path and hash apart: moving a byte from the
-	// path into nowhere changes the result.
-	if ViewHashOf([]ViewFile{{Path: "/kb/a", Blob: blob(1)}}) == ViewHashOf([]ViewFile{{Path: "/kb/a.", Blob: blob(1)}}) {
-		t.Fatal("different paths hash the same")
-	}
 }

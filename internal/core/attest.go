@@ -67,7 +67,7 @@ const (
 type Attestation struct {
 	ID       string // at_ + ULID
 	Subject  AttestSubject
-	Repo     string // repo every Watch entry lies in; only its green line uses the row
+	Repo     string // name (not prefix) of the repo every Watch entry lies in; only its green line uses the row
 	DraftID  string // "" for AttestRefSeq
 	DraftRev int    // 0 for AttestRefSeq
 	Ref      string // "main"
@@ -174,9 +174,11 @@ type VersionAttestationsRequest struct {
 // INVALID_ARGUMENT {field: view_hash} (no new error code, D44) and nothing
 // is stored.
 //
-// Build keys (v0.4, D44 decision 5) are bound to one draft revision when
-// issued: besides op attest and Watch, the write must name that draft and
-// revision (AttestDraft only), else OP_FORBIDDEN.
+// Build keys (v0.4, D44 decision 5) are bound to one subject when issued: a
+// draft revision, or a main version main@N (post-merge checks and bisect,
+// 14.9). Besides op attest and Watch, the write must name that subject (the
+// draft and revision for AttestDraft, the version for AttestVersion), else
+// OP_FORBIDDEN.
 type Attestations interface {
 	// AttestDraft records evidence on a draft revision; BaseSeq is copied
 	// from draft_revisions.base_seq of req.Rev. A merged, abandoned or
@@ -208,7 +210,7 @@ const (
 
 // Pointer is one pointers row as shown to callers.
 type Pointer struct {
-	Repo    string // the repo it belongs to
+	Repo    string // name (not prefix) of the repo it belongs to
 	Name    string // "main-green"
 	Kind    PointerKind
 	Ref     string // "main"
@@ -223,9 +225,10 @@ type Pointer struct {
 // Pointers reads pointers (GET /pointers, op read). There is no write
 // endpoint: only GreenJobs moves main-green, an admin cannot move it by hand
 // either (D44 decision 6). ListPointers lists one main-green per repo whose
-// green line has moved, ordered by repo; repo != "" keeps only that repo
-// (NOT_FOUND when no such repo). Repos where the key can read no path are
-// left out. Before a repo's first move it has no entry, and resolving its
+// green line has moved, ordered by repo; repo != "" (a repo name) keeps only
+// that repo. Repos where the key can read no path are left out; asking for
+// one by name is NOT_FOUND exactly as for a repo that does not exist, so the
+// answer does not tell whether it exists. Before a repo's first move it has no entry, and resolving its
 // green line (Reader.ResolveVersion, OpenDraft base) is NOT_FOUND with
 // details {kind: "pointer", id: "main-green/<repo>"}, never a fallback to
 // main (8.1).
@@ -333,7 +336,7 @@ type AttestationAddedData struct {
 // repo's green line moved. The event carries the repo's prefix, so it is
 // delivered like other events of that repo (D38).
 type RefGreenAdvancedData struct {
-	Repo         string
+	Repo         string // repo name
 	Pointer      string // "main-green"
 	Ref          string // "main"
 	FromSeq      int64  // 0 on the first move

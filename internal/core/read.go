@@ -35,7 +35,10 @@ type Reader interface {
 	// {field: version}. The calls that carry a path (ReadFiles, ListTree,
 	// History, Diff with a prefix, OpenDraft) accept it and resolve it as
 	// "main-green/<repo>" for the repo the path lies in; paths in more than
-	// one repo are INVALID_ARGUMENT. Tags and release lines stay
+	// one repo are INVALID_ARGUMENT. Those calls given "main-green/<repo>"
+	// with a path outside that repo are INVALID_ARGUMENT too: a repo's green
+	// line only vouches for, and only protects from retention, that repo's
+	// paths. Tags and release lines stay
 	// INVALID_ARGUMENT.
 	ResolveVersion(ctx context.Context, c Caller, spec string) (ResolvedVersion, error)
 

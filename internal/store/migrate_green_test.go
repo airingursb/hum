@@ -54,6 +54,13 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 			t.Errorf("after up: no line starting %q", want)
 		}
 	}
+	// att_ref leads with repo_id: a repo's green line reads only its own
+	// evidence (D44). The schema name varies per test database.
+	for _, l := range up {
+		if strings.HasPrefix(l, "index att_ref ") && !strings.Contains(l, "(repo_id, check_name, ref_id, base_seq) WHERE (subject_kind = 2)") {
+			t.Errorf("att_ref columns: %s", l)
+		}
+	}
 	if t.Failed() {
 		t.Logf("schema:\n%s", strings.Join(up, "\n"))
 	}
@@ -80,6 +87,9 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 	          check_name, watch_prefixes, status, view_hash, reporter, key_id, self_reported, created_at)
 	          VALUES ('at_2', 2, 1, 1, 7, 'ci:unit', '{/hum/}', 2, $1, 'app:ci', 'k_1', false, now())`, make([]byte, 32))
 
+	// want is the constraint each row must break: a check constraint, or the
+	// not-null on repo_id. Naming it keeps a later case that forgets repo_id
+	// from passing on the wrong violation.
 	for _, bad := range []struct{ what, sql string }{
 		{"green kind with another name", `INSERT INTO pointers (repo_id, name, kind, ref_id, seq, moved_by, moved_at) VALUES (1, 'green2', 1, 1, 1, 'app:humd', now())`},
 		{"tag without tag/ prefix", `INSERT INTO pointers (repo_id, name, kind, ref_id, seq, moved_by, moved_at) VALUES (1, 'v1', 2, 1, 1, 'user:a', now())`},
@@ -107,8 +117,12 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 		{"short view hash", `INSERT INTO attestations (attestation_id, subject_kind, repo_id, ref_id, base_seq, check_name, watch_prefixes, status, view_hash, reporter, key_id, self_reported, created_at)
 		  VALUES ('at_x', 2, 1, 1, 7, 'c', '{/hum/}', 1, '\x01'::bytea, 'app:ci', 'k_1', false, now())`},
 	} {
-		if err := exec(bad.sql); err == nil || !(strings.Contains(err.Error(), "violates check constraint") || strings.Contains(err.Error(), "violates not-null constraint")) {
-			t.Errorf("%s: %v; want a check or not-null constraint violation", bad.what, err)
+		want := "violates check constraint"
+		if strings.HasSuffix(bad.what, "without repo") {
+			want = `null value in column "repo_id"`
+		}
+		if err := exec(bad.sql); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v; want %q", bad.what, err, want)
 		}
 	}
 

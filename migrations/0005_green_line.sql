@@ -40,7 +40,7 @@ CREATE TABLE pointers (
 );
 COMMENT ON TABLE  pointers IS 'Named pointers at one version of a line (6.3), per repo: each repo''s green line main-green (kind 1) and, later, tags (kind 2). They are not lines and have no changesets. No row until the green-advance job first moves a repo''s main-green; reading it before that is an error (8.1, D44).';
 COMMENT ON COLUMN pointers.repo_id IS 'Repo the pointer belongs to (repos.repo_id): the green line is computed from that repo''s .hum/review.yaml and its evidence only (14.2, D44).';
-COMMENT ON COLUMN pointers.name IS '''main-green'' or ''tag/<name>'', unique within the repo.';
+COMMENT ON COLUMN pointers.name IS '''main-green'' or ''tag/<name>'', unique within the repo. Whether tags are per repo or global is decided with tags (D44).';
 COMMENT ON COLUMN pointers.kind IS '1 green line (only moves forward), 2 tag (never moves; reserved, not written in v0.2).';
 COMMENT ON COLUMN pointers.ref_id IS 'References refs.ref_id; main for main-green.';
 COMMENT ON COLUMN pointers.seq IS 'Version of that line the pointer names. For kind 1 every update must raise it.';
