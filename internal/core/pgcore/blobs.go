@@ -356,6 +356,10 @@ func (s *Service) storeObjects(ctx context.Context, tx q, items []archiveItem) (
 	if err != nil {
 		return nil, nil, err
 	}
+	live, err := liveBlobsAt(ctx, tx, ats)
+	if err != nil {
+		return nil, nil, err
+	}
 	out := make(map[blobAt]blobMeta, len(items))
 	var write, register []archiveItem
 	for _, it := range items {
@@ -368,6 +372,17 @@ func (s *Service) storeObjects(ctx context.Context, tx q, items []archiveItem) (
 		}
 		if m, ok := metas[it.at]; ok && core.Level(m.level) == it.at.lv {
 			out[it.at] = m
+			if !live[it.at] && it.meta.compression == m.compression {
+				// The row is there but its object was reclaimed (retention,
+				// 6.13): the content is stored again, and registerBlobs,
+				// which runs after every object is written, makes the row
+				// live again. Only with the row's compression, so the key
+				// matches the row.
+				it.meta.level = int16(it.at.lv)
+				write = append(write, it)
+				register = append(register, it)
+				continue
+			}
 			if def.ConstantTimeArchive && it.meta.compression == m.compression &&
 				(it.content != nil || it.src != blobKey(it.at.h, m.level, m.compression)) {
 				write = append(write, it)
@@ -388,19 +403,7 @@ func (s *Service) storeObjects(ctx context.Context, tx q, items []archiveItem) (
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(putParallel)
 	for _, it := range write {
-		g.Go(func() error {
-			key := blobKey(it.at.h, int16(it.at.lv), it.meta.compression)
-			if it.content == nil {
-				if err := s.objects.Copy(gctx, it.src, key); err != nil {
-					return &core.Error{Code: apierr.Unavailable, Message: "object storage copy failed", Cause: err}
-				}
-				return nil
-			}
-			if err := s.objects.Put(gctx, key, int64(len(it.content)), bytes.NewReader(it.content)); err != nil {
-				return &core.Error{Code: apierr.Unavailable, Message: "object storage write failed", Cause: err}
-			}
-			return nil
-		})
+		g.Go(func() error { return s.putObject(gctx, it) })
 	}
 	if err := g.Wait(); err != nil {
 		return nil, nil, err
@@ -409,13 +412,28 @@ func (s *Service) storeObjects(ctx context.Context, tx q, items []archiveItem) (
 }
 
 // registerBlobs is the row half of ensureBlobsAt: it records the items'
-// levels in levels_used and inserts their blobs rows (ON CONFLICT DO
-// NOTHING), after storeObjects stored every object. It returns how many
-// rows it inserted.
+// levels in levels_used and inserts their blobs rows, after storeObjects
+// stored every object. A row already there is left as it is, unless its
+// object was reclaimed (not purged, 13.9): storeObjects wrote the object
+// again, so the row is made live again (reclaimed_at, reclaim_after
+// cleared). Rows are changed only after the objects are written: tx may be
+// the pool (archiveRefs in the merge precheck), where each statement
+// commits alone, and a live row must never lack its object. It returns how
+// many rows it inserted or made live.
 func (s *Service) registerBlobs(ctx context.Context, tx q, register []archiveItem) (int64, error) {
 	if len(register) == 0 {
 		return 0, nil
 	}
+	// Rows in (sha256, level) order: the upsert locks each row it inserts
+	// or makes live, and two writers must take blobs row locks in the same
+	// order (reuse.go).
+	register = slices.Clone(register)
+	slices.SortFunc(register, func(a, b archiveItem) int {
+		if c := bytes.Compare(a.at.h[:], b.at.h[:]); c != 0 {
+			return c
+		}
+		return int(a.at.lv) - int(b.at.lv)
+	})
 	n := len(register)
 	raw, level, size, stored, comp, git, text := make([][]byte, n), make([]int16, n), make([]int64, n), make([]int64, n), make([]int16, n), make([][]byte, n), make([]bool, n)
 	var lvs []core.Level
@@ -433,7 +451,8 @@ func (s *Service) registerBlobs(ctx context.Context, tx q, register []archiveIte
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO blobs (sha256, level, size, stored_size, compression, git_sha1, is_text, created_at)
 	  SELECT h, l, n, sn, c, g, t, now() FROM unnest($1::bytea[], $2::int2[], $3::int8[], $4::int8[], $5::int2[], $6::bytea[], $7::bool[]) AS x(h, l, n, sn, c, g, t)
-	  ON CONFLICT DO NOTHING`, raw, level, size, stored, comp, git, text)
+	  ON CONFLICT (sha256, level) DO UPDATE SET reclaimed_at = NULL, reclaim_after = NULL
+	    WHERE blobs.reclaimed_at IS NOT NULL AND blobs.purged_at IS NULL`, raw, level, size, stored, comp, git, text)
 	if err != nil {
 		return 0, internal(err, "register blobs")
 	}
@@ -455,9 +474,12 @@ func (s *Service) registerBlobs(ctx context.Context, tx q, register []archiveIte
 // the draft's own content, already checked when written (copy_from reads,
 // new_blob uploads). Content without any live row fails: a reference that
 // no object backs is an internal error, as in contentOf.
-func (s *Service) archiveRefs(ctx context.Context, tx q, ats []blobAt) error {
+//
+// It returns the items it archived (one per pair, with the object each was
+// or would be copied from), for the merge's reuse check (reviveBlobs).
+func (s *Service) archiveRefs(ctx context.Context, tx q, ats []blobAt) ([]archiveItem, error) {
 	if len(ats) == 0 {
-		return nil
+		return nil, nil
 	}
 	var raw [][]byte
 	seen := map[core.Hash]bool{}
@@ -471,7 +493,7 @@ func (s *Service) archiveRefs(ctx context.Context, tx q, ats []blobAt) error {
 	  FROM blobs WHERE sha256 = ANY($1) AND reclaimed_at IS NULL AND purged_at IS NULL
 	  ORDER BY sha256, level DESC`, raw)
 	if err != nil {
-		return internal(err, "read blobs")
+		return nil, internal(err, "read blobs")
 	}
 	defer rows.Close()
 	live := map[core.Hash][]blobMeta{}
@@ -479,19 +501,19 @@ func (s *Service) archiveRefs(ctx context.Context, tx q, ats []blobAt) error {
 		var h []byte
 		var m blobMeta
 		if err := rows.Scan(&h, &m.level, &m.size, &m.storedSize, &m.isText, &m.compression, &m.gitSHA1); err != nil {
-			return internal(err, "scan blob")
+			return nil, internal(err, "scan blob")
 		}
 		live[mustHash(h)] = append(live[mustHash(h)], m)
 	}
 	if err := rows.Err(); err != nil {
-		return internal(err, "read blobs")
+		return nil, internal(err, "read blobs")
 	}
 	rows.Close()
 	items := make([]archiveItem, 0, len(ats))
 	for _, at := range ats {
 		ms := live[at.h]
 		if len(ms) == 0 {
-			return internal(fmt.Errorf("no stored object for %x", at.h[:4]), "archive content")
+			return nil, internal(fmt.Errorf("no stored object for %x", at.h[:4]), "archive content")
 		}
 		// Another level's object first, so that a constant-time level
 		// copies; the level's own object only when it is the sole copy,
@@ -505,8 +527,10 @@ func (s *Service) archiveRefs(ctx context.Context, tx q, ats []blobAt) error {
 		}
 		items = append(items, archiveItem{at: at, src: blobKey(at.h, src.level, src.compression), meta: src})
 	}
-	_, err = s.ensureBlobsAt(ctx, tx, items)
-	return err
+	if _, err := s.ensureBlobsAt(ctx, tx, items); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 // noteLevels records levels in levels_used (13.4: humd refuses a level

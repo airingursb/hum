@@ -497,10 +497,13 @@ func TestReclaimedDuringRead(t *testing.T) {
 	if st.hits != 1 {
 		t.Fatalf("object reads %d, want 1 (the second item sees reclaimed_at)", st.hits)
 	}
+	// Both items carry the path's level, the one a live read reports: the
+	// first went through the mid-read branch, the second saw reclaimed_at.
+	live := e.read(a, "main", "/kb/x.md")
 	for i, r := range res.Files {
 		if !r.Exists || r.Pruned == nil || r.Content != nil || r.Ranges != nil || r.Blob != (core.Hash{}) ||
-			*r.Pruned != *reclaimedDetails("/kb/x.md", res.Version) {
-			t.Fatalf("item %d %+v", i, r)
+			*r.Pruned != *reclaimedDetails("/kb/x.md", res.Version) || r.Level != live.Level {
+			t.Fatalf("item %d %+v (live level %d)", i, r, live.Level)
 		}
 	}
 	// contentOf (merge, import) gives the bare 410 too

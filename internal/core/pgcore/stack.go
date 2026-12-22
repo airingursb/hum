@@ -214,6 +214,7 @@ func (s *Service) followStack(ctx context.Context, c core.Caller, id string, ide
 		cids, modes := map[string]int64{}, map[string]core.Mode{}
 		var rows []overlayRow
 		var drops []bool
+		var decided []decision
 		for _, o := range own {
 			now := cur[o.pathID]
 			if now.same(o.baseState()) {
@@ -227,6 +228,7 @@ func (s *Service) followStack(ctx context.Context, c core.Caller, id string, ide
 			if err != nil {
 				return err
 			}
+			decided = append(decided, x)
 			clear = append(clear, o.pathID)
 			fr.paths = append(fr.paths, o.path)
 			if x.conflict != nil {
@@ -254,6 +256,12 @@ func (s *Service) followStack(ctx context.Context, c core.Caller, id string, ide
 		}
 		if len(rows) == 0 {
 			rev = d.rev
+		}
+		// Three-way results decide archived (on the pool, while this holds
+		// the stacked draft's row: no holder of a blobs row lock waits on a
+		// draft row it does not already hold, so that cannot deadlock).
+		if err := s.reviveBlobs(ctx, tx, mergedReuses(decided)); err != nil {
+			return err
 		}
 		for i, n := range rows {
 			if err := putDraftFile(ctx, tx, d.id, n, drops[i]); err != nil {
