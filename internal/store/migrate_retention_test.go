@@ -152,7 +152,16 @@ func TestMigrate0003UpDownUp(t *testing.T) {
 	if err := store.MigrateDown(ctx, db.Pool, 2); err != nil {
 		t.Fatal(err)
 	}
-	sameShape(t, "after down", before, schemaShape(t, db))
+	down := schemaShape(t, db)
+	sameShape(t, "after down", before, down)
+	// Spelled out (sameShape already implies it): the cursor column is gone
+	// and a statement using it fails.
+	if hasLine(down, "column retention_progress.sweep_after_id ") {
+		t.Fatal("after down: retention_progress.sweep_after_id still exists")
+	}
+	if _, err := db.Pool.Exec(ctx, `UPDATE retention_progress SET sweep_after_id = 1`); err == nil {
+		t.Fatal("after down: UPDATE of sweep_after_id succeeded")
+	}
 	var lastSeq int64
 	if err := db.Pool.QueryRow(ctx, `SELECT last_seq FROM retention_progress WHERE repo_id = 1`).Scan(&lastSeq); err != nil || lastSeq != 42 {
 		t.Fatalf("progress row after down: last_seq=%d, %v", lastSeq, err)
@@ -162,4 +171,15 @@ func TestMigrate0003UpDownUp(t *testing.T) {
 		t.Fatalf("up again: %v", err)
 	}
 	sameShape(t, "after up again", up, schemaShape(t, db))
+	// The cursor column is back, NULL for the surviving row, and writable.
+	var cursor *int64
+	if err := db.Pool.QueryRow(ctx, `SELECT sweep_after_id FROM retention_progress WHERE repo_id = 1`).Scan(&cursor); err != nil || cursor != nil {
+		t.Fatalf("after up again: sweep_after_id = %v, %v, want NULL", cursor, err)
+	}
+	if _, err := db.Pool.Exec(ctx, `UPDATE retention_progress SET sweep_after_id = 7 WHERE repo_id = 1`); err != nil {
+		t.Fatalf("after up again: write sweep_after_id: %v", err)
+	}
+	if err := db.Pool.QueryRow(ctx, `SELECT sweep_after_id FROM retention_progress WHERE repo_id = 1`).Scan(&cursor); err != nil || cursor == nil || *cursor != 7 {
+		t.Fatalf("after up again: sweep_after_id = %v, %v", cursor, err)
+	}
 }

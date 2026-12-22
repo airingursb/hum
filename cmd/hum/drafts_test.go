@@ -267,6 +267,7 @@ func TestMv(t *testing.T) {
 	if r = run(t, srv, env{"HUM_DRAFT": id}, "", "mv", "/hum/none.md", "/hum/x.md"); r.code != apierr.ExitNotFound {
 		t.Fatalf("missing source: exit %d: %s", r.code, r.stdout)
 	}
+	wantMissingHint(t, r, "/hum/none.md does not exist in "+id, "hum ls /hum/ --ref draft/"+id)
 	for _, args := range [][]string{{"mv", id, "/hum/b.md"}, {"mv", id, "/hum/b.md", "/hum/b.md"}, {"mv", id, "/hum/", "/hum2/"}} {
 		if r = run(t, srv, nil, "", args...); r.code != apierr.ExitUsage {
 			t.Errorf("%v: exit %d", args, r.code)
