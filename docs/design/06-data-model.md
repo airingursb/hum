@@ -303,8 +303,8 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | agent_session, agent_runtime, agent_model | text | 可空 | 从钥匙取；冲突事件按这个推回原会话 |
 | ticket | text | 可空 |  |
 | kind | smallint | 非空，默认 1 | 1 普通，2 后台直接提交建的临时草稿（7.8，v0.2，D45） |
-| commit_scope | bytea | 可空，只有 kind = 2 能填 | 正在这个临时草稿上进行的那次 `POST /commit` 的幂等记录 `scope_hash`；`kind = 2` 里唯一。重试时按它找回上次的临时草稿，进程在写入和合入之间退出也只会有一个。草稿离开这次提交（合入、内容没变、合不上、放弃、过期、手动恢复）的那个事务里清掉（迁移 0006，D45） |
-| commit_request | bytea | 可空，只有 kind = 2 能填，和 `commit_scope` 同时有值或同时为空 | 那次 `POST /commit` 请求的 sha256。同一个键、哈希不同的请求不接着用这个草稿，而是放弃它、另开一个；有值就表示提交还在进行中：只有那次提交能写（别人写回 `FROZEN`），不进活跃改动提示，过期不发事件。没有幂等记录的提交（直接调核心；接口一定带键）两列都不填，草稿从来不算进行中。和 `commit_scope` 一起清（迁移 0006，D45） |
+| commit_scope | bytea | 可空，只有 kind = 2 能填 | 正在这个临时草稿上进行的那次 `POST /commit` 的幂等记录 `scope_hash`；`kind = 2` 里唯一。重试时按它找回上次的临时草稿，进程在写入和合入之间退出也只会有一个。草稿离开这次提交（合入、内容没变、合不上、放弃、过期、手动恢复）的那个事务里清掉（迁移 0005，D45） |
+| commit_request | bytea | 可空，只有 kind = 2 能填，和 `commit_scope` 同时有值或同时为空 | 那次 `POST /commit` 请求的 sha256。同一个键、哈希不同的请求不接着用这个草稿，而是放弃它、另开一个；有值就表示提交还在进行中：只有那次提交能写（别人写回 `FROZEN`），不进活跃改动提示，过期不发事件。没有幂等记录的提交（直接调核心；接口一定带键）两列都不填，草稿从来不算进行中。和 `commit_scope` 一起清（迁移 0005，D45） |
 | last_active_at | timestamptz | 非空 | 最近一次交改动、同步、读草稿的时间；活跃改动提示按它判过期 |
 | expires_at | timestamptz | 非空 | 默认最后一次改动后 14 天 |
 | merged_seq | bigint | 可空 | 合成了哪个版本 |
