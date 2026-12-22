@@ -670,7 +670,6 @@ func TestRow16Webhook(t *testing.T) {
 	r.ok("receiver down: %d refused attempts; after recovery main@%d arrived on attempt %s, in order, nothing duplicated", refused.Load(), s2, last.attempt)
 	lastEvent := last.id
 
-	x = E.do(r, http.MethodGet, "/api/v1/webhooks", E.adminKey, nil, "")
 	type hookRow struct {
 		HookID string `json:"hook_id"`
 		Cursor int64  `json:"cursor"`
@@ -679,11 +678,20 @@ func TestRow16Webhook(t *testing.T) {
 	var hooks struct {
 		Webhooks []hookRow `json:"webhooks"`
 	}
-	decode(r, x.body, &hooks)
-	i := slices.IndexFunc(hooks.Webhooks, func(h hookRow) bool { return h.HookID == hookID })
-	if x.status != http.StatusOK || i < 0 || hooks.Webhooks[i].Cursor < lastEvent || hooks.Webhooks[i].State != "active" {
-		r.Fatalf("GET /webhooks: HTTP %d %s; want %s active with cursor >= %d", x.status, x.body, hookID, lastEvent)
-	}
+	i := -1
+	// The receiver has the event as soon as it answers 200; the dispatcher
+	// writes the hook's cursor and state back after that, so poll until
+	// the row catches up instead of reading it once.
+	wait(fmt.Sprintf("GET /webhooks to show %s active with cursor >= %d", hookID, lastEvent), func() bool {
+		x = E.do(r, http.MethodGet, "/api/v1/webhooks", E.adminKey, nil, "")
+		if x.status != http.StatusOK {
+			r.Fatalf("GET /webhooks: HTTP %d %s", x.status, x.body)
+		}
+		hooks.Webhooks = nil
+		decode(r, x.body, &hooks)
+		i = slices.IndexFunc(hooks.Webhooks, func(h hookRow) bool { return h.HookID == hookID })
+		return i >= 0 && hooks.Webhooks[i].Cursor >= lastEvent && hooks.Webhooks[i].State == "active"
+	})
 	r.ok("GET /webhooks shows the hook active with its cursor at event %d", hooks.Webhooks[i].Cursor)
 
 	// Pull: the same events by cursor, filtered by the key's paths.
