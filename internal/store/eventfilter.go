@@ -175,6 +175,52 @@ func (r eventReader) canReadExact(p string) bool {
 	return r.ok(policy.CanRead(r.c, r.snap, r.lc, p))
 }
 
+// canReadSubtree reports whether the key can read everything at and below
+// directory p, which is what a "declared" active_changes hint needs: its
+// path is the directory that was asked about, and the other draft's scope
+// (with its title, owner and session) may be anywhere below it (#173).
+//
+// It asks only core.PolicySnapshot, which answers for one path, so it is
+// conservative (an exact check is #218):
+//
+//   - policy.CanRead must allow p itself. Its paths check is a prefix
+//     check, so it covers the whole subtree.
+//   - The key's max_level must reach the highest level the repo's policy
+//     names: LevelOf of /<repo>/.hum/policy.yaml (D43 Q2), never below any
+//     rule's level in that repo. For "/" (no repo) it is the highest level
+//     in the config.
+//   - Session keys are refused, even where no agent_read rule sits below
+//     p. The rules below p can be listed (policy.LevelsUnder, as
+//     CanReadDir does for session keys); until #218 does that here, a
+//     session key gets no declared hint.
+//
+// A path without trailing "/" names a file; then canReadExact decides.
+func (r eventReader) canReadSubtree(p string) bool {
+	if !r.canReadExact(p) {
+		return false
+	}
+	if !strings.HasSuffix(p, "/") {
+		return true
+	}
+	if r.c.Kind == core.KeySession {
+		return false
+	}
+	ceiling := topLevel(r.lc)
+	if repo, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/"); repo != "" {
+		ceiling = r.snap.LevelOf("/" + repo + "/" + core.HumPolicyFile)
+	}
+	return knownLevel(r.lc, ceiling) && ceiling <= r.c.MaxLevel
+}
+
+// topLevel is the highest level in lc (lc.Default when it has none).
+func topLevel(lc core.LevelConfig) core.Level {
+	top := lc.Default
+	for _, d := range lc.Levels {
+		top = max(top, d.ID)
+	}
+	return top
+}
+
 func (r eventReader) ok(d core.Decision) bool {
 	return d.OK && knownLevel(r.lc, d.PathLevel)
 }
@@ -215,6 +261,14 @@ func knownLevel(lc core.LevelConfig, l core.Level) bool {
 //     that is an absolute path, or an object whose "path" is one, is
 //     dropped when it is not kept, and an unreadable "other_path" field is
 //     removed.
+//   - "active_changes" entries (draft.created; hints about other drafts)
+//     are stricter and go whole when not kept. A "modified" entry stays
+//     when the key can read its "path" itself (policy.CanRead). Any other
+//     entry ("declared") names the directory asked about, not the other
+//     draft's scope, which may lie anywhere below it, so it stays only when
+//     the key can read that whole subtree (eventReader.canReadSubtree);
+//     the directory rule above would leak other drafts' titles (#173). An
+//     "active_changes" value that is neither an array nor null is removed.
 //   - When anything was dropped, values that would count what was dropped
 //     go too (scrubCounts): retention.pruned keeps only repo, prefixes
 //     and files; changeset.merged gets files_truncated false.
@@ -293,12 +347,26 @@ func visibleTo(r eventReader, ev events.OutboxEvent) (events.OutboxEvent, bool) 
 		}
 		return false
 	}
+	hintMemo := map[string]bool{}
+	hint := func(how, p string) bool {
+		k := how + "\x00" + p
+		ok, seen := hintMemo[k]
+		if !seen {
+			if how == "modified" {
+				ok = r.canReadExact(p)
+			} else {
+				ok = r.canReadSubtree(p)
+			}
+			hintMemo[k] = ok
+		}
+		return ok
+	}
 	np, nx := len(ev.Paths), len(ev.Prefixes)
 	ev.Paths = filterKept(ev.Paths, can)
 	ev.Prefixes = filterKept(ev.Prefixes, keep)
 	dropped := len(ev.Paths) != np || len(ev.Prefixes) != nx
 	if data != nil {
-		out, changed := redact(data, keep, can)
+		out, changed := redact(data, redactRules{keep: keep, can: can, hint: hint})
 		dropped = dropped || changed
 		if dropped && scrubCounts(ev.Type, out) {
 			changed = true
@@ -417,22 +485,55 @@ func filterKept(in []string, keep func(string) bool) []string {
 	return out
 }
 
+// redactRules are the read checks redact applies.
+//
+//   - keep: an array element naming this path stays (a file the key can
+//     read, or a directory with a kept path at or below it).
+//   - can: an "other_path" field naming this path stays.
+//   - hint: an "active_changes" entry (7.9) with this "how" and path
+//     stays. "modified" names the file another draft changed: policy.CanRead
+//     on it. Anything else ("declared") names the directory that was asked
+//     about ("/r/"), not the other draft's scope, so "something below /r/
+//     is readable", or even "/r/ itself is", would hand a key the title,
+//     owner and session of a draft working in a part of /r/ it cannot read
+//     (#173): the whole subtree must be readable. An entry without an
+//     absolute path is dropped too.
+type redactRules struct {
+	keep, can func(string) bool
+	hint      func(how, path string) bool
+}
+
 // redact drops what the key may not see from a decoded data object; see
 // visibleTo. changed reports whether anything was dropped.
-func redact(v any, keep, can func(string) bool) (any, bool) {
+func redact(v any, rr redactRules) (any, bool) {
 	switch x := v.(type) {
 	case map[string]any:
 		changed := false
 		for k, e := range x {
 			if k == "other_path" {
-				if p, ok := e.(string); ok && strings.HasPrefix(p, "/") && !can(p) {
+				if p, ok := e.(string); ok && strings.HasPrefix(p, "/") && !rr.can(p) {
 					delete(x, k)
 					changed = true
 					continue
 				}
 			}
+			if k == "active_changes" {
+				switch list := e.(type) {
+				case []any:
+					var c bool
+					x[k], c = redactHints(list, rr.hint)
+					changed = changed || c
+				case nil:
+				default:
+					// Not the 7.9 shape: the filter cannot tell which
+					// entries are hints, so none go out.
+					delete(x, k)
+					changed = true
+				}
+				continue
+			}
 			var c bool
-			x[k], c = redact(e, keep, can)
+			x[k], c = redact(e, rr)
 			changed = changed || c
 		}
 		return x, changed
@@ -440,17 +541,32 @@ func redact(v any, keep, can func(string) bool) (any, bool) {
 		changed := false
 		out := make([]any, 0, len(x))
 		for _, e := range x {
-			if p, ok := elemPath(e); ok && !keep(p) {
+			if p, ok := elemPath(e); ok && !rr.keep(p) {
 				changed = true
 				continue
 			}
-			r, c := redact(e, keep, can)
+			r, c := redact(e, rr)
 			changed = changed || c
 			out = append(out, r)
 		}
 		return out, changed
 	}
 	return v, false
+}
+
+// redactHints keeps the active_changes entries the key may see
+// (redactRules.hint). Dropped entries go whole, title, owner and session
+// included. changed reports whether any entry was dropped.
+func redactHints(list []any, hint func(how, path string) bool) ([]any, bool) {
+	out := make([]any, 0, len(list))
+	for _, e := range list {
+		m, _ := e.(map[string]any)
+		how, _ := m["how"].(string)
+		if p, ok := elemPath(m); ok && m != nil && hint(how, p) {
+			out = append(out, e)
+		}
+	}
+	return out, len(out) != len(list)
 }
 
 // elemPath is the absolute path an array element stands for, if any.
