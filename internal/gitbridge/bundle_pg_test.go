@@ -431,9 +431,9 @@ func TestBundleHumOnlyRepo(t *testing.T) {
 	}
 }
 
-// An imported repo with no remote to fetch the imported history from, or a
-// remote that does not have it, is refused, not bundled without it; with only
-// the import's remote_url recorded, that is where the history comes from.
+// An imported repo with no export_remote falls back to the remote_url the
+// import recorded (12.4); with neither it is refused; and a remote that does
+// not have the imported history is refused, not bundled without it.
 func TestBundleRemoteWithoutHistory(t *testing.T) {
 	e := newBundleEnv(t)
 	ctx := context.Background()
