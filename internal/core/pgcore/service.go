@@ -85,6 +85,9 @@ type Service struct {
 	// retentionHook runs inside PruneBatch ("prune:locked") and ReclaimBlobs
 	// ("reclaim:locked") after their locking reads (tests).
 	retentionHook func(stage string)
+	// reuseHook runs inside reviveBlobs once the reused blobs rows are
+	// locked ("reuse:locked", tests).
+	reuseHook func(stage string)
 
 	// pathIDs caches the append-only paths registry: "f:/a/b" or "d:/a".
 	pathIDs sync.Map
@@ -254,7 +257,11 @@ type txState struct {
 // emitted (flushOutbox, under the outbox lock) and commits. fn's error
 // rolls back. After commit the Notifier hears about outbox rows.
 func (s *Service) inTx(ctx context.Context, fn func(tx pgx.Tx, st *txState) error) error {
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	// READ COMMITTED written out, whatever default_transaction_isolation
+	// says: the write path's row locks rely on it. A writer waiting on a
+	// blobs row the reclaim job holds (reviveBlobs) must read the row as the
+	// job committed it; under REPEATABLE READ it would fail with 40001.
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return internal(err, "begin")
 	}
