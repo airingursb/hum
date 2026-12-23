@@ -118,12 +118,43 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 		Events:           feat.eventsAPI,
 		Jobs:             feat.jobsAPI,
 		WebhookAllowHTTP: cfg.WebhookAllowHTTP,
+		LogMaskKey:       logMaskKey(cfg),
 	}
 	if feat.webhooks {
 		apiCfg.Webhooks = feat.eventsAPI
 	}
 	srv := api.New(apiCfg)
-	return runServer(ctx, cfg, log, srv.Handler(), objHandler, svc, pool, feat)
+	// The background loops log core's errors, which can name concealed
+	// paths (the reclassify job works on exactly the restricted
+	// directories): they go through the API server's mask (I-7).
+	if feat.retention != nil {
+		feat.retention.mask = srv.MaskError
+	}
+	return runServer(ctx, cfg, log, srv.Handler(), objHandler, svc, pool, feat, srv.MaskError)
+}
+
+// logMaskKey keys the hashes of concealed paths in the log (I-7, 13.4):
+// derived from HUM_MASTER_KEY, so a path hashes the same after a restart
+// and on every instance. Nil without a master key: the API server then
+// picks a random key per process (still safe, but tokens do not match
+// across processes).
+func logMaskKey(cfg Config) []byte {
+	if cfg.MasterKey == nil {
+		return nil
+	}
+	return subKey(cfg.MasterKey, "log-mask")
+}
+
+// errText renders a background error for the log. mask is the API
+// server's MaskError, which hashes concealed paths; nil logs the error as
+// it is.
+type errText func(error) string
+
+func (m errText) of(err error) string {
+	if m == nil {
+		return err.Error()
+	}
+	return m(err)
 }
 
 // newService is the core service serve runs.
@@ -156,7 +187,7 @@ type backgroundCore interface {
 
 // runServer serves HTTP and runs the background jobs until ctx ends, then drains.
 func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, objHandler http.Handler,
-	svc backgroundCore, pool *pgxpool.Pool, feat *features) error {
+	svc backgroundCore, pool *pgxpool.Pool, feat *features, mask errText) error {
 	mux := http.NewServeMux()
 	// The API owns /api/, the health checks and its own 404s there; every
 	// other path is the browser UI (internal/webui).
@@ -186,13 +217,13 @@ func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, ob
 		go func() {
 			defer wg.Done()
 			if err := f(bg); err != nil && !errors.Is(err, context.Canceled) {
-				log.Error("background job stopped", "job", name, "err", err)
+				log.Error("background job stopped", "job", name, "err", mask.of(err))
 			}
 		}()
 	}
 	feat.run(pool, log, goJob)
-	goJob("expire drafts", func(ctx context.Context) error { return expireLoop(ctx, svc, log) })
-	if job := reclassifyJob(cfg, svc, log); job != nil {
+	goJob("expire drafts", func(ctx context.Context) error { return expireLoop(ctx, svc, log, mask) })
+	if job := reclassifyJob(cfg, svc, log, mask); job != nil {
 		goJob("reclassify", job)
 	}
 
@@ -217,7 +248,7 @@ func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, ob
 	return nil
 }
 
-func expireLoop(ctx context.Context, svc core.Drafts, log *slog.Logger) error {
+func expireLoop(ctx context.Context, svc core.Drafts, log *slog.Logger, mask errText) error {
 	t := time.NewTicker(expireEvery)
 	defer t.Stop()
 	for {
@@ -228,7 +259,7 @@ func expireLoop(ctx context.Context, svc core.Drafts, log *slog.Logger) error {
 			n, err := svc.ExpireDrafts(ctx, now)
 			switch {
 			case err != nil && ctx.Err() == nil:
-				log.Warn("expire drafts failed", "err", err)
+				log.Warn("expire drafts failed", "err", mask.of(err))
 			case n > 0:
 				log.Info("drafts expired", "count", n)
 			}
@@ -241,19 +272,19 @@ func expireLoop(ctx context.Context, svc core.Drafts, log *slog.Logger) error {
 const reclassifyBudget = pgcore.ReclassifyBatch
 
 // reclassifyJob is the reclassify loop, or nil when HUM_RECLASSIFY=off.
-func reclassifyJob(cfg Config, r core.Reclassifier, log *slog.Logger) func(context.Context) error {
+func reclassifyJob(cfg Config, r core.Reclassifier, log *slog.Logger, mask errText) func(context.Context) error {
 	if !cfg.Reclassify {
 		log.Info("reclassify job off on this instance (HUM_RECLASSIFY=off)")
 		return nil
 	}
-	return func(ctx context.Context) error { return reclassifyLoop(ctx, r, cfg.ReclassifyEvery, log) }
+	return func(ctx context.Context) error { return reclassifyLoop(ctx, r, cfg.ReclassifyEvery, log, mask) }
 }
 
 // reclassifyLoop runs reclassify steps back to back while there is work
 // (ReclassifyStep not done), then waits every before it looks again. A
 // failed step is logged and retried after the wait; the job resumes from
 // its cursor.
-func reclassifyLoop(ctx context.Context, r core.Reclassifier, every time.Duration, log *slog.Logger) error {
+func reclassifyLoop(ctx context.Context, r core.Reclassifier, every time.Duration, log *slog.Logger, mask errText) error {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -261,7 +292,7 @@ func reclassifyLoop(ctx context.Context, r core.Reclassifier, every time.Duratio
 			done, err := r.ReclassifyStep(ctx, time.Now(), reclassifyBudget)
 			if err != nil {
 				if ctx.Err() == nil {
-					log.Warn("reclassify step failed", "err", err)
+					log.Warn("reclassify step failed", "err", mask.of(err))
 				}
 				break
 			}
