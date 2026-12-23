@@ -123,7 +123,25 @@
 | 软链：内容是指向的目标；客户端不摆指向工作区外面的软链（除非 `--allow-outside-symlinks`） | 防止一个提交把软链指到 `~/.ssh` 之类的地方 |
 | 权限位只有普通、可执行两种（和 git 一样），外加软链、外部子模块两种类型 | 和 git 一一对应，导出时树哈希才能一致 |
 | 换行符按字节原样存，不转换 | 保证和 git 的树哈希一致（第十二节） |
-| 大文件：100 MB 以上分片上传；单文件上限 2 GB | v0.1 没有分片，单次上传 100 MB 以内 |
+| 大文件：1 MB 以内内联，100 MB 以内一次 PUT，100 MB 以上分片上传；单文件上限 2 GiB（2147483648 字节） | 内存不随文件大小涨；超过上限在发请求之前就报 `TOO_LARGE`（v0.2，D46，见下面「hum write 怎么传大文件」） |
+
+### hum write 怎么传大文件
+
+`hum write` 带路径写一个文件时按大小走三条路（`internal/client` 的 `UploadFile`，`hum mcp` 维持 1 MB 以内内联，更大的提示改用命令行）：
+
+1. **1 MB 以内**：内容放进 `POST /drafts/{id}/changes` 的 `content_b64`，一个请求。
+2. **1 MB～100 MB**：先算 sha256，问 `uploads:check`，草稿里没有才 `PUT /drafts/{id}/uploads/{sha256}` 流式上传，再用 `new_blob` 写进草稿（#93）。
+3. **100 MB～2 GiB：分片上传**（D46）。
+   - `uploads:start` 带 `{path, sha256, size}` 和幂等键，服务端回分片计划（`part_size`、`part_count`）。
+   - 每次签 32 片（`/sign`，一次最多 100 片），同时传 4 片：每片从文件的对应位置直接读（不进内存），照签名地址给的方法和头直接 PUT 给对象存储，不带钥匙。
+   - 地址离过期不到 10 秒、或者存储回 403（S3 签名过期就是 403），那一片重签再传；同一片连续重签 5 次还不行就停（网太慢，5 分钟的地址传不完一片）。5xx、429、断网照 9.10 的退避在同一个地址上重试。
+   - 全部传完 `/complete`。回 422 `BLOB_MISSING` 带 `missing_parts` 时补传那几片，再 `/complete`；上一个幂等键的 422 已经存成结果（D21），所以换一个由它派生的新键（`client.RetryKey`），最多三轮。
+   - `/complete` 回 202 以后轮询 `GET …/uploads/{upload}`，间隔从 0.5 秒翻倍到 5 秒，最多等 15 分钟，等到 `verified` 才写进草稿。等超时就报错退出，上传留在草稿里，校验完以后再跑同一条命令，`uploads:check` 会说不用再传。
+   - 读回校验不对（`void`，`hash_mismatch`、`too_short`、`too_long`）：先重算一遍本机文件，变了就报「上传过程中内容变了」；没变（路上传坏了）就换派生的键从 `uploads:start` 重来一次，再不对就把服务端的 `HASH_MISMATCH` 报出来。
+   - 中途失败或 Ctrl-C：`DELETE` 放弃这次上传（服务端中止分片、删暂存），不留半截；不做跨进程的断点续传，重跑会重新开一次上传。
+   - 进度写 stderr：每过 10% 打一行「hum: uploading <路径>: 45% (93 of 206 MiB, 6 of 13 parts)」，传完打「waiting for the server to verify it」；stdout 照旧只有 JSON（`-H` 时多一行「uploaded … in 13 parts」）。
+
+从标准输入写超过 1 MB 的内容时，先落一个临时文件（开始上传前要知道 sha256，分片还要按位置读），写完或中断都删掉；超过 2 GiB 在落盘时就报 `TOO_LARGE`。
 
 ## 10.5 本机缓存放哪
 

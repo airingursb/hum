@@ -397,8 +397,10 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 		change.ContentB64 = client.InlineContent(src.data)
 	} else {
 		// Over 1 MB: into the draft's upload area first, then named by
-		// new_blob (7.3 step 2). Before the revision is read, so a long
+		// new_blob (7.3 step 2); over 100 MB as a multipart upload, with
+		// progress on stderr. Before the revision is read, so a long
 		// upload does not leave it stale.
+		c.Progress = a.uploadProgress()
 		if up, err = c.UploadFile(ctx, id, path, src.file, src.size); err != nil {
 			return err
 		}
@@ -450,6 +452,8 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 		fmt.Fprintf(a.stdout, "%s (%d bytes) is already in %s, not uploaded again\n", up.SHA256, up.Size, res.DraftID)
 	case up != nil && up.Reuploaded:
 		fmt.Fprintf(a.stdout, "uploaded %d bytes as %s (uploads:check said %s had it, the write said not)\n", up.Size, up.SHA256, res.DraftID)
+	case up != nil && up.Multipart && up.Upload != nil:
+		fmt.Fprintf(a.stdout, "uploaded %d bytes as %s in %d parts\n", up.Size, up.SHA256, up.Upload.PartCount)
 	case up != nil:
 		fmt.Fprintf(a.stdout, "uploaded %d bytes as %s\n", up.Size, up.SHA256)
 	}
@@ -501,8 +505,9 @@ func (s *content) close() {
 // openContent opens what hum write sends to path: the --from file, else
 // stdin. Up to 1 MB is read into memory and goes inline; a larger regular
 // file is left on disk to be streamed, and larger stdin is copied to a
-// temporary file first, since an upload is hashed before it is sent. Over
-// one upload's limit is TOO_LARGE before anything is sent.
+// temporary file first, since an upload is hashed before it is sent (and a
+// multipart upload reads its parts at their offsets). Over 2 GiB
+// (client.MaxMultipartSize) is TOO_LARGE before anything is sent.
 //
 // Failing to read --from or stdin is a usage error; failing to write the
 // temporary copy (a full disk) is a local INTERNAL. The copy is removed by
@@ -522,7 +527,7 @@ func (a *app) openContent(ctx context.Context, cmd, path, from string) (*content
 			return nil, usagef(cmd, "read --from: %v", err)
 		}
 		if st.Mode().IsRegular() {
-			if st.Size() > client.MaxUploadSize {
+			if st.Size() > client.MaxMultipartSize {
 				f.Close()
 				return nil, client.TooLargeForUpload(path, st.Size())
 			}
@@ -547,7 +552,7 @@ func (a *app) openContent(ctx context.Context, cmd, path, from string) (*content
 		return nil, localError(apierr.Internal, "spool content: "+err.Error())
 	}
 	src := &content{file: tmp, temp: true}
-	in := &sourceReader{ctx: ctx, r: io.MultiReader(bytes.NewReader(head), io.LimitReader(r, client.MaxUploadSize+1-int64(len(head))))}
+	in := &sourceReader{ctx: ctx, r: io.MultiReader(bytes.NewReader(head), io.LimitReader(r, client.MaxMultipartSize+1-int64(len(head))))}
 	n, err := io.Copy(tmp, in)
 	switch {
 	case err != nil && in.err != nil && ctx.Err() != nil:
@@ -560,12 +565,36 @@ func (a *app) openContent(ctx context.Context, cmd, path, from string) (*content
 		src.close()
 		return nil, localError(apierr.Internal, "spool content to "+tmp.Name()+": "+err.Error())
 	}
-	if n > client.MaxUploadSize {
+	if n > client.MaxMultipartSize {
 		src.close()
 		return nil, client.TooLargeForUpload(path, n)
 	}
 	src.size = n
 	return src, nil
+}
+
+// uploadProgress prints how a multipart upload goes to stderr: a line
+// every 10% of the bytes sent, then while humd verifies the content. It
+// stays off stdout, which carries the JSON answer.
+func (a *app) uploadProgress() func(client.UploadProgress) {
+	step := int64(-1)
+	return func(p client.UploadProgress) {
+		switch p.Phase {
+		case "sending":
+			if p.Total <= 0 {
+				return
+			}
+			pct := p.Sent * 100 / p.Total
+			if s := pct / 10; s > step {
+				step = s
+				fmt.Fprintf(a.stderr, "hum: uploading %s: %d%% (%d of %d MiB, %d of %d parts)\n",
+					p.Path, pct, p.Sent>>20, p.Total>>20, p.Parts, p.PartCount)
+			}
+		case "verifying":
+			step = -1 // a second try starts over
+			fmt.Fprintf(a.stderr, "hum: %s sent; waiting for the server to verify it\n", p.Path)
+		}
+	}
 }
 
 // sourceReader reads the content hum write was given, stopping when ctx
