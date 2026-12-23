@@ -92,7 +92,22 @@ func toChangesetFiles(in []core.ChangesetFile) []wireChangesetFile {
 	return out
 }
 
-func toChangeset(c core.Changeset) wireChangeset {
+// wireHiddenChangeset is openapi HiddenChangeset: a changeset none of whose
+// files the caller can read (13.4, D43). It says only that ref@seq exists.
+type wireHiddenChangeset struct {
+	Hidden    bool   `json:"hidden"`
+	Ref       string `json:"ref"`
+	Seq       int64  `json:"seq"`
+	CreatedAt string `json:"created_at"`
+}
+
+// toChangeset renders a changeset, or the HiddenChangeset placeholder when
+// core marked it Hidden: then nothing but ref, seq and created_at is sent,
+// whatever else core left in the struct.
+func toChangeset(c core.Changeset) any {
+	if c.Hidden {
+		return wireHiddenChangeset{Hidden: true, Ref: c.Ref, Seq: c.Seq, CreatedAt: timeStr(c.CreatedAt)}
+	}
 	return wireChangeset{
 		Ref:             c.Ref,
 		Seq:             c.Seq,

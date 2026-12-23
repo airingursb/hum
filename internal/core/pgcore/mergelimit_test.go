@@ -51,6 +51,20 @@ func TestMergeTextOverLimit(t *testing.T) {
 	}
 }
 
+// The limit holds under an append rule too (07 7.5: "same limit as text"):
+// two appends to a file over it are a conflict, not read.
+func TestMergeAppendOverLimit(t *testing.T) {
+	e := mergeLimitEnv(t, 16)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	e.commit(a, put("/kb/.hum/merge.yaml", "rules:\n  - paths: [\"**/*.log\"]\n    strategy: append\n"))
+	err := e.race("/kb/run.log", "base line\n", "base line\nfrom a\n", "base line\nfrom b\n")
+	c := wantCode(t, err, apierr.MergeConflict).Details.(*core.ConflictDetails).Conflicts[0]
+	if c.Kind != core.ConflictBothModified || c.Strategy != core.StrategyNone || len(c.Hunks) != 0 {
+		t.Fatalf("conflict %+v", c)
+	}
+}
+
 // Binary content is a conflict without reading it, whatever its size.
 func TestMergeBinaryUnread(t *testing.T) {
 	e := newEnv(t)

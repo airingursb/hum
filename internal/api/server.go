@@ -31,6 +31,9 @@ type Core interface {
 	core.Audit
 	// Levels is core.PolicyReader's level config (GET /levels).
 	Levels() core.LevelConfig
+	// ListReclassify is core.Reclassifier's job list (GET
+	// /admin/reclassifications).
+	ListReclassify(ctx context.Context, c core.Caller, req core.ListReclassifyRequest) (core.ReclassifyPage, error)
 }
 
 // Config wires a Server.
@@ -97,6 +100,9 @@ type Server struct {
 	webhooks Webhooks
 	jobs     Jobs
 	hookHTTP bool
+	// retention is Core's retention admin surface; nil until core has it
+	// (retentionAdminOf).
+	retention core.RetentionAdmin
 
 	limits *rateLimit // nil: rate limiting off
 }
@@ -123,6 +129,8 @@ func New(cfg Config) *Server {
 		webhooks: cfg.Webhooks,
 		jobs:     cfg.Jobs,
 		hookHTTP: cfg.WebhookAllowHTTP,
+
+		retention: retentionAdminOf(cfg.Core),
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -214,6 +222,7 @@ func (s *Server) table() []route {
 	M := []core.Op{core.OpMerge}
 	I := []core.Op{core.OpIssue}
 	A := []core.Op{core.OpAdmin}
+	T := []core.Op{core.OpAttest}
 	return []route{
 		{method: "GET", path: "/refs", ops: R, read: (*reqCtx).listRefs},
 		{method: "GET", path: "/tree", ops: R, read: (*reqCtx).listTree},
@@ -226,6 +235,8 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/active-changes", ops: R, read: (*reqCtx).activeChanges},
 		{method: "GET", path: "/retention", ops: R, read: (*reqCtx).getRetention},
 		{method: "GET", path: "/levels", ops: R, read: (*reqCtx).listLevels},
+		// Green line (D44): placeholder that answers 503 until implemented.
+		{method: "GET", path: "/pointers", ops: R, read: (*reqCtx).greenLineOff},
 
 		{method: "POST", path: "/drafts", ops: W, write: (*reqCtx).openDraft},
 		{method: "GET", path: "/drafts", ops: R, read: (*reqCtx).listDrafts},
@@ -242,6 +253,13 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/drafts/{draft_id}/abandon", ops: W, write: (*reqCtx).abandonDraft},
 		{method: "POST", path: "/drafts/{draft_id}/restore", ops: W, write: (*reqCtx).restoreDraft},
 
+		// Verification evidence (D44): placeholders that answer 503 until
+		// the handlers land.
+		{method: "POST", path: "/drafts/{draft_id}/attestations", ops: T, write: (*reqCtx).attestationsWriteOff},
+		{method: "GET", path: "/drafts/{draft_id}/attestations", ops: R, read: (*reqCtx).attestationsOff},
+		{method: "POST", path: "/attestations", ops: T, write: (*reqCtx).attestationsWriteOff},
+		{method: "GET", path: "/attestations", ops: R, read: (*reqCtx).attestationsOff},
+
 		{method: "POST", path: "/repos", ops: A, write: (*reqCtx).createRepo},
 		{method: "GET", path: "/repos", ops: R, read: (*reqCtx).listRepos},
 
@@ -250,11 +268,9 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/exports", ops: A, write: (*reqCtx).startExport},
 		{method: "GET", path: "/exports/{job_id}", ops: A, read: (*reqCtx).getExport},
 
-		// Retention admin (#119 R1): placeholders that answer 503 until the
-		// handlers land with R7.
-		{method: "GET", path: "/admin/retention", ops: A, read: (*reqCtx).retentionOff},
-		{method: "POST", path: "/admin/retention:hold", ops: A, write: (*reqCtx).retentionWriteOff},
-		{method: "POST", path: "/admin/retention:release", ops: A, write: (*reqCtx).retentionWriteOff},
+		{method: "GET", path: "/admin/retention", ops: A, read: (*reqCtx).getRetentionStatus},
+		{method: "POST", path: "/admin/retention:hold", ops: A, write: (*reqCtx).holdRetention},
+		{method: "POST", path: "/admin/retention:release", ops: A, write: (*reqCtx).releaseRetention},
 
 		{method: "GET", path: "/audit", ops: A, read: (*reqCtx).listAudit},
 		{method: "POST", path: "/audit:verify", ops: A, read: (*reqCtx).verifyAudit, body: true},
