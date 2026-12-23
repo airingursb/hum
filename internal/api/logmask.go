@@ -314,9 +314,12 @@ func walkStrings(v any, f func(string)) {
 // at the first space) are looked up. When any is concealed, the whole run is
 // masked as one token: the name may go on past a space, so the run is
 // masked through to its end rather than risk logging the rest of the name
-// (fail closed; the prose after it on the same run is lost). Otherwise only
-// tok is passed through and the scan goes on after it. Trailing punctuation
-// (".,:;!") is not part of a path.
+// (fail closed; the prose after it on the same run is lost). When none is,
+// the "/"-ended prefixes past the run's end are looked up too
+// (concealedPrefix): a directory's name may hold a hard-stop character. A
+// concealed one is masked through to the next space or quote after it.
+// Otherwise only tok is passed through and the scan goes on after it.
+// Trailing punctuation (".,:;!") is not part of a path.
 func maskTokens(text string, levelName func(string) (string, bool), token func(path, level string) string) string {
 	var b strings.Builder
 	i := 0
@@ -344,6 +347,12 @@ func maskTokens(text string, levelName func(string) (string, bool), token func(p
 			i = start + len(run)
 			continue
 		}
+		if end, name, ok := concealedPrefix(text, start, levelName); ok {
+			masked := trimPathEnd(text[start:pathEndAfter(text, end)])
+			b.WriteString(token(masked, name))
+			i = start + len(masked)
+			continue
+		}
 		b.WriteString(tok)
 		i = start + len(tok)
 	}
@@ -368,6 +377,51 @@ func concealedRun(tok, run string, levelName func(string) (string, bool)) (strin
 		}
 	}
 	return levelName(run)
+}
+
+// maxPrefixScan bounds how far concealedPrefix looks ahead from a "/".
+const maxPrefixScan = 4096
+
+// concealedPrefix looks for a concealed "/"-ended prefix of the text that
+// starts at start, past the characters a run stops at: a directory name may
+// hold any of them ("/hum/R&D/", "/hum/salary (2026)/"; pgcore refuses only
+// a backslash and control characters in a path), and a policy rule's
+// prefix always ends with "/" (policy refuses one that does not). So a
+// concealed path always has a "/"-ended prefix that is itself concealed.
+// It looks to the end of the line, at most maxPrefixScan bytes, and
+// returns where the first concealed prefix ends.
+func concealedPrefix(text string, start int, levelName func(string) (string, bool)) (int, string, bool) {
+	limit := min(len(text), start+maxPrefixScan)
+	for k := start + 1; k < limit; k++ {
+		switch text[k] {
+		case '\n', '\r':
+			return 0, "", false
+		case '/':
+			if name, ok := levelName(text[start : k+1]); ok {
+				return k + 1, name, true
+			}
+		}
+	}
+	return 0, "", false
+}
+
+// pathEndAfter is where a concealed path whose prefix ends at end ends: the
+// next white space, quote, backslash (as in a JSON escape) or ": " (a
+// wrapped Go error's part). The rest of the name may hold anything else, so
+// it is masked through to there (fail closed).
+func pathEndAfter(text string, end int) int {
+	for end < len(text) {
+		switch c := text[end]; c {
+		case ' ', '\t', '\n', '\r', '"', '\'', '`', '\\':
+			return end
+		case ':':
+			if end+1 < len(text) && text[end+1] == ' ' {
+				return end
+			}
+		}
+		end++
+	}
+	return end
 }
 
 // runEndAt is where the "/"-led run starting at start ends.
