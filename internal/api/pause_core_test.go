@@ -67,7 +67,7 @@ func (p *pauseCore) Authenticate(ctx context.Context, secret string) (core.Calle
 	defer p.mu.Unlock()
 	if row, ok := p.rows[subjectOf(c)]; ok {
 		at := p.at[subjectOf(c)]
-		c.WritesPausedAt, c.WritesPausedReason = &at, row.Reason
+		c.WritesPausedAt, c.WritesPausedReason, c.WritesPausedKeyID = &at, row.Reason, row.KeyID
 	}
 	return c, nil
 }
@@ -118,17 +118,18 @@ func TestCorePauser(t *testing.T) {
 	}
 
 	h.advance(time.Minute) // tokens back; core keeps the pause
-	for _, c := range []struct {
-		secret string
-		key    core.Caller
-	}{{secretS1, s1}, {secretS1b, s1b}} {
-		e := postDraft(h, c.secret, "paused").errObj(t, 429, apierr.SessionPaused)
+	for _, secret := range []string{secretS1, secretS1b} {
+		e := postDraft(h, secret, "paused").errObj(t, 429, apierr.SessionPaused)
 		d, _ := e["details"].(map[string]any)
-		// The Caller does not carry the key that tipped the pause, so the
-		// details name the calling key (contract change pending, D47).
-		if d["key_id"] != c.key.KeyID || d["agent_session"] != "s1" || d["reason"] != "rate_limited" ||
+		// Both keys of the session get the key that tipped the pause
+		// (Caller.WritesPausedKeyID, D47), not their own.
+		if d["key_id"] != s1.KeyID || d["agent_session"] != "s1" || d["reason"] != "rate_limited" ||
 			d["paused_at"] != "2026-12-19T10:00:00Z" {
 			t.Fatalf("details = %v", d)
+		}
+		next, _ := e["next"].([]any)
+		if len(next) != 1 || next[0] != "hum key resume "+s1.KeyID+"  # run by the key owner" {
+			t.Fatalf("next = %v", next)
 		}
 	}
 	if r := h.do("GET", "/api/v1/refs", secretS1, "", nil); r.status != 200 {
@@ -170,9 +171,10 @@ func TestCorePauserWritesPaused(t *testing.T) {
 	if got, err := p.WritesPaused(context.Background(), c); got != nil || err != nil {
 		t.Fatalf("not paused: %+v %v", got, err)
 	}
-	c.WritesPausedAt, c.WritesPausedReason = &t0, "rate_limited"
+	c.WritesPausedAt, c.WritesPausedReason, c.WritesPausedKeyID = &t0, "rate_limited", "k_01JFR3ZB8W1V2Q6X7Y8Z9A0C9Z"
 	got, err := p.WritesPaused(context.Background(), c)
-	want := Pause{Subject: Subject{SubjectKey, c.KeyID}, Principal: c.Principal, Reason: "rate_limited", PausedAt: t0}
+	want := Pause{Subject: Subject{SubjectKey, c.KeyID}, KeyID: "k_01JFR3ZB8W1V2Q6X7Y8Z9A0C9Z", Principal: c.Principal,
+		Reason: "rate_limited", PausedAt: t0}
 	if err != nil || got == nil || *got != want {
 		t.Fatalf("paused: %+v %v, want %+v", got, err, want)
 	}

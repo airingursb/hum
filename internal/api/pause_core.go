@@ -14,10 +14,11 @@ type KeyPauser interface {
 // CorePauser keeps pauses in core (9.8, D47): PauseWrites goes to
 // core.Keys.PauseWrites, which writes write_pauses, the key.pause audit
 // record and the session.paused event in one transaction, and
-// WritesPaused reads the pause Authenticate put on the Caller, so it costs
-// no extra round trip and every humd process sees the same pauses. humd
-// passes it as RateLimitConfig.Pauser once pgcore implements PauseWrites
-// and reads write_pauses in Authenticate.
+// WritesPaused reads the pause Authenticate put on the Caller (when, why
+// and which key tipped it), so it costs no extra round trip and every humd
+// process sees the same pauses. humd passes it as RateLimitConfig.Pauser
+// once pgcore implements PauseWrites and reads write_pauses in
+// Authenticate.
 type CorePauser struct {
 	Keys KeyPauser
 }
@@ -31,16 +32,19 @@ func (p *CorePauser) PauseWrites(ctx context.Context, ps Pause) error {
 	})
 }
 
-// WritesPaused reports the pause on c. The Caller does not say which key
-// tipped the pause, so KeyID is left empty and SESSION_PAUSED names the
-// calling key, which resumes the same pause (core.Keys.ResumeWrites lifts
-// WritePauseSubject of the key it is given).
+// WritesPaused reports the pause on c. KeyID is Caller.WritesPausedKeyID,
+// the key whose request tipped the pause (write_pauses.key_id, read by
+// Authenticate in the same query), so SESSION_PAUSED details name that key
+// even when another key of the same session is calling (D47). Any key of
+// the session resumes the same pause (core.Keys.ResumeWrites lifts
+// WritePauseSubject of the key it is given); if the Caller has no key id,
+// pausedError falls back to the calling key.
 func (p *CorePauser) WritesPaused(_ context.Context, c core.Caller) (*Pause, error) {
 	if c.WritesPausedAt == nil {
 		return nil, nil
 	}
 	return &Pause{
-		Subject: PauseSubject(c), Principal: c.Principal, AgentSession: c.AgentSession,
+		Subject: PauseSubject(c), KeyID: c.WritesPausedKeyID, Principal: c.Principal, AgentSession: c.AgentSession,
 		Reason: c.WritesPausedReason, PausedAt: *c.WritesPausedAt,
 	}, nil
 }
