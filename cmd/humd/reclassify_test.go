@@ -80,13 +80,13 @@ func (f *fakeReclassifier) count() int {
 func TestReclassifyLoop(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	f := &fakeReclassifier{called: make(chan struct{}, 100)}
-	if reclassifyJob(Config{Reclassify: false, ReclassifyEvery: time.Millisecond}, f, log) != nil {
+	if reclassifyJob(Config{Reclassify: false, ReclassifyEvery: time.Millisecond}, f, log, nil) != nil {
 		t.Fatal("job started with HUM_RECLASSIFY=off")
 	}
 
 	// three batches, done; then an error; then done on each tick
 	f.script = []stepAnswer{{false, nil}, {false, nil}, {false, nil}, {true, nil}, {false, errors.New("storage down")}}
-	job := reclassifyJob(Config{Reclassify: true, ReclassifyEvery: 300 * time.Millisecond}, f, log)
+	job := reclassifyJob(Config{Reclassify: true, ReclassifyEvery: 300 * time.Millisecond}, f, log, nil)
 	if job == nil {
 		t.Fatal("job not started with HUM_RECLASSIFY=on")
 	}

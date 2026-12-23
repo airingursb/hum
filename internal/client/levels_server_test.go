@@ -511,3 +511,35 @@ func TestServerIssueKeyMaxLevel(t *testing.T) {
 }
 
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
+
+// Labels on POST /keys against pgcore (13.3, D43): left out, the child
+// inherits the parent's; {} gives none; more than the parent's is 403
+// OP_FORBIDDEN, need admin.
+func TestServerIssueKeyLabels(t *testing.T) {
+	w := newLevelWorld(t)
+	ctx := w.ctx
+	p, err := w.admin.IssueKey(ctx, client.IssueKeyRequest{Kind: "service", Paths: []string{"/kb/"}, Ops: []string{"read", "issue"},
+		Labels: map[string]string{"team": "a"}}, "")
+	if err != nil || p.Key.Labels["team"] != "a" {
+		t.Fatalf("parent: %v %+v", err, p)
+	}
+	parent := client.New(w.srv.URL, p.Secret)
+	req := client.IssueKeyRequest{Kind: "service", Paths: []string{"/kb/"}, Ops: []string{"read"}}
+
+	k, err := parent.IssueKey(ctx, req, "")
+	if err != nil || len(k.Key.Labels) != 1 || k.Key.Labels["team"] != "a" {
+		t.Errorf("omitted: %v %s", err, k.Raw)
+	}
+	req.Labels = map[string]string{}
+	k, err = parent.IssueKey(ctx, req, "")
+	if err != nil || len(k.Key.Labels) != 0 {
+		t.Errorf("{}: %v %s", err, k.Raw)
+	}
+	req.Labels = map[string]string{"team": "b"}
+	_, err = parent.IssueKey(ctx, req, "")
+	if e := wantAPIError(t, err, 403, apierr.OpForbidden); e != nil {
+		if d, _ := e.Forbidden(); d.Need != "admin" {
+			t.Errorf("not a subset: details %s", e.Details)
+		}
+	}
+}

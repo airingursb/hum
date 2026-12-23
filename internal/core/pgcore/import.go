@@ -531,7 +531,7 @@ func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string
 			return err
 		}
 		// .hum/merge.yaml comes with the snapshot: compile it like a merge would.
-		in := mergeInput{repos: repos, configs: map[int16]*core.HumConfig{}}
+		in := mergeInput{repos: repos, configs: map[int16]*core.HumConfig{}, options: map[int16][][]byte{}}
 		for _, x := range ds {
 			if x.path != r.prefix+core.HumConfigFile {
 				continue
@@ -542,11 +542,9 @@ func (s *Service) snapshotToMain(ctx context.Context, c core.Caller, repo string
 				if err != nil {
 					return reclaimedAt(err, x.path, legacyName+"@"+strconv.FormatInt(legacyHead, 10))
 				}
-				parsed, err := s.parser.Parse(r.prefix, b)
-				if err != nil {
+				if cfg, in.options[r.id], err = s.parseConfig(r.prefix, b); err != nil {
 					return err
 				}
-				cfg = &parsed
 			}
 			in.configs[r.id] = cfg
 		}

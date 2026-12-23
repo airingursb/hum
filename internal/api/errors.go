@@ -42,6 +42,8 @@ type errorContext struct {
 	commit bool
 	// log receives 5xx responses (logServerError); nil logs nothing.
 	log *slog.Logger
+	// mask hides concealed paths in what log receives (logmask.go).
+	mask *logMask
 }
 
 // toCoreError turns any error into a *core.Error. Non-core errors become
@@ -480,15 +482,17 @@ func renderDetails(d any) any {
 
 // logServerError logs a 5xx at error level with the request id and the
 // internal cause (core.Error.Cause), which is never sent to the client
-// (13.1), so the server log has something to go on.
+// (13.1), so the server log has something to go on. Concealed paths in the
+// message and cause are logged as hashes (13.4, logmask.go).
 func logServerError(ec errorContext, status int, err error) {
 	if status < 500 || ec.log == nil || err == nil {
 		return
 	}
 	ce := toCoreError(err)
-	args := []any{"request_id", ec.requestID, "status", status, "code", string(ce.Code), "message", ce.Message}
+	mask := ec.mask.masker()
+	args := []any{"request_id", ec.requestID, "status", status, "code", string(ce.Code), "message", mask(ce.Message)}
 	if ce.Cause != nil {
-		args = append(args, "cause", ce.Cause.Error())
+		args = append(args, "cause", mask(ce.Cause.Error()))
 	}
 	ec.log.Error("request failed", args...)
 }
