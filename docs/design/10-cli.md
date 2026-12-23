@@ -34,7 +34,7 @@
 | 工作区 | `hum checkout` | 稀疏检出：只把这些目录的文件摆到本机。`--profile` 按 `.hum/workspace.yaml` 把依赖一起检出（10.6）；本机缓存里有的不下载 | `hum checkout /hum/ --dir ~/work/hum`<br>`hum checkout --profile api` | 有（`--profile`、本机缓存、`--repair` 后面，见 10.2.1） |
 | 工作区 | `hum status` | 本机改了什么（和基线比）、当前草稿和修订号、有没有冲突 | `hum status` | 有（10.2.1） |
 | 工作区 | `hum sync` | 把草稿基线和工作区跟到最新：只下载变了的文件，本机改动保留，合不上的写冲突标记 | `hum sync`<br>`hum sync d_01JFR2 --to main@1240` | 有（10.2.1） |
-| 工作区 | `hum follow` | 跟随器：订阅合入事件，一直把一个本地目录更新到最新主线。给还要读本地文件的服务用，目录只读 | `hum follow /kb/ /srv/kb` | 后面 |
+| 工作区 | `hum follow` | 跟随器：订阅合入事件，一直把一个本地目录更新到最新主线。给还要读本地文件的服务用，目录只读 | `hum follow /kb/ /srv/kb` | 有 |
 | 草稿 | `hum draft new` | 开草稿，先声明路径范围；返回里带活跃改动提示。`--on` 叠在别的草稿上 | `hum draft new "diff3: keep trailing newline" --paths /hum/internal/merge/`<br>`hum draft new "api for B" --paths /hum/api/ --on d_01JFQ8` | 有（`--on` 周日） |
 | 草稿 | `hum draft list` / `show` | 列我的草稿；看一个草稿的状态、修订、改动、冲突 | `hum draft list --state open` | 有 |
 | 草稿 | `hum draft scope` | 扩大或缩小草稿的路径范围，会重新查权限、重新给提示 | `hum draft scope d_01JFR2 --add /hum/docs/merge.md` | 有 |
@@ -88,6 +88,36 @@
 工作区（`hum checkout`、`hum status`、不带路径的 `hum write`，10.2.1）做出来以前，以及现在还在用 git 克隆的地方，本机用 git 克隆（hum 导出的副本）改代码时，用 `scripts/hum-write-changed.sh` 代替不带路径的 `hum write`（#58 第一步）：按克隆相对 `HEAD` 的改动，改了、新加的（含未跟踪、按 `.gitignore`）逐个 `hum write <前缀><路径> --from <文件> --mode exec|file`，删了的 `hum rm`，改名拆成删旧 + 写新；前缀取 `--prefix` 或 `HUM_PREFIX`，草稿取 `--draft` 或 `HUM_DRAFT`，`--dry-run` 只打印命令。克隆的 `HEAD` 可能不是草稿开的那个版本时一个都不写、退出码 4：有上游没有的本地提交、和 `HUM_BASE_COMMIT` 不是同一个提交、装了 jq 时草稿的 `base` 和 `hum resolve-git` 给 `HEAD` 的版本不一致。草稿要用 `--base` 开在 `HEAD` 对应的版本上，默认的 `base_blob`（草稿视图里的内容）才是本机改之前的内容。
 
 命令故意控制在二十来个（加上子命令）。Lit 号称 65 条以上命令，它自己文档里都对不上数；hum 先把核心做扎实。
+
+### hum follow 与目录树哈希
+
+`hum follow <前缀> <目录>` 把主线指定前缀下的文件同步到本地，供服务只读。比如 `hum follow /kb/ /srv/kb` 把 `/kb/` 下的文件写到 `/srv/kb`。加 `--once` 时，更新到最新主线后打印摘要并退出。已应用的主线版本和事件游标保存在目标目录外的状态文件里，可用 `--state` 指定文件路径。
+
+收到新的合入事件后，客户端按已应用版本与最新主线之间的净差异更新，只核对受影响的路径。断线重连后从保存的游标续拉事件，只下载本地缺少的内容。启动、重连和定期校验时，客户端固定主线版本，用当前钥匙列出前缀下可见的文件和符号链接，再重读本地目录，分别计算并比较整棵目录树的哈希。定期校验默认每 10 分钟一次，`--verify-every=0` 关闭定期校验。
+
+**`hum-tree-v1` 的计算规则**
+
+1. 先写版本标记 `hum-tree-v1`。每个字段（包括版本标记）都先用 8 字节无符号大端整数写出值的字节数，再写值本身。文本用 UTF-8 编码。计算规则变更时须更换版本标记。
+2. 每个条目依次写入相对路径、类型和内容摘要三个字段。路径相对于跟随的前缀，用 `/` 分隔，规范化为 Unicode NFC。普通文件没有可执行位时写 `file`，有任一可执行位时写 `exec`，符号链接写 `symlink`。本机的只读限制不计入类型。内容摘要写入 SHA-256 的 32 个原始字节。符号链接只对链接目标字符串本身算摘要，不跟随链接。
+3. 按规范化后相对路径的 UTF-8 字节升序排列各项。路径规范化后相同时，按原路径的 UTF-8 字节升序排列。把各项依次接在版本标记之后，对全部字节算 SHA-256，结果写成 `sha256:` 加小写十六进制摘要。
+4. 空目录和已回收（`pruned`）的条目不参与计算。遇到已回收的条目，须重新确定目标版本再比对。
+
+当前客户端列目录时遇到 `pruned` 会返回 `VERSION_PRUNED` 错误。批量下载时若单个文件已回收，客户端会告警并跳过该文件，等下次整树校验时再试。
+
+**测试样例**
+
+客户端和将来实现同一哈希的服务端都须通过 [`cmd/hum/testdata/treehash-v1.json`](../../cmd/hum/testdata/treehash-v1.json) 中的全部样例。下表按文件中的顺序列出，每项简写为 `[路径, 类型, 内容]`，字符串沿用 JSON 转义。
+
+| 覆盖点 | 输入清单 | 期望哈希 |
+|---|---|---|
+| 空清单，只有版本标记 | `[]` | `sha256:afb8ee76acf87c92a07147b1efbdbea42bebec623e1195e910b98be59d49e39f` |
+| 普通文件 | `["README.md", "file", "hello\n"]` | `sha256:9e87c145185788d027d31a08da9ca12d2e4fcc12b33018f9a336e74eb03716d2` |
+| 未设置可执行位 | `["bin/run.sh", "file", "#!/bin/sh\necho hi\n"]` | `sha256:75653121f8ce0662b3bfef052226c6ecebef0867200ec88ecd1b22cb3065e63f` |
+| 同一文件加上可执行位 | `["bin/run.sh", "exec", "#!/bin/sh\necho hi\n"]` | `sha256:ee40ee46bfe34180d642f679002faa81bea2a354d15f174002936b4e411dadd5` |
+| 符号链接与同内容的普通文件 | `["docs/latest", "symlink", "v2/index.md"]`<br>`["docs/v2/index.md", "file", "v2/index.md"]` | `sha256:3c63f120f7998bf745b6460fd2eae5bbd23cf60fbb172194559c72a0813ea709` |
+| 非 ASCII 路径（NFC） | `["caf\u00e9/men\u00fc.md", "file", "x\n"]` | `sha256:136c867ec0f2c3fadd48d8b4e95e16a521f4aac03b29fd2853bff105c275a95f` |
+| 同一路径的分解形式（NFD） | `["cafe\u0301/menu\u0308.md", "file", "x\n"]` | `sha256:136c867ec0f2c3fadd48d8b4e95e16a521f4aac03b29fd2853bff105c275a95f` |
+| 按 UTF-8 字节排序 | 见 `cmd/hum/testdata/treehash-v1.json` 第 8 组 | `sha256:9017abc4faa50cd80e1e3b31c20e8196858595d53b603dd5eb45f230befc8a8d` |
 
 ## 10.2 工作区元数据：.hum/ 目录放什么
 
