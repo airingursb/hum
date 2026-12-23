@@ -1,0 +1,128 @@
+{
+  "format": "hum-tree-v1",
+  "doc": "Tree hash test vectors (proposal #180). Each entry: path relative to the prefix, type (file, exec or symlink) and content (for a symlink, its target string); the hash covers the SHA-256 of the UTF-8 content.",
+  "cases": [
+    {
+      "note": "empty listing: only the version marker is hashed",
+      "entries": [],
+      "want": "sha256:afb8ee76acf87c92a07147b1efbdbea42bebec623e1195e910b98be59d49e39f"
+    },
+    {
+      "note": "single regular file",
+      "entries": [
+        {
+          "path": "README.md",
+          "type": "file",
+          "content": "hello\n"
+        }
+      ],
+      "want": "sha256:9e87c145185788d027d31a08da9ca12d2e4fcc12b33018f9a336e74eb03716d2"
+    },
+    {
+      "note": "regular file without x bit (compare with the next case)",
+      "entries": [
+        {
+          "path": "bin/run.sh",
+          "type": "file",
+          "content": "#!/bin/sh\necho hi\n"
+        }
+      ],
+      "want": "sha256:75653121f8ce0662b3bfef052226c6ecebef0867200ec88ecd1b22cb3065e63f"
+    },
+    {
+      "note": "same file with an x bit hashes differently",
+      "entries": [
+        {
+          "path": "bin/run.sh",
+          "type": "exec",
+          "content": "#!/bin/sh\necho hi\n"
+        }
+      ],
+      "want": "sha256:ee40ee46bfe34180d642f679002faa81bea2a354d15f174002936b4e411dadd5"
+    },
+    {
+      "note": "symlink content is the target string; a link and a file with equal content still differ by type",
+      "entries": [
+        {
+          "path": "docs/latest",
+          "type": "symlink",
+          "content": "v2/index.md"
+        },
+        {
+          "path": "docs/v2/index.md",
+          "type": "file",
+          "content": "v2/index.md"
+        }
+      ],
+      "want": "sha256:3c63f120f7998bf745b6460fd2eae5bbd23cf60fbb172194559c72a0813ea709"
+    },
+    {
+      "note": "non-ASCII path, precomposed (NFC) e-acute and u-umlaut",
+      "entries": [
+        {
+          "path": "caf\u00e9/men\u00fc.md",
+          "type": "file",
+          "content": "x\n"
+        }
+      ],
+      "want": "sha256:136c867ec0f2c3fadd48d8b4e95e16a521f4aac03b29fd2853bff105c275a95f"
+    },
+    {
+      "note": "same path given decomposed (NFD) is normalized to NFC: same hash as the previous case",
+      "entries": [
+        {
+          "path": "cafe\u0301/menu\u0308.md",
+          "type": "file",
+          "content": "x\n"
+        }
+      ],
+      "want": "sha256:136c867ec0f2c3fadd48d8b4e95e16a521f4aac03b29fd2853bff105c275a95f"
+    },
+    {
+      "note": "order is by UTF-8 bytes of the path: B before a, dir-x before dir/x, f before e-acute, fullwidth z before emoji (UTF-16 order would swap the last pair)",
+      "entries": [
+        {
+          "path": "\ud83d\ude00.md",
+          "type": "file",
+          "content": "6"
+        },
+        {
+          "path": "f.md",
+          "type": "file",
+          "content": "4"
+        },
+        {
+          "path": "dir/x",
+          "type": "file",
+          "content": "3"
+        },
+        {
+          "path": "a.md",
+          "type": "file",
+          "content": "1"
+        },
+        {
+          "path": "\uff5a.md",
+          "type": "file",
+          "content": "5"
+        },
+        {
+          "path": "\u00e9.md",
+          "type": "file",
+          "content": "4b"
+        },
+        {
+          "path": "B.md",
+          "type": "file",
+          "content": "0"
+        },
+        {
+          "path": "dir-x",
+          "type": "exec",
+          "content": "2"
+        }
+      ],
+      "want": "sha256:9017abc4faa50cd80e1e3b31c20e8196858595d53b603dd5eb45f230befc8a8d"
+    }
+  ]
+}

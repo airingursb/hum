@@ -329,7 +329,7 @@ var marks = map[string]string{"pass": "✓", "fail": "✗", "skip": "skip"}
 
 func writeReport() {
 	var b strings.Builder
-	fmt.Fprintf(&b, "hum e2e acceptance (design 19.7 rows 1-17)\nserver: %s\n\n", orNone(E.mode))
+	fmt.Fprintf(&b, "hum e2e acceptance (design 19.7 rows 1-17; v0.2 rows 21-22)\nserver: %s\n\n", orNone(E.mode))
 	ns := make([]int, 0, len(results))
 	for n := range results {
 		ns = append(ns, n)

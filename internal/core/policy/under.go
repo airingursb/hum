@@ -49,3 +49,39 @@ func LevelsUnder(snap core.PolicySnapshot, dir string) (levels []core.Level, ok 
 	slices.Sort(levels)
 	return levels, true
 }
+
+// CanReadSubtree reports whether c can read every path at and below dir.
+// A decision can only change where a rule starts (its prefix), at a repo's
+// root (its default level) or at a repo's policy files (whose level comes
+// from LevelOf, D43 Q2). So CanRead on dir itself and on each of those
+// points below it answers for the whole subtree, exactly: the level, the
+// agent condition and the key's paths (a prefix check, so dir covers what
+// is below it).
+//
+// A path without a trailing "/" is a file: CanRead on it. A snapshot that
+// is not this package's cannot list its rules: false (#218).
+func CanReadSubtree(c core.Caller, snap core.PolicySnapshot, lc core.LevelConfig, dir string) bool {
+	if !CanRead(c, snap, lc, dir).OK {
+		return false
+	}
+	if !strings.HasSuffix(dir, "/") {
+		return true
+	}
+	s, ours := snap.(*snapshot)
+	if !ours {
+		return false
+	}
+	for i := sort.SearchStrings(s.prefixes, dir); i < len(s.prefixes) && strings.HasPrefix(s.prefixes[i], dir); i++ {
+		if !CanRead(c, snap, lc, s.prefixes[i]).OK {
+			return false
+		}
+	}
+	for repo := range s.repos {
+		for _, p := range []string{"/" + repo + "/", "/" + repo + policyFileSuffix, "/" + repo + mergeFileSuffix} {
+			if strings.HasPrefix(p, dir) && !CanRead(c, snap, lc, p).OK {
+				return false
+			}
+		}
+	}
+	return true
+}

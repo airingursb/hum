@@ -265,3 +265,49 @@ func b64(s string) *string {
 	v := base64.StdEncoding.EncodeToString([]byte(s))
 	return &v
 }
+
+// LevelList.Lookup and Name, as hum key create --max-level and -H output
+// use them: names and configured ids resolve, anything else lists the
+// names.
+func TestLevelListLookup(t *testing.T) {
+	l := &client.LevelList{Levels: []client.LevelDef{{ID: 0, Name: "public"}, {ID: 1, Name: "internal"}, {ID: 5, Name: "vault", Conceal: true}}}
+	for in, want := range map[string]int{"public": 0, "vault": 5, "1": 1, "5": 5} {
+		if got, err := l.Lookup(in); err != nil || got != want {
+			t.Errorf("Lookup(%q) = %d, %v; want %d", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"restricted", "2", "-1", "", "Public"} {
+		if _, err := l.Lookup(in); err == nil || !strings.Contains(err.Error(), "public, internal, vault") {
+			t.Errorf("Lookup(%q): %v", in, err)
+		}
+	}
+	if l.Name(5) != "vault" || l.Name(2) != "2" {
+		t.Errorf("Name: %q %q", l.Name(5), l.Name(2))
+	}
+}
+
+// IssueKeyRequest.Labels: nil is left out (the key inherits), an empty map
+// is sent as {} (no labels), others as given (13.3, D43).
+func TestIssueKeyRequestLabelsJSON(t *testing.T) {
+	base := client.IssueKeyRequest{Kind: "service", Paths: []string{"/hum/"}, Ops: []string{"read"}}
+	for _, c := range []struct {
+		labels map[string]string
+		want   string // "" = no labels key
+	}{
+		{nil, ""},
+		{map[string]string{}, `"labels":{}`},
+		{map[string]string{"team": "a"}, `"labels":{"team":"a"}`},
+	} {
+		r := base
+		r.Labels = c.labels
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(b)
+		if c.want == "" && strings.Contains(got, "labels") || c.want != "" && strings.Count(got, `"labels"`) != 1 ||
+			!strings.Contains(got, c.want) || !strings.Contains(got, `"kind":"service"`) {
+			t.Errorf("labels %v: %s", c.labels, got)
+		}
+	}
+}
