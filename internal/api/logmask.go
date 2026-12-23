@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -406,12 +407,12 @@ func concealedPrefix(text string, start int, levelName func(string) (string, boo
 	for k := start + 1; k <= end; k++ {
 		switch {
 		case k < end && text[k] == '/':
-			if name, ok := levelName(text[start : k+1]); ok {
+			if name, ok := lookEscaped(text[start:k+1], levelName); ok {
 				return k + 1, name, true
 			}
 		case k == end || text[k] == ' ' || (text[k] == ':' && k+1 < len(text) && text[k+1] == ' '):
 			if p := trimPathEnd(text[start:k]); len(p) > 1 && !strings.HasSuffix(p, "/") {
-				if name, ok := levelName(p); ok {
+				if name, ok := lookEscaped(p, levelName); ok {
 					return k, name, true
 				}
 			}
@@ -420,14 +421,32 @@ func concealedPrefix(text string, start int, levelName func(string) (string, boo
 	return 0, "", false
 }
 
+// lookEscaped looks p up. A path holds no backslash, so p with one is part
+// of a quoted Go string (%q writes a double quote as \" and a full-width
+// space as \u3000): it is unquoted first, and not looked up when it does
+// not unquote.
+func lookEscaped(p string, levelName func(string) (string, bool)) (string, bool) {
+	if !strings.Contains(p, "\\") {
+		return levelName(p)
+	}
+	u, err := strconv.Unquote(`"` + p + `"`)
+	if err != nil || strings.Contains(u, "\\") {
+		return "", false
+	}
+	return levelName(u)
+}
+
 // scanEnd is where concealedPrefix stops looking: where the next path
-// starts (" /", ",/"), a line break, a backslash (paths never hold one), a
-// URL's "://", or maxPrefixScan bytes on.
+// starts (" /", ",/", or \"/ as a quoted string inside a JSON string
+// starts), a line break, a URL's "://", or maxPrefixScan bytes on. It goes
+// on past other escapes: a quoted name may hold \" or \u3000.
 func scanEnd(text string, start int) int {
 	limit := min(len(text), start+maxPrefixScan)
 	for k := start + 1; k < limit; k++ {
 		switch c := text[k]; {
-		case c == '\n' || c == '\r' || c == '\\':
+		case c == '\n' || c == '\r':
+			return k
+		case c == '\\' && strings.HasPrefix(text[k:], `\"/`):
 			return k
 		case (c == ' ' || c == ',') && k+1 < len(text) && text[k+1] == '/':
 			return k
@@ -439,15 +458,26 @@ func scanEnd(text string, start int) int {
 }
 
 // maskEnd is where a concealed path whose matched part ends at from is
-// masked to: the next double quote, backslash (as in a JSON escape), line
-// break, ": " (a wrapped Go error's part), " /" or ",/" (the next path).
-// It does not stop at a hard stop or a space: a name below a concealed
-// directory may hold one (fail closed).
+// masked to: a closing quote, a line break, ": " (a wrapped Go error's
+// part), " /" or ",/" (the next path). A quote, bare or escaped (\"),
+// closes when ",", ":", "}", "]" or the end follows it; otherwise it is part
+// of the name, as other escapes (\u3000) are. It does not stop at a hard
+// stop or a space: a name below a concealed directory may hold one (fail
+// closed).
 func maskEnd(text string, from int) int {
 	for e := from; e < len(text); e++ {
 		switch c := text[e]; c {
-		case '"', '\\', '\n', '\r':
+		case '\n', '\r':
 			return e
+		case '"':
+			if closesQuote(text, e+1) {
+				return e
+			}
+		case '\\':
+			if e+1 < len(text) && text[e+1] == '"' && closesQuote(text, e+2) {
+				return e
+			}
+			e++ // the escaped byte is part of the name
 		case ':':
 			if e+1 < len(text) && text[e+1] == ' ' {
 				return e
@@ -459,6 +489,12 @@ func maskEnd(text string, from int) int {
 		}
 	}
 	return len(text)
+}
+
+// closesQuote says whether a quote whose next byte is at i closes a quoted
+// string: the end, or ",", ":", "}" or "]" follows it.
+func closesQuote(text string, i int) bool {
+	return i >= len(text) || strings.IndexByte(",:}]", text[i]) >= 0
 }
 
 // runEndAt is where the "/"-led run starting at start ends.
