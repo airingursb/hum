@@ -124,7 +124,9 @@ func TestRepoLevel(t *testing.T) {
 		{`/back\/`, 0, 1}, // \ is a plain character: /back/ is not in
 		{"/kb/", 0, 1},    // /kbx/ is not under /kb/
 		{"/multi/", 1, 2}, // highest of 0, 1 and {1, 2}, any line, closed too
-		{"/low/", 1, 0},   // the content's level, even under the default
+		{"/low/", 1, 1},   // never under the default: level 0 content, default 1
+		{"/low/", 0, 0},   // the content's level when the default is lower
+		{"/kb/", 2, 2},    // level 1 content, default 2: the default
 		{"/lines/", 0, 3}, // the highest over every line, not main's
 		{"/empty/", 1, 1}, // no interval row: the default
 		{"/empty/", 2, 2},
