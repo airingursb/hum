@@ -1,4 +1,4 @@
--- hum migration 0005: POST /commit (7.8, 20 v0.2; #84, DECISIONS D45).
+-- hum migration 0006: POST /commit (7.8, 20 v0.2; #84, DECISIONS D45).
 --
 -- POST /commit opens a temporary draft (drafts.kind = 2, reserved since
 -- 0001), writes and merges it under one Idempotency-Key. Each step keeps
@@ -18,9 +18,8 @@
 -- kept is then an ordinary draft of its owner; reusing the key later never
 -- reaches it.
 --
--- Lands before the green line (#201), which had 0005 first, so the two swap
--- numbers as D45 says: goose applies files in order and refuses a lower
--- number that shows up later.
+-- Comes after the green line (0005, #201), which merged first: goose applies
+-- files in order and refuses a lower number that shows up later (D45).
 
 -- +goose Up
 ALTER TABLE drafts ADD COLUMN commit_scope bytea;

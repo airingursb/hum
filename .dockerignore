@@ -2,6 +2,8 @@
 .github
 bin
 deploy
+deploy/git_password
+*.key
 docs
 *.md
 !README.md

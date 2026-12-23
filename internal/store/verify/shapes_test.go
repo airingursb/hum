@@ -55,6 +55,10 @@ func TestRenamePasses(t *testing.T) {
 
 func gitSHA(s string) core.SHA1 { return sha1.Sum([]byte(s)) }
 
+// testBlobLevel is the level tests store content at: core keeps only
+// level 1 until content is stored per level (#130 K-2).
+const testBlobLevel core.Level = 1
+
 // An imported line (refs.kind 3, changesets.kind 3) written through core's
 // import interface, then the import snapshot onto main (also kind 3).
 func TestImportLinePasses(t *testing.T) {
@@ -167,15 +171,21 @@ func TestPrunedRangeNotReported(t *testing.T) {
 }
 
 // A blob reclaimed by retention keeps its blobs row: a path_versions row
-// naming it is not blob_not_registered. A blob with no row at all is, also
-// when the lookup is split into small batches.
+// naming it is not blob_not_registered (it is blob_reclaimed, see
+// retention_test.go). A blob with no row at all is, also when the lookup is
+// split into small batches.
 func TestBlobRegistration(t *testing.T) {
 	e := newEnv(t)
 	e.history()
 	a2 := h("a2\n")
 	e.exec(`UPDATE blobs SET reclaimed_at = now() WHERE sha256 = $1`, a2[:])
 	rep := e.run(verify.Options{Versions: -1, Seed: 2, Checks: []string{verify.CheckTree}})
-	wantOK(t, rep)
+	if ps := findProblem(rep, verify.CheckTree, verify.ProblemBlobUnknown, nil); len(ps) != 0 {
+		t.Fatalf("a reclaimed blobs row is still registered:\n%s", dump(t, rep))
+	}
+	if ps := findProblem(rep, verify.CheckTree, verify.ProblemBlobReclaimed, nil); len(ps) == 0 {
+		t.Fatalf("want blob_reclaimed for a live file whose blob is reclaimed:\n%s", dump(t, rep))
+	}
 
 	defer verify.SetBatchSize(2)()
 	e.exec(`DELETE FROM blobs WHERE sha256 = $1`, a2[:])
