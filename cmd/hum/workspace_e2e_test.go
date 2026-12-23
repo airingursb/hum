@@ -640,6 +640,56 @@ func TestWorkspaceE2EWriteRetargetsDraft(t *testing.T) {
 	}
 }
 
+// hum write in a workspace uploads files over 1 MB as hum write <path>
+// does: uploads:check first, and when it said the draft had the content
+// but the changes answer BLOB_MISSING, the content is sent and the
+// changes posted once more (here a proxy makes uploads:check say no).
+func TestWorkspaceE2EWriteUploadCheckIsAdvice(t *testing.T) {
+	e := startWS(t)
+	e.commit(map[string]string{"/ws/a.txt": threeLines})
+	var checks, puts atomic.Int32
+	target, _ := url.Parse(e.srv.URL)
+	rp := httputil.NewSingleHostReverseProxy(target)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/uploads:check"):
+			checks.Add(1)
+			var body struct {
+				Items []client.UploadProbe `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			items := []map[string]any{}
+			for _, it := range body.Items {
+				items = append(items, map[string]any{"path": it.Path, "sha256": it.SHA256, "need": false})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": items})
+			return
+		case r.Method == "PUT" && strings.Contains(r.URL.Path, "/uploads/"):
+			puts.Add(1)
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	e.url = proxy.URL
+
+	tmp := t.TempDir()
+	e.humOK(tmp, "checkout", "/ws/", "--dir", "w")
+	dir := filepath.Join(tmp, "w")
+	big := strings.Repeat("fedcba9876543210", 70000) // 1.1 MB
+	writeFileT(t, filepath.Join(dir, "big.txt"), big)
+	out := e.humOK(dir, "write", "-m", "big", "--idempotency-key", "ws-big-1")
+	if checks.Load() != 1 || puts.Load() != 1 {
+		t.Fatalf("uploads:check %d times, PUT %d times; want 1 and 1", checks.Load(), puts.Load())
+	}
+	id := out["draft_id"].(string)
+	noHints := false
+	f, err := e.c.ReadFile(context.Background(), client.ReadFileRequest{Path: "/ws/big.txt", Ref: "draft/" + id, Hints: &noHints})
+	if err != nil || f.Blob != client.BlobOf([]byte(big)) {
+		t.Fatalf("big.txt in %s: %+v %v", id, f, err)
+	}
+}
+
 func sameMap(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false

@@ -325,8 +325,8 @@ func (sr *scanResult) mustBeReadable(cmd string) error {
 }
 
 // maxUpload is the largest content one PUT upload takes in v0.1
-// (core.MaxUploadSize; no chunked upload yet).
-const maxUpload = 100 << 20
+// (client.MaxUploadSize; multipart uploads are #85).
+const maxUpload = client.MaxUploadSize
 
 // scan looks at every indexed path and every file on disk that is not
 // ignored. Indexed paths come back even when missing (exists false), but

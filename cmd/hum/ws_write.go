@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -210,6 +211,7 @@ func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace
 	for len(todo) > 0 {
 		var batch []client.Change
 		var done []wsChange
+		var unsent []wsUpload // uploads skipped because uploads:check said the draft had them
 		budget := 0
 		for len(todo) > 0 && len(batch) < 1000 {
 			ch := todo[0]
@@ -240,11 +242,16 @@ func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace
 			}
 			if data != nil {
 				if len(data) > client.InlineContentLimit {
-					up, err := c.UploadContent(ctx, id, data)
+					// as hum write <path> does (#93): uploads:check first,
+					// then PUT unless the draft already has the content
+					up, err := c.UploadFile(ctx, id, ch.Path, bytes.NewReader(data), int64(len(data)))
 					if err != nil {
 						return nil, err
 					}
 					change.NewBlob = up.SHA256
+					if up.Skipped {
+						unsent = append(unsent, wsUpload{ch.Rel, ch.local.mode, up.SHA256})
+					}
 				} else {
 					if len(batch) > 0 && budget+len(data) > inlineBatch {
 						break
@@ -261,7 +268,20 @@ func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace
 		if len(todo) == 0 {
 			key = idemKey // the given key goes with the last (usually only) batch
 		}
-		r, err := c.WriteChanges(ctx, id, client.ChangesRequest{ExpectedRev: rev, Message: msg, Changes: batch}, key)
+		req := client.ChangesRequest{ExpectedRev: rev, Message: msg, Changes: batch}
+		r, err := c.WriteChanges(ctx, id, req, key)
+		if ce, ok := client.AsError(err); ok && !ce.Local && ce.Code == apierr.BlobMissing && len(unsent) > 0 {
+			// uploads:check is advice (7.3): the content was not this
+			// draft's after all. Send it and post once more, under a key
+			// derived from the first, whose answer is stored (D21).
+			if err := w.uploadAgain(ctx, c, id, unsent); err != nil {
+				return nil, err
+			}
+			if key != "" {
+				key = client.RetryKey(key)
+			}
+			r, err = c.WriteChanges(ctx, id, req, key)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -291,6 +311,29 @@ func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace
 	}
 	res.Rev = rev
 	return res, nil
+}
+
+// wsUpload is content of a file in the workspace named by new_blob.
+type wsUpload struct {
+	rel, mode, blob string
+}
+
+// uploadAgain PUTs the content of ups into draft id, read from disk again;
+// a file that changed since it was hashed stops the write.
+func (w *workspace) uploadAgain(ctx context.Context, c *client.Client, id string, ups []wsUpload) error {
+	for _, up := range ups {
+		data, err := readLocal(w.diskPath(up.rel), up.mode)
+		if err != nil {
+			return localError(apierr.Internal, "read "+up.rel+": "+err.Error())
+		}
+		if client.BlobOf(data) != up.blob {
+			return localError(apierr.Internal, up.rel+" changed while hum write was sending it", "hum write  # again")
+		}
+		if _, err := c.UploadContent(ctx, id, data); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // caseCollisions maps each path on disk whose name differs only in case
