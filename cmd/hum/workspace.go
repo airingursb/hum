@@ -681,10 +681,28 @@ func (w *workspace) parentInside(rel string, create bool) (string, error) {
 
 // inTheWay reports whether something not in the index sits at rel on
 // disk (an ignored file, a directory), so placing a file there would
-// overwrite it.
+// overwrite it, or a directory on the way is a symlink or a file.
 func (w *workspace) inTheWay(rel string) bool {
 	_, err := w.lstatInside(rel)
-	return err == nil
+	return err == nil || w.blockedParent(rel)
+}
+
+// blockedParent reports whether a directory rel goes in is a symlink or a
+// file, so rel cannot be placed (parentInside refuses) until it is moved.
+func (w *workspace) blockedParent(rel string) bool {
+	segs := strings.Split(rel, "/")
+	p := w.root
+	for _, seg := range segs[:len(segs)-1] {
+		p = filepath.Join(p, seg)
+		info, err := os.Lstat(p)
+		if err != nil {
+			return false // missing: placing makes it
+		}
+		if !info.IsDir() {
+			return true
+		}
+	}
+	return false
 }
 
 // placeFile writes data at rel with mode, replacing the file that is

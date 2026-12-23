@@ -720,8 +720,7 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 						if nw.exists {
 							a.saveTarget(w, rel, nw.data)
 						}
-						rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "in_the_way", Where: "local",
-							Next: "move " + rel + " away (it is not in the workspace's files), then hum sync"})
+						rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "in_the_way", Where: "local", Next: inTheWayNext(w, rel)})
 					}
 					continue
 				}
@@ -759,17 +758,22 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 					Next: "edit " + rel + ", then hum resolve " + rel})
 			case !lf.exists && nw.exists && !(cok && nw.blob == cb && nw.mode == cm) && w.inTheWay(rel):
 				// an ignored file or a directory that is not in the index
-				// sits where the new version has a file: never overwrite it;
-				// the path is not placed (and not scanned) until it is moved
-				// away, the other side is kept in .hum/local/conflicts/
+				// sits where the new version has a file, or a directory on
+				// the way is a symlink or a file: never overwrite it or
+				// write through it; the path is not placed (and not
+				// scanned) until it is moved away, the other side is kept
+				// in .hum/local/conflicts/, and the rest of the sync goes on
 				a.saveTarget(w, rel, nw.data)
 				f.Seen = nil
-				if !localEdited {
+				blocked := w.blockedParent(rel)
+				if !localEdited || blocked {
 					f.Skipped = skippedInTheWay + ": something not in the workspace's files is at this path"
+					if blocked {
+						f.Skipped = skippedInTheWay + ": a directory on the way is a symlink or a file"
+					}
 					f.Conflict = conflictLocal
 				}
-				rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "in_the_way", Where: "local",
-					Next: "move " + rel + " away (it is not in the workspace's files), then hum sync"})
+				rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "in_the_way", Where: "local", Next: inTheWayNext(w, rel)})
 			case !localEdited:
 				if err := w.putSide(rel, f, nw, lf); err != nil {
 					return err
@@ -872,6 +876,14 @@ func (w *workspace) syncTarget(to string) (string, error) {
 			fmt.Sprintf("hum sync --to %s@<seq>", w.st.Line), "hum checkout "+w.st.Prefix+" --ref "+to+" --dir <new dir>")
 	}
 	return fmt.Sprintf("%s@%d", line, seq), nil
+}
+
+// inTheWayNext says what to move away so rel can be placed.
+func inTheWayNext(w *workspace, rel string) string {
+	if w.blockedParent(rel) {
+		return "a directory on the way to " + rel + " is a symlink or a file: move it away, then hum sync"
+	}
+	return "move " + rel + " away (it is not in the workspace's files), then hum sync"
 }
 
 // skippedInTheWay starts wsFile.Skipped for a path that hum sync did not

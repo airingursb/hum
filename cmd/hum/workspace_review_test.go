@@ -170,23 +170,38 @@ func TestWorkspaceNoWriteThroughSymlink(t *testing.T) {
 		t.Error("escape.md was written outside the root")
 	}
 
-	// upstream changes a/x.md: the sync must not write it into the
-	// symlinked directory
-	fakeCommit(t, srv, map[string]string{"/hum/a/x.md": "x upstream\n"})
+	// upstream changes a/x.md and adds a/new.md: the sync must not write
+	// them into the symlinked directory, reports them as in_the_way, and
+	// places the rest (c.md)
+	fakeCommit(t, srv, map[string]string{"/hum/a/x.md": "x upstream\n", "/hum/a/new.md": "new\n", "/hum/c.md": "c\n"})
 	r := run(t, srv, env{wdKey: dir}, "", "sync")
-	if r.code == 0 || !strings.Contains(r.stdout, "symlink") {
+	if r.code != apierr.ExitReread || r.errCode(t) != string(apierr.MergeConflict) ||
+		strings.Count(r.stdout, `"kind":"in_the_way"`) != 2 || !strings.Contains(r.stdout, "symlink") {
 		t.Fatalf("sync through a symlinked dir: %d %s", r.code, r.stdout)
 	}
 	if got := readFileT(t, filepath.Join(outside, "x.md")); got != "outside\n" {
 		t.Fatalf("file behind the symlink = %q", got)
 	}
-	// once the link is gone the sync goes on
+	if _, err := os.Lstat(filepath.Join(outside, "new.md")); err == nil {
+		t.Fatal("new.md was written behind the symlink")
+	}
+	if got := readFileT(t, filepath.Join(dir, "c.md")); got != "c\n" {
+		t.Fatalf("c.md = %q: the rest of the sync did not go on", got)
+	}
+	// the same again while the link is there
+	if r := run(t, srv, env{wdKey: dir}, "", "sync"); r.errCode(t) != string(apierr.MergeConflict) {
+		t.Fatalf("second sync with the link: %d %s", r.code, r.stdout)
+	}
+	// once the link is gone the next sync places both
 	if err := os.Remove(filepath.Join(dir, "a")); err != nil {
 		t.Fatal(err)
 	}
 	r = run(t, srv, env{wdKey: dir}, "", "sync")
-	if got := readFileT(t, filepath.Join(dir, "a", "x.md")); r.code != apierr.ExitReread || got != "x upstream\n" {
-		t.Fatalf("sync after removing the link: %d %s / %q", r.code, r.stdout, got)
+	if r.code != 0 || readFileT(t, filepath.Join(dir, "a", "x.md")) != "x upstream\n" || readFileT(t, filepath.Join(dir, "a", "new.md")) != "new\n" {
+		t.Fatalf("sync after removing the link: %d %s", r.code, r.stdout)
+	}
+	if st := run(t, srv, env{wdKey: dir}, "", "status").out(t); len(st["changes"].([]any)) != 0 || len(st["conflicts"].([]any)) != 0 {
+		t.Fatalf("status after the link is gone: %v", st)
 	}
 }
 
