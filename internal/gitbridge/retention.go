@@ -1,82 +1,8 @@
 package gitbridge
 
 import (
-	"strings"
-
 	"github.com/airingursb/hum/internal/core"
 )
-
-// GlobMatcher is a core.RetentionMatcher with segment globs: "*" matches any
-// run of characters inside one path segment, "**" as a whole segment matches
-// zero or more segments; everything else is literal. Patterns are relative to
-// the repo root. Core must use the same semantics for merge rules (6.8); if
-// core ships its own matcher, pass that one in Config.Matcher instead.
-type GlobMatcher struct{}
-
-var _ core.RetentionMatcher = GlobMatcher{}
-
-// Match returns the first rule (by Ord) whose pattern matches.
-func (GlobMatcher) Match(set core.RetentionRuleSet, repoRelPath string) *core.RetentionRule {
-	var best *core.RetentionRule
-	for i := range set.Rules {
-		r := &set.Rules[i]
-		if (best == nil || r.Ord < best.Ord) && MatchGlob(r.Pattern, repoRelPath) {
-			best = r
-		}
-	}
-	return best
-}
-
-// MatchGlob reports whether path matches pattern (see GlobMatcher).
-func MatchGlob(pattern, path string) bool {
-	return matchSegs(strings.Split(strings.Trim(pattern, "/"), "/"), strings.Split(path, "/"))
-}
-
-func matchSegs(pat, segs []string) bool {
-	for len(pat) > 0 {
-		if pat[0] == "**" {
-			// Collapse consecutive "**".
-			for len(pat) > 1 && pat[1] == "**" {
-				pat = pat[1:]
-			}
-			if len(pat) == 1 {
-				return true
-			}
-			for i := 0; i <= len(segs); i++ {
-				if matchSegs(pat[1:], segs[i:]) {
-					return true
-				}
-			}
-			return false
-		}
-		if len(segs) == 0 || !matchSeg(pat[0], segs[0]) {
-			return false
-		}
-		pat, segs = pat[1:], segs[1:]
-	}
-	return len(segs) == 0
-}
-
-// matchSeg matches one segment where '*' is any run of characters.
-func matchSeg(p, s string) bool {
-	parts := strings.Split(p, "*")
-	if len(parts) == 1 {
-		return p == s
-	}
-	if !strings.HasPrefix(s, parts[0]) {
-		return false
-	}
-	s = s[len(parts[0]):]
-	last := parts[len(parts)-1]
-	for _, mid := range parts[1 : len(parts)-1] {
-		i := strings.Index(s, mid)
-		if i < 0 {
-			return false
-		}
-		s = s[i+len(mid):]
-	}
-	return strings.HasSuffix(s, last)
-}
 
 // skipExport reports whether a repo-relative path is left out of the export
 // under set (12.11: a matching rule with ExportSkip).

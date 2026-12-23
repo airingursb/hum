@@ -50,7 +50,7 @@
 - 理由：
   1. 绿线（`main-green`，指「最近一次检查全过的主线版本」）要靠检查结果，v0.1 不做检查结果，也就没有绿线；`pointers` 表这次不建。
   2. 传了不认的名字就报错，比悄悄退回主线安全：agent 以为自己对着绿线写，其实对着最新主线，出了问题查不出来。
-  3. v0.2 加绿线时，默认值要不要改成绿线，到时再定；接口里 `base` 字段已经是字符串，加取值不破坏老客户端。
+  3. v0.2 加绿线时，默认值要不要改成绿线，到时再定；接口里 `base` 字段已经是字符串，加取值不破坏老客户端。（已由 D44 定：默认仍是主线最新版。）
 - 开草稿的响应里 `base.requested` 记着客户端要的是什么（没传就是 `main`），`base.seq` 是实际用的版本号。
 
 ### D4. 钥匙格式
@@ -222,6 +222,10 @@
 | 分页默认 / 最大 | 100 / 1000 | `core.DefaultPageLimit` / `MaxPageLimit` |
 | 列目录最多几层 | 8 | `core.MaxTreeDepth` |
 | 下载链接有效期 | 5 分钟 | `core.DownloadURLLifetime` |
+| 行合并（`text`、`append`）单侧最大字节 | 16 MiB | `merge.MaxTextBytes`，超过按整文件冲突；合入时先按部署配置 `HUM_MERGE_MAX_TEXT_BYTES`（默认同值、不能更大）判，不读内容（#85） |
+| 行合并单侧最多行数 | 1048576 | `merge.MaxLines`，每行一个切片头，限住拆行的内存 |
+| 行合并最大编辑距离 | 2000 行 | `merge.MaxEditDistance`，Myers 每轮存一份前沿，内存随它的平方涨（到上限约 16 MB）；超过按整文件冲突 |
+| 冲突段落内联文字上限 | 16 KiB | `merge.HunkTextLimit`，一段的 base + 主线 + 草稿超过就只给行号、`truncated: true`，agent 按行区间读 |
 | 会话钥匙最长有效期 | 12 小时（建议） | 发钥匙时检查 |
 | 事件长轮询最长 | 60 秒 | 接口 `wait` |
 | 事件里最多带几个文件 | 200 | `core.EventFilesLimit` |
@@ -417,9 +421,27 @@
 - 编号：D41 在 #108 的分支上还没进 `main`，D42 是回收作业（#129），这条从 D43 编。
 - 影响：0004 迁移、openapi、`docs/errors.md`、`internal/core` 的类型和接口在 #130 C-0 里一起改；pgcore 的实现（K-0～K-5）、接入层（I-6、I-7）、存储（S-1～S-5）各自开 issue。设计稿 6.1、6.5、6.8、7.3、8.1、8.3、9.2、9.3、9.7、9.8、13.2、13.3、13.4、13.5、15.2、22 节随这一条改了。
 
+### D44. 绿线与验证证据（v0.2）
+
+- **决定（契约，Airing 12-20 定了原「待定」七条）**　每个仓各有一条绿线（`main-green`）。只有这个仓配置的全部必需检查都有有效的 CI 通过记录，主线版本才能成为这个仓的绿线。后台作业选其中最新的一版。草稿上的检查结果只对受检修订有效，不能用来推进绿线。
+  - **记录证据**　迁移 [0005](../migrations/0005_green_line.sql) 建 `attestations` 和 `pointers` 两张表。每次检查的结果单独存一行，重跑也保留原记录。服务端根据钥匙设置 `self_reported`。个人和会话钥匙提交的结果算自报，服务和构建钥匙提交的结果算 CI 证据。一条证据的 `watch` 必须全部落在同一个仓里，这个仓记在 `repo_id`；跨仓回 400 `INVALID_ARGUMENT`。
+  - **判断草稿证据是否有效**　写入时必须指定实际检查的 `rev`，服务端从这个修订取 `base_seq`。读取时，只有草稿未关闭且 `draft_rev` 等于当前修订号，`current` 才为 `true`。同步基线也会生成新修订。草稿未关闭时，晚到的旧修订结果仍记在原修订上，返回 `current: false`（[14.6](design/14-review-and-release.md#146-验证证据attestations)）。
+  - **推进绿线**　后台作业对每个仓分别计算，只用这个仓主线版本上的 CI 证据。某项必需检查在 `main@N` 的判定结果为 `fail` 时，该项检查之前的通过记录最多有效到 N 的前一版。N 不在所有必需检查有效区间的交集里，这个仓的绿线就不能指向 N。后续版本满足全部检查时可以继续推进（[7.10](design/07-write-path.md#710-绿线怎么推进)）。
+  - **读取绿线**　某个仓的 `main-green` 在首次推进时创建。此前 `GET /pointers` 的列表里没有它，按它读或开草稿返回 404 `NOT_FOUND`。每次推进都在 `reason` 里记下所依据的证据编号，每项必需检查一个。
+- **已定的七条**
+  1. **开草稿的默认基线**　省略 `base` 仍用主线最新版（D3）。要用绿线就显式传 `base: "main-green"`。
+  2. **绿线的范围**　每个仓一条，按 14.2。接口和事件里的仓一律写仓名（`RepoName`，如 `kb`），不写前缀。`pointers` 的主键是（`repo_id`, `name`），每个仓一行 `main-green`；`attestations` 加 `repo_id`，推进作业只读本仓的证据和本仓 `.hum/review.yaml` 的 `green_checks`。版本写法：`main-green/<仓>` 指这个仓的绿线，和 `legacy/<仓>` 同一种写法；带路径的调用（读文件、列目录、看历史、带前缀的差异、开草稿）也接受只写 `main-green`，取路径所在仓的绿线，路径跨仓回 400 `INVALID_ARGUMENT`；不带路径的地方只写 `main-green` 回 400 `INVALID_ARGUMENT`；用 `main-green/A` 读、列、看历史或比较 B 仓的路径同样回 400 `INVALID_ARGUMENT`。`GET /pointers?repo=` 给的仓不存在、或钥匙在这个仓下读不到任何路径，都回同一个 404 `NOT_FOUND`，不暴露仓是否存在。`ref.green_advanced` 的 `prefixes` 是 `/<仓>/`，按 D38 投递：钥匙在这个仓下能读到任何路径就收得到。标签以后也落在同一张表，按仓还是全局另定。理由：全局一条的话，任何一个仓的 CI 变红，所有仓的绿线都推不动。
+  3. **先失败后通过**　同一版本同一项检查有多条结果时，按最新一条算。失败和通过两条记录都保留。
+  4. **快照哈希**　取受检内容在 `watch` 范围内的每个文件，按绝对路径的字节序排序。每个文件编码成「UTF-8 路径 + 一个 `0x00` 字节 + 32 字节内容哈希」，全部拼接后算 SHA-256（`core.ViewHashOf`，写进 14.6）。核对不符回 400 `INVALID_ARGUMENT`，details 的 `field` 是 `view_hash`，不另加错误码。
+  5. **构建钥匙**（v0.4）　签发时绑定一个检查对象：某个草稿的某个修订，或主线的某个版本 `main@N`（合入后检查和二分用，14.9）。写证据时除了校验 `attest` 操作和 `watch` 的路径范围，还核对对象：草稿号和修订号、或版本号要和签发时的一致，否则回 403 `OP_FORBIDDEN`。
+  6. **手动推进**　只有后台作业能推进绿线，管理员也不能手动改。客户端只能查。
+  7. **回收作业保护绿线**　和绿线一起做。推进作业上线之前，6.13 的回收作业要先能保护各仓绿线指向的版本：一个仓的绿线只保护这个仓下的路径（6.13 第 2 步）。
+- **理由**　改动合入主线后，CI 可能还没跑完，也可能已经失败。保留上一次通过检查的版本，开草稿时就能选它作基线。草稿也可能在 CI 返回前又改过，只按草稿号记结果会把旧内容的检查结论用到新内容上。这两条规则对应[路线图 20.2](design/20-roadmap.md#202-hum-本体v01-之后每一版做什么)的两项验收。
+- **实现范围**　[接口定义](../internal/core/attest.go)把证据读写、指针查询、检查配置解析和绿线推进分开。只有 humd 调用 `GreenJobs` 的 `AdvanceGreen`。本次只约定行为，[9.2 的五个新接口](design/09-api-v1.md#92-全部接口)在处理函数实现前返回 503 `UNAVAILABLE`。
+
 ### D46. 大文件分片直传草稿暂存区：v0.2 的接口和分工（#85、#181，Airing、sosonawang 定）
 
-- 背景：第 20 节 v0.2 要求「上传 2 GB 文件时 humd 内存峰值不随文件大小涨」（第 22 节硬伤 7）。#85 是方案（第 2 段是分片），#181 是存储那一半的方案，#191 是存储层的实现（`internal/store/multipart.go` 等）。第 1 段（100 MB 以内的 PUT 改成流式）在 #205，不改接口。编号：D44 在 #201、D45 在 #203 上，都还没进 `main`，这条从 D46 编。
+- 背景：第 20 节 v0.2 要求「上传 2 GB 文件时 humd 内存峰值不随文件大小涨」（第 22 节硬伤 7）。#85 是方案（第 2 段是分片），#181 是存储那一半的方案，#191 是存储层的实现（`internal/store/multipart.go` 等）。第 1 段（100 MB 以内的 PUT 改成流式）在 #205，不改接口。编号：D44 是 #201 的绿线（已进 `main`），D45 在 #203 上，这条从 D46 编。
 - **决定：**
   - **路由挂在草稿下面**（D12，两人都同意）：`POST /drafts/{id}/uploads:start`（要幂等键）、`POST /drafts/{id}/uploads/{upload}/sign`（只读的 POST，不要幂等键，同 `uploads:check`）、`POST /drafts/{id}/uploads/{upload}/complete`（要幂等键，回 202）、`GET /drafts/{id}/uploads/{upload}`、`DELETE /drafts/{id}/uploads/{upload}`（要幂等键，回 204）。操作都是 `write`，只有草稿主人能调。9.2 表里的 `POST /blobs/{sha256}:uploadUrl` 去掉。
   - **路径的写法**（起草人定，待确认）：#85 写的是 `…/uploads/{upload_id}:sign`、`:complete`。Go 的路由（`http.ServeMux`）要求路径参数占满一整段，`{upload_id}:sign` 注册不上，所以改成子路径 `/sign`、`/complete`，和 `POST /drafts/{id}/merge`、`/abandon` 一个写法；集合上的动作照旧用冒号（`uploads:start`、`uploads:check`）。`GET`、`DELETE …/uploads/{upload}` 和现有的 `PUT …/uploads/{sha256}` 是同一个路径（OpenAPI 不允许两个只差参数名的路径），所以这一段统一叫 `{upload}`：PUT 时是内容哈希，其余是上传号 `u_…`。线上的地址不变。
@@ -429,11 +451,28 @@
   - **上限**：分片上传单文件最多 2 GiB（2147483648 字节，`core.MaxMultipartSize`），超过在 `start` 就回 413 `TOO_LARGE`。`core.MaxUploadSize` 不改、不拆名（和 #85 第 4 条不同，起草人定）：它仍是 100 MB，管单次 PUT 和 git 导入，#191 的 `MinMultipartSize` 也按它算；改成 2 GiB 会悄悄放宽导入。签的分片地址 5 分钟有效（`core.UploadPartURLLifetime`），过期了客户端再签；一次签最多 100 片；接收中的上传 24 小时内要传完（`core.MultipartUploadTTL`），过了作废。默认每片 16 MiB（`HUM_UPLOAD_PART_SIZE`），2 GiB 是 128 片。
   - **FSStore 也做分片**（sosonawang 定，#191 已实现）：分片先写临时文件，完成时拼接，签名用 HMAC、和下载签名分开。所以本机目录部署也走分片，不回 503，单次 PUT 也不放到 2 GB。只有部署的对象存储没实现 `core.MultipartStore` 时，分片接口回 503 `UNAVAILABLE`（「multipart uploads are not enabled on this server」，9.7）。
   - **`core.MultipartStore` 照 #191 定**：六个方法 `CreateMultipart`、`SignPart`、`ListParts`、`CompleteMultipart`、`AbortMultipart`、`ListMultipartUploads`，签名和 #191 一样。`PartPlan`、`SignedPart`、`Part`、`PartPage`、`CompletedPart`、`PendingUpload`、`UploadPage` 这几个类型放在 `internal/core`（`internal/store` 引用 `core`，反过来不行），#191 改成类型别名（`type PartPlan = core.PartPlan` 等），`PartPlan.check` 改成普通函数。`PlanParts`、`FinishMultipart`、`VerifyStaged`、`DiscardUpload`、`Reaper` 这些辅助函数留在 `internal/store`。
+  - **`FROZEN`**：往 `POST /commit` 还在进行中的临时草稿 `uploads:start` 回 423 `FROZEN`（D45），和往草稿里写的别的接口一样；`sign`、`complete`、`DELETE` 不用判，那种草稿不会有上传（siyao 审 #207 时提）。
+  - **限流**（9.8，siyao 定，接入层在 #236 实现）：不给大文件开例外，也不限定只有人和服务钥匙能传。#92 的 `MemLimiter.Take` 遇到一次比桶还大的请求时，只要桶是满的，就扣光整个桶放行，所以一份超过额度的大文件也传得了，一个会话一小时最多开一份。
+    - `uploads:start`：按声明的 `size` 扣 `upload_bytes`（和 `batchGet` 一样先读请求体再算）；超过 2 GiB 或解析不了的按 1 次 `write` 扣，交给处理函数回 413 或 400。
+    - `…/sign`：扣 1 次 `write`，不按默认的 `read_files`。暂停只拦 `write`、`merge`、`upload_bytes`，`sign` 要是算读，被暂停的会话还能一直签地址往存储里传字节；一份 2 GiB 的文件签两三次，多扣几次无所谓。
+    - `…/complete`、`DELETE …/uploads/{upload}`：默认 1 次 `write`。
+    - `GET …/uploads/{upload}`：默认 1 次 `read_files`（客户端轮询）。
   - **核心接口**：`core.Drafts` 加 `StartUpload`、`SignUploadParts`、`CompleteUpload`、`GetUpload`、`AbortUpload`，和后台用的 `VerifyUploads`（校验）、`ExpireUploads`（过期和草稿关闭后作废、中止、删除）、`StagingKeyLive`（给 `store.Reaper` 判断一个暂存位置还有没有用）。
   - **合入时少读**：文本文件超过 `HUM_MERGE_MAX_TEXT_BYTES`（默认 16 MiB）不做三方合并，`text`、`append` 都按 `none` 判，两边都改就冲突（`kind: both_modified`、`strategy: none`，不带冲突段落）；二进制看 `blobs` 的 `is_text`、`size` 直接判冲突，不读内容。是部署配置，接口不变（7.5）。
-  - **表**：新迁移 `0007_multipart.sql` 给 `uploads` 加 `part_size`、`verified_at`、`void_reason` 三列，`multipart_id`（0001 预留）开始用。片数由大小和片大小算，不存；每片的 ETag 不存，以存储列出的为准（#181 3c）。0005（#201）、0006（#203）要先合，否则编号要改：goose 不肯在高版本之后补低版本。
-  - **分工**（#181 第 6 节）：存储（`internal/store`）sosonawang；核心（pgcore、`cmd/humd`：流式 PUT、五个方法、后台校验和清理、合入少读）Airing；接入层（`internal/api`、`internal/client`、`cmd/hum`）siyao，回来后做。这份接口约定由 Airing 起。
+  - **表**：新迁移 `0007_multipart.sql` 给 `uploads` 加 `part_size`、`verified_at`、`void_reason` 三列，`multipart_id`（0001 预留）开始用。片数由大小和片大小算，不存；每片的 ETag 不存，以存储列出的为准（#181 3c）。0005（#201）已进 `main`；0006（#203）要先合，否则编号要改：goose 不肯在高版本之后补低版本。
+  - **分工**（#181 第 6 节）：存储（`internal/store`）sosonawang；核心（pgcore、`cmd/humd`：流式 PUT、五个方法、后台校验和清理、合入少读）Airing；接入层（`internal/api`、`internal/client`、`cmd/hum`）siyao（#236）。这份接口约定由 Airing 起。
 - **待定：**
   - pgcore 现在只依赖 `apierr`、`auth`、`core`，不引用 `internal/store`。`VerifyStaged`、`FinishMultipart`、`PlanParts` 是直接 import `internal/store`，还是把纯计算的几个挪进 `core`，核心那张单里定。
-  - 限流按 `start` 声明的大小扣上传字节（9.8），可会话钥匙的上传额度是每小时 200 MB，一次 2 GiB 的上传按现在的做法永远扣不下。是给单次上传开例外、只扣到额度上限，还是大文件只能用人的钥匙和服务钥匙，接入层（siyao）定。
 - 影响：`api/openapi.yaml`（五个接口、`Upload` 加字段、`UploadStateDetails`、`BlobMissingDetails` 加字段）、`docs/errors.md`、`internal/core` 的接口和类型、pgcore 的占位实现、`internal/api` 的路由占位（回 503）、0007 迁移在这一条的约定 PR 里一起改；设计稿 6.5、7.3、7.5、9.2、9.6、9.7、9.8、15.8 随这一条改了。
+
+### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
+
+- 背景：K-1 让合入 `/<repo>/.hum/policy.yaml` 真正生效（写 `policy_sets`、`policy_rules`，挪 `policy_head`，建重新分级作业，发 `policy.changed`），草稿的每次写入都按 `policy.CanWrite` 判。实现时碰到下面几处 D43 没写到的地方。
+- **决定：**
+  1. 改 `.hum/policy.yaml` 让它自身的级别变了时，`/<repo>/.hum/` 的历史一起重新分级：建补存作业，出现在 `policy.changed` 的 `changed_prefixes` 里。
+  2. `copy_from` 不降级：高级别的源拷到更低级别的目标回 403 `PATH_FORBIDDEN`（`need_level` 是源的级别，`path_level` 是目标的），写入、解决冲突时查，合入预检再查一次。同级、从低拷到高照旧。要降级只能改 `.hum/policy.yaml` 再加补存作业。
+  3. 合入时 `copy_from` 带进来的内容，只要同一份字节在不高于目标路径级别的某一档已经有存活副本就放行：这份字节在那一档本来就读得到，复制没有把内容往下搬。
+  4. `.hum/policy.yaml` 合入时固定不自动合并（合并方式 none）：主线和草稿都改过就报冲突，规则表只按落进主线的那份文本编译。
+  5. git 导入还不会编译策略文件。在那之前：导入的提交新增或修改 `/<repo>/.hum/policy.yaml` 回 400 `INVALID_ARGUMENT`；做快照时 legacy 头上有这个文件，或快照会删掉 main 上的这个文件，也回 `INVALID_ARGUMENT`。改策略走普通草稿合入。
+  6. `.hum/merge.yaml` 同样固定不自动合并，两边都改过就报冲突。
+- 影响：`internal/core/pgcore` 的 `mergepolicy.go`、`writepolicy.go`、`import.go`，设计稿 13.4。

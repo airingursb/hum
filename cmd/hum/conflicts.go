@@ -52,6 +52,15 @@ func (a *app) sync(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if w, err := a.openWorkspace(); err != nil {
+		return err
+	} else if w != nil && a.isWorkspaceDraft(w, pos, *draftFlag) {
+		if *rev >= 0 {
+			return usagef(cmd, "--rev goes with hum sync outside a workspace")
+		}
+		// the draft is picked once the workspace is locked (its index read again)
+		return a.wsSync(ctx, g, w, firstOf(pos, *draftFlag), *to)
+	}
 	id, err := a.draftID(cmd, pos, *draftFlag)
 	if err != nil {
 		return err
@@ -91,12 +100,28 @@ func (a *app) resolve(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if *take == "" {
+		w, err := a.openWorkspace()
+		if err != nil {
+			return err
+		}
+		if w == nil {
+			return usagef(cmd, "--take is draft, target or file (with no --take, hum resolve needs a workspace)")
+		}
+		if len(pos) > 0 && strings.HasPrefix(pos[0], "d_") {
+			*draftFlag, pos = pos[0], pos[1:]
+		}
+		if len(pos) == 0 {
+			return usagef(cmd, "hum resolve needs a path")
+		}
+		return a.wsResolve(ctx, g, w, *draftFlag, pos)
+	}
 	id, paths, err := a.draftAndPaths(cmd, pos, *draftFlag)
 	if err != nil {
 		return err
 	}
 	if len(paths) == 0 {
-		return usagef(cmd, "hum resolve needs a path (resolving from conflict markers needs a workspace, not supported yet)")
+		return usagef(cmd, "hum resolve needs a path")
 	}
 	var data []byte
 	switch *take {
@@ -175,10 +200,12 @@ func (a *app) rm(ctx context.Context, cmd string, args []string) error {
 	req := client.ChangesRequest{ExpectedRev: r, Message: *msg}
 	for _, p := range paths {
 		f, err := c.ReadFile(ctx, client.ReadFileRequest{Path: p, Ref: "draft/" + id, Hints: &noHints})
-		if err != nil {
+		if err != nil && !isNotFound(err) {
 			return err
 		}
-		if !f.Exists {
+		// A single GET /files of a missing path is 404 NOT_FOUND; older
+		// servers said exists:false. Both get the same message and hint.
+		if err != nil || !f.Exists {
 			return localError(apierr.NotFound, p+" does not exist in "+id, "hum ls "+parentDir(p)+" --ref draft/"+id)
 		}
 		blob := f.Blob
@@ -194,6 +221,12 @@ func (a *app) rm(ctx context.Context, cmd string, args []string) error {
 	fmt.Fprintf(a.stdout, "removed %s in %s, now rev %d\n", strings.Join(paths, " "), res.DraftID, res.Rev)
 	a.printActive(res.ActiveChanges)
 	return nil
+}
+
+// isNotFound reports whether err is the server's 404 NOT_FOUND.
+func isNotFound(err error) bool {
+	ce, ok := client.AsError(err)
+	return ok && ce.Code == apierr.NotFound
 }
 
 func parentDir(p string) string {

@@ -16,9 +16,14 @@ type Drafts interface {
 	// OpenDraft opens a draft (POST /drafts, 7.2):
 	//   1. paths must be covered by the key (PATH_FORBIDDEN) and every path
 	//      must fall under a registered repo (INVALID_PATH, reason outside_repo);
-	//   2. base: "" or "main" -> main head (v0.1 default, DECISIONS D3),
-	//      "main@N" -> explicit; StackedOn -> stacked draft (7.6, max
-	//      MaxStackDepth layers, base_seq copied from the draft below);
+	//   2. base: "" or "main" -> main head (the default, also in v0.2:
+	//      DECISIONS D3, D44), "main@N" -> explicit; from v0.2 "main-green"
+	//      -> the green line of the repo every declared path lies in
+	//      (INVALID_ARGUMENT when they span repos) and "main-green/<repo>"
+	//      -> that repo's green line (INVALID_ARGUMENT when a declared path
+	//      is outside it); NOT_FOUND before that green line first moves.
+	//      StackedOn -> stacked draft (7.6, max MaxStackDepth layers,
+	//      base_seq copied from the draft below);
 	//   3. writes drafts, draft_scopes, outbox draft.created, audit, idempotency;
 	//   4. returns active-change hints for the declared paths (best effort).
 	OpenDraft(ctx context.Context, c Caller, req OpenDraftRequest) (OpenDraftResult, error)
@@ -81,7 +86,10 @@ type Drafts interface {
 	// Otherwise creates the backend upload, records it in state 1 with
 	// part_size and expires_at = now + MultipartUploadTTL, and returns the
 	// plan (201). Each call starts a new upload; retries are deduplicated
-	// by the idempotency key.
+	// by the idempotency key. A temporary draft of a POST /commit still in
+	// flight -> FROZEN (D45), as for every other write into a draft; the
+	// other upload methods need no check, since such a draft never has an
+	// upload.
 	StartUpload(ctx context.Context, c Caller, req StartUploadRequest) (UploadStatus, error)
 
 	// SignUploadParts signs PUT URLs for the given part numbers (POST
@@ -201,7 +209,7 @@ type BaseFrom int16
 
 const (
 	BaseMainHead BaseFrom = 1
-	BaseGreen    BaseFrom = 2 // reserved
+	BaseGreen    BaseFrom = 2 // base "main-green", v0.2 (D44)
 	BaseExplicit BaseFrom = 3
 )
 
@@ -220,7 +228,7 @@ const (
 type OpenDraftRequest struct {
 	Title     string
 	Paths     []string // declared scope: files or directory prefixes ending with "/"
-	Base      string   // "" | "main" | "main@N"; ignored when StackedOn is set
+	Base      string   // "" | "main" | "main@N" | "main-green" | "main-green/<repo>" (v0.2); ignored when StackedOn is set
 	StackedOn string   // d_... to stack on another draft (7.6)
 	Ticket    string   // used only if the key carries no ticket
 	Idem      *Idempotency

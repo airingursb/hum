@@ -12,7 +12,8 @@ import (
 // TestMigrate0007UpDownUp: 0007 adds the three multipart columns of uploads
 // with their checks, its Down puts the schema back exactly as before (also
 // the comments it changed), refuses while a multipart upload is in flight,
-// and it applies again after that.
+// and it applies again after that. It starts from every migration below 0007
+// (up to 6), so it holds whether or not #203's 0006 is in.
 func TestMigrate0007UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	db := pgtest.NewEmpty(t)
@@ -22,7 +23,7 @@ func TestMigrate0007UpDownUp(t *testing.T) {
 		return err
 	}
 
-	if err := store.MigrateUpTo(ctx, db.Pool, 4); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 6); err != nil {
 		t.Fatal(err)
 	}
 	before := schemaShape(t, db)
@@ -50,7 +51,7 @@ func TestMigrate0007UpDownUp(t *testing.T) {
 	if err := exec(row(1, ", part_size") + `, 16777216)`); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MigrateDown(ctx, db.Pool, 4); err == nil || !strings.Contains(err.Error(), "0007 down refused") {
+	if err := store.MigrateDown(ctx, db.Pool, 6); err == nil || !strings.Contains(err.Error(), "0007 down refused") {
 		t.Fatalf("down with an upload in flight = %v; want refused", err)
 	}
 	sameShape(t, "after refused down", up, schemaShape(t, db))
@@ -58,7 +59,7 @@ func TestMigrate0007UpDownUp(t *testing.T) {
 	if err := exec(`UPDATE uploads SET state = 5, void_reason = 'aborted'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MigrateDown(ctx, db.Pool, 4); err != nil {
+	if err := store.MigrateDown(ctx, db.Pool, 6); err != nil {
 		t.Fatal(err)
 	}
 	sameShape(t, "after down", before, schemaShape(t, db))

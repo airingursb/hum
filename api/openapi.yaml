@@ -66,6 +66,17 @@ info:
       check on a level without `conceal` adds `need_level` and
       `path_level` to the details; a failed agent condition never does.
       Writes are never concealed. `admin` does not raise a key's level.
+    - Green line and verification evidence (6.3, 6.6, 7.10, 14.6, 14.7, v0.2,
+      D44): CI reports check results with a key holding `attest`, on a draft
+      revision (POST /drafts/{id}/attestations) or on `main@N` (POST
+      /attestations). Evidence on a draft counts only while its revision is
+      the draft's current one. Every repo has its own green line: the
+      green-advance job moves that repo's `main-green` (GET /pointers,
+      version `main-green/<repo>`) forward to the newest main version where
+      every `green_checks` entry of the repo's `.hum/review.yaml` has a
+      valid CI pass from that repo's evidence; a failed version is never
+      reached. Events
+      `attestation.added`, `ref.green_advanced`.
     - Uploads (7.3, D12, D46): content up to 1 MB goes inline in a write;
       up to 100 MB through PUT /drafts/{draft_id}/uploads/{upload}; above
       that, up to 2 GiB (2147483648 bytes) per file, as a multipart upload
@@ -76,11 +87,11 @@ info:
 
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
     GET /snapshots, POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
-    POST /drafts/{id}/attestations, POST /commit, POST /revert,
+    POST /commit, POST /revert,
     POST /drafts/{id}/approvals, GET /drafts/{id}/review-status, GET /mounts,
     POST /refs/{name}:freeze and :unfreeze, POST /admin/purge, OIDC login,
     server-side MCP (/mcp), POST /admin/retention:restore (v0.3, D42), and
-    the version names `main-green`, `tag/*`, `release/*`.
+    moving a pointer by hand, the version names `tag/*`, `release/*`.
   license:
     name: Apache-2.0
     identifier: Apache-2.0
@@ -141,7 +152,9 @@ paths:
       tags: [read]
       operationId: listRefs
       summary: List lines and their heads
-      description: v0.1 returns `main` and `legacy/<repo>` lines.
+      description: |
+        v0.1 returns `main` and `legacy/<repo>` lines. The green line
+        `main-green` is a pointer, not a line: GET /pointers (v0.2).
       x-hum-ops: [read]
       x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
       responses:
@@ -154,6 +167,40 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/pointers:
+    get:
+      tags: [read]
+      operationId: listPointers
+      summary: List pointers (the green line)
+      description: |
+        v0.2 (6.3, 7.10, 14.7, D44). Named pointers at a version of a line,
+        per repo: each repo's `main-green`, the newest main version on which
+        every required green check of that repo passed. Only the
+        green-advance job moves it, forward only; there is no endpoint to
+        move it, not even for an admin. A repo's `main-green` is listed after
+        its first move; before that the version `main-green/<repo>` is
+        NOT_FOUND. Repos where the key can read no path are left out. Tags
+        (`kind: tag`) are later.
+      x-hum-ops: [read]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: repo
+          in: query
+          description: Only this repo's pointers. NOT_FOUND when there is no such repo or the key can read no path in it (the same answer, D44).
+          schema: { $ref: '#/components/schemas/RepoName' }
+      responses:
+        '200':
+          description: Pointers.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PointerList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
 
   /api/v1/tree:
     get:
@@ -526,7 +573,11 @@ paths:
       description: |
         Declares the paths the draft will change (checked against the key
         right away) and pins the base. Without `base` the draft starts from the
-        main head (v0.1 has no green line). `stacked_on` stacks the draft on
+        main head, also in v0.2 (D44). From v0.2 `base: main-green` starts
+        from the green line of the repo every declared path lies in
+        (INVALID_ARGUMENT when they span repos), `main-green/<repo>` from
+        that repo's (INVALID_ARGUMENT when a declared path is outside it);
+        NOT_FOUND before that green line first moves. `stacked_on` stacks the draft on
         another draft (7.6, at most 4 layers). Returns active-change hints.
       x-hum-ops: [write]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
@@ -727,9 +778,11 @@ paths:
         has the same content verified, answers 200 with that upload and
         starts nothing. Each start makes a new upload; send retries with
         the same Idempotency-Key. 503 UNAVAILABLE when the deployment's
-        object storage has no multipart support (D46).
+        object storage has no multipart support (D46). A temporary draft
+        of a POST /commit still in flight is 423 FROZEN (D45), like every
+        other upload into a draft.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, FROZEN, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -760,6 +813,7 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '423': { $ref: '#/components/responses/Locked' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -810,7 +864,7 @@ paths:
         `attached` upload belongs to a revision and cannot be given up (400
         INVALID_ARGUMENT, details UploadStateDetails).
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       responses:
@@ -823,7 +877,6 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
@@ -910,7 +963,6 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
@@ -1244,6 +1296,162 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/drafts/{draft_id}/attestations:
+    post:
+      tags: [drafts]
+      operationId: attestDraft
+      summary: Record verification evidence on a draft revision
+      description: |
+        v0.2 (14.6, 14.8 step 2, D44). Binds one check result to
+        (draft, `rev`, the revision's base): the server copies `base_seq`
+        from that revision and sets `self_reported` from the key kind
+        (person and session keys true, service and build keys false); the
+        request cannot set either. The key needs `attest` and paths covering
+        every `watch` entry; the entries must all lie in one repo, the
+        evidence's `repo` (INVALID_ARGUMENT otherwise). `rev` is required; a
+        revision the draft does not have is NOT_FOUND. Evidence on a revision older than the current
+        one is stored for the record and returned with `current: false`: it
+        counts for nothing, as does all evidence once the draft gets a new
+        revision (a rebase is a new revision too). A closed draft is
+        DRAFT_CLOSED. When `view_hash` is given and is not the hash of the
+        revision's content under `watch`, the call is INVALID_ARGUMENT and
+        nothing is stored. Writes one `attestation.added` event.
+      x-hum-ops: [attest]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AttestDraftRequest' }
+      responses:
+        '201':
+          description: Recorded.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Attestation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [drafts]
+      operationId: listDraftAttestations
+      summary: Verification evidence of a draft
+      description: |
+        v0.2 (14.6, D44). Newest first. Without `rev` and `all`, the current
+        revision's evidence. `current` tells whether a row still counts.
+        Readable by whoever may read the draft (GET /drafts/{draft_id}).
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - name: rev
+          in: query
+          description: Revision; default the current one.
+          schema: { type: integer, minimum: 1 }
+        - name: all
+          in: query
+          description: Every revision; `rev` is then ignored.
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Evidence.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AttestationList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/attestations:
+    post:
+      tags: [drafts]
+      operationId: attestVersion
+      summary: Record verification evidence on a main version
+      description: |
+        v0.2 (14.9, 7.10, D44). A post-merge check result on `main@N`
+        (subject `ref_seq`). `version` must be `main@N` with an explicit seq;
+        a seq beyond the main head is NOT_FOUND. The key needs `attest` and
+        paths covering every `watch` entry, all in one repo (INVALID_ARGUMENT
+        otherwise); `self_reported` comes from the key kind, and only CI
+        evidence (`self_reported: false`) can move that repo's green line. A `fail` on main@N keeps the green line from reaching N.
+        `view_hash`, when given, must match main@N under `watch`
+        (INVALID_ARGUMENT otherwise). Writes one `attestation.added` event.
+      x-hum-ops: [attest]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AttestVersionRequest' }
+      responses:
+        '201':
+          description: Recorded.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Attestation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [drafts]
+      operationId: listVersionAttestations
+      summary: Verification evidence on a main version
+      description: |
+        v0.2 (D44). Newest first. Rows whose `watch` the key cannot fully
+        read are left out, as for events (D38).
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: version
+          in: query
+          required: true
+          description: '`main@N`.'
+          schema: { type: string, pattern: '^main@[0-9]+$' }
+        - name: check
+          in: query
+          description: Only this check.
+          schema: { type: string, minLength: 1, maxLength: 100 }
+      responses:
+        '200':
+          description: Evidence.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AttestationList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -2281,8 +2489,14 @@ components:
       type: string
       description: |
         `main`, `main@N`, `legacy/<repo>`, `legacy/<repo>@N`, `draft/d_...`,
-        `draft/d_...@rN`, `git:<7-40 hex>`. `main-green`, tags and release
-        lines are rejected in v0.1 (INVALID_ARGUMENT).
+        `draft/d_...@rN`, `git:<7-40 hex>`. From v0.2 also
+        `main-green/<repo>`: the main version that repo's green line points
+        at (it moves; NOT_FOUND before its first move, never a fallback to
+        main; D44). Plain `main-green` means the green line of the repo the
+        request's path lies in, so only calls that carry a path accept it
+        (INVALID_ARGUMENT elsewhere, and when the paths span repos);
+        `main-green/<repo>` with a path outside that repo is INVALID_ARGUMENT.
+        Tags and release lines are rejected (INVALID_ARGUMENT).
       examples: [main, 'main@1236', 'draft/d_01JFR2K9Q8AB3CD4EF5GH6JK7M@r3', 'git:4b1d2c3']
     LineSpec:
       type: string
@@ -2344,7 +2558,7 @@ components:
     Op:
       type: string
       enum: [read, write, merge, admin, issue, review, attest, act_for]
-      description: v0.1 enforces read, write, merge, admin, issue; the rest are reserved.
+      description: v0.1 enforces read, write, merge, admin, issue; v0.2 adds attest (D44); the rest are reserved.
     KeyKind:
       type: string
       enum: [person, service, session, build]
@@ -2356,8 +2570,8 @@ components:
       enum: [main, release, legacy]
     EventType:
       type: string
-      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned]
-      description: '`retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43) are sent from v0.2.'
+      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned, attestation.added, ref.green_advanced]
+      description: '`retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43), `attestation.added` and `ref.green_advanced` (D44) are sent from v0.2.'
     ReclassifyState:
       type: string
       enum: [pending, running, done, superseded, failed]
@@ -3526,6 +3740,107 @@ components:
                 action: { type: string }
                 problem: { type: string, enum: [content_changed, chain_broken, gap, head_mismatch] }
 
+    # ---------- verification evidence and the green line (v0.2, D44) ----------
+    AttestStatus:
+      type: string
+      enum: [pass, fail, error, skipped]
+      description: '`error`: the check itself did not run to a result.'
+    AttestSubject:
+      type: string
+      enum: [draft_rev, ref_seq, merge_view]
+      description: '`merge_view` (a revision merged onto main@N, 14.8) is reserved; v0.2 produces draft_rev and ref_seq.'
+    ViewHash:
+      type: string
+      pattern: '^sha256:[0-9a-f]{64}$'
+      description: |
+        sha256 of the checked content under `watch` (14.6, D44): for every
+        file, its absolute path in UTF-8, one 0x00 byte and its 32-byte
+        content hash, concatenated in byte order of the paths. A mismatch is
+        INVALID_ARGUMENT with `field: view_hash`.
+    AttestDraftRequest:
+      type: object
+      required: [rev, check, status, watch]
+      properties:
+        rev: { type: integer, minimum: 1, description: 'Revision the check ran on.' }
+        check: { type: string, minLength: 1, maxLength: 100, examples: ['ci:unit'] }
+        status: { $ref: '#/components/schemas/AttestStatus' }
+        watch:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: '#/components/schemas/PathOrPrefix' }
+          description: Paths and prefixes the check depends on.
+        view_hash: { $ref: '#/components/schemas/ViewHash' }
+        url: { type: string, format: uri, maxLength: 2048 }
+        summary: { type: string, maxLength: 200 }
+    AttestVersionRequest:
+      type: object
+      required: [version, check, status, watch]
+      properties:
+        version: { type: string, pattern: '^main@[0-9]+$', examples: ['main@1236'] }
+        check: { type: string, minLength: 1, maxLength: 100, examples: ['ci:unit'] }
+        status: { $ref: '#/components/schemas/AttestStatus' }
+        watch:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: '#/components/schemas/PathOrPrefix' }
+        view_hash: { $ref: '#/components/schemas/ViewHash' }
+        url: { type: string, format: uri, maxLength: 2048 }
+        summary: { type: string, maxLength: 200 }
+    Attestation:
+      type: object
+      required: [attestation_id, subject, repo, ref, base_seq, check, status, watch, reporter, key_id, self_reported, current, created_at]
+      properties:
+        attestation_id: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' }
+        subject: { $ref: '#/components/schemas/AttestSubject' }
+        repo: { $ref: '#/components/schemas/RepoName' }
+        draft_id: { oneOf: [{ $ref: '#/components/schemas/DraftId' }, { type: 'null' }] }
+        rev: { type: [integer, 'null'] }
+        ref: { type: string, examples: [main] }
+        base_seq: { type: integer, format: int64, description: 'draft_rev: base of that revision; ref_seq: the checked version.' }
+        check: { type: string }
+        status: { $ref: '#/components/schemas/AttestStatus' }
+        watch: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        view_hash: { oneOf: [{ $ref: '#/components/schemas/ViewHash' }, { type: 'null' }] }
+        reporter: { $ref: '#/components/schemas/Principal' }
+        key_id: { $ref: '#/components/schemas/KeyId' }
+        self_reported: { type: boolean, description: 'Set from the key kind: person and session keys true, service and build keys false.' }
+        url: { type: [string, 'null'] }
+        summary: { type: [string, 'null'] }
+        current:
+          type: boolean
+          description: |
+            Computed when read: the evidence still counts. For a draft, `rev`
+            is the draft's current revision and the draft is not closed.
+            Always true for `ref_seq`.
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    AttestationList:
+      type: object
+      required: [attestations]
+      properties:
+        attestations: { type: array, items: { $ref: '#/components/schemas/Attestation' } }
+    Pointer:
+      type: object
+      required: [repo, name, kind, ref, seq, moved_by, attestations, moved_at]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
+        name: { type: string, examples: [main-green] }
+        kind: { type: string, enum: [green, tag], description: 'v0.2 produces green; tag is reserved.' }
+        ref: { type: string, examples: [main] }
+        seq: { type: integer, format: int64 }
+        moved_by: { $ref: '#/components/schemas/Principal' }
+        attestations:
+          type: array
+          items: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' }
+          description: Evidence the last move relied on, one per required check.
+        moved_at: { $ref: '#/components/schemas/Timestamp' }
+    PointerList:
+      type: object
+      required: [pointers]
+      properties:
+        pointers: { type: array, items: { $ref: '#/components/schemas/Pointer' } }
+
     # ---------- events ----------
     EventActor:
       type: object
@@ -3623,6 +3938,35 @@ components:
         job_id: { type: string, pattern: '^j_[0-9A-HJKMNP-TV-Z]{26}$' }
         prefix: { $ref: '#/components/schemas/DirPath' }
         to: { $ref: '#/components/schemas/Level' }
+    AttestationAddedData:
+      type: object
+      description: |
+        v0.2 (14.6, D44). One new attestations row. Sent only to keys that
+        may read every `watch` entry (D38).
+      required: [attestation_id, subject, repo, ref, base_seq, check, status, self_reported, watch]
+      properties:
+        attestation_id: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' }
+        subject: { $ref: '#/components/schemas/AttestSubject' }
+        repo: { $ref: '#/components/schemas/RepoName' }
+        draft: { type: [object, 'null'], properties: { id: { type: string }, rev: { type: integer } } }
+        ref: { type: string }
+        base_seq: { type: integer, format: int64 }
+        check: { type: string }
+        status: { $ref: '#/components/schemas/AttestStatus' }
+        self_reported: { type: boolean }
+        url: { type: [string, 'null'] }
+        watch: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+    RefGreenAdvancedData:
+      type: object
+      description: v0.2 (7.10, 14.7, D44). The green-advance job moved one repo's main-green. Its prefix is `/<repo>/`, so by D38 a key that can read any path in the repo gets it.
+      required: [repo, pointer, ref, from_seq, to_seq, attestations]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
+        pointer: { type: string, examples: [main-green] }
+        ref: { type: string, examples: [main] }
+        from_seq: { type: integer, format: int64, description: '0 on the first move.' }
+        to_seq: { type: integer, format: int64 }
+        attestations: { type: array, items: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' } }
     Event:
       type: object
       description: Same envelope for webhooks and GET /events (15.3). No file contents, no secrets.
@@ -3643,6 +3987,8 @@ components:
             - $ref: '#/components/schemas/RetentionPrunedData'
             - $ref: '#/components/schemas/PolicyChangedData'
             - $ref: '#/components/schemas/ReclassifyDoneData'
+            - $ref: '#/components/schemas/AttestationAddedData'
+            - $ref: '#/components/schemas/RefGreenAdvancedData'
     EventList:
       type: object
       required: [events, next_after]

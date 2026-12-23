@@ -16,6 +16,7 @@ import (
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/remoteurl"
 )
 
 // Credentials for one remote, from deployment config only (D22). For https
@@ -129,86 +130,14 @@ const (
 	exportProtocols = "https:ssh:file"
 )
 
-var scpLike = regexp.MustCompile(`^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^/-][^\s]*$`)
+// NormalizeRemote turns a local file URL into a plain server path; see
+// remoteurl.Normalize, which holds the rule so internal/core can share it
+// without importing the git bridge.
+func NormalizeRemote(remote string) string { return remoteurl.Normalize(remote) }
 
-// NormalizeRemote turns a local file URL, file:///abs/path or
-// file://localhost/abs/path, into the plain server path /abs/path, so it is
-// checked and handed to git exactly like that path. Percent escapes are
-// decoded first, so file:///a/%2e%2e/b becomes /a/../b and is then refused by
-// ValidateRemote. Anything else, a file URL with another host, user info, a
-// query or a fragment included, comes back unchanged (and is refused).
-func NormalizeRemote(remote string) string {
-	if !strings.HasPrefix(strings.ToLower(remote), "file://") {
-		return remote
-	}
-	u, err := url.Parse(remote)
-	if err != nil || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
-		(u.Host != "" && !strings.EqualFold(u.Host, "localhost")) || !strings.HasPrefix(u.Path, "/") {
-		return remote
-	}
-	return u.Path
-}
-
-// ValidateRemote checks a remote address. Allowed: https URLs without user
-// info (credentials come from config, never from the request), absolute
-// server paths, written plain or as file:///abs/path (NormalizeRemote), and,
-// when allowSSH, ssh://host/... or user@host:path. Callers pass the
-// normalized form on to git.
-func ValidateRemote(remote string, allowSSH bool) error {
-	bad := func(why string) error {
-		return &core.Error{Code: apierr.InvalidArgument, Message: "remote " + why}
-	}
-	remote = NormalizeRemote(remote)
-	if remote == "" {
-		return bad("is empty")
-	}
-	if strings.HasPrefix(remote, "-") || strings.ContainsAny(remote, "\x00\n\r\t ") {
-		return bad("contains forbidden characters")
-	}
-	if strings.HasPrefix(remote, "/") {
-		for _, seg := range strings.Split(remote, "/") {
-			if seg == ".." {
-				return bad("path must not contain ..")
-			}
-		}
-		return nil
-	}
-	if scpLike.MatchString(remote) {
-		if !allowSSH {
-			return bad("must be an https URL or a server path")
-		}
-		return nil
-	}
-	u, err := url.Parse(remote)
-	if err != nil || u.Host == "" {
-		return bad("is not a URL or an absolute path")
-	}
-	switch u.Scheme {
-	case "https":
-		if u.User != nil {
-			return bad("must not carry credentials; configure them on the server")
-		}
-		// A query or fragment often carries a token, and the address ends up
-		// in import logs, errors and repos.remote_url (issue #120). The
-		// message never repeats the address. ContainsAny also catches a bare
-		// trailing "#", which url.Parse leaves no trace of.
-		if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" ||
-			strings.ContainsAny(remote, "?#") {
-			return &core.Error{Code: apierr.InvalidArgument,
-				Message: "remote URL must not have a query string or fragment"}
-		}
-	case "ssh":
-		if !allowSSH {
-			return bad("must be an https URL or a server path")
-		}
-		if _, hasPw := u.User.Password(); hasPw {
-			return bad("must not carry credentials; configure them on the server")
-		}
-	default:
-		return bad("scheme " + strconv.Quote(u.Scheme) + " is not allowed")
-	}
-	return nil
-}
+// ValidateRemote checks a remote address; see remoteurl.Validate. Callers
+// pass the normalized form on to git.
+func ValidateRemote(remote string, allowSSH bool) error { return remoteurl.Validate(remote, allowSSH) }
 
 var branchRe = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 
