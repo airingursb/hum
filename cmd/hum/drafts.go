@@ -353,7 +353,9 @@ func parseLineSeq(cmd, v string) (string, int64, error) {
 // show: GET /changesets/{seq}?ref=<line>. With --patch it also reads
 // GET /diff?from=<line>@<seq-1>&to=<line>@<seq>&format=unified under the
 // changeset's files and adds it to the output: JSON gets the body as is
-// under "diff", -H prints the patch after the file table.
+// under "diff", -H prints the patch after the file table. A hidden
+// changeset (none of its files readable, 13.4) prints as a placeholder
+// and never reads the diff, --patch or not.
 func (a *app) show(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
 	patch := fs.Bool("patch", false, "add the changeset's unified text diff (GET /diff with format=unified)")
@@ -379,6 +381,17 @@ func (a *app) show(ctx context.Context, cmd string, args []string) error {
 	cs, err := c.Changeset(ctx, seq, ref)
 	if err != nil {
 		return err
+	}
+	if cs.Hidden {
+		// HiddenChangeset (13.4): the key can read none of its files, so
+		// there is no message, author or file list, and no diff to ask for.
+		if !g.human {
+			return a.emit(cs.Raw)
+		}
+		fmt.Fprintf(a.stdout, "changeset %s@%d  (hidden: no readable files)\n", cs.Ref, cs.Seq)
+		fmt.Fprintf(a.stdout, "at:      %s\n", cs.CreatedAt)
+		fmt.Fprintf(a.stdout, "\n    a change you cannot see: your key can read none of its files\n")
+		return nil
 	}
 	var d *client.DiffResponse
 	prefix := ""
