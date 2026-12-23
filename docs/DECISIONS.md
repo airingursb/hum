@@ -450,6 +450,7 @@
   - `POST /keys/{key_id}/resume` 按默认算 1 次 `write`（和吊销一样）：被暂停的会话调它，接入层在占幂等键之前就回 `SESSION_PAUSED`，不进核心；请求体不看（和 `DELETE /keys/{key_id}` 一样）。
   - 核心解除成功后，接入层顺手把服务端 `Pauser` 里自己记的同一个主体也解除（`MemPauser` 这种有自己状态的；按核心返回的钥匙算 `PauseSubject`）。不然 humd 用内存 `Pauser` 时，`hum key resume` 成功了写入还是被拦。
   - 核心版 `Pauser` 是 `api.CorePauser`：`PauseWrites` 转给 `core.Keys.PauseWrites`（`KeyID`、`Reason`、`Class`、`Count`），`WritesPaused` 只看 `Caller.WritesPausedAt`、`WritesPausedReason`，不多一次往返，多实例看到的是同一份暂停。humd 还没接（`DefaultRateLimit().Pauser` 仍是 nil），等 pgcore 的 `PauseWrites` 和 `Authenticate` 读暂停合进来再接。`Caller` 不带触发暂停的钥匙号，所以走 `CorePauser` 时 `SESSION_PAUSED` 的 `details.key_id` 是这次请求的钥匙，和 `SessionPausedDetails` 的文字「触发暂停的那把」不一致；同一个会话的哪把钥匙拿去 `hum key resume` 都一样，但契约要二选一：`Caller` 加 `WritesPausedKeyID`（倾向这个），或者改文字。
+  - `hum key list --paused` 从 `--cursor` 起翻完所有页、在本地筛，打成一页，`next_cursor` 是 `null`（筛完再分页会让每页条数忽多忽少，翻页游标也对不上）。
 - **分工**：contract（这一条）Airing；接入层（`:resume` 的处理函数、把 `Pauser` 接到 `core.Keys.PauseWrites` 和 `Caller.WritesPausedAt`、`hum key resume` 命令和客户端方法、`hum key list`/`show` 显示暂停状态、`cmd/hum` 的事件类型说明）siyao 休假回来做；核心 pgcore 的 `PauseWrites`、`ResumeWrites`、`Authenticate`（以及 `GetKey`、`ListKeys`）读暂停状态、操作记录和待发事件 Airing；存储的迁移文件（本 PR 先放了形状，有意见直接改）和 `KeyAccess.Visible` sosonawang。
 - 影响：设计稿 6.1、6.7、9.2、9.7、9.8、9.10、10.1、13.1、13.6、15.2、16.5、20 随这一条改了；D26 表加了限流的初值。
 

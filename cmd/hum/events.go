@@ -16,7 +16,7 @@ func (a *app) events(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
 	after := fs.Int64("after", 0, "start after this event id")
 	var types stringList
-	fs.Var(&types, "types", "event types, comma separated (changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned)")
+	fs.Var(&types, "types", "event types, comma separated (changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned, session.paused, session.resumed)")
 	prefix := fs.String("prefix", "", "only events about this path or prefix")
 	limit := fs.Int("limit", 0, "events per page (server default 100)")
 	follow := fs.Bool("follow", false, "keep waiting for new events, one per line")
@@ -97,7 +97,7 @@ func (a *app) printEvents(es []client.Event) {
 func (a *app) webhookAdd(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
 	var types, prefixes stringList
-	fs.Var(&types, "types", "event types to send, comma separated; default all")
+	fs.Var(&types, "types", "event types to send, comma separated (as for hum events --types); default all")
 	fs.Var(&prefixes, "prefix", "only events about these paths or prefixes, comma separated or repeated; default everything the key reads")
 	pos, err := parse(fs, cmd, args)
 	if err != nil {
