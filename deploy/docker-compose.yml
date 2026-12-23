@@ -38,7 +38,7 @@ services:
       - s3data:/data
     ports:
       # humd hands out signed download links for large files; they point here.
-      - "${HUM_S3_PORT:-8333}:8333"
+      - "${HUM_BIND:-127.0.0.1}:${HUM_S3_PORT:-8333}:8333"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8333/healthz"]
       interval: 2s
@@ -67,7 +67,13 @@ services:
       HUM_S3_CREATE_BUCKET: "true"
       # Empty = webhooks off. Generate one with: openssl rand -hex 32
       HUM_MASTER_KEY: ${HUM_MASTER_KEY:-}
+      HUM_WEBHOOK_ALLOW_HTTP: ${HUM_WEBHOOK_ALLOW_HTTP:-}
+      HUM_WEBHOOK_ALLOW_INTERNAL: ${HUM_WEBHOOK_ALLOW_INTERNAL:-}
       HUM_LOG_LEVEL: ${HUM_LOG_LEVEL:-info}
+      # Background job that copies content to its new level after a
+      # .hum/policy.yaml change. "off" stops it on this instance.
+      HUM_RECLASSIFY: ${HUM_RECLASSIFY:-on}
+      HUM_RECLASSIFY_INTERVAL: ${HUM_RECLASSIFY_INTERVAL:-30s}
       # Git bridge: the committer of exported commits, and https credentials
       # for the one host exports push to (e.g. github.com with a fine-grained
       # token). Leave empty for import from public repos or local paths only.
@@ -81,13 +87,15 @@ services:
     secrets:
       - git_password
     ports:
-      - "${HUM_PORT:-8080}:8080"
+      - "${HUM_BIND:-127.0.0.1}:${HUM_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "humd", "health"]
       interval: 3s
       timeout: 6s
       retries: 20
       start_period: 5s
+    # humd drains for up to 20s by default; allow it to finish before SIGKILL.
+    stop_grace_period: 30s
     restart: unless-stopped
 
 secrets:

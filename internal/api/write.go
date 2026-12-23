@@ -128,7 +128,7 @@ func (s *Server) serveWrite(rc *reqCtx, rt route) {
 	}
 	settled = true
 	if err != nil {
-		s.log.Error("idempotency settle failed", "request_id", rc.ec.requestID, "err", err)
+		s.log.Error("idempotency settle failed", "request_id", rc.ec.requestID, "err", rc.ec.mask.masker()(err.Error()))
 	}
 	if callErr != nil {
 		logServerError(rc.ec, status, callErr)

@@ -75,7 +75,7 @@ func TestMergeIsAtomicUnderStatementFaults(t *testing.T) {
 		if sh.inTx {
 			inTx++
 		}
-		sawBegin = sawBegin || strings.EqualFold(sh.sql, "begin")
+		sawBegin = sawBegin || isBegin(sh.sql)
 		sawCommit = sawCommit || strings.EqualFold(sh.sql, "commit")
 		if err == nil {
 			// The failure was swallowed. Report it and keep sweeping: the
@@ -454,3 +454,10 @@ func (s *faultStore) SignGet(ctx context.Context, key string, ttl time.Duration)
 }
 
 var _ core.ObjectStore = (*faultStore)(nil)
+
+// isBegin says whether sql opens a transaction: "begin", or "begin
+// isolation level read committed" as pgcore's inTx (pgx.TxOptions) sends it.
+func isBegin(sql string) bool {
+	f := strings.Fields(strings.ToLower(sql))
+	return len(f) > 0 && f[0] == "begin"
+}
