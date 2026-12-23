@@ -67,7 +67,9 @@ func TestMain(m *testing.M) {
 	code := func() int {
 		cleanup := E.setup()
 		defer cleanup()
-		return m.Run()
+		code := m.Run()
+		runSuiteCleanups()
+		return code
 	}()
 	writeReport()
 	if code == 0 && strictSkips(results, os.Getenv("HUM_E2E_STRICT"), os.Getenv("HUM_E2E_ALLOW_SKIP"), os.Stderr) {
@@ -155,6 +157,30 @@ func (e *env) setup() func() {
 	return func() { srv.Close(); done() }
 }
 
+var (
+	suiteMu       sync.Mutex
+	suiteCleanups []func()
+)
+
+// atSuiteEnd registers f to run after every row, before the server stops:
+// for data several rows share, which no single row's Cleanup may remove.
+// Functions run last-registered first; they must not use an R.
+func atSuiteEnd(f func()) {
+	suiteMu.Lock()
+	defer suiteMu.Unlock()
+	suiteCleanups = append(suiteCleanups, f)
+}
+
+func runSuiteCleanups() {
+	suiteMu.Lock()
+	fs := suiteCleanups
+	suiteCleanups = nil
+	suiteMu.Unlock()
+	for i := len(fs) - 1; i >= 0; i-- {
+		fs[i]()
+	}
+}
+
 func (e *env) setupGap(s string) {
 	e.gapsMu.Lock()
 	defer e.gapsMu.Unlock()
@@ -237,10 +263,42 @@ func (r *R) note(format string, args ...any) {
 	r.Logf("note: %s", s)
 }
 
+// levelsRequired says whether r is one of the level rows (23-29) and
+// HUM_E2E_LEVELS=required is set: the level work (K-A..K-5, I-6) is merged,
+// so whatever those rows still record as a gap is a failure. Any other
+// non-empty value fails the row, so a typo does not quietly keep the gaps.
+func levelsRequired(r *R) bool {
+	r.Helper()
+	if r.n < 23 || r.n > 29 {
+		return false
+	}
+	on, err := levelsMode(os.Getenv("HUM_E2E_LEVELS"))
+	if err != nil {
+		r.Fatalf("%v", err)
+	}
+	return on
+}
+
+// levelsMode parses HUM_E2E_LEVELS: "" is off, "required" is on, anything
+// else is an error.
+func levelsMode(v string) (bool, error) {
+	switch v {
+	case "":
+		return false, nil
+	case "required":
+		return true, nil
+	}
+	return false, fmt.Errorf("HUM_E2E_LEVELS=%q: the only value is \"required\"", v)
+}
+
 // finish ends a row that got to the end: pass, or a partial skip when a
 // piece is missing.
 func (r *R) finish() {
 	r.Helper()
+	if len(r.gaps) > 0 && levelsRequired(r) {
+		r.Fatalf("HUM_E2E_LEVELS=required, so a gap of the level rows (23-29) fails: %s; verified: %s",
+			strings.Join(r.gaps, "; "), strings.Join(r.verified, "; "))
+	}
 	if len(r.gaps) > 0 {
 		r.Skipf("partial: %s; missing: %s", strings.Join(r.verified, "; "), strings.Join(r.gaps, "; "))
 	}
@@ -271,7 +329,7 @@ var marks = map[string]string{"pass": "✓", "fail": "✗", "skip": "skip"}
 
 func writeReport() {
 	var b strings.Builder
-	fmt.Fprintf(&b, "hum e2e acceptance (design 19.7 rows 1-17)\nserver: %s\n\n", orNone(E.mode))
+	fmt.Fprintf(&b, "hum e2e acceptance (design 19.7 rows 1-17; v0.2 rows 21-22)\nserver: %s\n\n", orNone(E.mode))
 	ns := make([]int, 0, len(results))
 	for n := range results {
 		ns = append(ns, n)

@@ -27,6 +27,9 @@ Usage:
   hum diff <from> <to> <prefix> [--patch]
   hum diff <draft> [--rev N] [--against base|rN] [--patch]
   hum retention show <path> [--ref R]
+  hum retention status <repo>                  (admin: prune job state)
+  hum retention hold <repo> --until <time|72h|14d> [--reason R]
+  hum retention release <repo>
   hum resolve-git [<repo>] <git sha> [--repo R]
   hum draft new <title> --paths <p>[,<p>...] [--base main@N] [--on <draft>] [--ticket T]
   hum draft list [--state S,...] [--owner P] [--prefix P] [--limit N] [--cursor C] [--jsonl]
@@ -156,7 +159,7 @@ var groups = map[string]string{
 	"key":       "create, list, show or revoke",
 	"auth":      "set or status",
 	"repo":      "create or list",
-	"retention": "show",
+	"retention": "show, status, hold or release",
 	"webhook":   "add, list or rm",
 }
 
@@ -184,25 +187,28 @@ var commands = map[string]command{
 	"audit list":    {"audit list", (*app).auditList},
 	"audit verify":  {"audit verify", (*app).auditVerify},
 
-	"draft list":     {"draft list", (*app).draftList},
-	"draft scope":    {"draft scope", (*app).draftScope},
-	"draft restore":  {"draft restore", (*app).draftRestore},
-	"conflicts":      {"conflicts", (*app).conflicts},
-	"show":           {"show", (*app).show},
-	"mv":             {"mv", (*app).mv},
-	"auth set":       {"auth set", (*app).authSet},
-	"repo create":    {"repo create", (*app).repoCreate},
-	"repo list":      {"repo list", (*app).repoList},
-	"retention show": {"retention show", (*app).retentionShow},
-	"resolve-git":    {"resolve-git", (*app).resolveGit},
-	"import-git":     {"import-git", (*app).importGit},
-	"export-git":     {"export-git", (*app).exportGit},
-	"events":         {"events", (*app).events},
-	"webhook add":    {"webhook add", (*app).webhookAdd},
-	"webhook create": {"webhook add", (*app).webhookAdd},
-	"webhook list":   {"webhook list", (*app).webhookList},
-	"webhook rm":     {"webhook rm", (*app).webhookRm},
-	"webhook delete": {"webhook rm", (*app).webhookRm},
+	"draft list":        {"draft list", (*app).draftList},
+	"draft scope":       {"draft scope", (*app).draftScope},
+	"draft restore":     {"draft restore", (*app).draftRestore},
+	"conflicts":         {"conflicts", (*app).conflicts},
+	"show":              {"show", (*app).show},
+	"mv":                {"mv", (*app).mv},
+	"auth set":          {"auth set", (*app).authSet},
+	"repo create":       {"repo create", (*app).repoCreate},
+	"repo list":         {"repo list", (*app).repoList},
+	"retention show":    {"retention show", (*app).retentionShow},
+	"retention status":  {"retention status", (*app).retentionStatus},
+	"retention hold":    {"retention hold", (*app).retentionHold},
+	"retention release": {"retention release", (*app).retentionRelease},
+	"resolve-git":       {"resolve-git", (*app).resolveGit},
+	"import-git":        {"import-git", (*app).importGit},
+	"export-git":        {"export-git", (*app).exportGit},
+	"events":            {"events", (*app).events},
+	"webhook add":       {"webhook add", (*app).webhookAdd},
+	"webhook create":    {"webhook add", (*app).webhookAdd},
+	"webhook list":      {"webhook list", (*app).webhookList},
+	"webhook rm":        {"webhook rm", (*app).webhookRm},
+	"webhook delete":    {"webhook rm", (*app).webhookRm},
 }
 
 // writeCommands send exactly one write and take --idempotency-key. (hum
@@ -213,6 +219,7 @@ var writeCommands = map[string]bool{
 	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,
 	"draft scope": true, "draft restore": true, "mv": true, "repo create": true,
 	"import-git": true, "export-git": true, "webhook add": true, "webhook rm": true,
+	"retention hold": true, "retention release": true,
 }
 
 func (a *app) run(ctx context.Context, args []string) int {
