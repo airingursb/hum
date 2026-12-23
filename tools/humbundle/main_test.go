@@ -588,18 +588,21 @@ func TestRepoLevelQuery(t *testing.T) {
 	e.addFiles(t, "q", map[string]string{"/q/a.txt": "a\n"})
 	e.addFiles(t, "q_x", map[string]string{"/q_x/a.txt": "a\n"})
 	pool := e.db.Pool
-	level := func(prefix string) core.Level {
+	level := func(prefix string, def core.Level) core.Level {
 		t.Helper()
-		l, err := store.RepoLevel(ctx, pool, prefix, 7)
+		l, err := store.RepoLevel(ctx, pool, prefix, def)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return l
 	}
-	if l := level("/q/"); l != 1 {
+	if l := level("/q/", 1); l != 1 {
 		t.Fatalf("/q/ level %d", l)
 	}
-	if l := level("/none/"); l != 7 {
+	if l := level("/q/", 7); l != 7 {
+		t.Fatalf("/q/ (level 1 content) with default 7: level %d, never under the default", l)
+	}
+	if l := level("/none/", 7); l != 7 {
 		t.Fatalf("no rows: level %d, want the default", l)
 	}
 	// An interval row on another line (as a legacy line has) pointing at a
@@ -615,7 +618,7 @@ func TestRepoLevelQuery(t *testing.T) {
 		WHERE p.path = '/q/a.txt' AND pv.ref_id = 1`); err != nil {
 		t.Fatal(err)
 	}
-	if l := level("/q/"); l != 2 {
+	if l := level("/q/", 1); l != 2 {
 		t.Fatalf("/q/ with a level 2 row on another line: level %d", l)
 	}
 }

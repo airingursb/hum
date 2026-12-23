@@ -81,9 +81,10 @@
 // goes to the storage of the highest level of the repo's content (13.4,
 // 16.3, #148): the highest blobs.level of any blob an interval row
 // (path_versions, on any line) under the repo's prefix refers to. A blob
-// stored at several levels counts with the highest one. A repo with no
-// such row gets the config's default level (store.RepoLevel, which the
-// restore drill uses too). One bundle per repo, not one
+// stored at several levels counts with the highest one. A bundle never
+// goes below the config's default level: a repo with no such row, or with
+// content all under the default, gets the default (store.RepoLevel, which
+// the restore drill uses too). One bundle per repo, not one
 // per level: splitting the history would change its commit ids.
 //
 // The level counts only what is still in path_versions. Versions whose
