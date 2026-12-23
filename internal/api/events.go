@@ -117,20 +117,24 @@ func featureOff(name string) error {
 // eventTypes are the EventType values of api/openapi.yaml.
 var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConflict, core.EventDraftCreated,
 	core.EventDraftRevised, core.EventDraftStateChanged, core.EventRetentionPruned,
-	core.EventPolicyChanged, core.EventReclassifyDone,
+	core.EventPolicyChanged, core.EventReclassifyDone, core.EventAttestationAdded, core.EventRefGreenAdvanced,
 	core.EventThreadCreated, core.EventCommentAdded, core.EventThreadStateChanged,
 	core.EventNoteCreated, core.EventImportCompleted, core.EventExportCompleted}
 
-// retentionOff and retentionWriteOff answer the retention admin routes
-// until R7 implements them (#119): the job and its admin surface are off.
-func (rc *reqCtx) retentionOff() (int, any, error) { return 0, nil, featureOff("retention admin") }
-
-func (rc *reqCtx) retentionWriteOff() (writeOp, error) {
-	return writeOp{}, featureOff("retention admin")
+// attestationsOff, attestationsWriteOff and greenLineOff answer the
+// verification evidence and pointer routes until their handlers land (D44).
+func (rc *reqCtx) attestationsOff() (int, any, error) {
+	return 0, nil, featureOff("verification evidence")
 }
 
+func (rc *reqCtx) attestationsWriteOff() (writeOp, error) {
+	return writeOp{}, featureOff("verification evidence")
+}
+
+func (rc *reqCtx) greenLineOff() (int, any, error) { return 0, nil, featureOff("green line") }
+
 // expressionOff and expressionWriteOff answer the v0.3 discussion,
-// activity and session routes (D44, #195) until their handlers land: the
+// activity and session routes (D51, #195) until their handlers land: the
 // contract is in api/openapi.yaml, the feature is not built yet.
 func (rc *reqCtx) expressionOff() (int, any, error) {
 	return 0, nil, featureOff("discussion, activity and sessions")

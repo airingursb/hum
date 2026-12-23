@@ -50,7 +50,7 @@
 - 理由：
   1. 绿线（`main-green`，指「最近一次检查全过的主线版本」）要靠检查结果，v0.1 不做检查结果，也就没有绿线；`pointers` 表这次不建。
   2. 传了不认的名字就报错，比悄悄退回主线安全：agent 以为自己对着绿线写，其实对着最新主线，出了问题查不出来。
-  3. v0.2 加绿线时，默认值要不要改成绿线，到时再定；接口里 `base` 字段已经是字符串，加取值不破坏老客户端。
+  3. v0.2 加绿线时，默认值要不要改成绿线，到时再定；接口里 `base` 字段已经是字符串，加取值不破坏老客户端。（已由 D44 定：默认仍是主线最新版。）
 - 开草稿的响应里 `base.requested` 记着客户端要的是什么（没传就是 `main`），`base.seq` 是实际用的版本号。
 
 ### D4. 钥匙格式
@@ -118,7 +118,7 @@
 
 - 分歧：第 7 节是 `POST /drafts/{id}/uploads:check` 和 `PUT /drafts/{id}/uploads/{sha256}`；第 9 节是 `/blobs/...`。
 - **建议：按第 7 节，挂在草稿下面。** 上传的内容先放在这个草稿的暂存区（`uploads` 表），合入时才变成全局内容。
-- 理由：「这个内容服务端有没有」不跨草稿回答，防止拿哈希去探别人仓里有没有某个文件（第 13.5 节）；草稿放弃时暂存区一起清掉。v0.1 只有一个保密级别，所以 `check` 照实回答。
+- 理由：「这个内容服务端有没有」不跨草稿回答，防止拿哈希去探别人仓里有没有某个文件（第 13.5 节）；草稿放弃时暂存区一起清掉。v0.1 只有一个保密级别，所以 `check` 照实回答（这一句由 D41 取代）。
 - 单次上传上限 100 MB（初值），不做分片上传，分片放到 v0.2。
 
 ### D13. 写入一条改动的字段
@@ -222,6 +222,10 @@
 | 分页默认 / 最大 | 100 / 1000 | `core.DefaultPageLimit` / `MaxPageLimit` |
 | 列目录最多几层 | 8 | `core.MaxTreeDepth` |
 | 下载链接有效期 | 5 分钟 | `core.DownloadURLLifetime` |
+| 行合并（`text`、`append`）单侧最大字节 | 16 MiB | `merge.MaxTextBytes`，超过按整文件冲突；合入时先按部署配置 `HUM_MERGE_MAX_TEXT_BYTES`（默认同值、不能更大）判，不读内容（#85） |
+| 行合并单侧最多行数 | 1048576 | `merge.MaxLines`，每行一个切片头，限住拆行的内存 |
+| 行合并最大编辑距离 | 2000 行 | `merge.MaxEditDistance`，Myers 每轮存一份前沿，内存随它的平方涨（到上限约 16 MB）；超过按整文件冲突 |
+| 冲突段落内联文字上限 | 16 KiB | `merge.HunkTextLimit`，一段的 base + 主线 + 草稿超过就只给行号、`truncated: true`，agent 按行区间读 |
 | 会话钥匙最长有效期 | 12 小时（建议） | 发钥匙时检查 |
 | 事件长轮询最长 | 60 秒 | 接口 `wait` |
 | 事件里最多带几个文件 | 200 | `core.EventFilesLimit` |
@@ -329,7 +333,7 @@
 - 分歧：第 9 节说 `GET /events`「只给有权限路径上的事件」；第 15.3 节说「一个变更集全是订阅方看不到的路径，这条事件对它只剩线和版本号」。
 - **建议：拉取和推送同一个规则（`internal/store` 的 `visibleTo`）：** 钥匙盖住 `/` 的原样给；事件碰到的路径（`outbox.paths`，没有就用 `outbox.prefixes`）一个都读不到的，整条不给（按第 9 节，不发只剩线和版本号的空壳）；读得到一部分的，`paths`、`prefixes` 和 `data` 里凡是绝对路径、或者带 `path` 字段的数组元素，读不到的删掉；不碰任何路径的事件（比如草稿过期）只给盖住 `/` 的钥匙。推送时每条事件都按订阅钥匙**现在**的路径算，钥匙撤了、过期了订阅改「暂停」（第 15.4 节第 3 步）。
 - 推送签名密钥：注册时生成 32 字节随机数，返回它的 base64url（不补 `=`，43 个字符）；HMAC 的密钥就是这串字符本身的字节，接收方照原样用返回的字符串。库里存的是 `HUM_MASTER_KEY` 加密后的字节。
-- webhook 地址默认只许 https；部署可以打开 http（本地测试用）。禁止内网地址的配置还没做。
+- webhook 地址默认只许 https；部署可以打开 http（`HUM_WEBHOOK_ALLOW_HTTP`，本地测试用）。默认也不许发到本机、内网、链路本地、云上元数据这类内部地址（建连时按解析出的地址查，IPv6 里嵌的 IPv4 按嵌的那个算），要发得单独打开 `HUM_WEBHOOK_ALLOW_INTERNAL`，和 http 的开关分开（#62，第 15.4 节）。
 
 ### D39. docker compose 里的对象存储用 SeaweedFS，不用 MinIO
 
@@ -348,6 +352,13 @@
   - 退出码 2：按 HTTP 状态猜码的老客户端遇到不认识的 409 也是 2，新旧一致。命令行看到这个码会提示「钥匙已经建过，先吊销再跑一次」。
 - 编号：D37、D38 在 #48 那一串分支上，D39 在 #49 上，都还没进 `main`，这条接着从 D40 编。
 - 影响：`core.Idempotency.Encode` 给的是**要存的**结果；对这两个接口，它和这次发出去的响应只差 `secret`。核心层和 `internal/store` 照旧把 `Encode` 给的字节在业务事务里存下（D21、D37），不用改。
+
+### D41. `new_blob` 只认这个草稿传过的内容（#94，Airing、siyao、sosonawang 定）
+
+- 问题：`new_blob` 和 `uploads:check` 原先把 `blobs` 里已归档的内容都算「有」，不核对调用方能不能读到这份内容原来所在的路径。D12 和第 13.5 节只防了「受限级别」，同一级别里按路径限读的情况没防住。
+- **决定（#94 评论里的 a 方案）：** `new_blob`（写改动、解冲突 `take=content`）只认这个草稿 `uploads` 里已校验的上传（state 3、4）；`uploads:check` 对没在这个草稿传过的内容一律回 `need: true`。别的草稿传过的、库里已归档的都不算。服务端归档时照样按哈希去重，不多存一份。
+- 代价：库里已有的内容要再传一次。`copy_from` 不受影响，它会查调用方对来源路径的读权，改名、还原旧版本照旧走它。
+- 影响：客户端拿到 `BLOB_MISSING` 就补传再重试（`hum write` 在 #93 里已经这样做）。接口字段不变；`openapi.yaml` 里 `uploads:check` 的说明已在 #182 改好。
 
 ### D42. 保留策略回收作业（v0.2）的接口和行为（#119、#129，Airing 定，接入层几条 siyao 定）
 
@@ -410,17 +421,48 @@
 - 编号：D41 在 #108 的分支上还没进 `main`，D42 是回收作业（#129），这条从 D43 编。
 - 影响：0004 迁移、openapi、`docs/errors.md`、`internal/core` 的类型和接口在 #130 C-0 里一起改；pgcore 的实现（K-0～K-5）、接入层（I-6、I-7）、存储（S-1～S-5）各自开 issue。设计稿 6.1、6.5、6.8、7.3、8.1、8.3、9.2、9.3、9.7、9.8、13.2、13.3、13.4、13.5、15.2、22 节随这一条改了。
 
-### D44. Discussion, version notes, activity feed and agent sessions (v0.3, #195; contract draft, needs approval from all three)
+### D44. 绿线与验证证据（v0.2）
 
-- Context: the web UI prototype (the "expression" side: people and agents talking about one tree) needs threads, notes, a cross-repo feed and sessions as a resource. 14.5 already sketches line comments bound to a revision ("map forward, mark outdated"). Numbering: D41 is on #108's branch, not yet on `main`; D42 is retention, D43 levels, so this one is D44. Written in English at the author's request.
+- **决定（契约，Airing 12-20 定了原「待定」七条）**　每个仓各有一条绿线（`main-green`）。只有这个仓配置的全部必需检查都有有效的 CI 通过记录，主线版本才能成为这个仓的绿线。后台作业选其中最新的一版。草稿上的检查结果只对受检修订有效，不能用来推进绿线。
+  - **记录证据**　迁移 [0005](../migrations/0005_green_line.sql) 建 `attestations` 和 `pointers` 两张表。每次检查的结果单独存一行，重跑也保留原记录。服务端根据钥匙设置 `self_reported`。个人和会话钥匙提交的结果算自报，服务和构建钥匙提交的结果算 CI 证据。一条证据的 `watch` 必须全部落在同一个仓里，这个仓记在 `repo_id`；跨仓回 400 `INVALID_ARGUMENT`。
+  - **判断草稿证据是否有效**　写入时必须指定实际检查的 `rev`，服务端从这个修订取 `base_seq`。读取时，只有草稿未关闭且 `draft_rev` 等于当前修订号，`current` 才为 `true`。同步基线也会生成新修订。草稿未关闭时，晚到的旧修订结果仍记在原修订上，返回 `current: false`（[14.6](design/14-review-and-release.md#146-验证证据attestations)）。
+  - **推进绿线**　后台作业对每个仓分别计算，只用这个仓主线版本上的 CI 证据。某项必需检查在 `main@N` 的判定结果为 `fail` 时，该项检查之前的通过记录最多有效到 N 的前一版。N 不在所有必需检查有效区间的交集里，这个仓的绿线就不能指向 N。后续版本满足全部检查时可以继续推进（[7.10](design/07-write-path.md#710-绿线怎么推进)）。
+  - **读取绿线**　某个仓的 `main-green` 在首次推进时创建。此前 `GET /pointers` 的列表里没有它，按它读或开草稿返回 404 `NOT_FOUND`。每次推进都在 `reason` 里记下所依据的证据编号，每项必需检查一个。
+- **已定的七条**
+  1. **开草稿的默认基线**　省略 `base` 仍用主线最新版（D3）。要用绿线就显式传 `base: "main-green"`。
+  2. **绿线的范围**　每个仓一条，按 14.2。接口和事件里的仓一律写仓名（`RepoName`，如 `kb`），不写前缀。`pointers` 的主键是（`repo_id`, `name`），每个仓一行 `main-green`；`attestations` 加 `repo_id`，推进作业只读本仓的证据和本仓 `.hum/review.yaml` 的 `green_checks`。版本写法：`main-green/<仓>` 指这个仓的绿线，和 `legacy/<仓>` 同一种写法；带路径的调用（读文件、列目录、看历史、带前缀的差异、开草稿）也接受只写 `main-green`，取路径所在仓的绿线，路径跨仓回 400 `INVALID_ARGUMENT`；不带路径的地方只写 `main-green` 回 400 `INVALID_ARGUMENT`；用 `main-green/A` 读、列、看历史或比较 B 仓的路径同样回 400 `INVALID_ARGUMENT`。`GET /pointers?repo=` 给的仓不存在、或钥匙在这个仓下读不到任何路径，都回同一个 404 `NOT_FOUND`，不暴露仓是否存在。`ref.green_advanced` 的 `prefixes` 是 `/<仓>/`，按 D38 投递：钥匙在这个仓下能读到任何路径就收得到。标签以后也落在同一张表，按仓还是全局另定。理由：全局一条的话，任何一个仓的 CI 变红，所有仓的绿线都推不动。
+  3. **先失败后通过**　同一版本同一项检查有多条结果时，按最新一条算。失败和通过两条记录都保留。
+  4. **快照哈希**　取受检内容在 `watch` 范围内的每个文件，按绝对路径的字节序排序。每个文件编码成「UTF-8 路径 + 一个 `0x00` 字节 + 32 字节内容哈希」，全部拼接后算 SHA-256（`core.ViewHashOf`，写进 14.6）。核对不符回 400 `INVALID_ARGUMENT`，details 的 `field` 是 `view_hash`，不另加错误码。
+  5. **构建钥匙**（v0.4）　签发时绑定一个检查对象：某个草稿的某个修订，或主线的某个版本 `main@N`（合入后检查和二分用，14.9）。写证据时除了校验 `attest` 操作和 `watch` 的路径范围，还核对对象：草稿号和修订号、或版本号要和签发时的一致，否则回 403 `OP_FORBIDDEN`。
+  6. **手动推进**　只有后台作业能推进绿线，管理员也不能手动改。客户端只能查。
+  7. **回收作业保护绿线**　和绿线一起做。推进作业上线之前，6.13 的回收作业要先能保护各仓绿线指向的版本：一个仓的绿线只保护这个仓下的路径（6.13 第 2 步）。
+- **理由**　改动合入主线后，CI 可能还没跑完，也可能已经失败。保留上一次通过检查的版本，开草稿时就能选它作基线。草稿也可能在 CI 返回前又改过，只按草稿号记结果会把旧内容的检查结论用到新内容上。这两条规则对应[路线图 20.2](design/20-roadmap.md#202-hum-本体v01-之后每一版做什么)的两项验收。
+- **实现范围**　[接口定义](../internal/core/attest.go)把证据读写、指针查询、检查配置解析和绿线推进分开。只有 humd 调用 `GreenJobs` 的 `AdvanceGreen`。本次只约定行为，[9.2 的五个新接口](design/09-api-v1.md#92-全部接口)在处理函数实现前返回 503 `UNAVAILABLE`。
+
+### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
+
+- 背景：K-1 让合入 `/<repo>/.hum/policy.yaml` 真正生效（写 `policy_sets`、`policy_rules`，挪 `policy_head`，建重新分级作业，发 `policy.changed`），草稿的每次写入都按 `policy.CanWrite` 判。实现时碰到下面几处 D43 没写到的地方。
+- **决定：**
+  1. 改 `.hum/policy.yaml` 让它自身的级别变了时，`/<repo>/.hum/` 的历史一起重新分级：建补存作业，出现在 `policy.changed` 的 `changed_prefixes` 里。
+  2. `copy_from` 不降级：高级别的源拷到更低级别的目标回 403 `PATH_FORBIDDEN`（`need_level` 是源的级别，`path_level` 是目标的），写入、解决冲突时查，合入预检再查一次。同级、从低拷到高照旧。要降级只能改 `.hum/policy.yaml` 再加补存作业。
+  3. 合入时 `copy_from` 带进来的内容，只要同一份字节在不高于目标路径级别的某一档已经有存活副本就放行：这份字节在那一档本来就读得到，复制没有把内容往下搬。
+  4. `.hum/policy.yaml` 合入时固定不自动合并（合并方式 none）：主线和草稿都改过就报冲突，规则表只按落进主线的那份文本编译。
+  5. git 导入还不会编译策略文件。在那之前：导入的提交新增或修改 `/<repo>/.hum/policy.yaml` 回 400 `INVALID_ARGUMENT`；做快照时 legacy 头上有这个文件，或快照会删掉 main 上的这个文件，也回 `INVALID_ARGUMENT`。改策略走普通草稿合入。
+  6. `.hum/merge.yaml` 同样固定不自动合并，两边都改过就报冲突。
+- 影响：`internal/core/pgcore` 的 `mergepolicy.go`、`writepolicy.go`、`import.go`，设计稿 13.4。
+
+### D51. Discussion, version notes, activity feed and agent sessions (v0.3, #195; contract draft, Airing; sosonawang reviewed)
+
+- Context: the web UI prototype (the "expression" side: people and agents talking about one tree) needs threads, notes, a cross-repo feed and sessions as a resource. 14.5 already sketches line comments bound to a revision ("map forward, mark outdated"). Numbering: written as D44 before the green line (#201) took D44 on `main`; D45 to D50 are taken by other open PRs, so this one is D51. Written in English at the author's request.
 - **Release: v0.3.** The API is useful before the web UI (v0.5): agents read version notes before starting and reply to review comments through the CLI/MCP. Approvals, attestations, inbox/mentions and search stay out (14.3, 14.6, later).
 - **Threads** (`th_<ULID>`, comments `cm_<ULID>`): one anchor, exactly one of `draft` (optional `rev`), `line` (path + version or draft revision + line range), `version` (`main@N` + prefix), `path` (file or directory, must exist at the head of main). Moving names are pinned at creation. Endpoints: `POST/GET /threads`, `GET /threads/{id}`, `POST /threads/{id}/comments`, `POST /threads/{id}/resolve` and `/reopen`, `PATCH/DELETE /comments/{id}`.
   - **Visibility = a file at the anchor.** Each thread stores `paths` (the anchor's path or prefix; for draft anchors the draft's declared paths). A key sees the thread only while it may read every entry now (paths, level, agent condition, current policy, 13.3/D43); draft and draft-line anchors also need the draft to be readable (owner, or `merge` on all its paths, as GET /drafts/{id}). Version anchors carry a required `prefix` instead of "all files of the changeset", so a big changeset does not make its thread invisible to everyone, and the author decides where the conversation is classified, as with a file. A thread the key may not see is always 404 (ids name no path, 403 would confirm existence); creating one on an anchor the key cannot read answers like a read (uncovered 403 PATH_FORBIDDEN, concealed 404).
-  - **Commenting needs `read`, not `write`.** A comment changes no content and gates nothing; read-only reviewers and review agents must be able to talk; requiring `write` would push people to hand out broader keys. Gating merges stays with `merge` now and `review` approvals later (14.3). Resolve/reopen: the starter (same principal), the anchored draft's owner, or a key with `write` on all the thread's paths (else 403 OP_FORBIDDEN, `need: write`). Edit: author only (same principal, so a person can fix what their agent sessions wrote). Delete: author or `admin`; deleted comments stay as tombstones.
+  - **Commenting needs `read`, not `write`.** A comment changes no content and gates nothing; read-only reviewers and review agents must be able to talk; requiring `write` would push people to hand out broader keys. Gating merges stays with `merge` now and `review` approvals later (14.3). Resolve/reopen: the starter, the anchored draft's owner, or a key with `write` on all the thread's paths (else 403 OP_FORBIDDEN, `need: write`). Edit: author only. Delete: author or `admin`; deleted comments stay as tombstones. Here and for notes, the starter or author is the author: the key's session if a session key wrote it, or a key of the author's principal without `agent_session` (the person behind the session). Another session of the same principal is not the author (sosonawang's review of #197: matching on the principal alone let one agent edit or delete what the person or another of their agents wrote).
   - **Line anchors survive new versions by mapping on read.** The thread stores the origin (pinned version, path, blob, line range) and never changes it. `position` is computed per request for `at` (default: head of main, or the draft's current revision) from a line diff of the origin blob and the blob at `at`: `current` (same numbers), `moved` (new numbers), `outdated` with `reason` (`changed`, `deleted`, `pruned`, `not_text`). Nothing is rewritten on merge, so there is no background job and no race with merges; renames are not followed until rename detection (v0.5).
-- **Version notes** (`vn_<ULID>`): `POST /notes` on `main@N` (`main` pinned) with a required `prefix`, at most 4000 characters, immutable (delete and repost); `GET /notes?path=&from_seq=&to_seq=` newest version first; `DELETE /notes/{id}` by author or admin. **Creating needs `write` on the prefix**, unlike comments: a note is a broadcast that every agent working under the prefix reads before it starts, so it is closer to changing the tree than to a reply. Visibility as threads (prefix readable now).
+- **Version notes** (`vn_<ULID>`): `POST /notes` on `main@N` (`main` pinned) with a required `prefix`, at most 4000 characters, immutable (delete and repost); `GET /notes?path=&from_seq=&to_seq=` newest version first; `DELETE /notes/{id}` by the author (as for comments) or admin. **Creating needs `write` on the prefix**, unlike comments: a note is a broadcast that every agent working under the prefix reads before it starts, so it is closer to changing the tree than to a reply. Visibility as threads (prefix readable now).
 - **Activity** (`GET /activity`): not a new store. It is the event log behind `GET /events`, newest first, with filters the pull API has not (`repo`, `prefix`, `types`, `principal`, `session`, `actor_kind`, `draft_id`, `after` for refresh) and two display fields (`repo`, `title`). Same ids, same envelope, same D38 filtering, so a client can switch between the feed and the cursor without translation. Needs a storage change: the outbox is kept 30 days after delivery today; v0.3 keeps rows at least `HUM_ACTIVITY_DAYS` (default 180) (storage to confirm). `title` is read at query time, so text of a deleted comment or note disappears from the feed.
 - **New events** (all webhook-compatible, same envelope): `thread.created`, `comment.added` (with `comment_id` and a 280-character `excerpt`), `thread.state_changed`, `note.created`, and `import.completed` / `export.completed` (15.2 names) so the feed can show jobs. D38 is extended: thread and note events go only to keys that may see the thread or note now, which for draft anchors is stricter than the path filter other draft events use. Excerpts already delivered to a webhook cannot be recalled when a comment is deleted. `EventActor` gains optional `actor_kind` (`agent` for session keys), used by the feed's People/Agents filter. Comment edits and deletes send no event (audit only).
-- **Agent sessions**: a session is every key carrying the same `agent_session`; `GET /sessions`, `GET /sessions/{id}`, `GET /sessions/{id}/timeline`. Visible to `admin`, to keys with the session's principal (a person sees their agents, a session key sees itself) and to the issuer chain of any of its keys; others 404. `counts` are for the whole session; `drafts` and `merges` lists and timeline entries are filtered by what the caller may read now; without `admin` the timeline has no `detail`, and never hashes. To make the id a resource, POST /keys now rejects an `agent_session` already carried by another principal's key with 409 `ALREADY_EXISTS` (adapters prefix their ids).
+- **Agent sessions**: a session is every key carrying the same `agent_session`; `GET /sessions`, `GET /sessions/{id}`, `GET /sessions/{id}/timeline`. Visible to `admin` and to the issuer chain of any of its keys. Otherwise by the caller: a key without `agent_session` (a person's or a service's) sees the sessions of its own principal; a session key sees only its own session, never the principal's other sessions (sosonawang's review of #197: a session key and the person share the principal, so matching on it let any agent read all of that person's sessions). Others 404. `keys` lists only the keys the caller may see as GET /keys/{key_id} (the key itself, its issuer chain, admin), not every key of the session. `counts` are for the whole session; `drafts` and `merges` lists and timeline entries are filtered by what the caller may read now; without `admin` the timeline has no `detail`, and never hashes. To make the id a resource, POST /keys now rejects an `agent_session` already carried by another principal's key with 409 `ALREADY_EXISTS`, details `{kind: agent_session, id}` with the caller's own id and nothing about the other principal. Adapters put a random part in their ids (the runtime's own session id), so the 409 cannot be used to find another principal's sessions by guessing.
+  - **Ids already shared across principals.** Keys issued before v0.3 may share an `agent_session` across principals. The migration changes no key. Such an id is then one session per (principal, id): GET /sessions lists each, and GET /sessions/{id} answers the one the caller may see; when the caller may see more than one (admin, or an issuer of keys on both), it needs `principal=` and without it is 400 INVALID_ARGUMENT naming the principals it may see. New keys may not add another principal to such an id.
 - No new error codes: NOT_FOUND, PATH_FORBIDDEN, OP_FORBIDDEN, INVALID_ARGUMENT, NOT_TEXT, VERSION_PRUNED, ALREADY_EXISTS cover it. Audit actions: `thread.create`, `comment.add`, `comment.edit`, `comment.delete`, `thread.resolve`, `thread.reopen`, `note.create`, `note.delete`.
-- Impact: this contract PR adds the openapi paths and schemas, the six event-type constants in `internal/core/events.go` with the `internal/api` and `cmd/hum` whitelists (the enum test requires them), and 503 placeholder routes in `internal/api` (like the retention admin routes). Tables (`threads`, `comments`, `version_notes`, outbox keep time), the pgcore implementation and handlers get their own issues. Design sections 14.5 and 15.2 should follow when this is approved.
+- Impact: this contract PR adds the openapi paths and schemas, the six event-type constants in `internal/core/events.go` with the `internal/api` and `cmd/hum` whitelists (the enum test requires them), and 503 placeholder routes in `internal/api` (like the retention admin routes). Tables (`threads`, `comments`, `version_notes`, outbox keep time), the pgcore implementation and handlers get their own issues. Design sections 14.5 and 15.2 follow when this merges; until then this entry wins where they differ: 14.5 moves comments to new line numbers when a revision lands, while here the origin stays and the position is computed on read; 15.2's `import.completed` carries imported commit counts and check results, while here `import.completed` and `export.completed` (not in 15.2) carry `JobCompletedData`. `actor_kind` on events is part of this contract but is not sent until the v0.3 implementation.

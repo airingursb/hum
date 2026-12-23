@@ -34,7 +34,14 @@ const (
 	// change finishes (13.4, v0.2).
 	EventReclassifyDone EventType = "reclassify.done"
 
-	// v0.3 (D44): discussion and job events. Thread and note events are
+	// EventAttestationAdded is written with every new attestations row
+	// (14.6, v0.2, D44); data AttestationAddedData.
+	EventAttestationAdded EventType = "attestation.added"
+	// EventRefGreenAdvanced is written when the green-advance job moves
+	// main-green (7.10, 14.7, v0.2, D44); data RefGreenAdvancedData. 6.7 and
+	// 7.10 called it pointer.moved; the 15.2 name is used.
+	EventRefGreenAdvanced EventType = "ref.green_advanced"
+	// v0.3 (D51): discussion and job events. Thread and note events are
 	// filtered by thread or note visibility (D38 with the thread's paths
 	// and, for draft anchors, the draft); job events by `/<repo>/`.
 	EventThreadCreated      EventType = "thread.created"
