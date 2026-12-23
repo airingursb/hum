@@ -9,7 +9,7 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-const wantVersion = 5
+const wantVersion = 7 // 0006 is in an open PR (#203); goose allows the gap on a fresh database
 
 func TestMigrateUpDown(t *testing.T) {
 	ctx := context.Background()

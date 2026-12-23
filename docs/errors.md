@@ -55,7 +55,7 @@
 
 | 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
 |---|---|---|---|---|---|---|
-| `INVALID_ARGUMENT` | 400 | 2 | 参数缺了、格式不对、取值不认（比如 v0.1 不认的版本名 `main-green`；v0.2 起 `tag/*`、`release/*` 仍不认）；v0.2 起报验证证据时 `view_hash` 和服务端算的对不上（`field: view_hash`）、`watch` 跨了仓；不带路径的地方只写 `main-green`、或路径跨仓时用 `main-green`（D44）；合入的草稿里 `.hum/merge.yaml` 写错了（比如保留策略两个数都没写、数字小于 1、路径模式写错）；v0.2 起合入的草稿里 `.hum/policy.yaml` 写错了（级别名不认识、子目录级别比上级低、`agent_read: labels` 没给标签）；签钥匙时 `max_level` 超过配置里最高的一档 | `hum <命令> --help` | `{}` 或 `{field}`；配置写错时是 `ConfigInvalidDetails`：`file`、`line`、`field`、`reason`（`policy.yaml` 多三个 `reason`：`unknown_level`、`below_parent_level`、`missing_labels`）。v0.2 起 `bad_value` 还用在：策略的仓名不合法、同一个仓有两份策略、规则前缀不规范或不以 `/` 结尾、前缀在仓外、同一份策略里前缀重复、`agent_read` 取值不认识；`unknown_level` 还用在：部署级别配置的默认级别不在配置的级别里，这时 `file` 为空、`field` 是 `default` | 是 |
+| `INVALID_ARGUMENT` | 400 | 2 | 参数缺了、格式不对、取值不认（比如 v0.1 不认的版本名 `main-green`；v0.2 起 `tag/*`、`release/*` 仍不认）；v0.2 起报验证证据时 `view_hash` 和服务端算的对不上（`field: view_hash`）、`watch` 跨了仓；不带路径的地方只写 `main-green`、或路径跨仓时用 `main-green`（D44）；合入的草稿里 `.hum/merge.yaml` 写错了（比如保留策略两个数都没写、数字小于 1、路径模式写错）；v0.2 起合入的草稿里 `.hum/policy.yaml` 写错了（级别名不认识、子目录级别比上级低、`agent_read: labels` 没给标签）；签钥匙时 `max_level` 超过配置里最高的一档；v0.2 起分片上传：`uploads:start` 的大小不到 100 MB（改用 PUT）、签地址时片号超出范围、`complete` 时有分片大小不对（重传那几片）、对不在合适状态的上传签地址、`complete` 或放弃（见 DECISIONS D46） | `hum <命令> --help` | `{}` 或 `{field}`；配置写错时是 `ConfigInvalidDetails`：`file`、`line`、`field`、`reason`（`policy.yaml` 多三个 `reason`：`unknown_level`、`below_parent_level`、`missing_labels`）。v0.2 起 `bad_value` 还用在：策略的仓名不合法、同一个仓有两份策略、规则前缀不规范或不以 `/` 结尾、前缀在仓外、同一份策略里前缀重复、`agent_read` 取值不认识；`unknown_level` 还用在：部署级别配置的默认级别不在配置的级别里，这时 `file` 为空、`field` 是 `default`。分片上传状态不对时是 `UploadStateDetails`：`upload_id`、`state`、`void_reason`、`expires_at` | 是 |
 | `INVALID_PATH` | 400 | 2 | 路径不合规：有 `..`、`.`、空段、控制字符、反斜杠、超长、保留名，或者不在任何仓下面 | `hum help paths` | `InvalidPathDetails`：`path`、`reason` | 是 |
 | `IDEM_KEY_REQUIRED` | 400 | 2 | 写请求没带幂等键 | `hum <命令>`（命令行会自己带） | `{}` | 是 |
 | `UNAUTHENTICATED` | 401 | 3 | 没带钥匙、钥匙不对、已吊销 | `export HUM_KEY=<钥匙>`；`hum auth set --key-file <文件>` | `{}` | 是 |
@@ -77,9 +77,9 @@
 | `IDEM_IN_PROGRESS` | 409 | 6 | 同一个幂等键的上一个请求还在处理，响应头带 `Retry-After` | 等 `Retry-After` 秒后原样重发 | `{}` | 是 |
 | `SECRET_NOT_REPLAYABLE` | 409 | 2 | 建钥匙（`POST /keys`）或建推送地址（`POST /webhooks`）的请求已经成功过一次，又用同一个幂等键、同样的请求体重发。明文（钥匙明文、签名密钥）只在第一次的响应里给，幂等记录里不存，重放拿不回来，所以不回当时的 201，回这个码；不会再建第二个（见 DECISIONS D40） | 钥匙：`hum key revoke <key_id>`；推送地址：`hum webhook rm <webhook_id>`；然后重新创建（命令行会换新的幂等键） | 钥匙：`{key_id}`；推送地址：`{webhook_id}`。是第一次建出来的那一个 | 是（新加） |
 | `REV_MISMATCH` | 412 | 4 | 请求里的 `expected_rev` 不是草稿当前版本：另一个进程先写了 | `hum draft show <草稿>` | `RevMismatchDetails`：`expected`、`current` | 是 |
-| `TOO_LARGE` | 413 | 2 | 一次写入超过上限：内联内容超 1 MB、单个上传超 100 MB、一批超 1000 个文件（都是初值）；整个请求体超过服务端上限（humd 默认 32 MiB）也是它 | 拆小再写 | `{limit, actual}`；请求体上限只有 `{limit}` | 是 |
+| `TOO_LARGE` | 413 | 2 | 一次写入超过上限：内联内容超 1 MB、单次 PUT 上传超 100 MB（更大的走分片上传）、v0.2 起分片上传的文件超 2 GiB、一批超 1000 个文件（都是初值）；整个请求体超过服务端上限（humd 默认 32 MiB）也是它 | 拆小再写 | `{limit, actual}`；请求体上限只有 `{limit}` | 是 |
 | `IDEM_KEY_REUSED` | 422 | 2 | 同一个幂等键配了不同的请求体，是客户端的毛病 | 换一个新键（并报问题） | `{}` | 是 |
-| `BLOB_MISSING` | 422 | 4 | 写入引用的内容没有上传到这个草稿 | `hum write <路径> --draft <草稿>`（会补传） | `BlobMissingDetails`：`missing[]` | 是 |
+| `BLOB_MISSING` | 422 | 4 | 写入引用的内容没有上传到这个草稿；v0.2 起分片上传 `complete` 时存储里还缺分片也回它（补传那几片，换个幂等键再 `complete`） | `hum write <路径> --draft <草稿>`（会补传） | `BlobMissingDetails`：`missing[]`（每项 `path`、`sha256`、`size`；内容还在分片上传里没校验完时多带 `upload_id`、`state`，传完或等校验就行，不用重传）；缺分片时是 `upload_id`、`missing_parts` | 是 |
 | `HASH_MISMATCH` | 422 | 6 | 上传的内容算出来的哈希和地址里的不一样，传坏了 | 重新上传 | `HashMismatchDetails`：`expected`、`actual`、`size`（收到的字节数） | 是 |
 | `NOT_TEXT` | 422 | 2 | 对二进制文件按行读 | `hum cat <路径>`（不带 `--lines`） | `{path}` | 是 |
 | `OUT_OF_DRAFT_SCOPE` | 422 | 3 | 写的路径不在开草稿时声明的范围里 | `hum draft scope <草稿> --add <路径>` | `ScopeDetails`：`paths`、`scope` | 是 |
@@ -93,6 +93,7 @@
 - `hum resolve --take file` 是命令行的写法，意思是「用我本地这个文件的内容」，到接口上是 `take: content`。接口里冲突的三方一律叫 `base`（共同祖先）、`target`（要合进去的那一边）、`draft`（草稿自己），不用 ours/theirs，见 D9。
 - `RATE_LIMITED`、`UNAVAILABLE`、`REF_MOVED`、`IDEM_IN_PROGRESS`、`HASH_MISMATCH`、`INTERNAL` 标了可以原样重发；其中 `INTERNAL` 只建议重发一次。
 - `MERGE_NOT_ALLOWED` 在 v0.1 只是拒绝，草稿不变；第 7.1 节写的「转成待评审」要等 v0.2 做评审时再加，见 D11。
+- 分片上传（v0.2，D46）不加新码：大小不对、状态不对用 `INVALID_ARGUMENT`，缺分片用 `BLOB_MISSING`，超过 2 GiB 用 `TOO_LARGE`，读回校验没过的上传在 `GET /drafts/{id}/uploads/{upload}` 里带 `error.code = HASH_MISMATCH`，部署的对象存储不支持分片用 `UNAVAILABLE`。
 - 保密级别（v0.2，D43）不加新码，只用 `PATH_FORBIDDEN`、`NOT_FOUND`、`OP_FORBIDDEN`、`INVALID_ARGUMENT`、`REF_MOVED`。合入预检之后策略被另一次合入改了，回 `REF_MOVED`，用同一个幂等键重发即可。
 - `SECRET_NOT_REPLAYABLE` 是「同一个键、同样的请求体回当时的结果」的例外（第 9.6 节）：响应里带明文的两个创建接口，幂等记录只存去掉明文的结果，重放回 409 和第一次建出来的编号，好让调用方吊销或删掉它再重新建。重放时响应头一样带 `Idempotent-Replayed: true`。
 

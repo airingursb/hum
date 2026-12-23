@@ -37,8 +37,8 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 			t.Fatalf("%s exists before 0005", tbl)
 		}
 	}
-	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 5 {
-		t.Fatalf("up = %d, %v; want 5", v, err)
+	if err := store.MigrateUpTo(ctx, db.Pool, 5); err != nil {
+		t.Fatalf("up to 5: %v", err)
 	}
 	up := schemaShape(t, db)
 	for _, want := range []string{
@@ -140,8 +140,8 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 	}
 	sameShape(t, "after down", before, schemaShape(t, db))
 
-	if v, err := store.Migrate(ctx, db.Pool, nil); err != nil || v != 5 {
-		t.Fatalf("up again = %d, %v", v, err)
+	if err := store.MigrateUpTo(ctx, db.Pool, 5); err != nil {
+		t.Fatalf("up again to 5: %v", err)
 	}
 	sameShape(t, "after up again", up, schemaShape(t, db))
 }

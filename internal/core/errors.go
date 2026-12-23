@@ -1,6 +1,10 @@
 package core
 
-import "github.com/airingursb/hum/internal/apierr"
+import (
+	"time"
+
+	"github.com/airingursb/hum/internal/apierr"
+)
 
 // Error is the only error type core returns for expected failures. The HTTP
 // layer renders it as {"error":{"code","message","next","details",...}} with
@@ -67,9 +71,23 @@ type RevMismatchDetails struct {
 	Current  int
 }
 
-// BlobMissingDetails: BLOB_MISSING.
+// BlobMissingDetails: BLOB_MISSING. A write or resolve that names content
+// not uploaded to the draft lists it in Missing. CompleteUpload with parts
+// the backend does not hold sets UploadID and MissingParts instead (D46).
 type BlobMissingDetails struct {
-	Missing []UploadProbe
+	Missing      []UploadProbe
+	UploadID     string
+	MissingParts []int
+}
+
+// UploadStateDetails: INVALID_ARGUMENT when a multipart call does not fit
+// the upload's state (signing or completing an upload that is no longer
+// receiving or is past expires_at, aborting an attached one; D46).
+type UploadStateDetails struct {
+	UploadID   string
+	State      int16
+	VoidReason UploadVoidReason
+	ExpiresAt  time.Time
 }
 
 // HashMismatchDetails: HASH_MISMATCH.

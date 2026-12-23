@@ -273,13 +273,18 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | key_id | text | 非空 | 谁传的 |
 | sha256 | bytea | 非空 | 客户端声明的哈希 |
 | size | bigint | 非空 | 客户端声明的大小（算 git sha1 要先知道大小） |
-| state | smallint | 非空 | 1 接收中，2 已收齐待校验，3 已校验，4 已挂到路径，5 作废（哈希对不上、过期） |
+| state | smallint | 非空 | 1 接收中，2 已收齐待校验，3 已校验，4 已挂到路径，5 作废（原因见 `void_reason`）。单次 PUT 校验完才写这一行，直接是 3；分片上传（v0.2，D46）从 1 开始，`complete` 后 2，后台读回校验后 3 或 5 |
 | staging_key | text | 非空 | 对象存储里的暂存位置 `staging/l{level}/{draft_id}/{upload_id}`，级别取草稿声明范围里最高的一档（v0.2，13.4）；之前写的没有 `l{level}` 段 |
-| multipart_id | text | 可空 | 分块直传时 S3 的分块上传编号（以后做，给 100 MB 以上的上传用） |
+| multipart_id | text | 可空 | 分片直传时存储后端的分片上传编号（S3 的 UploadId，或 FSStore 自己的编号）；单次 PUT 的为空。v0.2 起用 |
+| part_size | bigint | 可空，大于 0 | 分片上传每片多大（最后一片可以小）；片数由 `size` 和它算出，不另存。部署改了默认片大小，传到一半的上传照旧按这个值签地址。单次 PUT 的为空。v0.2 加（0007） |
 | git_sha1, is_text, compression, stored_size | — | 可空 | 校验时算出来，归档时抄进 blobs |
-| created_at, expires_at | timestamptz | 非空 | 没挂上路径的，过期后进回收（建议宽限 7 天；v0.1 不做暂存区回收） |
+| verified_at | timestamptz | 可空 | 校验通过的时间（从这时起是 state 3）。v0.2 加（0007） |
+| void_reason | text | 可空 | 只在 state 5 时填：`hash_mismatch`、`too_short`、`too_long`（读回发现内容和声明的不一样）、`aborted`（客户端放弃）、`expired`（24 小时内没传完）、`draft_closed`（草稿关了还没挂上路径）。v0.2 加（0007） |
+| created_at, expires_at | timestamptz | 非空 | 接收中（state 1）的分片上传：传完的期限，`created_at` 加 24 小时，过了就作废。校验通过时改成校验时间加 7 天，和单次 PUT 一样。其他状态：没挂上路径的，过期后进回收（建议宽限 7 天；v0.1 不做暂存区回收） |
 
-索引：`(draft_id, sha256)`，交改动时按哈希找这个草稿自己传过的内容；`(state, expires_at)`，回收作业用。
+索引：`(draft_id, sha256)`，交改动时按哈希找这个草稿自己传过的内容；`(state, expires_at)`，回收作业用，后台校验也靠它找 state 2 的行。
+
+分片明细（每片的 ETag）不存表，完成时以存储后端列出的分片为准（#181 3c）。后台校验每次拿 `leases` 里 `upload-verify:<upload_id>` 的租约，多个 humd 实例不会重复读同一份（D46）。
 
 ## 6.6 草稿
 

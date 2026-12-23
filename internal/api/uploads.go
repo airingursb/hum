@@ -80,7 +80,9 @@ type wireUploadCheck struct {
 // the endpoint (route.body is false), so the 32 MiB request cap does not
 // apply; core.MaxUploadSize does.
 func (rc *reqCtx) uploadContent() (int, any, error) {
-	raw := rc.r.PathValue("sha256")
+	// The segment is named {upload} because GET and DELETE share the path
+	// with an upload id there; on PUT it is the content's sha256.
+	raw := rc.r.PathValue("upload")
 	if !strings.HasPrefix(raw, "sha256:") {
 		raw = "sha256:" + raw
 	}
