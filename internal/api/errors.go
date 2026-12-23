@@ -209,6 +209,10 @@ type wirePathForbiddenDet struct {
 	KeyID    string   `json:"key_id,omitempty"`
 	KeyPaths []string `json:"key_paths"`
 	KeyOps   []string `json:"key_ops"`
+	// v0.2 (D43): only when a level without conceal was the reason; core
+	// leaves both nil otherwise, and then they are omitted.
+	NeedLevel *int `json:"need_level,omitempty"`
+	PathLevel *int `json:"path_level,omitempty"`
 }
 
 type wireInvalidPathDet struct {
@@ -406,7 +410,8 @@ func renderDetails(d any) any {
 	case nil:
 		return struct{}{}
 	case *core.PathForbiddenDetails:
-		return wirePathForbiddenDet{Path: v.Path, Need: string(v.Need), KeyID: v.KeyID, KeyPaths: nonNil(v.KeyPaths), KeyOps: opsStr(v.KeyOps)}
+		return wirePathForbiddenDet{Path: v.Path, Need: string(v.Need), KeyID: v.KeyID, KeyPaths: nonNil(v.KeyPaths), KeyOps: opsStr(v.KeyOps),
+			NeedLevel: levelPtr(v.NeedLevel), PathLevel: levelPtr(v.PathLevel)}
 	case *core.InvalidPathDetails:
 		return wireInvalidPathDet{Path: v.Path, Reason: v.Reason}
 	case *core.BaseMismatchDetails:
