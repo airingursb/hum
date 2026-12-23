@@ -203,6 +203,88 @@ func TestMaskTokens(t *testing.T) {
 	}
 }
 
+// concealedSpecialDirs are concealed directories whose names hold a
+// character a run stops at. pgcore refuses only backslashes and control
+// characters in a path (normPath), so each is a valid, common name.
+var concealedSpecialDirs = []string{
+	"/hum/R&D/", "/hum/salary (2026)/", "/hum/[draft]/", "/hum/a=b/", "/hum/q#4/",
+	"/hum/it's/", "/hum/a;b/", "/hum/x: y/", "/hum/a|b/", "/hum/<x>/", "/hum/a?b/",
+	"/hum/{x}/", "/hum/a`b/",
+}
+
+// A concealed directory whose name holds a hard-stop character is found as
+// the policy's prefix: the run is not cut where the character is (#193
+// review: "merge /hum/R&D/plan.md: boom" was logged as it is).
+func TestMaskTokensSpecialDirNames(t *testing.T) {
+	lv := func(p string) (string, bool) {
+		for _, d := range concealedSpecialDirs {
+			if strings.HasPrefix(p, d) {
+				return "restricted", true
+			}
+		}
+		return "", false
+	}
+	tok := func(p, l string) string { return "<" + l + ":" + p + ">" }
+	// hidden shows only the masked part's length, so a leak of the name
+	// can be told from the token itself.
+	hidden := func(p, l string) string { return fmt.Sprintf("<%s:%d>", l, len(p)) }
+	for _, d := range concealedSpecialDirs {
+		name := strings.TrimSuffix(strings.TrimPrefix(d, "/hum/"), "/")
+		for _, in := range []string{
+			"merge " + d + "plan.md: boom",
+			fmt.Sprintf("copy %q: boom", d+"plan.md"),
+			"paths " + d + "plan.md and /hum/open/a.md",
+		} {
+			got := maskTokens(in, lv, hidden)
+			if strings.Contains(got, name) || strings.Contains(got, "plan.md") {
+				t.Errorf("maskTokens(%q) leaks the name:\n got %q", in, got)
+			}
+			if !strings.Contains(got, "<restricted:") {
+				t.Errorf("maskTokens(%q) has no token: %q", in, got)
+			}
+			if strings.Contains(in, "/hum/open/a.md") && !strings.Contains(got, "/hum/open/a.md") {
+				t.Errorf("maskTokens(%q) masked the open path too: %q", in, got)
+			}
+		}
+	}
+	// The masked part ends at the next space or quote after the concealed
+	// prefix, and the ": " of a wrapped error is kept.
+	for _, c := range []struct{ in, want string }{
+		{"merge /hum/R&D/plan.md: boom", "merge <restricted:/hum/R&D/plan.md>: boom"},
+		{`copy "/hum/R&D/plan.md": boom`, `copy "<restricted:/hum/R&D/plan.md>": boom`},
+		{"dir /hum/salary (2026)/ gone", "dir <restricted:/hum/salary (2026)/> gone"},
+		{"read /hum/open/R&D/a.md ok", "read /hum/open/R&D/a.md ok"},
+	} {
+		if got := maskTokens(c.in, lv, tok); got != c.want {
+			t.Errorf("maskTokens(%q)\n got %q\nwant %q", c.in, got, c.want)
+		}
+	}
+}
+
+// MaskError masks a concealed path with a hard-stop character in its
+// directory's name in an error that only core built (the merge cause,
+// pgcore/merge.go: "merge "+path): the request has no path to replace.
+func TestMaskErrorSpecialDirNames(t *testing.T) {
+	snap := prefixSnap{}
+	for _, d := range concealedSpecialDirs {
+		snap[d] = 2
+	}
+	h, _, _ := newMaskedHarness(t, snap, nil)
+	for _, d := range concealedSpecialDirs {
+		name := strings.TrimSuffix(strings.TrimPrefix(d, "/hum/"), "/")
+		for _, err := range []error{
+			fmt.Errorf("merge %s: %w", d+"plan.md", errors.New("boom")),
+			fmt.Errorf("copy %q: %w", d+"plan.md", errors.New("boom")),
+		} {
+			got := h.srv.MaskError(err)
+			assertNoSecret(t, got, name, "plan.md")
+			if !strings.Contains(got, "[masked:restricted:") || !strings.Contains(got, "boom") {
+				t.Fatalf("MaskError(%q) = %q", err, got)
+			}
+		}
+	}
+}
+
 // A 5xx log line masks concealed paths in the message and the cause, and
 // leaves other paths as they are.
 func TestServerErrorLogMasksConcealedPaths(t *testing.T) {
