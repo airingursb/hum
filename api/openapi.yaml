@@ -57,12 +57,15 @@ info:
       key's `max_level`, and (session keys) the agent condition passes.
       Decisions always use the current policy, also for old versions. A
       path the key's `paths` do not cover is always 403 PATH_FORBIDDEN,
-      except on GET /retention and GET /resolve, which keep answering 404
-      for any path or repo root the key cannot read (13.11). A covered path
+      except on GET /retention and GET /resolve, which answer 404 instead
+      for a path or repo root the key's `paths` do not cover (13.11). A covered path
       that fails on level or agent condition is, on a level with `conceal`,
-      answered like a path that does not exist (404 NOT_FOUND without
-      details, `exists: false` in batch reads, left out of listings, events
-      and hints); on other levels 403 PATH_FORBIDDEN. Only a failed level
+      answered like a path that does not exist: a single-path read answers
+      as it does for a path never written (GET /files 404 NOT_FOUND without
+      details, GET /history 200 with no entries, GET /retention 200 with the
+      matching rule only; D48), batch reads say `exists: false`, and
+      listings, events and hints leave it out. On other levels 403
+      PATH_FORBIDDEN (404 on GET /retention and GET /resolve, 13.11). Only a failed level
       check on a level without `conceal` adds `need_level` and
       `path_level` to the details; a failed agent condition never does.
       Writes are never concealed. `admin` does not raise a key's level.
@@ -411,10 +414,13 @@ paths:
         by retention are folded into one entry of `kind: pruned` unless
         `expand=true` (8.6). A folded run counts as one entry for `limit`
         and is never split across pages.
-        A path on a concealed level the key
-        may not read answers 404 NOT_FOUND; on other levels 403
-        PATH_FORBIDDEN, with `need_level` and `path_level` only when the
-        key's level (not the agent condition) was the reason (v0.2).
+        A path on a concealed level the key may not read answers 200 with
+        no entries, exactly like a path that was never written (D48). `ref`
+        and `cursor` are checked first, as for any path, so a bad ref or
+        cursor gets the same error on both; only then the empty page. On
+        other levels 403 PATH_FORBIDDEN, with `need_level` and
+        `path_level` only when the key's level (not the agent condition)
+        was the reason (v0.2).
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -523,8 +529,12 @@ paths:
         match returns `{"keep":"all"}`. `oldest_kept` is the path's oldest
         version still readable on `main` (before any prune, its first
         version); `pruned_ranges` and `pruned_changes` count what the prune
-        job reclaimed for the path. Keys that cannot read the path (paths, level or agent condition)
-        get 404 on every level, as for reads (13.11).
+        job reclaimed for the path. A path on a concealed level the key may
+        not read answers exactly like a path never written (D48): 200 with
+        the rule that matches it (or `{"keep":"all"}`), no `oldest_kept`,
+        `pruned_ranges` and `pruned_changes` 0. A path outside the key's
+        `paths`, or failing on a level without `conceal` or the agent
+        condition, gets 404 (13.11).
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:

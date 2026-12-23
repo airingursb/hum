@@ -439,6 +439,16 @@
 - **理由**　改动合入主线后，CI 可能还没跑完，也可能已经失败。保留上一次通过检查的版本，开草稿时就能选它作基线。草稿也可能在 CI 返回前又改过，只按草稿号记结果会把旧内容的检查结论用到新内容上。这两条规则对应[路线图 20.2](design/20-roadmap.md#202-hum-本体v01-之后每一版做什么)的两项验收。
 - **实现范围**　[接口定义](../internal/core/attest.go)把证据读写、指针查询、检查配置解析和绿线推进分开。只有 humd 调用 `GreenJobs` 的 `AdvanceGreen`。本次只约定行为，[9.2 的五个新接口](design/09-api-v1.md#92-全部接口)在处理函数实现前返回 503 `UNAVAILABLE`。
 
+### D48. 读不到的隐藏级别路径，`GET /history` 回 200 空页（#159 审查，Airing、sosonawang 定）
+
+- 背景：D43 定了「隐藏的档读不到 = 当作不存在」。原来的接口定义让 `GET /history` 对隐藏路径回 404，可没写过的路径回的是 200 加空的 `entries`，两者能分出来：拿一把 `/kb/` 的钥匙挨个查路径，回 404 的就是藏起来的目录，等于把隐藏规则的位置漏了出去。
+- **决定：** 隐藏的档读不到时，`GET /history` 和没写过的路径一样，回 200、`entries: []`、`next_cursor: null`。其余档读不到照旧回 403 `PATH_FORBIDDEN`。
+- 为什么不反过来让没写过的路径也回 404：v0.1 的客户端已经按「没写过就回空页」处理，改成 404 会让它们出错。
+- 推广：拿单个路径的读接口，隐藏时一律跟着「不存在」的回法走，不单独定一个 404。`GET /files` 本来不存在就回 404，不用改。
+- `GET /retention` 也算在内（sosonawang 审 #212 时指出，Airing 定）：隐藏的档上读不到的路径，回得和没写过的路径一模一样，200、带这个路径匹配的规则（没匹配就是 `keep: all`）、不带 `oldest_kept`、`pruned_ranges` 和 `pruned_changes` 为 0。钥匙范围外的路径、卡在不隐藏的档或 agent 条件上的路径照旧回 404（13.11）。
+- `GET /history` 先照常校验 `ref` 和 `cursor`，最后才回空页，所以写错的 ref、不合法的 cursor 在隐藏路径和没写过的路径上回的错一样。
+- 影响：openapi 的总述、`fileHistory`、`getRetention` 说明，`docs/errors.md` 的 `NOT_FOUND`，设计稿 8.6、13.3、13.4、13.5 改了。pgcore 的 `History`（K-3 #159）跟着改，单开 PR（#214）；`Retention` 同样单开 PR。
+
 ### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
 
 - 背景：K-1 让合入 `/<repo>/.hum/policy.yaml` 真正生效（写 `policy_sets`、`policy_rules`，挪 `policy_head`，建重新分级作业，发 `policy.changed`），草稿的每次写入都按 `policy.CanWrite` 判。实现时碰到下面几处 D43 没写到的地方。
