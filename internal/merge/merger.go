@@ -44,9 +44,15 @@ var _ core.FileMerger = Merger{}
 // Trivial cases first, for every strategy: target == base gives draft,
 // draft == base gives target, target == draft gives target. Otherwise:
 //
-//   - text (and the reserved json and ast): line-based diff3. Binary or
-//     oversized content, or sides too far apart for a line diff, is a
-//     whole-file conflict.
+//   - text (and the reserved ast): line-based diff3. Binary or oversized
+//     content, or sides too far apart for a line diff, is a whole-file
+//     conflict.
+//   - json: three-way merge by object key (see json.go); one hunk per
+//     conflicting key or element. Falls back to text when a side is not a
+//     JSON object or array. The hunk says where the conflict is only by line
+//     ranges: core.Hunk has no field for the JSON path ($.a.b), and adding
+//     one is a change to the shared contract (core, api/openapi.yaml), so it
+//     is left for that change; mergeJSON keeps the path internally.
 //   - append: when both sides only appended to the base (target = base+X,
 //     draft = base+Y) the result is base+X+Y, with a '\n' added after X if X
 //     does not end in one; when the draft's addition already starts with the
@@ -65,7 +71,14 @@ var _ core.FileMerger = Merger{}
 // binary for binary content, otherwise as both_modified). Hunk line numbers
 // are 1-based and inclusive; an empty range has To = From-1 and From is the
 // line before which the change sits.
-func (Merger) Merge3(strategy core.Strategy, base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
+func (m Merger) Merge3(strategy core.Strategy, base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
+	return m.Merge3With(strategy, MergeOptions{}, base, target, draft)
+}
+
+// Merge3With is Merge3 with the rule's options; Merge3 is Merge3With with
+// none. Only json uses them (ArrayKeys); without them every JSON array is
+// compared whole.
+func (Merger) Merge3With(strategy core.Strategy, opts MergeOptions, base, target, draft []byte) ([]byte, bool, []core.Hunk, error) {
 	switch strategy {
 	case core.StrategyNone, core.StrategyRegenerate, core.StrategyAppend,
 		core.StrategyText, core.StrategyJSON, core.StrategyAST:
@@ -87,6 +100,10 @@ func (Merger) Merge3(strategy core.Strategy, base, target, draft []byte) ([]byte
 		}
 		if out, ok := appendBoth(base, target, draft); ok {
 			return out, true, nil, nil
+		}
+	case core.StrategyJSON:
+		if out, ok, hunks, _, done := mergeJSON(opts, base, target, draft); done {
+			return out, ok, hunks, nil
 		}
 	}
 	return mergeText(base, target, draft)
