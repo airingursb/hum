@@ -1,7 +1,6 @@
 package pgcore
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -179,7 +178,12 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		if len(spec.Lines) > 0 && !m.isText {
 			return res, cerrf(apierr.NotText, "%s is not a text file; read it whole", p)
 		}
-		content, err := s.readBlob(ctx, st.blob, m)
+		var content []byte
+		if len(spec.Lines) > 0 {
+			fr.TotalLines, fr.Ranges, fr.Truncated, err = s.lineRanges(ctx, st.blob, m, spec.Lines)
+		} else {
+			content, err = s.readBlob(ctx, st.blob, m)
+		}
 		if isReclaimed(err) {
 			// Reclaimed after metas was read: marked like the case above,
 			// and so are later items naming the same content.
@@ -191,36 +195,11 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		if err != nil {
 			return res, err
 		}
-		if m.isText {
-			lines := splitLines(content)
-			fr.TotalLines = len(lines)
+		if m.isText && len(spec.Lines) == 0 {
+			// whole and at most InlineContentLimit: already in memory
+			fr.TotalLines = len(splitLines(content))
 			if m.lineCount == nil {
-				_, _ = s.pool.Exec(ctx, `UPDATE blobs SET line_count = $2 WHERE sha256 = $1 AND line_count IS NULL`, st.blob[:], len(lines))
-			}
-			for _, r := range spec.Lines {
-				from, to := r.From, r.To
-				if from < 1 {
-					return res, cerrf(apierr.InvalidArgument, "line ranges start at 1")
-				}
-				if to == 0 || to > len(lines) {
-					if to > len(lines) {
-						fr.Truncated = true
-					}
-					to = len(lines)
-				}
-				if to < from && r.To != 0 && r.To < from {
-					return res, cerrf(apierr.InvalidArgument, "line range %d-%d is reversed", r.From, r.To)
-				}
-				if from > len(lines) {
-					fr.Truncated = true
-					fr.Ranges = append(fr.Ranges, core.LineSlice{From: from, To: from - 1})
-					continue
-				}
-				text := strings.Join(lines[from-1:to], "\n")
-				if to < len(lines) || bytes.HasSuffix(content, []byte("\n")) {
-					text += "\n"
-				}
-				fr.Ranges = append(fr.Ranges, core.LineSlice{From: from, To: to, Text: text})
+				_, _ = s.pool.Exec(ctx, `UPDATE blobs SET line_count = $2 WHERE sha256 = $1 AND line_count IS NULL`, st.blob[:], fr.TotalLines)
 			}
 		}
 		if len(spec.Lines) == 0 {
