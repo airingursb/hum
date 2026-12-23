@@ -100,3 +100,38 @@ func TestCommitHandlerConflict(t *testing.T) {
 		t.Fatalf("details %v", d)
 	}
 }
+
+// POST /commit has no draft in its URL: errors the core leaves without next
+// get commitNext, never the draft-route defaults with an unfilled <draft>
+// (siyao's review of #204).
+func TestCommitNext(t *testing.T) {
+	cases := []struct {
+		err  *core.Error
+		want []string
+	}{
+		{&core.Error{Code: apierr.BaseMismatch, Message: "base_blob differs",
+			Details: &core.BaseMismatchDetails{Paths: []core.BaseMismatch{{Path: "/hum/a.md"}}}},
+			[]string{"hum cat /hum/a.md", "hum commit ...  # read again, then send with a new idempotency key"}},
+		{&core.Error{Code: apierr.RefMoved, Message: "main moved"}, []string{"hum commit ...  # same idempotency key"}},
+		{&core.Error{Code: apierr.BlobMissing, Message: "no such content"}, commitNext[apierr.BlobMissing]},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.err.Code), func(t *testing.T) {
+			h := newHarness(t)
+			h.core.commit = func(core.Caller, core.CommitRequest) (core.CommitResult, error) { return core.CommitResult{}, tc.err }
+			r := h.do("POST", "/api/v1/commit", secretAdmin, "n1", commitBody(nil))
+			e := r.errObj(t, apierr.HTTPStatus(tc.err.Code), tc.err.Code)
+			var got []string
+			for _, n := range e["next"].([]any) {
+				got = append(got, n.(string))
+			}
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") || strings.Contains(strings.Join(got, " "), "<draft>") {
+				t.Fatalf("next %q, want %q", got, tc.want)
+			}
+		})
+	}
+	// the same codes on a draft route keep their defaults
+	if n := fillNext(apierr.Specs[apierr.RefMoved].Next, &core.Error{Code: apierr.RefMoved}, errorContext{draftID: draftID}); n[0] != "hum submit "+draftID+"  # same idempotency key" {
+		t.Fatalf("draft route next %q", n)
+	}
+}

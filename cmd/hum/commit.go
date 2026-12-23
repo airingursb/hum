@@ -21,6 +21,9 @@ import (
 // Files go inline, so each is at most 1 MB; larger ones need a draft
 // (hum draft new, hum write, hum submit), because POST /commit takes no
 // uploads.
+// commitReadBatch is the most paths one files:batchGet takes.
+const commitReadBatch = 100
+
 func (a *app) commit(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
 	msg := fs.String("m", "", "changeset message (required)")
@@ -90,23 +93,32 @@ func (a *app) commit(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
-	read := client.BatchGetRequest{Ref: *base, Hints: new(bool)}
-	if read.Ref == "" {
-		read.Ref = "main"
+	// files:batchGet takes at most 100 paths; after the first batch the ref
+	// is pinned to the version it read, so every file is from one version.
+	ref := *base
+	if ref == "" {
+		ref = "main"
 	}
-	for _, it := range items {
-		read.Files = append(read.Files, client.BatchFile{Path: it.path})
+	var files []client.FileResult
+	var seq int64
+	for i := 0; i < len(items); i += commitReadBatch {
+		read := client.BatchGetRequest{Ref: ref, Hints: new(bool)}
+		for _, it := range items[i:min(i+commitReadBatch, len(items))] {
+			read.Files = append(read.Files, client.BatchFile{Path: it.path})
+		}
+		got, err := c.BatchGetFiles(ctx, read)
+		if err != nil {
+			return err
+		}
+		seq, ref = got.Seq, fmt.Sprintf("main@%d", got.Seq)
+		files = append(files, got.Files...)
 	}
-	got, err := c.BatchGetFiles(ctx, read)
-	if err != nil {
-		return err
-	}
-	req := client.CommitRequest{Base: fmt.Sprintf("main@%d", got.Seq), Message: *msg, Ticket: *ticket}
+	req := client.CommitRequest{Base: fmt.Sprintf("main@%d", seq), Message: *msg, Ticket: *ticket}
 	if *abandon {
 		req.OnConflict = "abandon"
 	}
 	for i, it := range items {
-		f := got.Files[i]
+		f := files[i]
 		ch := client.Change{Path: it.path}
 		switch {
 		case it.data == nil && !f.Exists:
@@ -122,10 +134,24 @@ func (a *app) commit(ctx context.Context, cmd string, args []string) error {
 		}
 		req.Changes = append(req.Changes, ch)
 	}
+	if g.human {
+		fmt.Fprintf(a.stderr, "base %s\n", req.Base)
+	}
 	res, err := c.Commit(ctx, req, g.idemKey)
 	if err != nil {
-		if ce, ok := client.AsError(err); ok && ce.Code == apierr.MergeConflict && g.human {
-			a.printCommitConflict(ce)
+		if ce, ok := client.AsError(err); ok {
+			if ce.Code == apierr.MergeConflict && g.human {
+				a.printCommitConflict(ce)
+			}
+			// The same key run again without --base reads main after the
+			// first run's merge, so the request differs and the key is
+			// refused. Say how to get the first run's answer back.
+			if ce.Code == apierr.IdemKeyReused && g.idemKey != "" && *base == "" {
+				ce.Next = []string{
+					"hum commit ... --base main@N --idempotency-key " + g.idemKey + "  # this key may have merged already: run again with the --base of that run to get its result",
+					"hum draft list --kind commit --state merged",
+				}
+			}
 		}
 		return err
 	}

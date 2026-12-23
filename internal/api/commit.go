@@ -36,6 +36,7 @@ type wireCommit struct {
 // (CommitRequest has additionalProperties: false), so on_behalf_of, which
 // v0.2 does not take, is a 400.
 func (rc *reqCtx) commit() (writeOp, error) {
+	rc.ec.commit = true // next without a <draft> (commitNext)
 	if len(rc.body) == 0 {
 		return writeOp{}, badArg("request body is required")
 	}

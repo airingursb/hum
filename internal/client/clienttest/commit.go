@@ -77,7 +77,7 @@ func (s *Server) commit(w http.ResponseWriter, body []byte) {
 		det["draft_state"] = "conflicted"
 		if req.OnConflict == "abandon" {
 			d.state, d.closed = "abandoned", "2026-12-18T02:00:00Z"
-			det["draft_state"], e["next"] = "abandoned", []any{}
+			det["draft_state"], e["next"] = "abandoned", []any{"hum draft restore " + d.id}
 		}
 		writeJSON(w, 409, out)
 	default:

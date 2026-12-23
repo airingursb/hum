@@ -72,11 +72,13 @@ scripts/hum-write-changed.sh --prefix /hum/ && hum submit
 不想管草稿的程序（定时建档、回写结果）用一条命令写完并合入，服务端建临时草稿、写、合一次做完（`POST /commit`，设计稿 7.8，D45）：
 
 ```sh
-hum commit -m "kb: register design doc for HUM-12" --idempotency-key "kb-indexer:wq_88213" \
+base=main@$(hum refs | jq '.refs[] | select(.name == "main") | .head_seq')   # 任务第一次跑时读一次，比如 main@1840；记下来，重跑时用同一个
+hum commit -m "kb: register design doc for HUM-12" --idempotency-key "kb-indexer:wq_88213" --base "$base" \
   /kb/topics/foo/owners.json=./owners.json --rm /kb/topics/foo/old.md
 ```
 
-- 同一件事重试用同一个 `--idempotency-key`：服务端在写和合之间重启过也只合一次。
+- 同一件事重试用同一个 `--idempotency-key`，**并且带同一个 `--base main@N`**：服务端在写和合之间重启过也只合一次，重跑拿回第一次的结果。不带 `--base` 的话，重跑时读到的是第一次合入之后的主线，请求变了，同一个键会回 `IDEM_KEY_REUSED`；`hum commit` 这时会提示带上那次的 `--base` 重跑，或 `hum draft list --kind commit --state merged` 看一下（`-H` 下 `hum commit` 会在 stderr 打出发出去的 `base`）。
+- 一次可以改很多文件（`POST /commit` 最多 1000 个改动）；`hum commit` 按 100 个一批读，第一批之后固定在读到的版本上。
 - 每个文件不超过 1 MB（内容内联发出去）；更大的走开草稿、`hum write`、`hum submit`。
 - 合不上默认留下临时草稿，`hum draft list --kind commit` 能看到，照常 `hum conflicts`、`hum resolve`、`hum submit`；加 `--abandon-on-conflict` 就直接放弃（要找回用 `hum draft restore <草稿>`，冲突还在）。
 - 内容没变时返回 `unchanged: true`，主线不动。
