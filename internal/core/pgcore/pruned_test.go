@@ -330,9 +330,11 @@ func TestReclaimedDraftContent(t *testing.T) {
 		t.Fatalf("draft diff r1..r2 %+v", dd.Entries)
 	}
 	_, _, err = e.svc.contentOf(e.ctx, e.pool, gone)
+	// contentOf alone does not know the path; callers name it (#216).
 	if ce := wantCode(t, err, apierr.VersionPruned); ce.Details != nil {
 		t.Fatalf("contentOf details %+v", ce.Details)
 	}
+	wantPrunedAt(t, reclaimedAt(err, "/kb/x.md", r1), "/kb/x.md", r1)
 	d2 := e.open(a, "copy")
 	_, err = e.svc.WriteChanges(e.ctx, a, core.WriteChangesRequest{DraftID: d2.Draft.ID, Changes: []core.Change{
 		{Path: "/kb/y.md", Op: core.OpAdd, CopyFrom: &core.CopySource{Path: "/kb/x.md", Version: r1}}}})
@@ -495,10 +497,13 @@ func TestReclaimedDuringRead(t *testing.T) {
 	if st.hits != 1 {
 		t.Fatalf("object reads %d, want 1 (the second item sees reclaimed_at)", st.hits)
 	}
+	// Both items carry the path's level, the one a live read reports: the
+	// first went through the mid-read branch, the second saw reclaimed_at.
+	live := e.read(a, "main", "/kb/x.md")
 	for i, r := range res.Files {
 		if !r.Exists || r.Pruned == nil || r.Content != nil || r.Ranges != nil || r.Blob != (core.Hash{}) ||
-			*r.Pruned != *reclaimedDetails("/kb/x.md", res.Version) {
-			t.Fatalf("item %d %+v", i, r)
+			*r.Pruned != *reclaimedDetails("/kb/x.md", res.Version) || r.Level != live.Level {
+			t.Fatalf("item %d %+v (live level %d)", i, r, live.Level)
 		}
 	}
 	// contentOf (merge, import) gives the bare 410 too
