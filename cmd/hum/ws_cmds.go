@@ -101,7 +101,7 @@ func (a *app) checkout(ctx context.Context, cmd string, args []string) error {
 		return localError(apierr.InvalidArgument, "create "+dir+": "+err.Error())
 	}
 	w := &workspace{root: dir, st: &wsState{Version: wsStateVersion, Server: c.Server, Prefix: prefix,
-		Line: line, BaseSeq: seq, Files: map[string]*wsFile{}}}
+		Line: line, BaseSeq: seq, Files: map[string]*wsFile{}}, placeHook: a.placeHook}
 	if err := w.lock(); err != nil {
 		return err
 	}
@@ -112,8 +112,12 @@ func (a *app) checkout(ctx context.Context, cmd string, args []string) error {
 			w.unlock()
 			if created {
 				_ = os.RemoveAll(dir)
-			} else {
-				_ = os.RemoveAll(filepath.Join(dir, ".hum"))
+				return
+			}
+			// it was empty: take out everything placed, keep the directory
+			ents, _ := os.ReadDir(dir)
+			for _, e := range ents {
+				_ = os.RemoveAll(filepath.Join(dir, e.Name()))
 			}
 		}
 	}()

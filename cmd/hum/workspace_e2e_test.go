@@ -768,6 +768,36 @@ func TestWorkspaceE2ESubmitAfterLostMergeAnswer(t *testing.T) {
 	}
 }
 
+// hum checkout that fails half way leaves an empty --dir it was given
+// empty again, and removes a directory it made.
+func TestWorkspaceE2ECheckoutFailureCleansUp(t *testing.T) {
+	e := startWS(t)
+	e.commit(map[string]string{"/ws/a.txt": threeLines, "/ws/sub/b.txt": threeLines, "/ws/z.txt": threeLines})
+	e.placeHook = func(rel string) error {
+		if rel == "z.txt" {
+			return errors.New("injected failure")
+		}
+		return nil
+	}
+	tmp := t.TempDir()
+	empty := filepath.Join(tmp, "empty")
+	if err := os.Mkdir(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.hum(tmp, "checkout", "/ws/", "--dir", "empty"); r.code == 0 {
+		t.Fatalf("checkout that cannot place z.txt: %s", r.stdout)
+	}
+	if ents, err := os.ReadDir(empty); err != nil || len(ents) != 0 {
+		t.Fatalf("the empty directory after a failed checkout: %v %v", ents, err)
+	}
+	if r := e.hum(tmp, "checkout", "/ws/", "--dir", "made"); r.code == 0 {
+		t.Fatalf("checkout that cannot place z.txt: %s", r.stdout)
+	}
+	if _, err := os.Lstat(filepath.Join(tmp, "made")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the directory checkout made is still there: %v", err)
+	}
+}
+
 func sameMap(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false
