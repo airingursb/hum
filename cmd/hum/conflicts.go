@@ -52,6 +52,15 @@ func (a *app) sync(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if w, err := a.openWorkspace(); err != nil {
+		return err
+	} else if w != nil && a.isWorkspaceDraft(w, pos, *draftFlag) {
+		if *rev >= 0 {
+			return usagef(cmd, "--rev goes with hum sync outside a workspace")
+		}
+		// the draft is picked once the workspace is locked (its index read again)
+		return a.wsSync(ctx, g, w, firstOf(pos, *draftFlag), *to)
+	}
 	id, err := a.draftID(cmd, pos, *draftFlag)
 	if err != nil {
 		return err
@@ -91,12 +100,28 @@ func (a *app) resolve(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if *take == "" {
+		w, err := a.openWorkspace()
+		if err != nil {
+			return err
+		}
+		if w == nil {
+			return usagef(cmd, "--take is draft, target or file (with no --take, hum resolve needs a workspace)")
+		}
+		if len(pos) > 0 && strings.HasPrefix(pos[0], "d_") {
+			*draftFlag, pos = pos[0], pos[1:]
+		}
+		if len(pos) == 0 {
+			return usagef(cmd, "hum resolve needs a path")
+		}
+		return a.wsResolve(ctx, g, w, *draftFlag, pos)
+	}
 	id, paths, err := a.draftAndPaths(cmd, pos, *draftFlag)
 	if err != nil {
 		return err
 	}
 	if len(paths) == 0 {
-		return usagef(cmd, "hum resolve needs a path (resolving from conflict markers needs a workspace, not supported yet)")
+		return usagef(cmd, "hum resolve needs a path")
 	}
 	var data []byte
 	switch *take {

@@ -26,6 +26,7 @@ Usage:
   hum show <line>@<seq> [--patch]              (hum show main@1237)
   hum diff <from> <to> <prefix> [--patch]
   hum diff <draft> [--rev N] [--against base|rN] [--patch]
+  hum diff                                     (in a workspace: like hum status)
   hum retention show <path> [--ref R]
   hum retention status <repo>                  (admin: prune job state)
   hum retention hold <repo> --until <time|72h|14d> [--reason R]
@@ -38,12 +39,16 @@ Usage:
   hum draft abandon [<draft>] [--reason R]     (also: hum abandon)
   hum draft restore [<draft>]
   hum write <path> [--from <file>|-] [--draft <draft>] [--base-blob sha256:...] [--rev N] [-m msg] [--mode file|exec]
+  hum write [-m msg] [--draft <draft>]          (in a workspace: every changed file)
   hum rm [<draft>] <path>... [--rev N] [-m msg]
   hum mv [<draft>] <from> <to> [--rev N] [-m msg]
   hum conflicts [<draft>]
-  hum sync [<draft>] [--to main@N] [--rev N]   (no workspace: moves the draft's base)
+  hum sync [<draft>] [--to main@N] [--rev N]   (in a workspace: also its files; else the draft's base)
   hum resolve [<draft>] <path>... --take draft|target|file [--from <file>|-] [--rev N]
-  hum submit [<draft>] [--rev N]
+  hum resolve <path>...                        (in a workspace: the file, markers removed)
+  hum submit [<draft>] [--rev N]               (in a workspace: writes unwritten changes first)
+  hum checkout <prefix> [--dir <dir>] [--ref V] (files under prefix into a new workspace)
+  hum status                                   (also: hum diff with no arguments)
   hum auth set [--server URL] [--key-file FILE] [--output json|human]
   hum auth status                              (also: hum whoami)
   hum key create --paths <p>[,<p>...] [--ops read,write,...|--can-merge=false] [--ttl 12h]
@@ -99,6 +104,12 @@ type app struct {
 	// last is the client the command built, for error hints that read
 	// more from humd (levelErrorHint); nil before a.client.
 	last *client.Client
+	// wd, if set, is the working directory a workspace is looked for
+	// from (tests); else os.Getwd.
+	wd string
+	// placeHook, if set, is given to the workspace (tests: fail placing
+	// a file).
+	placeHook func(rel string) error
 }
 
 func (a *app) now() time.Time {
@@ -206,6 +217,8 @@ var commands = map[string]command{
 	"retention status":  {"retention status", (*app).retentionStatus},
 	"retention hold":    {"retention hold", (*app).retentionHold},
 	"retention release": {"retention release", (*app).retentionRelease},
+	"checkout":          {"checkout", (*app).checkout},
+	"status":            {"status", (*app).status},
 	"resolve-git":       {"resolve-git", (*app).resolveGit},
 	"import-git":        {"import-git", (*app).importGit},
 	"export-git":        {"export-git", (*app).exportGit},
