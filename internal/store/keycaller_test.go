@@ -44,8 +44,15 @@ func TestKeyCaller(t *testing.T) {
 	}
 	if c.KeyID != "k_child" || c.Principal != "user:x" || c.Kind != core.KeySession || c.ActorKind != core.ActorAgent ||
 		len(c.Paths) != 1 || c.Paths[0] != "/r/" || len(c.Ops) != 2 || c.Ops[1] != core.OpAdmin ||
-		c.AgentSession != "s_1" || c.Labels["account"] != "compliant" {
+		c.AgentSession != "s_1" || c.Labels["account"] != "compliant" || c.MaxLevel != 1 {
 		t.Fatalf("caller %+v", c)
+	}
+	// max_level comes from the row, not a default: raise it and read it back.
+	if _, err := db.Pool.Exec(ctx, `UPDATE access_keys SET max_level = 2 WHERE key_id = 'k_child'`); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := kc.Caller(ctx, "k_child"); err != nil || c.MaxLevel != 2 {
+		t.Fatalf("after max_level = 2: %+v, %v", c, err)
 	}
 	for id, code := range map[string]apierr.Code{"k_gone": apierr.KeyExpired, "k_orphan": apierr.KeyExpired, "k_none": apierr.Unauthenticated} {
 		if _, err := kc.Caller(ctx, id); !isCode(err, code) {

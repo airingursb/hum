@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -180,8 +181,19 @@ func (a *app) ls(ctx context.Context, cmd string, args []string) error {
 	if !g.human {
 		return a.emit(page.Raw)
 	}
+	// A v0.2 humd sends every entry's level (13.4); then -H adds a LEVEL
+	// column, named from GET /levels when that can be read.
+	var levels *client.LevelList
+	withLevel := treeHasLevel(page.Entries)
+	if withLevel {
+		levels = a.levelNames(ctx, c)
+	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintf(tw, "TYPE\tSIZE\tNAME\n")
+	if withLevel {
+		fmt.Fprintf(tw, "TYPE\tSIZE\tLEVEL\tNAME\n")
+	} else {
+		fmt.Fprintf(tw, "TYPE\tSIZE\tNAME\n")
+	}
 	var walk func(es []client.TreeEntry, indent string)
 	walk = func(es []client.TreeEntry, indent string) {
 		for _, e := range es {
@@ -191,7 +203,11 @@ func (a *app) ls(ctx context.Context, cmd string, args []string) error {
 			} else {
 				size = fmt.Sprint(e.Size)
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s%s\n", e.Type, size, indent, name)
+			if withLevel {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s%s\n", e.Type, size, levelText(levels, e.Level), indent, name)
+			} else {
+				fmt.Fprintf(tw, "%s\t%s\t%s%s\n", e.Type, size, indent, name)
+			}
 			walk(e.Children, indent+"  ")
 		}
 	}
@@ -201,6 +217,17 @@ func (a *app) ls(ctx context.Context, cmd string, args []string) error {
 		fmt.Fprintf(a.stdout, "more: hum ls %s --cursor %s\n", dir, *page.NextCursor)
 	}
 	return nil
+}
+
+// treeHasLevel reports whether any entry, nested ones included, carries a
+// level: humd before v0.2 sends none.
+func treeHasLevel(es []client.TreeEntry) bool {
+	for _, e := range es {
+		if e.Level != nil || treeHasLevel(e.Children) {
+			return true
+		}
+	}
+	return false
 }
 
 // draft new: POST /drafts.
@@ -365,8 +392,14 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if len(pos) == 0 {
+		if *from != "" || *baseBlob != "" || *rev >= 0 || *mode != "" {
+			return usagef(cmd, "hum write with no path writes the workspace's changed files; --from, --base-blob, --rev and --mode go with a path")
+		}
+		return a.writeAll(ctx, g, *draftFlag, *msg)
+	}
 	if len(pos) != 1 {
-		return usagef(cmd, "hum write takes one path (writing every changed file needs a workspace, not supported yet)")
+		return usagef(cmd, "hum write takes one path, or none inside a workspace")
 	}
 	path, err := absPath(cmd, pos[0])
 	if err != nil {
@@ -380,18 +413,28 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 		return usagef(cmd, "--mode is file or exec")
 	}
 
-	data, err := a.readContent(cmd, *from)
+	src, err := a.openContent(ctx, cmd, path, *from)
 	if err != nil {
 		return err
 	}
-	if len(data) > client.InlineContentLimit {
-		return localError(apierr.TooLarge, fmt.Sprintf("%s is %d bytes; this hum sends at most %d inline and cannot upload larger content yet",
-			path, len(data), client.InlineContentLimit))
-	}
+	defer src.close()
 
 	c, err := a.client(g)
 	if err != nil {
 		return err
+	}
+	change := client.Change{Path: path, Op: "add", Mode: *mode}
+	var up *client.FileUpload
+	if src.file == nil {
+		change.ContentB64 = client.InlineContent(src.data)
+	} else {
+		// Over 1 MB: into the draft's upload area first, then named by
+		// new_blob (7.3 step 2). Before the revision is read, so a long
+		// upload does not leave it stale.
+		if up, err = c.UploadFile(ctx, id, path, src.file, src.size); err != nil {
+			return err
+		}
+		change.NewBlob = up.SHA256
 	}
 	expected := *rev
 	if expected < 0 {
@@ -402,7 +445,6 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 		expected = d.Rev
 	}
 
-	change := client.Change{Path: path, Op: "add", Mode: *mode, ContentB64: client.InlineContent(data)}
 	if *baseBlob != "" {
 		change.Op, change.BaseBlob = "modify", baseBlob
 	} else {
@@ -420,13 +462,28 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 		}
 	}
 
-	res, err := c.WriteChanges(ctx, id, client.ChangesRequest{ExpectedRev: expected, Message: *msg,
-		Changes: []client.Change{change}}, g.idemKey)
+	req := client.ChangesRequest{ExpectedRev: expected, Message: *msg, Changes: []client.Change{change}}
+	var res *client.RevisionResult
+	if up != nil {
+		// uploads:check is advice: BLOB_MISSING after a skipped upload
+		// uploads once and posts again (WriteChangesAfterUpload).
+		res, err = c.WriteChangesAfterUpload(ctx, id, req, g.idemKey, up, src.file)
+	} else {
+		res, err = c.WriteChanges(ctx, id, req, g.idemKey)
+	}
 	if err != nil {
 		return err
 	}
 	if !g.human {
 		return a.emit(res.Raw)
+	}
+	switch {
+	case up != nil && up.Skipped:
+		fmt.Fprintf(a.stdout, "%s (%d bytes) is already in %s, not uploaded again\n", up.SHA256, up.Size, res.DraftID)
+	case up != nil && up.Reuploaded:
+		fmt.Fprintf(a.stdout, "uploaded %d bytes as %s (uploads:check said %s had it, the write said not)\n", up.Size, up.SHA256, res.DraftID)
+	case up != nil:
+		fmt.Fprintf(a.stdout, "uploaded %d bytes as %s\n", up.Size, up.SHA256)
 	}
 	fmt.Fprintf(a.stdout, "wrote %s to %s (%s), now rev %d\n", path, res.DraftID, change.Op, res.Rev)
 	for _, m := range res.AutoMerged {
@@ -454,6 +511,116 @@ func (a *app) readContent(cmd, from string) ([]byte, error) {
 	return data, nil
 }
 
+// content is what hum write sends: data inline when it fits in 1 MB,
+// else a file of size bytes to upload.
+type content struct {
+	data []byte
+	file *os.File
+	size int64
+	temp bool // file is a spooled copy of stdin, removed by close
+}
+
+func (s *content) close() {
+	if s.file == nil {
+		return
+	}
+	s.file.Close()
+	if s.temp {
+		os.Remove(s.file.Name())
+	}
+}
+
+// openContent opens what hum write sends to path: the --from file, else
+// stdin. Up to 1 MB is read into memory and goes inline; a larger regular
+// file is left on disk to be streamed, and larger stdin is copied to a
+// temporary file first, since an upload is hashed before it is sent. Over
+// one upload's limit is TOO_LARGE before anything is sent.
+//
+// Failing to read --from or stdin is a usage error; failing to write the
+// temporary copy (a full disk) is a local INTERNAL. The copy is removed by
+// close, also on Ctrl-C or SIGTERM: main turns those into a cancelled ctx
+// (signal.NotifyContext), the copy and the upload stop, and write returns
+// through its deferred close.
+func (a *app) openContent(ctx context.Context, cmd, path, from string) (*content, error) {
+	r := a.stdin
+	if from != "" && from != "-" {
+		f, err := os.Open(from)
+		if err != nil {
+			return nil, usagef(cmd, "read --from: %v", err)
+		}
+		st, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return nil, usagef(cmd, "read --from: %v", err)
+		}
+		if st.Mode().IsRegular() {
+			if st.Size() > client.MaxUploadSize {
+				f.Close()
+				return nil, client.TooLargeForUpload(path, st.Size())
+			}
+			if st.Size() > client.InlineContentLimit {
+				return &content{file: f, size: st.Size()}, nil
+			}
+		}
+		defer f.Close()
+		r = f // small, or a pipe: read it as a stream
+	} else if isTerminal(a.stdin) {
+		return nil, usagef(cmd, "no content: pass --from <file> or pipe it on stdin")
+	}
+	head, err := io.ReadAll(io.LimitReader(r, client.InlineContentLimit+1))
+	if err != nil {
+		return nil, usagef(cmd, "read content: %v", err)
+	}
+	if len(head) <= client.InlineContentLimit {
+		return &content{data: head, size: int64(len(head))}, nil
+	}
+	tmp, err := os.CreateTemp("", "hum-write-*")
+	if err != nil {
+		return nil, localError(apierr.Internal, "spool content: "+err.Error())
+	}
+	src := &content{file: tmp, temp: true}
+	in := &sourceReader{ctx: ctx, r: io.MultiReader(bytes.NewReader(head), io.LimitReader(r, client.MaxUploadSize+1-int64(len(head))))}
+	n, err := io.Copy(tmp, in)
+	switch {
+	case err != nil && in.err != nil && ctx.Err() != nil:
+		src.close()
+		return nil, localError(apierr.Internal, "interrupted while reading the content; nothing was sent")
+	case err != nil && in.err != nil:
+		src.close()
+		return nil, usagef(cmd, "read content: %v", err)
+	case err != nil:
+		src.close()
+		return nil, localError(apierr.Internal, "spool content to "+tmp.Name()+": "+err.Error())
+	}
+	if n > client.MaxUploadSize {
+		src.close()
+		return nil, client.TooLargeForUpload(path, n)
+	}
+	src.size = n
+	return src, nil
+}
+
+// sourceReader reads the content hum write was given, stopping when ctx
+// is done, and keeps its read error apart from the temporary file's write
+// errors.
+type sourceReader struct {
+	ctx context.Context
+	r   io.Reader
+	err error // the last read error, io.EOF aside
+}
+
+func (s *sourceReader) Read(p []byte) (int, error) {
+	if err := s.ctx.Err(); err != nil {
+		s.err = err
+		return 0, err
+	}
+	n, err := s.r.Read(p)
+	if err != nil && err != io.EOF {
+		s.err = err
+	}
+	return n, err
+}
+
 // submit: POST /drafts/{id}/merge.
 func (a *app) submit(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
@@ -462,6 +629,11 @@ func (a *app) submit(ctx context.Context, cmd string, args []string) error {
 	pos, err := parse(fs, cmd, args)
 	if err != nil {
 		return err
+	}
+	if w, err := a.openWorkspace(); err != nil {
+		return err
+	} else if w != nil && a.isWorkspaceDraft(w, pos, *draftFlag) {
+		return a.wsSubmit(ctx, g, w, firstOf(pos, *draftFlag), *rev)
 	}
 	id, err := a.draftID(cmd, pos, *draftFlag)
 	if err != nil {
@@ -522,6 +694,9 @@ func (a *app) whoami(ctx context.Context, cmd string, args []string) error {
 	fmt.Fprintf(a.stdout, "principal: %s\n", k.Principal)
 	fmt.Fprintf(a.stdout, "ops:       %s\n", strings.Join(k.Ops, ","))
 	fmt.Fprintf(a.stdout, "paths:     %s\n", strings.Join(k.Paths, " "))
+	if k.MaxLevel != nil {
+		fmt.Fprintf(a.stdout, "max_level: %s\n", levelText(a.levelsForDisplay(ctx, c, k), k.MaxLevel))
+	}
 	if k.ExpiresAt != nil {
 		fmt.Fprintf(a.stdout, "expires:   %s\n", *k.ExpiresAt)
 	}

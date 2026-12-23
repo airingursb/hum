@@ -26,7 +26,20 @@ type Reader interface {
 	//   "draft/d_...@r3"    -> fixed draft revision
 	//   "git:<sha>"         -> via git_map (at least 7 hex chars, must be unique)
 	// "main-green", tags and release lines are rejected in v0.1 with
-	// INVALID_ARGUMENT (DECISIONS D3).
+	// INVALID_ARGUMENT (DECISIONS D3). From the green line (v0.2, D44),
+	// one per repo:
+	//   "main-green/<repo>" -> main@N of that repo's pointers row (moves);
+	//                          NOT_FOUND {kind: pointer, id: main-green/<repo>}
+	//                          before its first move, never a fallback to main
+	// Plain "main-green" names no repo, so here it is INVALID_ARGUMENT
+	// {field: version}. The calls that carry a path (ReadFiles, ListTree,
+	// History, Diff with a prefix, OpenDraft) accept it and resolve it as
+	// "main-green/<repo>" for the repo the path lies in; paths in more than
+	// one repo are INVALID_ARGUMENT. Those calls given "main-green/<repo>"
+	// with a path outside that repo are INVALID_ARGUMENT too: a repo's green
+	// line only vouches for, and only protects from retention, that repo's
+	// paths. Tags and release lines stay
+	// INVALID_ARGUMENT.
 	ResolveVersion(ctx context.Context, c Caller, spec string) (ResolvedVersion, error)
 
 	// Refs lists lines with their head (GET /refs). v0.1: main and legacy/*.
@@ -37,6 +50,10 @@ type Reader interface {
 	// Files over InlineContentLimit return a DownloadURL instead of Content.
 	// Paths outside the key's scope fail the whole call with PATH_FORBIDDEN;
 	// paths inside scope that do not exist come back with Exists = false.
+	// A path the key's paths cover but whose level or agent condition does
+	// not pass: on a concealed level it is answered exactly like a path that
+	// does not exist (Exists = false; GET /files 404), otherwise the whole
+	// call fails with PATH_FORBIDDEN (D43).
 	// A pruned version comes back with Pruned set and no content; GET /files
 	// turns that into 410 VERSION_PRUNED, batchGet keeps 200 and marks the
 	// item (8.6).
@@ -44,7 +61,8 @@ type Reader interface {
 
 	// ListTree lists a directory (GET /tree). Files from path_versions and
 	// subdirectories from dir_versions, merged and sorted by UTF-8 bytes.
-	// Subdirectories the caller cannot read are omitted, not reported.
+	// Subdirectories the caller cannot read (paths, level or agent
+	// condition) are omitted, not reported, and not counted.
 	// Old versions also list pruned files (pruned_ranges via pr_dir) with
 	// Pruned = true and no hash or size.
 	ListTree(ctx context.Context, c Caller, req ListTreeRequest) (TreePage, error)
@@ -57,7 +75,8 @@ type Reader interface {
 	History(ctx context.Context, c Caller, req HistoryRequest) (HistoryPage, error)
 
 	// Changeset returns one changeset; files the caller cannot read are
-	// omitted (GET /changesets/{seq}?ref=).
+	// omitted (GET /changesets/{seq}?ref=). When the caller can read none of
+	// its files it gets a placeholder with Hidden set (13.4, D43).
 	Changeset(ctx context.Context, c Caller, ref string, seq int64) (Changeset, error)
 
 	// Diff returns per-path first-old/last-new hashes between two versions
@@ -169,6 +188,9 @@ type FileResult struct {
 	Ranges      []LineSlice
 	DownloadURL string // whole file larger than InlineContentLimit; valid DownloadURLLifetime
 	Truncated   bool   // a requested range ran past the end of the file
+	// Level is the current level of the path (13.4), for client caches and
+	// snapshot packs. Set when Exists.
+	Level Level
 	// Pruned is set when the requested version of this file was reclaimed by
 	// retention (v0.2+). Exists stays true; Content, Ranges and Blob are empty.
 	Pruned *VersionPrunedDetails
@@ -204,6 +226,7 @@ type TreeEntry struct {
 	Size     int64
 	Children []TreeEntry // when Depth > 1
 	Pruned   bool        // file existed at this version but its content was reclaimed (v0.2+)
+	Level    Level       // current level of the file or directory (13.4)
 }
 
 type TreePage struct {
@@ -291,7 +314,11 @@ const (
 	ChangesetImport ChangesetKind = 3
 )
 
+// Changeset is one changeset. With Hidden set (the caller can read none of
+// its files, 13.4) only Ref, Seq and CreatedAt are filled; the API sends it
+// as HiddenChangeset.
 type Changeset struct {
+	Hidden          bool
 	Ref             string
 	Seq             int64
 	Hash            Hash

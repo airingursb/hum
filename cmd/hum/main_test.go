@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -44,6 +45,9 @@ func (r result) errCode(t *testing.T) string {
 
 type env map[string]string
 
+// wdKey in an env is the working directory of the run, not a variable.
+const wdKey = "\x00wd"
+
 func run(t *testing.T, srv *clienttest.Server, e env, stdin string, args ...string) result {
 	t.Helper()
 	return runCtx(t, context.Background(), srv, e, stdin, args...)
@@ -59,7 +63,15 @@ func runCtx(t *testing.T, ctx context.Context, srv *clienttest.Server, e env, st
 		vars[k] = v
 	}
 	var stdout, stderr bytes.Buffer
+	// Commands look for a workspace from the working directory; tests
+	// start from an empty one (wdKey sets another), so a run inside a
+	// checked-out workspace does not change what they see.
+	wd := vars[wdKey]
+	if wd == "" {
+		wd = t.TempDir()
+	}
 	a := &app{
+		wd:    wd,
 		stdin: strings.NewReader(stdin), stdout: &stdout, stderr: &stderr,
 		getenv: func(k string) string { return vars[k] },
 		tune: func(c *client.Client) {
@@ -332,10 +344,70 @@ func TestWhoamiAndAbandon(t *testing.T) {
 }
 
 func TestWriteTooLarge(t *testing.T) {
-	r := run(t, nil, env{"HUM_SERVER": "http://127.0.0.1:1", "HUM_DRAFT": "d_x"}, strings.Repeat("x", client.InlineContentLimit+1),
-		"write", "/hum/big.bin")
-	if r.code != apierr.ExitUsage || r.errCode(t) != "TOO_LARGE" {
+	// A sparse file one byte over the upload limit: refused before it is
+	// read or anything is sent.
+	big := filepath.Join(t.TempDir(), "big.bin")
+	f, err := os.Create(big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(client.MaxUploadSize + 1); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	r := run(t, nil, env{"HUM_SERVER": "http://127.0.0.1:1", "HUM_DRAFT": "d_x"}, "", "write", "/hum/big.bin", "--from", big)
+	if r.code != apierr.ExitUsage || r.errCode(t) != "TOO_LARGE" || !strings.Contains(r.stdout, "#85") {
 		t.Fatalf("exit %d: %s", r.code, r.stdout)
+	}
+}
+
+func TestWriteUploadsOverOneMB(t *testing.T) {
+	srv := clienttest.New(nil)
+	defer srv.Close()
+	r := run(t, srv, nil, "", "draft", "new", "big files", "--paths", "/hum/")
+	id := r.out(t)["draft_id"].(string)
+	data := strings.Repeat("0123456789", client.InlineContentLimit/10+50)
+	file := filepath.Join(t.TempDir(), "big.txt")
+	if err := os.WriteFile(file, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	blob := clienttest.Blob(data)
+
+	r = run(t, srv, env{"HUM_DRAFT": id}, "", "write", "/hum/big.txt", "--from", file, "-H")
+	if r.code != 0 || !strings.Contains(r.stdout, fmt.Sprintf("uploaded %d bytes as %s\n", len(data), blob)) ||
+		!strings.Contains(r.stdout, "wrote /hum/big.txt to "+id+" (add), now rev 1") {
+		t.Fatalf("write: exit %d: %s", r.code, r.stdout)
+	}
+	routes := func(from int) []string {
+		var out []string
+		for _, req := range srv.Requests()[from:] {
+			out = append(out, req.Method+" "+strings.TrimPrefix(req.Path, "/drafts/"+id))
+		}
+		return out
+	}
+	if got := strings.Join(routes(1), ", "); got != "POST /uploads:check, PUT /uploads/"+blob+", GET , GET /files, POST /changes" {
+		t.Fatalf("requests: %s", got)
+	}
+	reqs := srv.Requests()
+	if last := reqs[len(reqs)-1]; !strings.Contains(last.Body, `"new_blob":"`+blob+`"`) || strings.Contains(last.Body, "content_b64") {
+		t.Fatalf("changes body: %.300s", last.Body)
+	}
+
+	// The same content again, from stdin (spooled, then hashed): the draft
+	// has it, so nothing is uploaded.
+	n := len(srv.Requests())
+	r = run(t, srv, env{"HUM_DRAFT": id}, data, "write", "/hum/copy.txt")
+	if r.code != 0 || r.out(t)["rev"] != float64(2) {
+		t.Fatalf("second write: exit %d: %s", r.code, r.stdout)
+	}
+	for _, got := range routes(n) {
+		if strings.HasPrefix(got, "PUT ") {
+			t.Fatalf("second write uploaded again: %v", routes(n))
+		}
+	}
+	r = run(t, srv, nil, "", "cat", "/hum/copy.txt", "--ref", "draft/"+id)
+	if r.code != 0 || r.out(t)["blob"] != blob {
+		t.Fatalf("cat: exit %d: %.300s", r.code, r.stdout)
 	}
 }
 
@@ -422,5 +494,58 @@ func TestMCPNoServer(t *testing.T) {
 	}
 	if !strings.Contains(r.stderr, `"code":"INVALID_ARGUMENT"`) || !strings.Contains(r.stderr, "HUM_SERVER") {
 		t.Fatalf("stderr = %s", r.stderr)
+	}
+}
+
+// uploads:check says the draft has content that is on main, the write then
+// says BLOB_MISSING (#94 fixed in new_blob only): hum write uploads it and
+// writes again, instead of failing.
+func TestWriteUploadsAfterBlobMissing(t *testing.T) {
+	data := strings.Repeat("on main ", client.InlineContentLimit/8+50)
+	srv := clienttest.New(map[string]string{"/hum/old.txt": data})
+	defer srv.Close()
+	srv.SetBlobRule(clienttest.BlobsCheckArchived)
+	id := run(t, srv, nil, "", "draft", "new", "again", "--paths", "/hum/").out(t)["draft_id"].(string)
+	file := filepath.Join(t.TempDir(), "same.txt")
+	if err := os.WriteFile(file, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	blob := clienttest.Blob(data)
+	r := run(t, srv, env{"HUM_DRAFT": id}, "", "write", "/hum/same.txt", "--from", file, "-H")
+	if r.code != 0 || !strings.Contains(r.stdout, "uploaded "+fmt.Sprint(len(data))+" bytes as "+blob+" (uploads:check said") ||
+		!strings.Contains(r.stdout, "now rev 1") {
+		t.Fatalf("write: exit %d: %s", r.code, r.stdout)
+	}
+	if got := run(t, srv, nil, "", "cat", "/hum/same.txt", "--ref", "draft/"+id, "-H"); got.stdout != data {
+		t.Fatalf("read back %d bytes", len(got.stdout))
+	}
+}
+
+// failingReader gives its data, then an error.
+type failingReader struct{ data *strings.Reader }
+
+func (f failingReader) Read(p []byte) (int, error) {
+	if f.data.Len() == 0 {
+		return 0, errors.New("stdin went away")
+	}
+	return f.data.Read(p)
+}
+
+// Failing to read stdin is a usage error (exit 2); the spooled copy of
+// what was read is removed.
+func TestWriteStdinReadError(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	var stdout, stderr bytes.Buffer
+	vars := map[string]string{"HOME": t.TempDir(), "HUM_KEY": clienttest.Key, "HUM_SERVER": "http://127.0.0.1:1", "HUM_DRAFT": "d_x"}
+	a := &app{stdin: failingReader{strings.NewReader(strings.Repeat("x", client.InlineContentLimit+10))},
+		stdout: &stdout, stderr: &stderr, getenv: func(k string) string { return vars[k] }}
+	code := a.run(context.Background(), []string{"write", "/hum/x.bin"})
+	r := result{code, stdout.String(), stderr.String()}
+	if code != apierr.ExitUsage || r.errCode(t) != "INVALID_ARGUMENT" || !strings.Contains(r.stdout, "stdin went away") {
+		t.Fatalf("exit %d: %s", code, r.stdout)
+	}
+	if left, _ := filepath.Glob(filepath.Join(tmp, "hum-write-*")); len(left) != 0 {
+		t.Fatalf("spooled copy left behind: %v", left)
 	}
 }

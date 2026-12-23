@@ -1,10 +1,13 @@
 package main
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/client/clienttest"
@@ -98,6 +101,48 @@ func TestKeyCreateUsage(t *testing.T) {
 	r := run(t, srv, nil, "", "key", "create", "--paths", "/elsewhere/")
 	if r.code != apierr.ExitAuth || r.errCode(t) != "PATH_FORBIDDEN" {
 		t.Fatalf("forbidden: exit %d: %s", r.code, r.stdout)
+	}
+}
+
+// --ttl is capped at 36500 days, the server's expires_in cap, so a large
+// day count cannot overflow time.Duration into a short TTL (issue #150).
+func TestKeyCreateTTLCap(t *testing.T) {
+	srv := clienttest.New(nil)
+	defer srv.Close()
+
+	// Exactly the cap, in days and in hours: sent as 3153600000 seconds.
+	for _, ttl := range []string{"36500d", "876000h"} {
+		r := run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--ttl", ttl)
+		if r.code != 0 {
+			t.Fatalf("--ttl %s: exit %d: %s", ttl, r.code, r.stdout)
+		}
+		if body := srv.Requests()[len(srv.Requests())-1].Body; !strings.Contains(body, `"expires_in":3153600000`) {
+			t.Fatalf("--ttl %s: body %s", ttl, body)
+		}
+	}
+
+	// One past the cap, the first day count that overflowed before
+	// (106752d), and MaxInt64 days: usage errors, nothing sent.
+	n := len(srv.Requests())
+	for _, ttl := range []string{"36501d", "876001h", "106752d", strconv.Itoa(math.MaxInt64) + "d", "2562047h"} {
+		r := run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--ttl", ttl)
+		if r.code != apierr.ExitUsage || r.errCode(t) != "INVALID_ARGUMENT" {
+			t.Fatalf("--ttl %s: exit %d: %s", ttl, r.code, r.stdout)
+		}
+	}
+	if len(srv.Requests()) != n {
+		t.Fatalf("over-cap --ttl reached the server: %+v", srv.Requests()[n:])
+	}
+}
+
+func TestParseTTLNoOverflow(t *testing.T) {
+	if d, err := parseTTL("36500d"); err != nil || d != 36500*24*time.Hour {
+		t.Fatalf("36500d: %v %v", d, err)
+	}
+	for _, s := range []string{"36501d", "106752d", strconv.Itoa(math.MaxInt64) + "d"} {
+		if d, err := parseTTL(s); err == nil {
+			t.Fatalf("%s: got %v, want an error", s, d)
+		}
 	}
 }
 
@@ -226,5 +271,117 @@ func TestSecretNotReplayableHint(t *testing.T) {
 	srv.Fail("POST /keys", clienttest.Failure{Status: 403, Code: apierr.OpForbidden})
 	if r = run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/"); r.stderr != "" {
 		t.Fatalf("hint on another error: %s", r.stderr)
+	}
+}
+
+// --max-level takes a level id or a name from GET /levels and sends the id
+// as max_level in POST /keys (#118, D43).
+func TestKeyCreateMaxLevel(t *testing.T) {
+	srv := clienttest.New(nil)
+	defer srv.Close()
+	srv.MaxLevel = clienttest.LevelRestricted
+	last := func() clienttest.Request { return srv.Requests()[len(srv.Requests())-1] }
+
+	// A name: resolved through GET /levels, then sent as the id.
+	n := len(srv.Requests())
+	r := run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--max-level", "restricted")
+	if r.code != 0 || r.out(t)["key"].(map[string]any)["max_level"] != float64(2) {
+		t.Fatalf("name: exit %d: %s", r.code, r.stdout)
+	}
+	reqs := srv.Requests()[n:]
+	if len(reqs) != 2 || reqs[0].Method != "GET" || reqs[0].Path != "/levels" || reqs[1].Path != "/keys" ||
+		!strings.Contains(reqs[1].Body, `"max_level":2`) {
+		t.Fatalf("name: requests %+v", reqs)
+	}
+
+	// An id: sent as is, without GET /levels (an issue-only key cannot read it).
+	n = len(srv.Requests())
+	r = run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--max-level", "0")
+	if r.code != 0 || r.out(t)["key"].(map[string]any)["max_level"] != float64(0) {
+		t.Fatalf("id: exit %d: %s", r.code, r.stdout)
+	}
+	if reqs := srv.Requests()[n:]; len(reqs) != 1 || !strings.Contains(reqs[0].Body, `"max_level":0`) {
+		t.Fatalf("id: requests %+v", reqs)
+	}
+
+	// Without the flag max_level is left out: the server default applies.
+	r = run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/")
+	if r.code != 0 || strings.Contains(last().Body, "max_level") {
+		t.Fatalf("default: exit %d, body %s", r.code, last().Body)
+	}
+
+	// -H names the level.
+	r = run(t, srv, nil, "", "key", "create", "-H", "--paths", "/hum/docs/", "--max-level", "public")
+	if r.code != 0 || !strings.Contains(r.stdout, "max_level: public (0)\n") {
+		t.Fatalf("-H: exit %d: %s", r.code, r.stdout)
+	}
+
+	// An unknown name is a usage error listing the names; nothing is issued.
+	n = len(srv.Requests())
+	r = run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--max-level", "vault")
+	if r.code != apierr.ExitUsage || r.errCode(t) != "INVALID_ARGUMENT" ||
+		!strings.Contains(r.stdout, "public, internal, restricted") {
+		t.Fatalf("unknown name: exit %d: %s", r.code, r.stdout)
+	}
+	if reqs := srv.Requests()[n:]; len(reqs) != 1 || reqs[0].Path != "/levels" {
+		t.Fatalf("unknown name: requests %+v", reqs)
+	}
+
+	// Ids outside openapi Level never reach the server.
+	n = len(srv.Requests())
+	for _, v := range []string{"-1", "32768"} {
+		r = run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--max-level", v)
+		if r.code != apierr.ExitUsage || r.errCode(t) != "INVALID_ARGUMENT" {
+			t.Fatalf("--max-level %s: exit %d: %s", v, r.code, r.stdout)
+		}
+	}
+	if len(srv.Requests()) != n {
+		t.Fatalf("out-of-range ids reached the server: %+v", srv.Requests()[n:])
+	}
+
+	// Above the caller's level: the server's 403 comes through.
+	srv.MaxLevel = clienttest.LevelInternal
+	r = run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--max-level", "restricted")
+	if r.code != apierr.ExitAuth || r.errCode(t) != "PATH_FORBIDDEN" {
+		t.Fatalf("above caller: exit %d: %s", r.code, r.stdout)
+	}
+}
+
+// key show, key list and whoami carry max_level: in JSON as the server
+// sends it, in -H with the level's name when GET /levels answers.
+func TestKeyMaxLevelOutput(t *testing.T) {
+	srv := clienttest.New(nil)
+	defer srv.Close()
+	r := run(t, srv, nil, "", "key", "create", "--paths", "/hum/docs/", "--max-level", "0")
+	id := r.out(t)["key"].(map[string]any)["key_id"].(string)
+
+	if r = run(t, srv, nil, "", "key", "show", id); r.code != 0 || r.out(t)["max_level"] != float64(0) {
+		t.Fatalf("show: exit %d: %s", r.code, r.stdout)
+	}
+	if r = run(t, srv, nil, "", "key", "show", id, "-H"); r.code != 0 || !strings.Contains(r.stdout, "max_level: public (0)\n") {
+		t.Fatalf("show -H: exit %d: %s", r.code, r.stdout)
+	}
+	if r = run(t, srv, nil, "", "whoami"); r.code != 0 || r.out(t)["max_level"] != float64(1) {
+		t.Fatalf("whoami: exit %d: %s", r.code, r.stdout)
+	}
+	for _, args := range [][]string{{"whoami", "-H"}, {"auth", "status", "-H"}, {"key", "show", "-H"}} {
+		if r = run(t, srv, nil, "", args...); r.code != 0 || !strings.Contains(r.stdout, "max_level: internal (1)\n") {
+			t.Fatalf("%v: exit %d: %s", args, r.code, r.stdout)
+		}
+	}
+
+	r = run(t, srv, nil, "", "key", "list")
+	if r.code != 0 || r.out(t)["keys"].([]any)[0].(map[string]any)["max_level"] != float64(0) {
+		t.Fatalf("list: exit %d: %s", r.code, r.stdout)
+	}
+	r = run(t, srv, nil, "", "key", "list", "-H")
+	if r.code != 0 || !strings.Contains(r.stdout, "MAX_LEVEL") || !strings.Contains(r.stdout, "public (0)") {
+		t.Fatalf("list -H: exit %d: %s", r.code, r.stdout)
+	}
+
+	// Without GET /levels (a key without read, an older humd) -H prints the id.
+	srv.Fail("GET /levels", clienttest.Failure{Status: 403, Code: apierr.OpForbidden})
+	if r = run(t, srv, nil, "", "key", "show", id, "-H"); r.code != 0 || !strings.Contains(r.stdout, "max_level: 0\n") {
+		t.Fatalf("show -H without levels: exit %d: %s", r.code, r.stdout)
 	}
 }
