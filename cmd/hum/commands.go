@@ -366,8 +366,14 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if len(pos) == 0 {
+		if *from != "" || *baseBlob != "" || *rev >= 0 || *mode != "" {
+			return usagef(cmd, "hum write with no path writes the workspace's changed files; --from, --base-blob, --rev and --mode go with a path")
+		}
+		return a.writeAll(ctx, g, *draftFlag, *msg)
+	}
 	if len(pos) != 1 {
-		return usagef(cmd, "hum write takes one path (writing every changed file needs a workspace, not supported yet)")
+		return usagef(cmd, "hum write takes one path, or none inside a workspace")
 	}
 	path, err := absPath(cmd, pos[0])
 	if err != nil {
@@ -597,6 +603,11 @@ func (a *app) submit(ctx context.Context, cmd string, args []string) error {
 	pos, err := parse(fs, cmd, args)
 	if err != nil {
 		return err
+	}
+	if w, err := a.openWorkspace(); err != nil {
+		return err
+	} else if w != nil && a.isWorkspaceDraft(w, pos, *draftFlag) {
+		return a.wsSubmit(ctx, g, w, firstOf(pos, *draftFlag), *rev)
 	}
 	id, err := a.draftID(cmd, pos, *draftFlag)
 	if err != nil {
