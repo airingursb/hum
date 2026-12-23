@@ -169,6 +169,25 @@ func (m *MemPauser) Paused() []Pause {
 	return out
 }
 
+// pauseLifter is a Pauser that keeps pauses of its own, which a resume
+// through core must lift too (MemPauser). CorePauser has none: core's
+// write_pauses row is the pause, and Caller.WritesPausedAt follows it.
+type pauseLifter interface {
+	Resume(s Subject) bool
+}
+
+// liftPause lifts, in the server's Pauser, the pause that covers k after
+// core.Keys.ResumeWrites succeeded for it. It does nothing when rate
+// limiting is off or the Pauser keeps no pauses of its own.
+func (s *Server) liftPause(k core.KeyInfo) {
+	if s.limits == nil {
+		return
+	}
+	if l, ok := s.limits.cfg.Pauser.(pauseLifter); ok {
+		l.Resume(PauseSubject(core.Caller{KeyID: k.KeyID, Kind: k.Kind, Principal: k.Principal, AgentSession: k.AgentSession}))
+	}
+}
+
 // rateLimit is the server's limiter state.
 type rateLimit struct {
 	cfg     RateLimitConfig

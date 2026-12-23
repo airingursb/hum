@@ -432,7 +432,7 @@
 - **contract 里有什么：**
   - 接口：新路由 `POST /keys/{key_id}/resume`（`x-hum-ops: [issue]`，要幂等键，没有请求体，返回 `Key`）；`Key` 加可空的 `writes_paused_at`、`writes_paused_reason`；`SESSION_PAUSED` 从预留挪到「v0.2 发」，`details` 是 `SessionPausedDetails {key_id, agent_session, paused_at, reason}`，写进所有写接口、上传、合入的 `x-hum-errors`（和 `RATE_LIMITED` 并列，共 18 个操作）；新事件类型 `session.paused`、`session.resumed`。`TooManyRequests` 的说明里写明 `SESSION_PAUSED` 不带 `Retry-After`。
   - 错误码三处（`internal/apierr`、`openapi.yaml`、`docs/errors.md`）一起改，`SESSION_PAUSED` 不再是预留，HTTP 429、退出码 7、不重试照旧。没有加别的码。
-  - 核心：`core.Keys` 加 `PauseWrites(ctx, PauseWritesRequest)`（接入层调，没有路由、没有 `Caller`）和 `ResumeWrites(ctx, c, keyID, idem)`；`Caller` 加 `WritesPausedAt`、`WritesPausedReason`，`Authenticate` 同一条查询带出来；`KeyInfo` 加同样两个字段；事件常量 `EventSessionPaused`、`EventSessionResumed` 和 `SessionPausedData`、`SessionResumedData`；操作记录动作 `key.pause`、`key.resume`。pgcore 先放占位（`pause_stub.go`，回 503），接入层的 `:resume` 处理函数也先回 503。
+  - 核心：`core.Keys` 加 `PauseWrites(ctx, PauseWritesRequest)`（接入层调，没有路由、没有 `Caller`）和 `ResumeWrites(ctx, c, keyID, idem)`；`Caller` 加 `WritesPausedAt`、`WritesPausedReason`，`Authenticate` 同一条查询带出来；`KeyInfo` 加同样两个字段；事件常量 `EventSessionPaused`、`EventSessionResumed` 和 `SessionPausedData`、`SessionResumedData`；操作记录动作 `key.pause`、`key.resume`。pgcore 先放占位（`pause_stub.go`，回 503）；接入层的处理函数直接调 `ResumeWrites`，pgcore 接上之前也就回 503。
   - 迁移：`migrations/0008_write_pauses.sql`，只有一张表 `write_pauses`（主键 `subject`）。
 - **起草时自己定的（请确认）：**
   - **路由写成 `/keys/{key_id}/resume`，不是方案里的 `/keys/{key_id}:resume`**：Go 的 `http.ServeMux` 要求路径参数占满一整段，`{key_id}:resume` 注册时直接报错；草稿的动作已经是 `/drafts/{id}/merge`、`/abandon`、`/restore` 这种写法，照它来。要坚持冒号写法，就得给这一个路由单独写分发，`TestRoutesMatchOpenAPI` 也要改。
@@ -446,6 +446,9 @@
   - **`GET /keys` 不加 `paused` 参数**：`Key` 里已经有 `writes_paused_at`，`hum key list --paused` 可以在客户端筛。要服务端筛再加可选参数，不算不兼容。
 - **3. `session.*` 事件发给被暂停钥匙签发链上的钥匙和管理员**（方案 a，sosonawang 在 #211 提，Airing 定）：这两种事件不带路径，D38 按路径过滤管不到，照原来的 `KeyAccess.Visible` / `visibleTo` 只有路径范围盖住 `/` 的钥匙收得到。改成投递时按 `SessionPausedData.key_id` 沿 `access_keys` 的签发关系往上找，签发链上的钥匙和管理员收得到，别人收不到。理由：收到事件的人正好是能解除的人（解除是 `x-hum-ops: [issue]`，同样限签发链和管理员）；不带路径，同目录能读的同事看不到谁被停、为什么停；不用加字段，钥匙后来过期或吊销了签发链照样查得到。这是存储那边的可见性规则，不改接口形状；实现归存储（sosonawang）。
 - **编号**：D44 在 #201、D45 在 #203、D46 在 #207 的分支上，都还没进 `main`，这条从 D47 编。迁移同理：0005（#201）、0006（#203）、0007（#207）要先合进 `main`；这个文件先合、或者别人占了 0008，合之前要改号（goose 不接受比已执行的版本号小的新文件）。新库上 0001～0004 之后直接跑 0008 没问题。
+- **接入层实现时定的（siyao，叠在 #211 上）：**
+  - `POST /keys/{key_id}/resume` 按默认算 1 次 `write`（和吊销一样）：被暂停的会话调它，接入层在占幂等键之前就回 `SESSION_PAUSED`，不进核心；请求体不看（和 `DELETE /keys/{key_id}` 一样）。
+  - 核心解除成功后，接入层顺手把服务端 `Pauser` 里自己记的同一个主体也解除（`MemPauser` 这种有自己状态的；按核心返回的钥匙算 `PauseSubject`）。不然 humd 用内存 `Pauser` 时，`hum key resume` 成功了写入还是被拦。
 - **分工**：contract（这一条）Airing；接入层（`:resume` 的处理函数、把 `Pauser` 接到 `core.Keys.PauseWrites` 和 `Caller.WritesPausedAt`、`hum key resume` 命令和客户端方法、`hum key list`/`show` 显示暂停状态、`cmd/hum` 的事件类型说明）siyao 休假回来做；核心 pgcore 的 `PauseWrites`、`ResumeWrites`、`Authenticate`（以及 `GetKey`、`ListKeys`）读暂停状态、操作记录和待发事件 Airing；存储的迁移文件（本 PR 先放了形状，有意见直接改）和 `KeyAccess.Visible` sosonawang。
 - 影响：设计稿 6.1、6.7、9.2、9.7、9.8、9.10、10.1、13.1、13.6、15.2、16.5、20 随这一条改了；D26 表加了限流的初值。
 
