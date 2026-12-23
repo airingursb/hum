@@ -275,10 +275,18 @@ type Key struct {
 	Ticket       *string  `json:"ticket,omitempty"`
 	ExpiresAt    *string  `json:"expires_at,omitempty"`
 	RevokedAt    *string  `json:"revoked_at,omitempty"`
-	CreatedAt    string   `json:"created_at"`
+	// WritesPausedAt is when the write pause covering the key began (its
+	// agent session's, 9.8, D47); nil while its writes are not paused.
+	// WritesPausedReason is why ("rate_limited" in v0.2).
+	WritesPausedAt     *string `json:"writes_paused_at,omitempty"`
+	WritesPausedReason *string `json:"writes_paused_reason,omitempty"`
+	CreatedAt          string  `json:"created_at"`
 
 	Raw json.RawMessage `json:"-"`
 }
+
+// Paused reports whether the key's writes are paused.
+func (k *Key) Paused() bool { return k.WritesPausedAt != nil }
 
 // Provenance says who made a change; it always comes from the key (13.1).
 type Provenance struct {

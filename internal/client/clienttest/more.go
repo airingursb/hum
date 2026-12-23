@@ -458,7 +458,8 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 	if raw := q.Get("types"); raw != "" {
 		for _, t := range strings.Split(raw, ",") {
 			switch t {
-			case "changeset.merged", "draft.conflict", "draft.created", "draft.revised", "draft.state_changed", "retention.pruned":
+			case "changeset.merged", "draft.conflict", "draft.created", "draft.revised", "draft.state_changed",
+				"policy.changed", "reclassify.done", "retention.pruned", "session.paused", "session.resumed":
 				types[t] = true
 			default:
 				s.writeError(w, 400, apierr.InvalidArgument, "types: "+t+" is not an event type", nil)
@@ -516,7 +517,8 @@ func (s *Server) webhooksRoute(w http.ResponseWriter, r *http.Request, path stri
 		}
 		for _, t := range req.Types {
 			switch t {
-			case "changeset.merged", "draft.conflict", "draft.created", "draft.revised", "draft.state_changed", "retention.pruned":
+			case "changeset.merged", "draft.conflict", "draft.created", "draft.revised", "draft.state_changed",
+				"policy.changed", "reclassify.done", "retention.pruned", "session.paused", "session.resumed":
 			default:
 				s.writeError(w, 400, apierr.InvalidArgument, "types: "+t+" is not an event type", nil)
 				return

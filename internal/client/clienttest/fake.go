@@ -119,6 +119,7 @@ type Server struct {
 	auditHead string // audit_chain_head.hash
 	keys      map[string]*issuedKey
 	keyOrder  []string
+	pauses    map[string]pauseRow // pause subject -> pause (pauses.go)
 
 	// NoAdmin makes admin routes (repos create, imports, exports,
 	// webhooks, audit, retention admin) answer 403 OP_FORBIDDEN, as for a key without admin.
@@ -371,6 +372,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.verifyAudit(w, body)
 	case r.Method == "POST" && path == "/keys":
 		s.issueKey(w, body)
+	case r.Method == "POST" && strings.HasPrefix(path, "/keys/") && strings.HasSuffix(path, "/resume"):
+		s.resumeKey(w, path)
 	case (r.Method == "GET" || r.Method == "DELETE") && (path == "/keys" || strings.HasPrefix(path, "/keys/")):
 		s.keysRoute(w, r, path)
 	case r.Method == "POST" && path == "/drafts":
