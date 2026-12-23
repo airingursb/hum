@@ -441,7 +441,7 @@
 
 ### D45. 后台程序直接提交 `POST /commit`（v0.2，#84，Airing 定，第 4 条 sosonawang 提）
 
-- 背景：设计稿 7.8 和第 20 节 v0.2 要做。siyao 在 #84 写了方案，列了 4 条要点头的；siyao 休假后 Airing 接过来自己做。
+- 背景：设计稿 7.8 和第 20 节 v0.2 要做。siyao 在 #84 写了方案，列了 4 条要点头的；之后 Airing 接过来自己做。
 - **决定：**
   - **崩溃安全用 `commit_scope`**：`drafts` 加 `commit_scope bytea`（= 幂等记录的 `scope_hash`），`UNIQUE (commit_scope) WHERE kind = 2`，只有 `kind = 2` 能填。三步（建临时草稿、写入、合入）各自一个事务，和现有代码最接近；重试按它找回上次的临时草稿。不选"三步放进合入那一个事务"：合入第 2 步的建路径在事务外、第 10 步要重试比较并交换，改动大。
   - **放行规则**：v0.2 只看钥匙有没有 `write` 和 `merge`，不加新的 op（比如 `commit`）。v0.5 有 `review.yaml` 以后再接评审规则，不允许免评审时回 `REVIEW_REQUIRED`。

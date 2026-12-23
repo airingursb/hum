@@ -1155,8 +1155,11 @@ paths:
           and `next` is `hum draft restore <id>`. Either way the draft has
           left the commit: it is its owner's draft and reusing the key later
           never reaches it.
-        - Any other error before the merge commits leaves no temporary draft
-          behind, or an abandoned one; the line does not move.
+        - Any other error before the merge commits leaves the line where it
+          was. A deterministic 4xx (BASE_MISMATCH, FROZEN, PATH_FORBIDDEN
+          and the like) abandons the temporary draft and is stored as the
+          key's result. REF_MOVED and 5xx are not final: the draft stays,
+          and a retry with the same key goes on with it (7.8).
 
         Retries: one Idempotency-Key maps to one temporary draft, also when
         humd stopped between writing and merging; a retry finds it and
@@ -1182,7 +1185,9 @@ paths:
         one audit entry, action `draft.abandon`, reason `request_changed`;
         no event. Events: `changeset.merged` (with
         `draft_id`) on a merge, `draft.state_changed` when unchanged or
-        abandoned, `draft.conflict` when kept with conflicts; never
+        abandoned after a conflict (`on_conflict: abandon`),
+        `draft.conflict` when kept with conflicts; a draft abandoned for a
+        deterministic 4xx sends no event; never
         `draft.created` or `draft.revised`. One audit entry, action
         `commit`, also when it is refused.
 

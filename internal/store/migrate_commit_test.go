@@ -43,7 +43,7 @@ func TestMigrate0006UpDownUp(t *testing.T) {
 	if err := draft("d_a", 2, []byte{1}, 9); err != nil {
 		t.Fatal(err)
 	}
-	if err := draft("d_b", 2, []byte{1}); err == nil || !strings.Contains(err.Error(), "drafts_commit_scope") {
+	if err := draft("d_b", 2, []byte{1}, 10); err == nil || !strings.Contains(err.Error(), `"drafts_commit_scope"`) {
 		t.Fatalf("second temporary draft with the same scope: %v", err)
 	}
 	if err := draft("d_c", 1, []byte{2}); err == nil || !strings.Contains(err.Error(), "drafts_commit_scope_kind") {
