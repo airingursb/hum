@@ -577,6 +577,36 @@ func TestWorkspaceE2ESyncResumesMidPlacement(t *testing.T) {
 	}
 }
 
+// hum sync --to with another line is refused, with or without a draft,
+// instead of moving the workspace to that number on its own line.
+func TestWorkspaceE2ESyncToOtherLine(t *testing.T) {
+	e := startWS(t)
+	e.commit(map[string]string{"/ws/a.txt": threeLines})
+	seq := e.commit(map[string]string{"/ws/a.txt": "changed\n"})
+	tmp := t.TempDir()
+	e.humOK(tmp, "checkout", "/ws/", "--dir", "w", "--ref", "main@1")
+	dir := filepath.Join(tmp, "w")
+	for _, withDraft := range []bool{false, true} {
+		if withDraft {
+			writeFileT(t, filepath.Join(dir, "b.txt"), "b\n")
+			e.humOK(dir, "write")
+		}
+		r := e.hum(dir, "sync", "--to", "legacy/x@"+itoa(seq))
+		if r.errCode(t) != string(apierr.InvalidArgument) {
+			t.Fatalf("sync --to another line (draft %v): %d %s", withDraft, r.code, r.stdout)
+		}
+		if st := e.humOK(dir, "status"); st["base"] != "main@1" {
+			t.Fatalf("status after the refused sync: %v", st)
+		}
+	}
+	if ws := e.humOK(dir, "sync", "--to", itoa(seq))["workspace"].(map[string]any); ws["to"] != "main@"+itoa(seq) {
+		t.Fatalf("sync --to %d: %v", seq, ws)
+	}
+	if readFileT(t, filepath.Join(dir, "a.txt")) != "changed\n" {
+		t.Fatal("a.txt not updated")
+	}
+}
+
 func sameMap(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false

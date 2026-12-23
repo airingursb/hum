@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -321,5 +322,39 @@ func TestWorkspaceOtherDraftIsPlain(t *testing.T) {
 	w, err := findWorkspace(dir)
 	if err != nil || w.st.Draft != "" {
 		t.Fatalf("workspace draft = %q (%v)", w.st.Draft, err)
+	}
+}
+
+// hum sync --to may only name the workspace's own line.
+func TestSyncTarget(t *testing.T) {
+	w := &workspace{st: &wsState{Line: "main", BaseSeq: 3}}
+	for _, c := range []struct{ to, want, code string }{
+		{"", "", ""},
+		{"main", "", ""},
+		{"main@5", "main@5", ""},
+		{"5", "main@5", ""},
+		{"legacy/x@5", "", string(apierr.InvalidArgument)},
+		{"legacy/x", "", "USAGE"},
+		{"main@0", "", "USAGE"},
+	} {
+		got, err := w.syncTarget(c.to)
+		if c.code == "" {
+			if err != nil || got != c.want {
+				t.Errorf("syncTarget(%q) = %q, %v; want %q", c.to, got, err, c.want)
+			}
+			continue
+		}
+		var ue *usageError
+		ce, ok := client.AsError(err)
+		if c.code == "USAGE" && !errors.As(err, &ue) || c.code != "USAGE" && (!ok || string(ce.Code) != c.code) {
+			t.Errorf("syncTarget(%q) = %q, %v; want %s", c.to, got, err, c.code)
+		}
+	}
+	w.st.Line = "legacy/x"
+	if got, err := w.syncTarget("7"); err != nil || got != "legacy/x@7" {
+		t.Errorf("syncTarget(7) on legacy/x = %q, %v", got, err)
+	}
+	if _, err := w.syncTarget("main@7"); err == nil {
+		t.Error("syncTarget(main@7) on a legacy/x workspace: no error")
 	}
 }

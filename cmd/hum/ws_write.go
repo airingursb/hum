@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/text/cases"
@@ -414,6 +415,10 @@ type wsConflict struct {
 // does not merge gets conflict markers (10.1). to is "" for the head.
 // w must be locked.
 func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace, draftID, to, idemKey string) (*wsSyncReport, error) {
+	to, err := w.syncTarget(to)
+	if err != nil {
+		return nil, err
+	}
 	sr, err := w.scan()
 	if err != nil {
 		return nil, err
@@ -782,6 +787,33 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 		return nil, err
 	}
 	return rep, nil
+}
+
+// syncTarget checks hum sync's --to against the workspace's line and
+// returns it as <line>@<seq>, or "" for the line's head: a workspace
+// follows one line, so --to may name only that line (or a bare number,
+// a version on it).
+func (w *workspace) syncTarget(to string) (string, error) {
+	if to == "" {
+		return "", nil
+	}
+	if !strings.Contains(to, "@") {
+		if to == w.st.Line {
+			return "", nil
+		}
+		if n, err := strconv.ParseInt(to, 10, 64); err == nil && n >= 1 {
+			return fmt.Sprintf("%s@%d", w.st.Line, n), nil
+		}
+	}
+	line, seq, err := parseLineSeq("sync", to)
+	if err != nil {
+		return "", err
+	}
+	if line != w.st.Line {
+		return "", localError(apierr.InvalidArgument, fmt.Sprintf("--to %s is on %s but this workspace follows %s", to, line, w.st.Line),
+			fmt.Sprintf("hum sync --to %s@<seq>", w.st.Line), "hum checkout "+w.st.Prefix+" --ref "+to+" --dir <new dir>")
+	}
+	return fmt.Sprintf("%s@%d", line, seq), nil
 }
 
 // skippedInTheWay starts wsFile.Skipped for a path that hum sync did not
