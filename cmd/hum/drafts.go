@@ -490,10 +490,11 @@ func (a *app) mv(ctx context.Context, cmd string, args []string) error {
 	}
 	noHints := false
 	f, err := c.ReadFile(ctx, client.ReadFileRequest{Path: from, Ref: fmt.Sprintf("draft/%s@r%d", id, r), Hints: &noHints})
-	if err != nil {
+	if err != nil && !isNotFound(err) {
 		return err
 	}
-	if !f.Exists {
+	// 404 NOT_FOUND from a single read, or exists:false from an older server.
+	if err != nil || !f.Exists {
 		return localError(apierr.NotFound, from+" does not exist in "+id, "hum ls "+parentDir(from)+" --ref draft/"+id)
 	}
 	blob := f.Blob

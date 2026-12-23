@@ -10,6 +10,7 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
 	"github.com/airingursb/hum/internal/core"
+	"github.com/airingursb/hum/internal/remoteurl"
 )
 
 var repoNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
@@ -62,8 +63,13 @@ func (s *Service) createRepo(ctx context.Context, c core.Caller, req core.Create
 	if req.Name == ".git" || strings.HasPrefix(req.Name, ".") {
 		return core.Repo{}, cerr(apierr.InvalidArgument, "repo name must not start with a dot")
 	}
-	if err := noNewline("export_remote", req.ExportRemote); err != nil {
-		return core.Repo{}, err
+	// export_remote is echoed by GET /repos, so hold it to the same rule the
+	// exporter applies at push time: no credentials in the address (#120).
+	// The error names the problem, never the address.
+	if req.ExportRemote != "" {
+		if err := remoteurl.Validate(req.ExportRemote, true); err != nil {
+			return core.Repo{}, err
+		}
 	}
 	// export_max_level is stored and enforced with the export check of
 	// #130; until then refuse it instead of creating a repo without it.

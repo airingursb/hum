@@ -713,18 +713,13 @@ func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, ats 
 				continue
 			}
 		}
-		var key string
-		var size int64
-		var git []byte
-		var text bool
-		err := tx.QueryRow(ctx, `SELECT staging_key, size, git_sha1, is_text FROM uploads WHERE draft_id = $1 AND sha256 = $2 AND state IN (3, 4)
-		  ORDER BY created_at DESC LIMIT 1`, draftID, at.h[:]).Scan(&key, &size, &git, &text)
+		it, ok, err := uploadItem(ctx, tx, draftID, at)
 		switch {
-		case err == nil:
-			items = append(items, archiveItem{at: at, src: key, meta: blobMeta{size: size, isText: text, gitSHA1: git}})
+		case err != nil:
+			return err
+		case ok:
+			items = append(items, it)
 			attach = append(attach, append([]byte(nil), at.h[:]...))
-		case !isNoRows(err):
-			return internal(err, "find upload")
 		case exact[at]:
 			// constant-time level without an upload: nothing new arrived
 		default:
@@ -740,6 +735,24 @@ func (s *Service) promoteUploads(ctx context.Context, tx q, draftID string, ats 
 		}
 	}
 	return nil
+}
+
+// uploadItem is the archive item of draftID's latest verified upload of
+// at.h, copied from its staging key; ok is false when there is none.
+func uploadItem(ctx context.Context, tx q, draftID string, at blobAt) (archiveItem, bool, error) {
+	var key string
+	var size int64
+	var git []byte
+	var text bool
+	err := tx.QueryRow(ctx, `SELECT staging_key, size, git_sha1, is_text FROM uploads WHERE draft_id = $1 AND sha256 = $2 AND state IN (3, 4)
+	  ORDER BY created_at DESC LIMIT 1`, draftID, at.h[:]).Scan(&key, &size, &git, &text)
+	switch {
+	case err == nil:
+		return archiveItem{at: at, src: key, meta: blobMeta{size: size, isText: text, gitSHA1: git}}, true, nil
+	case isNoRows(err):
+		return archiveItem{}, false, nil
+	}
+	return archiveItem{}, false, internal(err, "find upload")
 }
 
 // ---------- write changes ----------
@@ -901,6 +914,12 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 		var pend []pendingFile
 		var needAt []blobAt
 		var missing []core.UploadProbe
+		// Content the write reuses (reviveBlobs): inline content archived
+		// before the transaction, uploads, copies.
+		var reused []reuse
+		for k, i := range idx {
+			reused = append(reused, contentReuse(blobAt{inline[i], contentLevels[k]}, contents[k]))
+		}
 		for i, ch := range req.Changes {
 			p, now := paths[i], cur[ids[i]]
 			switch ch.Op {
@@ -943,11 +962,14 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 				case ch.NewBlob != nil:
 					h = *ch.NewBlob
 					needAt = append(needAt, blobAt{h, levels[i]})
+					reused = append(reused, reuse{at: blobAt{h, levels[i]}, uploadOf: d.id})
 				case ch.CopyFrom != nil:
-					src, err := s.copySource(ctx, tx, c, *ch.CopyFrom)
+					src, cp, err := s.copySource(ctx, tx, c, *ch.CopyFrom)
 					if err != nil {
 						return err
 					}
+					cp.at.lv = levels[i]
+					reused = append(reused, cp)
 					if err := s.copyLevel(c, snap, p, levels[i], *ch.CopyFrom); err != nil {
 						return err
 					}
@@ -978,6 +1000,13 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 			if len(missing) > 0 {
 				return withDetails(cerrf(apierr.BlobMissing, "content for %s has not been uploaded", missing[0].Path), &core.BlobMissingDetails{Missing: missing})
 			}
+		}
+		// Before promoteUploads: the transaction locks the blobs rows it
+		// reuses before it inserts or revives any (reuse.go).
+		if err := s.reviveBlobs(ctx, tx, reused); err != nil {
+			return err
+		}
+		if len(needAt) > 0 {
 			if err := s.promoteUploads(ctx, tx, d.id, needAt); err != nil {
 				return err
 			}
@@ -1032,13 +1061,13 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 	return res, err
 }
 
-func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.CopySource) (fileState, error) {
+func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.CopySource) (fileState, reuse, error) {
 	p, err := normPath(src.Path, false)
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, reuse{}, err
 	}
 	if d := auth.CheckPaths(scopeOf(c), auth.OpRead, p); d != nil {
-		return fileState{}, denied(d)
+		return fileState{}, reuse{}, denied(d)
 	}
 	// The source is read like GET /files (D43, #118 4.5): on a concealed
 	// level it is answered exactly like a missing path and nothing about it
@@ -1047,50 +1076,53 @@ func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.
 	// exists and carry its content into a path the caller can read.
 	ra, err := s.readAuthOn(ctx, tx, c)
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, reuse{}, err
 	}
 	if d := ra.file(p); !d.OK {
 		if d.Conceal {
-			return fileState{}, cerrf(apierr.NotFound, "copy source %s not found", p)
+			return fileState{}, reuse{}, cerrf(apierr.NotFound, "copy source %s not found", p)
 		}
-		return fileState{}, ra.deny(p, d)
+		return fileState{}, reuse{}, ra.deny(p, d)
 	}
 	v, err := s.openView(ctx, tx, c, src.Version)
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, reuse{}, err
 	}
 	ids, err := s.pathIDsOf(ctx, tx, []string{p})
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, reuse{}, err
 	}
 	id, ok := ids[p]
 	if !ok {
-		return fileState{}, cerrf(apierr.NotFound, "copy source %s not found", p)
+		return fileState{}, reuse{}, cerrf(apierr.NotFound, "copy source %s not found", p)
 	}
 	sts, err := v.states(ctx, tx, []int64{id})
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, reuse{}, err
 	}
 	if pr := sts[id].pruned; pr != nil {
 		det, err := s.prunedDetails(ctx, tx, v.rv, p, id, pr)
 		if err != nil {
-			return fileState{}, err
+			return fileState{}, reuse{}, err
 		}
-		return fileState{}, prunedError(det)
+		return fileState{}, reuse{}, prunedError(det)
 	}
 	if !sts[id].exists {
-		return fileState{}, cerrf(apierr.NotFound, "copy source %s not found at %s", p, src.Version)
+		return fileState{}, reuse{}, cerrf(apierr.NotFound, "copy source %s not found at %s", p, src.Version)
 	}
 	// A closed draft's content deleted by retention (Q2): the hash alone
 	// would make a version nobody can read.
 	m, err := blobMetas(ctx, tx, []core.Hash{sts[id].blob})
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, reuse{}, err
 	}
 	if m[sts[id].blob].reclaimed {
-		return fileState{}, prunedError(reclaimedDetails(p, v.rv), reclaimedNext(v.rv, p)...)
+		return fileState{}, reuse{}, prunedError(reclaimedDetails(p, v.rv), reclaimedNext(v.rv, p)...)
 	}
-	return sts[id], nil
+	// The write's reuse check (reviveBlobs): any live copy backs the
+	// reference; content gone by then is the same 410.
+	r := reuse{at: blobAt{h: sts[id].blob}, anyLevel: true, gone: prunedError(reclaimedDetails(p, v.rv), reclaimedNext(v.rv, p)...)}
+	return sts[id], r, nil
 }
 
 func conflictPaths(ctx context.Context, tx q, draftID string) (map[string]conflictRow, error) {

@@ -130,6 +130,14 @@ var tables = []tableSpec{
 	{"policy_head", ModeSnapshot, "one"},
 	{"levels_used", ModeSnapshot, "level"},
 	{"reclassify_jobs", ModeSnapshot, "job_id"},
+	// Green line and verification evidence (0005, 16.3). main-green is
+	// protected from retention like a draft base, so it must survive a
+	// restore; evidence rows are the record of what was checked.
+	{"pointers", ModeSnapshot, "repo_id, name"},
+	{"attestations", ModeSnapshot, "attestation_id"},
+	// Write pauses (0008, 9.8, D47): a restore without them would quietly
+	// lift every pause.
+	{"write_pauses", ModeSnapshot, "subject"},
 }
 
 // seedTables hold rows the migrations insert (0001: main, the root path,
