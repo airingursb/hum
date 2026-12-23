@@ -45,17 +45,47 @@ info:
       with `unchanged: true` and the current `seq` (7.14).
     - Retention ("keep only the latest versions", 6.13): v0.1 compiles the
       `retention:` section of `/<repo>/.hum/merge.yaml`, serves GET /retention
-      and skips those paths in git export. The prune job, 410 VERSION_PRUNED
-      and the `pruned` marks on reads arrive in v0.2; their shapes are fixed here.
+      and skips those paths in git export. v0.2 adds the prune job (off by
+      default; the deployment turns it on with `HUM_RETENTION=on`), 410
+      VERSION_PRUNED and the `pruned` marks on reads, the event
+      `retention.pruned`, and GET /admin/retention, POST
+      /admin/retention:hold and :release (D42).
+    - Confidentiality levels (13.2-13.5, v0.2, D43): levels are integers
+      (`GET /levels` maps them to names); `/<repo>/.hum/policy.yaml` gives
+      directories a level and an agent condition, and a key reads or writes
+      a path only when its `paths` cover it, the path's level is at most the
+      key's `max_level`, and (session keys) the agent condition passes.
+      Decisions always use the current policy, also for old versions. A
+      path the key's `paths` do not cover is always 403 PATH_FORBIDDEN,
+      except on GET /retention and GET /resolve, which keep answering 404
+      for any path or repo root the key cannot read (13.11). A covered path
+      that fails on level or agent condition is, on a level with `conceal`,
+      answered like a path that does not exist (404 NOT_FOUND without
+      details, `exists: false` in batch reads, left out of listings, events
+      and hints); on other levels 403 PATH_FORBIDDEN. Only a failed level
+      check on a level without `conceal` adds `need_level` and
+      `path_level` to the details; a failed agent condition never does.
+      Writes are never concealed. `admin` does not raise a key's level.
+    - Green line and verification evidence (6.3, 6.6, 7.10, 14.6, 14.7, v0.2,
+      D44): CI reports check results with a key holding `attest`, on a draft
+      revision (POST /drafts/{id}/attestations) or on `main@N` (POST
+      /attestations). Evidence on a draft counts only while its revision is
+      the draft's current one. Every repo has its own green line: the
+      green-advance job moves that repo's `main-green` (GET /pointers,
+      version `main-green/<repo>`) forward to the newest main version where
+      every `green_checks` entry of the repo's `.hum/review.yaml` has a
+      valid CI pass from that repo's evidence; a failed version is never
+      reached. Events
+      `attestation.added`, `ref.green_advanced`.
 
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
     GET /snapshots, POST /blobs/{sha256}:uploadUrl (multipart > 100 MB),
     POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
-    POST /drafts/{id}/attestations, POST /commit, POST /revert,
+    POST /commit, POST /revert,
     POST /drafts/{id}/approvals, GET /drafts/{id}/review-status, GET /mounts,
     POST /refs/{name}:freeze and :unfreeze, POST /admin/purge, OIDC login,
-    server-side MCP (/mcp), the event `retention.pruned` (with the v0.2 prune
-    job), and the version names `main-green`, `tag/*`, `release/*`.
+    server-side MCP (/mcp), POST /admin/retention:restore (v0.3, D42), and
+    moving a pointer by hand, the version names `tag/*`, `release/*`.
   license:
     name: Apache-2.0
     identifier: Apache-2.0
@@ -75,7 +105,7 @@ tags:
   - name: drafts
     description: Drafts, uploads, revisions, conflicts and merge (section 7).
   - name: admin
-    description: Repos, keys, git import/export, audit (sections 6.8, 12, 13).
+    description: Repos, keys, git import/export, audit, retention job (sections 6.8, 6.13, 12, 13).
   - name: events
     description: Event pull and webhooks (section 15).
 
@@ -116,7 +146,9 @@ paths:
       tags: [read]
       operationId: listRefs
       summary: List lines and their heads
-      description: v0.1 returns `main` and `legacy/<repo>` lines.
+      description: |
+        v0.1 returns `main` and `legacy/<repo>` lines. The green line
+        `main-green` is a pointer, not a line: GET /pointers (v0.2).
       x-hum-ops: [read]
       x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
       responses:
@@ -130,15 +162,51 @@ paths:
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
 
+  /api/v1/pointers:
+    get:
+      tags: [read]
+      operationId: listPointers
+      summary: List pointers (the green line)
+      description: |
+        v0.2 (6.3, 7.10, 14.7, D44). Named pointers at a version of a line,
+        per repo: each repo's `main-green`, the newest main version on which
+        every required green check of that repo passed. Only the
+        green-advance job moves it, forward only; there is no endpoint to
+        move it, not even for an admin. A repo's `main-green` is listed after
+        its first move; before that the version `main-green/<repo>` is
+        NOT_FOUND. Repos where the key can read no path are left out. Tags
+        (`kind: tag`) are later.
+      x-hum-ops: [read]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: repo
+          in: query
+          description: Only this repo's pointers. NOT_FOUND when there is no such repo or the key can read no path in it (the same answer, D44).
+          schema: { $ref: '#/components/schemas/RepoName' }
+      responses:
+        '200':
+          description: Pointers.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PointerList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /api/v1/tree:
     get:
       tags: [read]
       operationId: listTree
       summary: List a directory
       description: |
-        Files and subdirectories sorted by UTF-8 bytes of the name. Directories
-        the key cannot read are omitted, not reported (8.3). `depth` > 1 nests
-        `children`. The cursor pins the version.
+        Files and subdirectories sorted by UTF-8 bytes of the name. Files and
+        directories the key cannot read (paths, level or agent condition) are
+        omitted, not reported, and not counted (8.3, 13.3). `depth` > 1 nests
+        `children`. The cursor pins the version. Every entry carries its
+        current `level`.
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -179,7 +247,14 @@ paths:
         (text files only). `blob` is always the whole-file hash, usable as
         `base_blob` for a later write. Active-change hints are included by default.
         A version reclaimed by retention answers 410 VERSION_PRUNED with the
-        oldest version still readable (8.6; from v0.2).
+        oldest version still readable (8.6). So does a closed draft's revision
+        whose content was reclaimed; its details then carry only `path` and
+        `version` (D42).
+        Levels (v0.2): a path on a concealed level that the key may not read
+        answers 404 NOT_FOUND exactly like a missing path; on other levels
+        403 PATH_FORBIDDEN, with `need_level` and `path_level` only when the
+        key's level (not the agent condition) was the reason. The level is
+        the path's current level, also when reading an old version.
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, VERSION_PRUNED, NOT_TEXT, RATE_LIMITED, INTERNAL]
       parameters:
@@ -218,8 +293,11 @@ paths:
       summary: Read many files in one call
       description: |
         Read-only POST, no Idempotency-Key needed. Missing files come back with
-        `exists: false`; any path outside the key fails the whole call with
-        PATH_FORBIDDEN. Files whose requested version was reclaimed by retention
+        `exists: false`; any path outside the key's paths fails the whole call
+        with PATH_FORBIDDEN. Paths on a concealed level the key may not read
+        come back with `exists: false`, the same as missing files; a path on
+        another level above the key's `max_level` fails the whole call with
+        PATH_FORBIDDEN (v0.2). Files whose requested version was reclaimed by retention
         keep the call at 200 and carry `error: VERSION_PRUNED` plus `pruned`
         on that item (8.6). At most 100 files per call (initial value).
       x-hum-ops: [read]
@@ -255,7 +333,7 @@ paths:
         Net change per path between `from` (exclusive) and `to` (inclusive).
         `format=unified` adds a unified text diff for text files.
       x-hum-ops: [read]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, UNAVAILABLE, INTERNAL]
       parameters:
         - name: from
           in: query
@@ -288,7 +366,12 @@ paths:
       tags: [read]
       operationId: getChangeset
       summary: One changeset
-      description: Files the key cannot read are omitted. `ref` defaults to `main`.
+      description: |
+        Files the key cannot read are omitted. `ref` defaults to `main`. When
+        the key can read none of its files the reply is a HiddenChangeset
+        (`hidden: true`, only `ref`, `seq`, `created_at`): "main@N: a change
+        you cannot see" (13.4). Seq numbers are contiguous and visible in
+        GET /refs, so this reveals nothing more (v0.2, D43).
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -302,10 +385,13 @@ paths:
           schema: { type: string, default: main }
       responses:
         '200':
-          description: Changeset.
+          description: Changeset, or a placeholder when the key can read none of its files.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Changeset' }
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Changeset'
+                  - $ref: '#/components/schemas/HiddenChangeset'
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -323,7 +409,12 @@ paths:
         `legacy/<repo>` before the import snapshot. Each entry carries session
         and ticket from the key that wrote it. Consecutive versions reclaimed
         by retention are folded into one entry of `kind: pruned` unless
-        `expand=true` (8.6; from v0.2).
+        `expand=true` (8.6). A folded run counts as one entry for `limit`
+        and is never split across pages.
+        A path on a concealed level the key
+        may not read answers 404 NOT_FOUND; on other levels 403
+        PATH_FORBIDDEN, with `need_level` and `path_level` only when the
+        key's level (not the agent condition) was the reason (v0.2).
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -356,6 +447,7 @@ paths:
       tags: [read]
       operationId: resolveGitCommit
       summary: Map a git commit id to a changeset
+      description: A repo whose root the key cannot read answers 404 (v0.2, levels included).
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -389,7 +481,9 @@ paths:
       description: |
         Hints only, never blocks (7.9). Counts drafts that are open, in review,
         mergeable or conflicted and were active within the hint lifetime
-        (2 hours, initial value). Only paths the key can read are reported.
+        (2 hours, initial value). Only paths the key can read (paths, level,
+        agent condition) are reported; declared scopes overlapping a path the
+        key cannot read are left out.
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
       parameters:
@@ -426,9 +520,11 @@ paths:
       summary: Which retention rule applies to a path (hum retention show)
       description: |
         Matches the path against the rule set in force at `ref` (6.13). No
-        match returns `{"keep":"all"}`. Before any prune (always in v0.1)
-        `oldest_kept` is the path's first version. Keys that cannot read the
-        path get 404, as for reads (13.11).
+        match returns `{"keep":"all"}`. `oldest_kept` is the path's oldest
+        version still readable on `main` (before any prune, its first
+        version); `pruned_ranges` and `pruned_changes` count what the prune
+        job reclaimed for the path. Keys that cannot read the path (paths, level or agent condition)
+        get 404 on every level, as for reads (13.11).
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -471,7 +567,11 @@ paths:
       description: |
         Declares the paths the draft will change (checked against the key
         right away) and pins the base. Without `base` the draft starts from the
-        main head (v0.1 has no green line). `stacked_on` stacks the draft on
+        main head, also in v0.2 (D44). From v0.2 `base: main-green` starts
+        from the green line of the repo every declared path lies in
+        (INVALID_ARGUMENT when they span repos), `main-green/<repo>` from
+        that repo's (INVALID_ARGUMENT when a declared path is outside it);
+        NOT_FOUND before that green line first moves. `stacked_on` stacks the draft on
         another draft (7.6, at most 4 layers). Returns active-change hints.
       x-hum-ops: [write]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
@@ -569,8 +669,12 @@ paths:
       tags: [drafts]
       operationId: draftDiff
       summary: What a draft revision changed
+      description: |
+        A side whose content was reclaimed by retention (a closed draft's
+        old revision) is marked `pruned: true` with no line diff; the call
+        stays 200 (D42).
       x-hum-ops: [read]
-      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, UNAVAILABLE, INTERNAL]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - name: rev
@@ -623,9 +727,10 @@ paths:
       operationId: checkUploads
       summary: Which contents still need uploading
       description: |
-        Read-only, no Idempotency-Key. The key needs write on every path. v0.1
-        has one confidentiality level, so the answer is truthful; restricted
-        levels (later) always answer `need: true` (7.3, 13.5).
+        Read-only, no Idempotency-Key. The key needs write on every path. Only
+        contents uploaded and verified in this draft count as present; any
+        other content answers `need: true`, on every level, even when the
+        server already stores it (7.3, 13.5).
       x-hum-ops: [write]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, RATE_LIMITED, INTERNAL]
       parameters:
@@ -712,9 +817,13 @@ paths:
         state, declared scope, path rules, stacked parent caught up,
         `expected_rev`, each `base_blob` against the draft view, unresolved
         conflicts, content available. `base_blob` guarantees an agent never
-        overwrites content it has not seen.
+        overwrites content it has not seen. 410 VERSION_PRUNED when the
+        draft's base view has a path whose version was reclaimed by
+        retention (a draft opened on an explicit old base while the prune
+        job ran), or when a `copy_from` source version was reclaimed; `next`
+        then suggests `hum sync <draft>`.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, VERSION_PRUNED, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -736,6 +845,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/MergeConflict' }
+        '410': { $ref: '#/components/responses/Gone' }
         '412': { $ref: '#/components/responses/PreconditionFailed' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
@@ -882,6 +992,14 @@ paths:
         ConfigInvalidDetails. A draft that changes its `retention:` section
         needs a key with `admin` in v0.1 (OP_FORBIDDEN otherwise), standing in
         for human-only review (6.13).
+
+        `.hum/policy.yaml` (v0.2, 13.2): a broken file, an unknown level name
+        or a child prefix with a lower level than its parent is 400
+        INVALID_ARGUMENT with ConfigInvalidDetails. A draft that changes the
+        compiled policy (levels or agent conditions) needs a key with `admin`
+        (403 OP_FORBIDDEN, `need: admin`). If another merge changed the
+        policy after this merge's precheck, the merge answers 409 REF_MOVED;
+        retry with the same Idempotency-Key.
       x-hum-ops: [merge]
       x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED, NOT_FOUND, BASE_TOO_OLD, MERGE_CONFLICT, CONFLICT_UNRESOLVED, REF_MOVED, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
@@ -974,6 +1092,226 @@ paths:
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
+  /api/v1/drafts/{draft_id}/attestations:
+    post:
+      tags: [drafts]
+      operationId: attestDraft
+      summary: Record verification evidence on a draft revision
+      description: |
+        v0.2 (14.6, 14.8 step 2, D44). Binds one check result to
+        (draft, `rev`, the revision's base): the server copies `base_seq`
+        from that revision and sets `self_reported` from the key kind
+        (person and session keys true, service and build keys false); the
+        request cannot set either. The key needs `attest` and paths covering
+        every `watch` entry; the entries must all lie in one repo, the
+        evidence's `repo` (INVALID_ARGUMENT otherwise). `rev` is required; a
+        revision the draft does not have is NOT_FOUND. Evidence on a revision older than the current
+        one is stored for the record and returned with `current: false`: it
+        counts for nothing, as does all evidence once the draft gets a new
+        revision (a rebase is a new revision too). A closed draft is
+        DRAFT_CLOSED. When `view_hash` is given and is not the hash of the
+        revision's content under `watch`, the call is INVALID_ARGUMENT and
+        nothing is stored. Writes one `attestation.added` event.
+      x-hum-ops: [attest]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AttestDraftRequest' }
+      responses:
+        '201':
+          description: Recorded.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Attestation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [drafts]
+      operationId: listDraftAttestations
+      summary: Verification evidence of a draft
+      description: |
+        v0.2 (14.6, D44). Newest first. Without `rev` and `all`, the current
+        revision's evidence. `current` tells whether a row still counts.
+        Readable by whoever may read the draft (GET /drafts/{draft_id}).
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/DraftIdPath'
+        - name: rev
+          in: query
+          description: Revision; default the current one.
+          schema: { type: integer, minimum: 1 }
+        - name: all
+          in: query
+          description: Every revision; `rev` is then ignored.
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Evidence.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AttestationList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/attestations:
+    post:
+      tags: [drafts]
+      operationId: attestVersion
+      summary: Record verification evidence on a main version
+      description: |
+        v0.2 (14.9, 7.10, D44). A post-merge check result on `main@N`
+        (subject `ref_seq`). `version` must be `main@N` with an explicit seq;
+        a seq beyond the main head is NOT_FOUND. The key needs `attest` and
+        paths covering every `watch` entry, all in one repo (INVALID_ARGUMENT
+        otherwise); `self_reported` comes from the key kind, and only CI
+        evidence (`self_reported: false`) can move that repo's green line. A `fail` on main@N keeps the green line from reaching N.
+        `view_hash`, when given, must match main@N under `watch`
+        (INVALID_ARGUMENT otherwise). Writes one `attestation.added` event.
+      x-hum-ops: [attest]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AttestVersionRequest' }
+      responses:
+        '201':
+          description: Recorded.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Attestation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [drafts]
+      operationId: listVersionAttestations
+      summary: Verification evidence on a main version
+      description: |
+        v0.2 (D44). Newest first. Rows whose `watch` the key cannot fully
+        read are left out, as for events (D38).
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: version
+          in: query
+          required: true
+          description: '`main@N`.'
+          schema: { type: string, pattern: '^main@[0-9]+$' }
+        - name: check
+          in: query
+          description: Only this check.
+          schema: { type: string, minLength: 1, maxLength: 100 }
+      responses:
+        '200':
+          description: Evidence.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AttestationList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/levels:
+    get:
+      tags: [read]
+      operationId: listLevels
+      summary: Confidentiality levels of this deployment
+      description: |
+        Maps level ids to names (13.4, v0.2). Every other endpoint sends
+        levels as integers; names are for display and may change, ids never
+        change. Storage settings and `constant_time_archive` are not shown.
+      x-hum-ops: [read]
+      x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
+      responses:
+        '200':
+          description: Levels.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LevelList' }
+              example:
+                levels:
+                  - { id: 0, name: public, conceal: false }
+                  - { id: 1, name: internal, conceal: false }
+                  - { id: 2, name: restricted, conceal: true }
+                default: 1
+                key_default: 1
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+
+  /api/v1/admin/reclassifications:
+    get:
+      tags: [admin]
+      operationId: listReclassifications
+      summary: Backfill jobs after level changes
+      description: |
+        After a merge changes the level of a prefix, a background job copies
+        every historical and draft content under it to the new level (13.4).
+        Until it finishes, reads are already decided by the new level. Newest
+        first.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: prefix
+          in: query
+          description: Only jobs whose prefix starts with this.
+          schema: { $ref: '#/components/schemas/DirPath' }
+        - name: state
+          in: query
+          schema: { $ref: '#/components/schemas/ReclassifyState' }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Jobs.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReclassifyList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /api/v1/repos:
     post:
       tags: [admin]
@@ -982,7 +1320,8 @@ paths:
       description: |
         A repo is a top-level directory of the namespace (DECISIONS D2). Every
         written path must fall under a repo. No directory is created until the
-        first file is merged.
+        first file is merged. `export_max_level` (v0.2) caps the levels a git
+        export of the repo may contain.
       x-hum-ops: [admin]
       x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, ALREADY_EXISTS, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
@@ -1011,6 +1350,7 @@ paths:
       tags: [admin]
       operationId: listRepos
       summary: List repos the key can read
+      description: Repos whose root the key cannot read (paths, level or agent condition) are left out.
       x-hum-ops: [read]
       x-hum-errors: [UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL]
       responses:
@@ -1056,6 +1396,19 @@ paths:
         a request that succeeded, with the same Idempotency-Key and body,
         creates no second key and answers 409 SECRET_NOT_REPLAYABLE with
         `details.key_id`; revoke that key and issue again (D40).
+
+        `max_level` (v0.2, D43): omitted = the lower of the caller's
+        `max_level` and the deployment's `key_default` (GET /levels). Higher
+        than the caller's is 403 PATH_FORBIDDEN (`need: issue`, `need_level`),
+        except for a caller with `admin`, who may issue up to the highest
+        configured level so a deployment can get its first restricted key;
+        this is audited, and the admin key itself still reads only up to its
+        own `max_level`. Above the highest configured level is 400
+        INVALID_ARGUMENT.
+
+        `labels` (D43): omitted = the caller's labels; `{}` = none. Otherwise
+        every pair must be in the caller's labels, unless the caller has
+        `admin`; else 403 OP_FORBIDDEN with `need: admin`.
       x-hum-ops: [issue]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
@@ -1231,6 +1584,11 @@ paths:
         an expected old head. Push credentials come from deployment config.
         The key's paths must cover the whole repo root `/<repo>/`
         (PATH_FORBIDDEN otherwise; checked again when the job runs, 12.12).
+        Levels (v0.2, D43): while any path of the repo is above the repo's
+        `export_max_level`, the export is refused with 403 PATH_FORBIDDEN
+        (the job fails with that code if it becomes true when it runs).
+        Restricted paths are not skipped: commit ids must not depend on the
+        current policy (12.4).
       x-hum-ops: [admin]
       x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
@@ -1338,15 +1696,139 @@ paths:
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
 
+  /api/v1/admin/retention:
+    get:
+      tags: [admin]
+      operationId: getRetentionStatus
+      summary: Prune job state of a repo (hum retention status)
+      description: |
+        Whether the prune job is on for this deployment (`enabled`, off by
+        default), whether the repo is on hold, how far the job got, and how
+        much content waits for the grace period before it is deleted (6.13,
+        D42). Read this before turning the job on. The queue and pruned
+        counts are for this repo; `reclaim_pending`, `reclaim_pending_bytes`
+        and `reclaimed` are for all repos together. The key's paths must
+        cover the whole repo root `/<repo>/` (PATH_FORBIDDEN otherwise), as
+        for POST /exports.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: repo
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/RepoName' }
+      responses:
+        '200':
+          description: Prune job state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/admin/retention:hold:
+    post:
+      tags: [admin]
+      operationId: holdRetention
+      summary: Stop pruning and reclaiming a repo until a time (hum retention hold)
+      description: |
+        Sets the repo's hold until `until`, which must be later than now
+        and at most HUM_RETENTION_MAX_HOLD ahead (default 30 days), otherwise
+        400 INVALID_ARGUMENT: one held repo pauses content deletion for the
+        whole deployment, so a hold cannot be open-ended. Used for a migration rollback
+        window and while a wrong retention rule is fixed (6.13, D42). Holding
+        a held repo replaces `until` and `reason`. The reply comes once no
+        prune or reclaim transaction is in flight: after it, no version of
+        the repo is pruned until the hold ends.
+
+        Side effect on the whole deployment: while any repo is on hold, no
+        object is deleted for any repo (`reclaim_held` is true in every
+        repo's status). Deletion is only postponed; nothing is lost, and it
+        resumes once no repo is on hold.
+
+        The key's paths must cover the whole repo root `/<repo>/`
+        (PATH_FORBIDDEN otherwise), as for POST /exports.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RetentionHoldRequest' }
+      responses:
+        '200':
+          description: Held; the state after the hold.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/admin/retention:release:
+    post:
+      tags: [admin]
+      operationId: releaseRetention
+      summary: End a repo's retention hold (hum retention release)
+      description: |
+        Clears the hold; pruning resumes on the next round, and so does
+        deleting objects once no other repo is on hold. Releasing a repo
+        with no hold succeeds and changes nothing. The key's paths must cover
+        the whole repo root `/<repo>/` (PATH_FORBIDDEN otherwise), as for
+        POST /exports.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RetentionReleaseRequest' }
+      responses:
+        '200':
+          description: Released; the state after the release.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /api/v1/events:
     get:
       tags: [events]
       operationId: listEvents
       summary: Pull events after a cursor (long poll)
       description: |
-        Events with id greater than `after`, oldest first, filtered by the
-        key's paths. `wait` > 0 holds the request until an event arrives or
-        the wait expires.
+        Events with id greater than `after`, oldest first, filtered by what the
+        key may read now (paths, level, agent condition; D38). `wait` > 0
+        holds the request until an event arrives or the wait expires.
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
@@ -1591,7 +2073,10 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     Forbidden:
-      description: 'PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED. details: PathForbiddenDetails.'
+      description: |
+        PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED. details:
+        PathForbiddenDetails; `need_level` and `path_level` only when a level
+        without `conceal` was the reason (v0.2).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -1608,7 +2093,10 @@ components:
               request_id: req_01JFR3ZC0D1E2F3G4H5J6K7M8N
               retryable: false
     NotFound:
-      description: NOT_FOUND (path, version, draft, changeset, key, job, repo).
+      description: |
+        NOT_FOUND (path, version, draft, changeset, key, job, repo). Also a
+        path, draft or repo on a concealed level the key may not read
+        (v0.2); then the reply is the same as for one that does not exist.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -1681,7 +2169,11 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     Gone:
-      description: 'VERSION_PRUNED (from v0.2): the version was reclaimed by retention. details: VersionPrunedDetails.'
+      description: |
+        VERSION_PRUNED: the version was reclaimed by retention (8.6).
+        details: VersionPrunedDetails. Content of a closed draft's revision
+        has no pruned range: details then carry only `path` and `version`,
+        and `next` points to `hum draft show <draft>` / `hum log <path>` (D42).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -1783,8 +2275,14 @@ components:
       type: string
       description: |
         `main`, `main@N`, `legacy/<repo>`, `legacy/<repo>@N`, `draft/d_...`,
-        `draft/d_...@rN`, `git:<7-40 hex>`. `main-green`, tags and release
-        lines are rejected in v0.1 (INVALID_ARGUMENT).
+        `draft/d_...@rN`, `git:<7-40 hex>`. From v0.2 also
+        `main-green/<repo>`: the main version that repo's green line points
+        at (it moves; NOT_FOUND before its first move, never a fallback to
+        main; D44). Plain `main-green` means the green line of the repo the
+        request's path lies in, so only calls that carry a path accept it
+        (INVALID_ARGUMENT elsewhere, and when the paths span repos);
+        `main-green/<repo>` with a path outside that repo is INVALID_ARGUMENT.
+        Tags and release lines are rejected (INVALID_ARGUMENT).
       examples: [main, 'main@1236', 'draft/d_01JFR2K9Q8AB3CD4EF5GH6JK7M@r3', 'git:4b1d2c3']
     LineSpec:
       type: string
@@ -1809,6 +2307,11 @@ components:
     Labels:
       type: object
       additionalProperties: { type: string }
+    Level:
+      type: integer
+      minimum: 0
+      maximum: 32767
+      description: Confidentiality level id (13.4); larger is stricter. Names come from GET /levels.
     Cursor:
       type: [string, 'null']
       description: Opaque; null when there is no next page.
@@ -1841,7 +2344,7 @@ components:
     Op:
       type: string
       enum: [read, write, merge, admin, issue, review, attest, act_for]
-      description: v0.1 enforces read, write, merge, admin, issue; the rest are reserved.
+      description: v0.1 enforces read, write, merge, admin, issue; v0.2 adds attest (D44); the rest are reserved.
     KeyKind:
       type: string
       enum: [person, service, session, build]
@@ -1853,7 +2356,11 @@ components:
       enum: [main, release, legacy]
     EventType:
       type: string
-      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed]
+      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned, attestation.added, ref.green_advanced]
+      description: '`retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43), `attestation.added` and `ref.green_advanced` (D44) are sent from v0.2.'
+    ReclassifyState:
+      type: string
+      enum: [pending, running, done, superseded, failed]
     JobState:
       type: string
       enum: [queued, running, succeeded, failed]
@@ -1870,7 +2377,7 @@ components:
         TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, HASH_MISMATCH, NOT_TEXT,
         OUT_OF_DRAFT_SCOPE, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE,
         SECRET_NOT_REPLAYABLE (409, D40).
-        Defined now, first sent in v0.2: VERSION_PRUNED (410).
+        VERSION_PRUNED (410, sent from v0.2).
         Reserved: REVIEW_REQUIRED, CHECKS_REQUIRED, SECRET_BLOCKED, PURGED,
         MOUNT_READ_ONLY, SESSION_PAUSED, CHILD_DRAFTS_OPEN, USE_FOLD.
 
@@ -1896,7 +2403,7 @@ components:
             OUT_OF_DRAFT_SCOPE -> ScopeDetails; DRAFT_CLOSED -> DraftClosedDetails;
             REF_MOVED -> RefMovedDetails; MERGE_CONFLICT -> ConflictDetails;
             VERSION_PRUNED -> VersionPrunedDetails; INVALID_ARGUMENT on a
-            broken .hum/merge.yaml -> ConfigInvalidDetails; HASH_MISMATCH ->
+            broken .hum/merge.yaml or .hum/policy.yaml -> ConfigInvalidDetails; HASH_MISMATCH ->
             HashMismatchDetails; CASE_COLLISION / FILE_DIR_CONFLICT while
             writing into a draft -> CollisionDetails (at merge time they come
             inside ConflictDetails); STACK_NOT_READY -> StackDetails;
@@ -1949,6 +2456,15 @@ components:
         key_id: { $ref: '#/components/schemas/KeyId' }
         key_paths: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
         key_ops: { type: array, items: { $ref: '#/components/schemas/Op' } }
+        need_level:
+          allOf: [{ $ref: '#/components/schemas/Level' }]
+          description: |
+            v0.2: the `max_level` the key would need. Set only when a level
+            without `conceal` was the reason: for reads and writes the level
+            of `path`; when issuing a key, the `max_level` asked for.
+        path_level:
+          allOf: [{ $ref: '#/components/schemas/Level' }]
+          description: v0.2, reads and writes only, same condition as `need_level`; the current level of `path`.
     InvalidPathDetails:
       type: object
       properties:
@@ -2037,12 +2553,16 @@ components:
         keep_days: { type: [integer, 'null'] }
     VersionPrunedDetails:
       type: object
-      required: [path, version, pruned, oldest_kept]
+      description: |
+        Reads on `main` carry `pruned`, `oldest_kept` and `rule`. Content read
+        through a closed draft's revision or a draft diff has no pruned range:
+        only `path` and `version` are sent (D42).
+      required: [path, version]
       properties:
         path: { $ref: '#/components/schemas/Path' }
         version: { type: string }
         pruned: { $ref: '#/components/schemas/PrunedRange' }
-        oldest_kept: { type: string, description: 'Oldest version still readable for this path.' }
+        oldest_kept: { type: string, description: 'Oldest version still readable for this path on main; the same value as GET /retention `oldest_kept`.' }
         rule: { $ref: '#/components/schemas/RetentionRuleRef' }
     SecretNotReplayableDetails:
       type: object
@@ -2057,14 +2577,34 @@ components:
         webhook_id: { type: string, pattern: '^wh_[0-9A-HJKMNP-TV-Z]{26}$' }
     ConfigInvalidDetails:
       type: object
+      description: |
+        Details of 400 INVALID_ARGUMENT when a config is wrong: a
+        `.hum/merge.yaml` in a draft being merged, a `.hum/policy.yaml` in a
+        draft being merged (v0.2), or the deployment's level config (v0.2).
+        `file` is the path of the broken file; it is empty when the error is
+        in the deployment's level config.
       required: [file, line, reason]
       properties:
-        file: { type: string, examples: ['/kb/.hum/merge.yaml'] }
+        file: { type: string, examples: ['/kb/.hum/merge.yaml', '/kb/.hum/policy.yaml', ''] }
         line: { type: integer }
-        field: { type: string, examples: ['retention[1].keep_versions'] }
+        field: { type: string, examples: ['retention[1].keep_versions', 'rules[0].classification', 'default'] }
         reason:
           type: string
-          enum: [missing_keep, below_minimum, bad_pattern, unknown_field, bad_value, syntax]
+          enum: [missing_keep, below_minimum, bad_pattern, unknown_field, bad_value, syntax, unknown_level, below_parent_level, missing_labels]
+          description: |
+            The last three are for .hum/policy.yaml (v0.2): a level name not in
+            the deployment config, a prefix with a lower level than its
+            parent, `agent_read: labels` without `agent_read_labels`.
+
+            From v0.2 `bad_value` is also used for a policy whose repo name
+            is invalid, two policies for the same repo, a rule prefix that is
+            not canonical or does not end with `/`, a prefix outside the
+            repo, the same prefix twice in one policy, and an `agent_read`
+            value that is not recognized.
+
+            From v0.2 `unknown_level` is also used when the deployment's
+            level config names a default level that is not one of its
+            levels; then `file` is empty and `field` is `default`.
 
     # ---------- shared objects ----------
     Health:
@@ -2155,7 +2695,10 @@ components:
           items: { $ref: '#/components/schemas/TreeEntry' }
         pruned:
           type: boolean
-          description: The file existed at this version but its content was reclaimed; no blob or size (from v0.2).
+          description: The file existed at this version but its content was reclaimed; no blob or size.
+        level:
+          allOf: [{ $ref: '#/components/schemas/Level' }]
+          description: Current level of the file or directory (v0.2).
     TreeResponse:
       type: object
       required: [ref, seq, path, entries, next_cursor]
@@ -2187,8 +2730,11 @@ components:
         truncated: { type: boolean, description: 'A requested range ran past the end of the file.' }
         error:
           type: string
-          description: 'Batch reads only: `VERSION_PRUNED` when this version was reclaimed (from v0.2). `exists` stays true.'
+          description: 'Batch reads only: `VERSION_PRUNED` when this version was reclaimed. `exists` stays true.'
         pruned: { $ref: '#/components/schemas/VersionPrunedDetails' }
+        level:
+          allOf: [{ $ref: '#/components/schemas/Level' }]
+          description: Current level of the path, when `exists` (v0.2).
     FileResponse:
       allOf:
         - $ref: '#/components/schemas/FileResult'
@@ -2242,8 +2788,11 @@ components:
             format=unified, text files only: `diff -u` style with 3 lines of
             context, headers `--- a<path>` / `+++ b<path>` (`/dev/null` for an
             added or deleted side) and `\ No newline at end of file` after a
-            last line without one. Left out for binary files, files over 1 MB,
-            pruned sides and mode-only changes.
+            last line without one. Left out for binary files, text that isn't
+            valid UTF-8, files over 1 MB, pruned sides and mode-only changes,
+            and for entries past 8 MiB of unified text in one response.
+            `format=unified` reads both sides from the object store, so it
+            can answer UNAVAILABLE when `format=files` would not.
         pruned: { type: boolean, description: 'One side''s content was reclaimed; no line diff (from v0.2).' }
     DiffResponse:
       type: object
@@ -2287,12 +2836,23 @@ components:
           description: git commit ids mapped to this changeset (import or export).
           items: { $ref: '#/components/schemas/GitSha' }
         created_at: { $ref: '#/components/schemas/Timestamp' }
+    HiddenChangeset:
+      type: object
+      description: |
+        A changeset none of whose files the key can read (13.4, v0.2). Only
+        says that main@N exists; no message, author, files or hashes.
+      required: [hidden, ref, seq, created_at]
+      properties:
+        hidden: { type: boolean, const: true }
+        ref: { type: string }
+        seq: { type: integer, format: int64 }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
     HistoryEntry:
       type: object
       required: [kind, ref]
       description: |
         `kind: change` entries carry seq, op, blobs, message, by, created_at.
-        `kind: pruned` (from v0.2) folds consecutive reclaimed versions and
+        `kind: pruned` folds consecutive reclaimed versions and
         carries `pruned` only; pass `expand=true` to list them one by one.
       properties:
         kind: { type: string, enum: [change, pruned] }
@@ -2635,6 +3195,9 @@ components:
       properties:
         name: { $ref: '#/components/schemas/RepoName' }
         export_remote: { type: string, description: 'git remote for exports, e.g. git@github.com:airingursb/hum.git' }
+        export_max_level:
+          allOf: [{ $ref: '#/components/schemas/Level' }]
+          description: Highest level a git export of this repo may contain (v0.2). Omitted = deployment default.
     Repo:
       type: object
       required: [name, prefix, mode, created_at]
@@ -2649,6 +3212,9 @@ components:
         cutover_seq: { type: [integer, 'null'] }
         last_exported_seq: { type: [integer, 'null'] }
         last_exported_sha: { oneOf: [{ $ref: '#/components/schemas/GitSha' }, { type: 'null' }] }
+        export_max_level:
+          oneOf: [{ $ref: '#/components/schemas/Level' }, { type: 'null' }]
+          description: null = deployment default (v0.2).
         created_at: { $ref: '#/components/schemas/Timestamp' }
     RepoList:
       type: object
@@ -2677,7 +3243,12 @@ components:
         agent_runtime: { type: string }
         agent_model: { type: string }
         ticket: { type: string }
-        labels: { $ref: '#/components/schemas/Labels' }
+        labels:
+          allOf: [{ $ref: '#/components/schemas/Labels' }]
+          description: Omitted = the caller's labels; `{}` = none. Must be a subset of the caller's unless the caller has admin (D43).
+        max_level:
+          allOf: [{ $ref: '#/components/schemas/Level' }]
+          description: v0.2. Omitted = min(caller's max_level, key_default). See the operation description for the admin exception.
     Key:
       type: object
       required: [key_id, kind, principal, paths, ops, created_at]
@@ -2698,6 +3269,9 @@ components:
         agent_model: { type: [string, 'null'] }
         ticket: { type: [string, 'null'] }
         labels: { $ref: '#/components/schemas/Labels' }
+        max_level:
+          allOf: [{ $ref: '#/components/schemas/Level' }]
+          description: Highest level the key may read or write (v0.2). Keys from before v0.2 have 1.
         expires_at: { type: [string, 'null'], format: date-time }
         revoked_at: { type: [string, 'null'], format: date-time }
         revoked_reason: { type: [string, 'null'] }
@@ -2832,6 +3406,107 @@ components:
                 action: { type: string }
                 problem: { type: string, enum: [content_changed, chain_broken, gap, head_mismatch] }
 
+    # ---------- verification evidence and the green line (v0.2, D44) ----------
+    AttestStatus:
+      type: string
+      enum: [pass, fail, error, skipped]
+      description: '`error`: the check itself did not run to a result.'
+    AttestSubject:
+      type: string
+      enum: [draft_rev, ref_seq, merge_view]
+      description: '`merge_view` (a revision merged onto main@N, 14.8) is reserved; v0.2 produces draft_rev and ref_seq.'
+    ViewHash:
+      type: string
+      pattern: '^sha256:[0-9a-f]{64}$'
+      description: |
+        sha256 of the checked content under `watch` (14.6, D44): for every
+        file, its absolute path in UTF-8, one 0x00 byte and its 32-byte
+        content hash, concatenated in byte order of the paths. A mismatch is
+        INVALID_ARGUMENT with `field: view_hash`.
+    AttestDraftRequest:
+      type: object
+      required: [rev, check, status, watch]
+      properties:
+        rev: { type: integer, minimum: 1, description: 'Revision the check ran on.' }
+        check: { type: string, minLength: 1, maxLength: 100, examples: ['ci:unit'] }
+        status: { $ref: '#/components/schemas/AttestStatus' }
+        watch:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: '#/components/schemas/PathOrPrefix' }
+          description: Paths and prefixes the check depends on.
+        view_hash: { $ref: '#/components/schemas/ViewHash' }
+        url: { type: string, format: uri, maxLength: 2048 }
+        summary: { type: string, maxLength: 200 }
+    AttestVersionRequest:
+      type: object
+      required: [version, check, status, watch]
+      properties:
+        version: { type: string, pattern: '^main@[0-9]+$', examples: ['main@1236'] }
+        check: { type: string, minLength: 1, maxLength: 100, examples: ['ci:unit'] }
+        status: { $ref: '#/components/schemas/AttestStatus' }
+        watch:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: '#/components/schemas/PathOrPrefix' }
+        view_hash: { $ref: '#/components/schemas/ViewHash' }
+        url: { type: string, format: uri, maxLength: 2048 }
+        summary: { type: string, maxLength: 200 }
+    Attestation:
+      type: object
+      required: [attestation_id, subject, repo, ref, base_seq, check, status, watch, reporter, key_id, self_reported, current, created_at]
+      properties:
+        attestation_id: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' }
+        subject: { $ref: '#/components/schemas/AttestSubject' }
+        repo: { $ref: '#/components/schemas/RepoName' }
+        draft_id: { oneOf: [{ $ref: '#/components/schemas/DraftId' }, { type: 'null' }] }
+        rev: { type: [integer, 'null'] }
+        ref: { type: string, examples: [main] }
+        base_seq: { type: integer, format: int64, description: 'draft_rev: base of that revision; ref_seq: the checked version.' }
+        check: { type: string }
+        status: { $ref: '#/components/schemas/AttestStatus' }
+        watch: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        view_hash: { oneOf: [{ $ref: '#/components/schemas/ViewHash' }, { type: 'null' }] }
+        reporter: { $ref: '#/components/schemas/Principal' }
+        key_id: { $ref: '#/components/schemas/KeyId' }
+        self_reported: { type: boolean, description: 'Set from the key kind: person and session keys true, service and build keys false.' }
+        url: { type: [string, 'null'] }
+        summary: { type: [string, 'null'] }
+        current:
+          type: boolean
+          description: |
+            Computed when read: the evidence still counts. For a draft, `rev`
+            is the draft's current revision and the draft is not closed.
+            Always true for `ref_seq`.
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    AttestationList:
+      type: object
+      required: [attestations]
+      properties:
+        attestations: { type: array, items: { $ref: '#/components/schemas/Attestation' } }
+    Pointer:
+      type: object
+      required: [repo, name, kind, ref, seq, moved_by, attestations, moved_at]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
+        name: { type: string, examples: [main-green] }
+        kind: { type: string, enum: [green, tag], description: 'v0.2 produces green; tag is reserved.' }
+        ref: { type: string, examples: [main] }
+        seq: { type: integer, format: int64 }
+        moved_by: { $ref: '#/components/schemas/Principal' }
+        attestations:
+          type: array
+          items: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' }
+          description: Evidence the last move relied on, one per required check.
+        moved_at: { $ref: '#/components/schemas/Timestamp' }
+    PointerList:
+      type: object
+      required: [pointers]
+      properties:
+        pointers: { type: array, items: { $ref: '#/components/schemas/Pointer' } }
+
     # ---------- events ----------
     EventActor:
       type: object
@@ -2892,6 +3567,72 @@ components:
         to: { $ref: '#/components/schemas/DraftState' }
         merged_seq: { type: [integer, 'null'] }
         unchanged: { type: boolean, description: 'Merged without a new version (7.14).' }
+    RetentionPrunedData:
+      type: object
+      description: |
+        One prune batch of one repo (6.13, D42). No contents. Caches drop
+        their old versions of the listed paths. Filtering by the key's paths
+        (D38) removes the `files` entries the key cannot read; the counts
+        and the seq range stay those of the whole batch.
+      required: [repo, rule_set_seq, path_count, version_count, bytes, from_seq, to_seq, files, files_truncated]
+      properties:
+        repo: { $ref: '#/components/schemas/DirPath' }
+        rule_set_seq: { type: integer, format: int64, description: 'main seq of the rule set that set the limits (the one at the head of main).' }
+        path_count: { type: integer, description: 'Paths with pruned versions in the whole batch.' }
+        version_count: { type: integer, description: 'Versions pruned in the whole batch.' }
+        bytes: { type: integer, format: int64, description: 'Size of the pruned versions'' content; it is deleted after the grace period.' }
+        from_seq: { type: integer, format: int64, description: 'Smallest main seq of the pruned versions.' }
+        to_seq: { type: integer, format: int64, description: 'Largest end seq of the pruned versions (exclusive).' }
+        files: { type: array, items: { $ref: '#/components/schemas/Path' }, description: 'Pruned paths, sorted; at most 200.' }
+        files_truncated: { type: boolean, description: 'The batch pruned more than 200 paths; `files` holds the first 200.' }
+    PolicyChangedData:
+      type: object
+      description: |
+        v0.2. A merge changed a compiled .hum/policy.yaml. Filtered like every
+        event (D38): `changed_prefixes` lists only prefixes the receiving key
+        may read now, and the event is not sent when it may read none.
+      required: [repo, source_seq, changed_prefixes]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
+        source_seq: { type: integer, format: int64, description: 'main seq of the merge.' }
+        changed_prefixes: { type: array, items: { $ref: '#/components/schemas/DirPath' } }
+    ReclassifyDoneData:
+      type: object
+      description: v0.2. A backfill job after a level change finished. Sent only to keys that may read `prefix` (D38).
+      required: [job_id, prefix, to]
+      properties:
+        job_id: { type: string, pattern: '^j_[0-9A-HJKMNP-TV-Z]{26}$' }
+        prefix: { $ref: '#/components/schemas/DirPath' }
+        to: { $ref: '#/components/schemas/Level' }
+    AttestationAddedData:
+      type: object
+      description: |
+        v0.2 (14.6, D44). One new attestations row. Sent only to keys that
+        may read every `watch` entry (D38).
+      required: [attestation_id, subject, repo, ref, base_seq, check, status, self_reported, watch]
+      properties:
+        attestation_id: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' }
+        subject: { $ref: '#/components/schemas/AttestSubject' }
+        repo: { $ref: '#/components/schemas/RepoName' }
+        draft: { type: [object, 'null'], properties: { id: { type: string }, rev: { type: integer } } }
+        ref: { type: string }
+        base_seq: { type: integer, format: int64 }
+        check: { type: string }
+        status: { $ref: '#/components/schemas/AttestStatus' }
+        self_reported: { type: boolean }
+        url: { type: [string, 'null'] }
+        watch: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+    RefGreenAdvancedData:
+      type: object
+      description: v0.2 (7.10, 14.7, D44). The green-advance job moved one repo's main-green. Its prefix is `/<repo>/`, so by D38 a key that can read any path in the repo gets it.
+      required: [repo, pointer, ref, from_seq, to_seq, attestations]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
+        pointer: { type: string, examples: [main-green] }
+        ref: { type: string, examples: [main] }
+        from_seq: { type: integer, format: int64, description: '0 on the first move.' }
+        to_seq: { type: integer, format: int64 }
+        attestations: { type: array, items: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' } }
     Event:
       type: object
       description: Same envelope for webhooks and GET /events (15.3). No file contents, no secrets.
@@ -2909,6 +3650,11 @@ components:
             - $ref: '#/components/schemas/DraftCreatedData'
             - $ref: '#/components/schemas/DraftRevisedData'
             - $ref: '#/components/schemas/DraftStateChangedData'
+            - $ref: '#/components/schemas/RetentionPrunedData'
+            - $ref: '#/components/schemas/PolicyChangedData'
+            - $ref: '#/components/schemas/ReclassifyDoneData'
+            - $ref: '#/components/schemas/AttestationAddedData'
+            - $ref: '#/components/schemas/RefGreenAdvancedData'
     EventList:
       type: object
       required: [events, next_after]
@@ -2972,6 +3718,86 @@ components:
         repo: { $ref: '#/components/schemas/DirPath' }
         rule: { $ref: '#/components/schemas/RetentionRule' }
         rule_set_seq: { type: integer, format: int64, description: 'main seq from which this rule set applies.' }
+        oldest_kept: { type: string, description: 'Oldest version still readable on main: the smallest start seq of the path''s kept versions.' }
+        pruned_ranges: { type: integer, description: 'Pruned ranges of the path.' }
+        pruned_changes: { type: integer, format: int64, description: 'Versions of the path pruned, summed over its ranges.' }
+    RetentionStatus:
+      type: object
+      description: |
+        Prune job state of one repo (GET /admin/retention, D42). The queue
+        and pruned counts are this repo's; `reclaim_pending`,
+        `reclaim_pending_bytes` and `reclaimed` are for all repos together,
+        because a content blob records no repo and may be shared by several.
+      required: [repo, enabled, reclaim_held, last_seq, queue_due, queue_total, pruned_ranges, pruned_changes, reclaim_pending, reclaim_pending_bytes, reclaimed]
+      properties:
+        repo: { $ref: '#/components/schemas/DirPath' }
+        enabled: { type: boolean, description: 'The prune job is on for this deployment (`HUM_RETENTION=on`; off by default). When false nothing is pruned or deleted; the counts show what would be.' }
+        hold_until: { type: [string, 'null'], format: date-time, description: 'End of the hold; null when the repo is not on hold now.' }
+        hold_reason: { type: [string, 'null'] }
+        reclaim_held: { type: boolean, description: 'Deleting content is paused for every repo because some repo (this or another) is on hold; pruning of repos not on hold goes on.' }
+        last_seq: { type: integer, format: int64, description: 'Last main seq of this repo the job has queued paths from.' }
+        queue_due: { type: integer, format: int64, description: 'Paths of this repo due for pruning now.' }
+        queue_total: { type: integer, format: int64, description: 'Paths of this repo queued, due now or later.' }
+        pruned_ranges: { type: integer, format: int64, description: 'Pruned ranges of this repo.' }
+        pruned_changes: { type: integer, format: int64, description: 'Versions of this repo pruned so far.' }
+        reclaim_pending: { type: integer, format: int64, description: 'All repos together: contents pruned that wait for the grace period before deletion. Same value in every repo''s status.' }
+        reclaim_pending_bytes: { type: integer, format: int64, description: 'All repos together: size of the contents counted in `reclaim_pending`.' }
+        reclaimed: { type: integer, format: int64, description: 'All repos together: pruned contents already deleted.' }
+    RetentionHoldRequest:
+      type: object
+      required: [repo, until]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
+        until: { $ref: '#/components/schemas/Timestamp', description: 'Must be later than now.' }
+        reason: { type: string, maxLength: 500 }
+    RetentionReleaseRequest:
+      type: object
+      required: [repo]
+      properties:
+        repo: { $ref: '#/components/schemas/RepoName' }
         oldest_kept: { type: string, description: 'Oldest version still readable.' }
         pruned_ranges: { type: integer, description: 'Always 0 in v0.1.' }
         pruned_changes: { type: integer, format: int64, description: 'Always 0 in v0.1.' }
+
+    # ---------- confidentiality levels (13.4, v0.2) ----------
+    LevelDef:
+      type: object
+      required: [id, name, conceal]
+      properties:
+        id: { $ref: '#/components/schemas/Level' }
+        name: { type: string, examples: [public, internal, restricted] }
+        conceal:
+          type: boolean
+          description: A key that may not read a path on this level gets "does not exist" instead of 403.
+    LevelList:
+      type: object
+      required: [levels, default, key_default]
+      properties:
+        levels: { type: array, items: { $ref: '#/components/schemas/LevelDef' } }
+        default:
+          allOf: [{ $ref: '#/components/schemas/Level' }]
+          description: Level of a path no policy names.
+        key_default:
+          allOf: [{ $ref: '#/components/schemas/Level' }]
+          description: max_level of a new key that does not ask for one (capped by the issuer's).
+    ReclassifyJob:
+      type: object
+      required: [job_id, prefix, from, to, source_seq, state, copied, skipped, created_at]
+      properties:
+        job_id: { type: string, pattern: '^j_[0-9A-HJKMNP-TV-Z]{26}$' }
+        prefix: { $ref: '#/components/schemas/DirPath' }
+        from: { $ref: '#/components/schemas/Level' }
+        to: { $ref: '#/components/schemas/Level' }
+        source_seq: { type: integer, format: int64, description: 'main seq of the policy change.' }
+        state: { $ref: '#/components/schemas/ReclassifyState' }
+        copied: { type: integer, format: int64 }
+        skipped: { type: integer, format: int64, description: 'Already at the new level, reclaimed or purged.' }
+        last_error: { type: [string, 'null'] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        finished_at: { type: [string, 'null'], format: date-time }
+    ReclassifyList:
+      type: object
+      required: [jobs, next_cursor]
+      properties:
+        jobs: { type: array, items: { $ref: '#/components/schemas/ReclassifyJob' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }

@@ -45,6 +45,7 @@ func (k *KeyCaller) Caller(ctx context.Context, keyID string) (core.Caller, erro
 		ops                             []string
 		session, runtime, model, ticket *string
 		labels                          *string
+		maxLevel                        int16
 		bad                             bool
 	)
 	err := k.pool.QueryRow(ctx, `
@@ -55,12 +56,12 @@ func (k *KeyCaller) Caller(ctx context.Context, keyID string) (core.Caller, erro
 		      FROM access_keys p JOIN chain c ON p.key_id = c.parent_key_id
 		     WHERE c.depth < 64)
 		SELECT k.key_id, k.principal, k.author_name, k.author_email, k.kind, k.paths, k.ops,
-		       k.agent_session, k.agent_runtime, k.agent_model, k.ticket, k.labels::text, k.expires_at,
+		       k.agent_session, k.agent_runtime, k.agent_model, k.ticket, k.labels::text, k.expires_at, k.max_level,
 		       (SELECT coalesce(bool_or(revoked_at IS NOT NULL OR
 		                (expires_at IS NOT NULL AND expires_at <= coalesce($2::timestamptz, now()))), false) FROM chain)
 		FROM access_keys k WHERE k.key_id = $1`, keyID, k.o.at()).Scan(
 		&c.KeyID, &c.Principal, &c.AuthorName, &c.AuthorEmail, &kind, &c.Paths, &ops,
-		&session, &runtime, &model, &ticket, &labels, &c.ExpiresAt, &bad)
+		&session, &runtime, &model, &ticket, &labels, &c.ExpiresAt, &maxLevel, &bad)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return core.Caller{}, &core.Error{Code: apierr.Unauthenticated, Message: "unknown access key " + keyID}
 	}
@@ -71,6 +72,7 @@ func (k *KeyCaller) Caller(ctx context.Context, keyID string) (core.Caller, erro
 		return core.Caller{}, &core.Error{Code: apierr.KeyExpired, Message: "key " + keyID + " (or the key that issued it) is revoked or expired"}
 	}
 	c.Kind = core.KeyKind(kind)
+	c.MaxLevel = core.Level(maxLevel)
 	switch c.Kind {
 	case core.KeySession:
 		c.ActorKind = core.ActorAgent

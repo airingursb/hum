@@ -116,7 +116,20 @@ func featureOff(name string) error {
 
 // eventTypes are the EventType values of api/openapi.yaml.
 var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConflict, core.EventDraftCreated,
-	core.EventDraftRevised, core.EventDraftStateChanged}
+	core.EventDraftRevised, core.EventDraftStateChanged, core.EventRetentionPruned,
+	core.EventPolicyChanged, core.EventReclassifyDone, core.EventAttestationAdded, core.EventRefGreenAdvanced}
+
+// attestationsOff, attestationsWriteOff and greenLineOff answer the
+// verification evidence and pointer routes until their handlers land (D44).
+func (rc *reqCtx) attestationsOff() (int, any, error) {
+	return 0, nil, featureOff("verification evidence")
+}
+
+func (rc *reqCtx) attestationsWriteOff() (writeOp, error) {
+	return writeOp{}, featureOff("verification evidence")
+}
+
+func (rc *reqCtx) greenLineOff() (int, any, error) { return 0, nil, featureOff("green line") }
 
 func parseEventTypes(field string, in []string) ([]core.EventType, error) {
 	out := make([]core.EventType, 0, len(in))

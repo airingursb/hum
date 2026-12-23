@@ -3,6 +3,7 @@ package pgcore
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"regexp"
 	"slices"
 	"strconv"
@@ -16,12 +17,53 @@ import (
 
 const mainRefID int16 = 1
 
-// fileState is one file in a view; exists=false means absent.
+// fileState is one file in a view. A file has one of three states (8.6,
+// G4): present (exists), pruned (pruned != nil: the version is inside a
+// pruned_ranges row, so the file existed but its interval row was removed by
+// retention), or absent (neither). A pruned file has exists = false, so code
+// that only knows two states treats it as absent; every caller of lineStates
+// either handles pruned or treats it as an invariant break (failIfPruned).
 type fileState struct {
 	exists bool
 	blob   core.Hash
 	mode   core.Mode
 	size   int64
+	pruned *prunedRow
+}
+
+// prunedRow is the pruned_ranges row covering a version, plus the hash and
+// mode the file had at that version, taken from the last changeset_files row
+// at or before it (changesets are never pruned, 8.6). blob is nil only if
+// that row is missing, which the prune job never leaves behind.
+type prunedRow struct {
+	from, to   int64
+	changes    int
+	firstAt    time.Time
+	lastAt     time.Time
+	ruleSetSeq int64
+	blob       *core.Hash
+	mode       core.Mode
+}
+
+// asOf is the state a diff compares: a pruned file counts as present with
+// the hash it had at that version.
+func (f fileState) asOf() fileState {
+	if f.pruned != nil && f.pruned.blob != nil {
+		return fileState{exists: true, blob: *f.pruned.blob, mode: f.pruned.mode, pruned: f.pruned}
+	}
+	return f
+}
+
+// failIfPruned is for callers that only read versions the prune job keeps:
+// the head of a line, and the base of an open draft (6.13 step 2). A pruned
+// state there means the job removed a protected version.
+func failIfPruned(states map[int64]fileState, where string) error {
+	for id, st := range states {
+		if st.pruned != nil {
+			return internal(fmt.Errorf("path %d is pruned at a protected version (%s)", id, where), "read file versions")
+		}
+	}
+	return nil
 }
 
 func (f fileState) blobPtr() *core.Hash {
@@ -145,45 +187,98 @@ func (s *Service) draftPaths(ctx context.Context, tx q, id string) ([]string, er
 // parent's principal, so the principal alone would let a narrower key see
 // or act on the same person's drafts outside its paths.
 func (s *Service) ownsDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
+	ok, _, err := s.ownsDraftFiles(ctx, tx, c, d)
+	return ok, err
+}
+
+// ownsDraftFiles is ownsDraft that also returns the draft's paths when it
+// read them (never nil then), else nil.
+func (s *Service) ownsDraftFiles(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, []string, error) {
 	if c.Principal != d.owner {
-		return false, nil
+		return false, nil, nil
 	}
 	if c.Kind == core.KeySession && d.session != c.AgentSession {
-		return false, nil
+		return false, nil, nil
 	}
 	if auth.Covers(c.Paths, "/") {
-		return true, nil
+		return true, nil, nil
 	}
 	files, err := s.draftPaths(ctx, tx, d.id)
 	if err != nil {
-		return false, err
+		return false, nil, err
+	}
+	if files == nil {
+		files = []string{}
 	}
 	for _, p := range append(slices.Clone(d.scope), files...) {
 		if !auth.Covers(c.Paths, p) {
+			return false, files, nil
+		}
+	}
+	return true, files, nil
+}
+
+// canSeeDraft: the owner (ownsDraft), or a key with merge on every path of
+// the draft (declared scope and changed files), or an admin; and in every
+// case the caller may read every one of those paths by level and agent
+// condition under the current policy (D43, 4.5 of #118). A draft that fails
+// the level check is "not found" like any other draft the caller cannot
+// see: its title and scope would tell where restricted work goes on. Admin
+// does not raise the level (Q4).
+func (s *Service) canSeeDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
+	return s.canSeeDraftAuth(ctx, tx, c, d, nil)
+}
+
+// canSeeDraftAuth is canSeeDraft deciding levels under ra when it is not
+// nil, so a caller that already holds the policy (merge) does not read
+// policy_head again; with nil it loads ra only once the paths pass.
+func (s *Service) canSeeDraftAuth(ctx context.Context, tx q, c core.Caller, d draftRow, ra *readAuth) (bool, error) {
+	ok, files, err := s.canSeeDraftPaths(ctx, tx, c, d)
+	if err != nil || !ok {
+		return false, err
+	}
+	if ra == nil {
+		a, err := s.readAuthOn(ctx, tx, c)
+		if err != nil {
+			return false, err
+		}
+		ra = &a
+	}
+	if files == nil {
+		if files, err = s.draftPaths(ctx, tx, d.id); err != nil {
+			return false, err
+		}
+	}
+	for _, p := range append(slices.Clone(d.scope), files...) {
+		if !ra.levelOnly(p) {
 			return false, nil
 		}
 	}
 	return true, nil
 }
 
-// canSeeDraft: the owner (ownsDraft), or a key with merge on every path of
-// the draft (declared scope and changed files), or an admin.
-func (s *Service) canSeeDraft(ctx context.Context, tx q, c core.Caller, d draftRow) (bool, error) {
+// canSeeDraftPaths is canSeeDraft before levels: ops and key paths only.
+// files is the draft's paths when it had to read them, else nil.
+func (s *Service) canSeeDraftPaths(ctx context.Context, tx q, c core.Caller, d draftRow) (ok bool, files []string, err error) {
 	if hasOp(c, core.OpAdmin) {
-		return true, nil
+		return true, nil, nil
 	}
-	if ok, err := s.ownsDraft(ctx, tx, c, d); err != nil || ok {
-		return ok, err
+	if ok, files, err = s.ownsDraftFiles(ctx, tx, c, d); err != nil || ok {
+		return ok, files, err
 	}
 	if !hasOp(c, core.OpMerge) {
-		return false, nil
+		return false, nil, nil
 	}
-	files, err := s.draftPaths(ctx, tx, d.id)
-	if err != nil {
-		return false, err
+	if files == nil {
+		if files, err = s.draftPaths(ctx, tx, d.id); err != nil {
+			return false, nil, err
+		}
+		if files == nil {
+			files = []string{} // read, and empty: no second read
+		}
 	}
 	all := append(slices.Clone(d.scope), files...)
-	return auth.CheckPaths(scopeOf(c), auth.OpMerge, all...) == nil, nil
+	return auth.CheckPaths(scopeOf(c), auth.OpMerge, all...) == nil, files, nil
 }
 
 func (s *Service) refByName(ctx context.Context, tx q, name string) (int16, core.RefInfo, error) {
@@ -299,6 +394,9 @@ func (s *Service) resolve(ctx context.Context, tx q, c core.Caller, spec string)
 			found = append(found, [2]int64{int64(r), seq})
 		}
 		rows.Close()
+		if err := rows.Err(); err != nil {
+			return rv, nil, internal(err, "resolve git sha")
+		}
 		if len(found) == 0 {
 			return rv, nil, cerrf(apierr.NotFound, "git commit %s is not known", prefix)
 		}
@@ -369,7 +467,58 @@ func lineStates(ctx context.Context, tx q, refID int16, seq int64, ids []int64) 
 		f.exists, f.blob, f.mode = true, mustHash(blob), core.Mode(mode)
 		out[id] = f
 	}
-	return out, internal(rows.Err(), "read file versions")
+	if err := rows.Err(); err != nil {
+		return nil, internal(err, "read file versions")
+	}
+	rows.Close()
+	var rest []int64
+	for _, id := range ids {
+		if _, ok := out[id]; !ok {
+			rest = append(rest, id)
+		}
+	}
+	if len(rest) == 0 {
+		return out, nil
+	}
+	pr, err := prunedAt(ctx, tx, refID, seq, rest)
+	if err != nil {
+		return nil, err
+	}
+	for id, r := range pr {
+		out[id] = fileState{pruned: r}
+	}
+	return out, nil
+}
+
+// prunedAt is the second lookup of 8.6: for files with no interval row at
+// refID@seq, the pruned_ranges row covering seq (a primary key range probe)
+// and the hash the file had then.
+func prunedAt(ctx context.Context, tx q, refID int16, seq int64, ids []int64) (map[int64]*prunedRow, error) {
+	out := map[int64]*prunedRow{}
+	rows, err := tx.Query(ctx, `SELECT pr.path_id, pr.from_seq, pr.to_seq, pr.change_count, pr.first_at, pr.last_at, pr.rule_set_seq, cf.new_blob, cf.new_mode
+	  FROM pruned_ranges pr
+	  LEFT JOIN LATERAL (SELECT f.new_blob, f.new_mode FROM changeset_files f
+	     WHERE f.path_id = pr.path_id AND f.ref_id = pr.ref_id AND f.seq <= $3 ORDER BY f.seq DESC LIMIT 1) cf ON true
+	 WHERE pr.ref_id = $1 AND pr.path_id = ANY($2) AND pr.from_seq <= $3 AND pr.to_seq > $3`, refID, ids, seq)
+	if err != nil {
+		return nil, internal(err, "read pruned ranges")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var r prunedRow
+		var blob []byte
+		var mode *int16
+		if err := rows.Scan(&id, &r.from, &r.to, &r.changes, &r.firstAt, &r.lastAt, &r.ruleSetSeq, &blob, &mode); err != nil {
+			return nil, internal(err, "scan pruned range")
+		}
+		r.firstAt, r.lastAt, r.blob = r.firstAt.UTC(), r.lastAt.UTC(), toHash(blob)
+		if mode != nil {
+			r.mode = core.Mode(*mode)
+		}
+		out[id] = &r
+	}
+	return out, internal(rows.Err(), "read pruned ranges")
 }
 
 // overlayRow is a draft's change to one path at some revision.

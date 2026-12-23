@@ -34,6 +34,8 @@ type Service interface {
 	Repos
 	Audit
 	Bridge
+	PolicyReader
+	Reclassifier
 }
 
 // Hash is a raw sha256 (32 bytes). The API renders it as "sha256:<64 hex>".
@@ -53,7 +55,7 @@ const (
 	OpAdmin  Op = "admin"   // repos, imports, exports, audit, webhooks
 	OpIssue  Op = "issue"   // issue and revoke keys narrower than one's own
 	OpReview Op = "review"  // reserved: section 14
-	OpAttest Op = "attest"  // reserved: 7.10
+	OpAttest Op = "attest"  // v0.2: report verification evidence (14.6, D44)
 	OpActFor Op = "act_for" // reserved: write on behalf of another principal
 )
 
@@ -98,6 +100,10 @@ type Caller struct {
 	Ticket       string
 	Labels       map[string]string
 	ExpiresAt    *time.Time
+
+	// MaxLevel is access_keys.max_level: the highest confidentiality level
+	// the key may read or write (13.4). OpAdmin does not raise it (D43).
+	MaxLevel Level
 }
 
 // Idempotency ties one write to the placeholder row that internal/api reserved

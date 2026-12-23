@@ -2,6 +2,7 @@ package gitbridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -17,7 +18,7 @@ import (
 type ImportRequest struct {
 	Repo      string // repo name, e.g. "hum"; must exist with no content on main
 	RemoteURL string // https URL or an absolute server path, plain or file:///abs/path (D22)
-	Branch    string // default: the remote's HEAD branch
+	Branch    string // default: the remote's HEAD branch; the one used is stored as repos.default_branch
 	// Resume continues after this commit of the first-parent chain (from
 	// bridge_jobs.progress.last_git_sha); nil starts from the root. Commits
 	// already in git_map are idempotent anyway (AppendImported).
@@ -91,6 +92,11 @@ func unixTime(sec int64) time.Time { return time.Unix(sec, 0).UTC() }
 // Import fetches the source repository into a temporary bare repo, appends
 // its first-parent history to legacy/<repo> one changeset per commit,
 // verifies every tree, then writes the import snapshot on main (12.2).
+// A history whose new commits (side commits included) add, change or delete
+// .hum/policy.yaml, or whose head has it, is refused with INVALID_ARGUMENT
+// before anything is written (scanPolicy). A session key, or a caller whose
+// max_level is below the highest level the repo's policy uses, is refused
+// before anything is fetched (refuseSession, checkCallerLevel).
 func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (ImportResult, error) {
 	var res ImportResult
 	req.RemoteURL = NormalizeRemote(req.RemoteURL)
@@ -102,6 +108,9 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 			return res, err
 		}
 	}
+	if err := refuseSession(c); err != nil {
+		return res, err
+	}
 	repo, err := findRepo(ctx, b.core, c, req.Repo)
 	if err != nil {
 		return res, err
@@ -109,6 +118,12 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 	// Checked again here, not only when the job was queued: the job runs as
 	// its key re-authenticated, whose paths may have changed since.
 	if err := requireRepoScope(c, repo); err != nil {
+		return res, err
+	}
+	// The import verifies every tree it writes by reading it back as the
+	// caller; a caller below the repo's levels would store content it then
+	// cannot see. Refused here, before anything is fetched or written.
+	if err := checkCallerLevel(ctx, b.core, c, repo, "import"); err != nil {
 		return res, err
 	}
 	work, err := os.MkdirTemp(b.cfg.WorkDir, "hum-import-")
@@ -150,19 +165,14 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		return res, invalid("source branch has no commits")
 	}
 
-	legacy, err := b.core.EnsureLegacyRef(ctx, c, req.Repo)
-	if err != nil {
-		return res, err
-	}
-	res.LegacyRef = legacy.Name
-
 	cat, err := g.startCatFile(ctx, dir)
 	if err != nil {
 		return res, err
 	}
 	defer cat.Close()
 
-	im := &importer{ctx: ctx, b: b, c: c, g: g, dir: dir, cat: cat, prefix: repo.Prefix, repo: req.Repo, blobs: map[core.SHA1]core.Hash{}}
+	im := &importer{ctx: ctx, b: b, c: c, g: g, dir: dir, cat: cat, prefix: repo.Prefix, repo: req.Repo, blobs: map[levelBlob]core.Hash{}}
+	names := im.newNameCheck()
 	start := 0
 	model := NewTree()
 	prevTree := EmptyTreeSHA
@@ -192,6 +202,35 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		start = idx + 1
 	}
 
+	// Refuse a history that touches .hum/policy.yaml before anything is
+	// written: no legacy ref, content or metadata (see policyscan.go).
+	sides := map[int][]core.SHA1{}
+	hit, err := scanPolicy(ctx, im, chain, start, prevTree, sides)
+	if err != nil {
+		return res, err
+	}
+	if hit != nil {
+		return res, policyRefused(hit, repo.Prefix)
+	}
+	// Every name, and every pair of names core would take for one
+	// (CASE_COLLISION), is checked before the first write (EnsureLegacyRef), so a
+	// rejected source leaves nothing behind in core. On a resume the resume
+	// commit's whole tree is checked first: it is the base the next commits
+	// are diffed against.
+	checkFrom := start
+	if req.Resume != nil {
+		checkFrom = start - 1
+	}
+	if err := names.commits(EmptyTreeSHA, chain[checkFrom:]); err != nil {
+		return res, err
+	}
+
+	legacy, err := b.core.EnsureLegacyRef(ctx, c, req.Repo)
+	if err != nil {
+		return res, err
+	}
+	res.LegacyRef = legacy.Name
+
 	var last core.ChangesetRef
 	for i := start; i < len(chain); i++ {
 		id := chain[i]
@@ -220,9 +259,7 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		var side []core.SHA1
 		var sideMeta []core.GitCommitMeta
 		if len(pc.Parents) > 1 {
-			if side, err = im.sideCommits(ctx, pc.Parents); err != nil {
-				return res, err
-			}
+			side = sides[i] // listed by scanPolicy
 			if sideMeta, err = im.commitMetas(side); err != nil {
 				return res, err
 			}
@@ -279,7 +316,10 @@ func (b *Bridge) Import(ctx context.Context, c core.Caller, req ImportRequest) (
 		}
 		res.LegacyHeadSeq = lh.HeadSeq
 	}
-	snap, err := b.core.SnapshotToMain(ctx, c, req.Repo, head)
+	// Record the source so export pushes back to the branch imported here,
+	// not to a guessed "main" (12.4). req.RemoteURL passed ValidateRemote: an
+	// https URL without user info or a server path, so no credentials.
+	snap, err := b.core.SnapshotToMain(ctx, c, req.Repo, head, core.ImportSource{RemoteURL: req.RemoteURL, SourceBranch: branch})
 	if err != nil {
 		return res, err
 	}
@@ -312,7 +352,14 @@ type importer struct {
 	cat    *catFile
 	prefix string
 	repo   string
-	blobs  map[core.SHA1]core.Hash // git blob id -> sha256 already stored
+	blobs  map[levelBlob]core.Hash // (level, git blob id) -> sha256 already stored
+}
+
+// levelBlob keys the importer's cache of stored content: the same git blob
+// under paths of different levels is stored once per level (13.4).
+type levelBlob struct {
+	level core.Level
+	id    core.SHA1
 }
 
 // change is one path changed between two trees (like a line of
@@ -441,8 +488,14 @@ func (im *importer) files(changes []change) ([]core.ImportedFile, error) {
 				op = core.OpChmod
 			}
 		}
-		h, err := im.storeContent(ch.entry)
+		h, err := im.storeContent(abs, ch.entry)
 		if err != nil {
+			var le *levelError
+			if errors.As(err, &le) {
+				// No path: the job status must not name a restricted path.
+				// The caller adds the commit id.
+				return nil, le.err
+			}
 			return nil, fmt.Errorf("%s: %w", ch.path, err)
 		}
 		rest = append(rest, core.ImportedFile{Path: abs, Op: op, Blob: &h, Mode: m})
@@ -450,16 +503,38 @@ func (im *importer) files(changes []change) ([]core.ImportedFile, error) {
 	return append(dels, rest...), nil
 }
 
+// levelError marks a failure to find or store at a path's level (LevelOf,
+// PutBlob). Such failures concern restricted paths most of all, so they are
+// reported with the commit id only, never the path (job status is visible to
+// callers who may not see the path).
+type levelError struct{ err error }
+
+func (e *levelError) Error() string { return e.err.Error() }
+func (e *levelError) Unwrap() error { return e.err }
+
 // storeContent stores a blob (streamed from cat-file) or, for a gitlink, the
-// submodule commit id as 40 hex characters.
-func (im *importer) storeContent(e FileEntry) (core.Hash, error) {
+// submodule commit id as 40 hex characters, at the level of path abs under
+// the current policy (core.Bridge.LevelOf, #130 S-4), so restricted content
+// never lands at a lower level first.
+//
+// Errors from LevelOf and PutBlob (an unknown level, a level the store
+// refuses) come back as *levelError, which files reports without the path.
+func (im *importer) storeContent(abs string, e FileEntry) (core.Hash, error) {
 	ctx := im.ctx
+	level, err := im.b.core.LevelOf(ctx, abs)
+	if err != nil {
+		return core.Hash{}, &levelError{err}
+	}
 	if e.Mode == ModeGitlink {
 		s := Hex(e.ID)
-		info, err := im.b.core.PutBlob(ctx, int64(len(s)), strings.NewReader(s))
-		return info.SHA256, err
+		info, err := im.b.core.PutBlob(ctx, level, int64(len(s)), strings.NewReader(s))
+		if err != nil {
+			return core.Hash{}, &levelError{err}
+		}
+		return info.SHA256, nil
 	}
-	if h, ok := im.blobs[e.ID]; ok {
+	key := levelBlob{level: level, id: e.ID}
+	if h, ok := im.blobs[key]; ok {
 		return h, nil
 	}
 	typ, size, r, err := im.cat.open(e.ID)
@@ -469,17 +544,18 @@ func (im *importer) storeContent(e FileEntry) (core.Hash, error) {
 	if typ != "blob" {
 		return core.Hash{}, fmt.Errorf("object %s is a %s, want blob", Hex(e.ID), typ)
 	}
-	info, err := im.b.core.PutBlob(ctx, size, r)
-	if ferr := im.cat.finish(); err == nil {
-		err = ferr
-	}
+	info, err := im.b.core.PutBlob(ctx, level, size, r)
+	ferr := im.cat.finish()
 	if err != nil {
-		return core.Hash{}, err
+		return core.Hash{}, &levelError{err}
+	}
+	if ferr != nil {
+		return core.Hash{}, ferr
 	}
 	if info.GitSHA1 != e.ID {
 		return core.Hash{}, fmt.Errorf("stored blob has git id %s, source %s", Hex(info.GitSHA1), Hex(e.ID))
 	}
-	im.blobs[e.ID] = info.SHA256
+	im.blobs[key] = info.SHA256
 	return info.SHA256, nil
 }
 

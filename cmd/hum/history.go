@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"text/tabwriter"
 
@@ -98,9 +99,11 @@ func (a *app) log(ctx context.Context, cmd string, args []string) error {
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "VERSION\tOP\tAUTHOR\tDRAFT\tAT\tMESSAGE")
-	for _, e := range page.Entries {
+	folded := false
+	for i := range page.Entries {
+		e := &page.Entries[i]
 		if e.Kind != "change" {
-			fmt.Fprintf(tw, "(%s)\t\t\t\t\t%s\n", e.Kind, strings.TrimSpace(string(e.Pruned)))
+			folded = a.printFolded(tw, e) || folded
 			continue
 		}
 		author := ""
@@ -111,10 +114,35 @@ func (a *app) log(ctx context.Context, cmd string, args []string) error {
 			firstLine(e.Message))
 	}
 	_ = tw.Flush()
+	if folded {
+		fmt.Fprintf(a.stdout, "pruned: the content of those versions is gone; who changed it and when is kept (hum log %s --expand)\n", path)
+	}
 	if page.NextCursor != nil && *page.NextCursor != "" {
 		fmt.Fprintf(a.stdout, "more: hum log %s --cursor %s\n", path, *page.NextCursor)
 	}
 	return nil
+}
+
+// printFolded writes a history entry that is not a change. A "pruned" entry
+// (8.6) is the run of versions the retention policy removed, folded into
+// one line: its range, how many changes, and when the first and last were
+// made. It reports whether it wrote such a line.
+func (a *app) printFolded(tw io.Writer, e *client.HistoryEntry) bool {
+	p, err := e.PrunedRange()
+	if err != nil || p == nil {
+		fmt.Fprintf(tw, "(%s)\t\t\t\t\t%s\n", e.Kind, strings.TrimSpace(string(e.Pruned)))
+		return false
+	}
+	when := deref(p.LastAt)
+	if p.FirstAt != nil && *p.FirstAt != when {
+		when = *p.FirstAt + ".." + when
+	}
+	changes := "changes"
+	if p.Changes == 1 {
+		changes = "change"
+	}
+	fmt.Fprintf(tw, "%s..%s\tpruned\t\t\t%s\t%d %s pruned by retention\n", p.From, p.To, when, p.Changes, changes)
+	return true
 }
 
 // printEntries writes each element of the body's "entries" on its own line.
