@@ -54,9 +54,12 @@ Usage:
   hum key create --paths <p>[,<p>...] [--ops read,write,...|--can-merge=false] [--ttl 12h]
                  [--kind K] [--session S] [--name N] [--out <new file>]
                  [--principal user:<name>|app:<name>] [--author-name N] [--author-email E]
+                 [--max-level <level id or name>]
       --principal     who the key is for (another principal needs admin); default you
       --author-name   git author name on its changesets and git exports; default yours
       --author-email  git author email on its changesets and git exports; default yours
+      --max-level     highest confidentiality level it may read or write (hum key show
+                      prints yours; names from GET /levels); default min(yours, key default)
       (for someone else give all three, or their merges are audited/exported as you)
   hum key list [--principal P] [--include-revoked] [--limit N] [--cursor C]
   hum key show [<key>]

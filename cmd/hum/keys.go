@@ -35,6 +35,7 @@ func (a *app) keyCreate(ctx context.Context, cmd string, args []string) error {
 	authorName := fs.String("author-name", "", "git author name on the key's changesets and git exports; default the caller's, even with --principal")
 	authorEmail := fs.String("author-email", "", "git author email on the key's changesets and git exports; default the caller's, even with --principal")
 	out := fs.String("out", "", "write the secret to this new file (mode 600) instead of printing it")
+	maxLevel := fs.String("max-level", "", "highest confidentiality level the key may read or write: a level id or name (GET /levels); default the lower of yours and the deployment's key default")
 	pos, err := parse(fs, cmd, args)
 	if err != nil {
 		return err
@@ -93,6 +94,10 @@ func (a *app) keyCreate(ctx context.Context, cmd string, args []string) error {
 			return usagef(cmd, "--out %s already exists; hum never overwrites a key file", *out)
 		}
 	}
+	levelID, levelIsID, err := parseLevelArg(cmd, *maxLevel)
+	if err != nil {
+		return err
+	}
 	c, err := a.client(g)
 	if err != nil {
 		return err
@@ -100,6 +105,21 @@ func (a *app) keyCreate(ctx context.Context, cmd string, args []string) error {
 	req := client.IssueKeyRequest{Name: *name, Kind: k, Principal: *principal, AuthorName: *authorName,
 		AuthorEmail: *authorEmail, Paths: paths, Ops: ops, ExpiresIn: expiresIn, AgentSession: *session,
 		AgentRuntime: *runtime, AgentModel: *model, Ticket: *ticket}
+	var levels *client.LevelList
+	switch {
+	case levelIsID:
+		req.MaxLevel = &levelID
+	case *maxLevel != "":
+		// A name: GET /levels maps it to the id POST /keys takes.
+		if levels, err = c.Levels(ctx); err != nil {
+			return err
+		}
+		id, err := levels.Lookup(*maxLevel)
+		if err != nil {
+			return usagef(cmd, "--max-level: %v", err)
+		}
+		req.MaxLevel = &id
+	}
 	issued, err := c.IssueKey(ctx, req, g.idemKey)
 	if err != nil {
 		return err
@@ -124,7 +144,10 @@ func (a *app) keyCreate(ctx context.Context, cmd string, args []string) error {
 	if !g.human {
 		return a.emit(raw)
 	}
-	a.printKey(&issued.Key)
+	if levels == nil {
+		levels = a.levelsForDisplay(ctx, c, &issued.Key)
+	}
+	a.printKey(&issued.Key, levels)
 	if *out != "" {
 		fmt.Fprintf(a.stdout, "secret:    written to %s\n", *out)
 	} else {
@@ -170,7 +193,61 @@ func writeSecret(path, secret string) error {
 	return cerr
 }
 
-func (a *app) printKey(k *client.Key) {
+// parseLevelArg reads --max-level. A number is a level id, sent as is
+// (humd checks that it is configured and not above the caller's); anything
+// else is a level name for GET /levels to resolve. Empty: no --max-level.
+func parseLevelArg(cmd, v string) (id int, isID bool, err error) {
+	if v == "" {
+		return 0, false, nil
+	}
+	n, aerr := strconv.Atoi(v)
+	if aerr != nil {
+		return 0, false, nil
+	}
+	if n < 0 || n > maxLevelID {
+		return 0, false, usagef(cmd, "--max-level %s: a level id is from 0 to %d, or give a level name", v, maxLevelID)
+	}
+	return n, true, nil
+}
+
+// maxLevelID is the maximum of openapi Level (smallint, api.MaxLevelID).
+const maxLevelID = 32767
+
+// levelsForDisplay reads GET /levels to name the max_level of keys in -H
+// output. It is best effort: when no key has a max_level, or the call fails
+// (an older humd, or a key without read), levels print as numbers.
+func (a *app) levelsForDisplay(ctx context.Context, c *client.Client, keys ...*client.Key) *client.LevelList {
+	need := false
+	for _, k := range keys {
+		need = need || k.MaxLevel != nil
+	}
+	if !need {
+		return nil
+	}
+	l, err := c.Levels(ctx)
+	if err != nil {
+		return nil
+	}
+	return l
+}
+
+// levelText is a max_level for -H output: "internal (1)", or the bare id
+// without the level names; "" when the server sent none.
+func levelText(l *client.LevelList, id *int) string {
+	if id == nil {
+		return ""
+	}
+	n := strconv.Itoa(*id)
+	if l == nil {
+		return n
+	}
+	if name := l.Name(*id); name != n {
+		return name + " (" + n + ")"
+	}
+	return n
+}
+
+func (a *app) printKey(k *client.Key, levels *client.LevelList) {
 	name := ""
 	if k.Name != nil && *k.Name != "" {
 		name = "  " + *k.Name
@@ -179,6 +256,9 @@ func (a *app) printKey(k *client.Key) {
 	fmt.Fprintf(a.stdout, "principal: %s\n", k.Principal)
 	fmt.Fprintf(a.stdout, "ops:       %s\n", strings.Join(k.Ops, ","))
 	fmt.Fprintf(a.stdout, "paths:     %s\n", strings.Join(k.Paths, " "))
+	if k.MaxLevel != nil {
+		fmt.Fprintf(a.stdout, "max_level: %s\n", levelText(levels, k.MaxLevel))
+	}
 	if k.AgentSession != nil {
 		fmt.Fprintf(a.stdout, "session:   %s\n", *k.AgentSession)
 	}
@@ -216,11 +296,16 @@ func (a *app) keyList(ctx context.Context, cmd string, args []string) error {
 	if !g.human {
 		return a.emit(kl.Raw)
 	}
+	keys := make([]*client.Key, len(kl.Keys))
+	for i := range kl.Keys {
+		keys[i] = &kl.Keys[i]
+	}
+	levels := a.levelsForDisplay(ctx, c, keys...)
 	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "KEY\tKIND\tPRINCIPAL\tOPS\tPATHS\tEXPIRES\tREVOKED")
+	fmt.Fprintln(tw, "KEY\tKIND\tPRINCIPAL\tOPS\tPATHS\tMAX_LEVEL\tEXPIRES\tREVOKED")
 	for _, k := range kl.Keys {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", k.KeyID, k.Kind, k.Principal, strings.Join(k.Ops, ","),
-			strings.Join(k.Paths, " "), deref(k.ExpiresAt), deref(k.RevokedAt))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", k.KeyID, k.Kind, k.Principal, strings.Join(k.Ops, ","),
+			strings.Join(k.Paths, " "), levelText(levels, k.MaxLevel), deref(k.ExpiresAt), deref(k.RevokedAt))
 	}
 	_ = tw.Flush()
 	if kl.NextCursor != nil && *kl.NextCursor != "" {
@@ -255,7 +340,7 @@ func (a *app) keyShow(ctx context.Context, cmd string, args []string) error {
 	if !g.human {
 		return a.emit(k.Raw)
 	}
-	a.printKey(k)
+	a.printKey(k, a.levelsForDisplay(ctx, c, k))
 	return nil
 }
 

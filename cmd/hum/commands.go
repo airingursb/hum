@@ -668,6 +668,9 @@ func (a *app) whoami(ctx context.Context, cmd string, args []string) error {
 	fmt.Fprintf(a.stdout, "principal: %s\n", k.Principal)
 	fmt.Fprintf(a.stdout, "ops:       %s\n", strings.Join(k.Ops, ","))
 	fmt.Fprintf(a.stdout, "paths:     %s\n", strings.Join(k.Paths, " "))
+	if k.MaxLevel != nil {
+		fmt.Fprintf(a.stdout, "max_level: %s\n", levelText(a.levelsForDisplay(ctx, c, k), k.MaxLevel))
+	}
 	if k.ExpiresAt != nil {
 		fmt.Fprintf(a.stdout, "expires:   %s\n", *k.ExpiresAt)
 	}
