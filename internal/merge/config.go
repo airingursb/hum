@@ -88,6 +88,22 @@ func (ConfigParser) Parse(repo string, data []byte) (core.HumConfig, error) {
 	return c.HumConfig, nil
 }
 
+// OptionsJSON returns the merge_rules.options value of every compiled rule
+// of the config, index-aligned with Parse's MergeRules (nil where a rule has
+// none). The merge engine reaches it through an optional interface, since
+// core.HumConfigParser returns only core.HumConfig.
+func (ConfigParser) OptionsJSON(repo string, data []byte) ([][]byte, error) {
+	c, err := ParseConfig(repo, data)
+	if err != nil {
+		return nil, err
+	}
+	out := make([][]byte, len(c.Options))
+	for i, o := range c.Options {
+		out[i] = o.JSON()
+	}
+	return out, nil
+}
+
 // MaxConfigSize is the largest .hum/merge.yaml accepted.
 const MaxConfigSize = 256 << 10
 
