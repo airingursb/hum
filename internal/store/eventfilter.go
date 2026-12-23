@@ -179,46 +179,10 @@ func (r eventReader) canReadExact(p string) bool {
 // directory p, which is what a "declared" active_changes hint needs: its
 // path is the directory that was asked about, and the other draft's scope
 // (with its title, owner and session) may be anywhere below it (#173).
-//
-// It asks only core.PolicySnapshot, which answers for one path, so it is
-// conservative (an exact check is #218):
-//
-//   - policy.CanRead must allow p itself. Its paths check is a prefix
-//     check, so it covers the whole subtree.
-//   - The key's max_level must reach the highest level the repo's policy
-//     names: LevelOf of /<repo>/.hum/policy.yaml (D43 Q2), never below any
-//     rule's level in that repo. For "/" (no repo) it is the highest level
-//     in the config.
-//   - Session keys are refused, even where no agent_read rule sits below
-//     p. The rules below p can be listed (policy.LevelsUnder, as
-//     CanReadDir does for session keys); until #218 does that here, a
-//     session key gets no declared hint.
-//
-// A path without trailing "/" names a file; then canReadExact decides.
+// policy.CanReadSubtree answers it exactly (#218); a path without trailing
+// "/" names a file, and then it is CanRead on that file.
 func (r eventReader) canReadSubtree(p string) bool {
-	if !r.canReadExact(p) {
-		return false
-	}
-	if !strings.HasSuffix(p, "/") {
-		return true
-	}
-	if r.c.Kind == core.KeySession {
-		return false
-	}
-	ceiling := topLevel(r.lc)
-	if repo, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/"); repo != "" {
-		ceiling = r.snap.LevelOf("/" + repo + "/" + core.HumPolicyFile)
-	}
-	return knownLevel(r.lc, ceiling) && ceiling <= r.c.MaxLevel
-}
-
-// topLevel is the highest level in lc (lc.Default when it has none).
-func topLevel(lc core.LevelConfig) core.Level {
-	top := lc.Default
-	for _, d := range lc.Levels {
-		top = max(top, d.ID)
-	}
-	return top
+	return r.canReadExact(p) && policy.CanReadSubtree(r.c, r.snap, r.lc, p)
 }
 
 func (r eventReader) ok(d core.Decision) bool {

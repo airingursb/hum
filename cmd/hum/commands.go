@@ -181,8 +181,19 @@ func (a *app) ls(ctx context.Context, cmd string, args []string) error {
 	if !g.human {
 		return a.emit(page.Raw)
 	}
+	// A v0.2 humd sends every entry's level (13.4); then -H adds a LEVEL
+	// column, named from GET /levels when that can be read.
+	var levels *client.LevelList
+	withLevel := treeHasLevel(page.Entries)
+	if withLevel {
+		levels = a.levelNames(ctx, c)
+	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintf(tw, "TYPE\tSIZE\tNAME\n")
+	if withLevel {
+		fmt.Fprintf(tw, "TYPE\tSIZE\tLEVEL\tNAME\n")
+	} else {
+		fmt.Fprintf(tw, "TYPE\tSIZE\tNAME\n")
+	}
 	var walk func(es []client.TreeEntry, indent string)
 	walk = func(es []client.TreeEntry, indent string) {
 		for _, e := range es {
@@ -192,7 +203,11 @@ func (a *app) ls(ctx context.Context, cmd string, args []string) error {
 			} else {
 				size = fmt.Sprint(e.Size)
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s%s\n", e.Type, size, indent, name)
+			if withLevel {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s%s\n", e.Type, size, levelText(levels, e.Level), indent, name)
+			} else {
+				fmt.Fprintf(tw, "%s\t%s\t%s%s\n", e.Type, size, indent, name)
+			}
 			walk(e.Children, indent+"  ")
 		}
 	}
@@ -202,6 +217,17 @@ func (a *app) ls(ctx context.Context, cmd string, args []string) error {
 		fmt.Fprintf(a.stdout, "more: hum ls %s --cursor %s\n", dir, *page.NextCursor)
 	}
 	return nil
+}
+
+// treeHasLevel reports whether any entry, nested ones included, carries a
+// level: humd before v0.2 sends none.
+func treeHasLevel(es []client.TreeEntry) bool {
+	for _, e := range es {
+		if e.Level != nil || treeHasLevel(e.Children) {
+			return true
+		}
+	}
+	return false
 }
 
 // draft new: POST /drafts.
@@ -366,8 +392,14 @@ func (a *app) write(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if len(pos) == 0 {
+		if *from != "" || *baseBlob != "" || *rev >= 0 || *mode != "" {
+			return usagef(cmd, "hum write with no path writes the workspace's changed files; --from, --base-blob, --rev and --mode go with a path")
+		}
+		return a.writeAll(ctx, g, *draftFlag, *msg)
+	}
 	if len(pos) != 1 {
-		return usagef(cmd, "hum write takes one path (writing every changed file needs a workspace, not supported yet)")
+		return usagef(cmd, "hum write takes one path, or none inside a workspace")
 	}
 	path, err := absPath(cmd, pos[0])
 	if err != nil {
@@ -598,6 +630,11 @@ func (a *app) submit(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	if w, err := a.openWorkspace(); err != nil {
+		return err
+	} else if w != nil && a.isWorkspaceDraft(w, pos, *draftFlag) {
+		return a.wsSubmit(ctx, g, w, firstOf(pos, *draftFlag), *rev)
+	}
 	id, err := a.draftID(cmd, pos, *draftFlag)
 	if err != nil {
 		return err
@@ -657,6 +694,9 @@ func (a *app) whoami(ctx context.Context, cmd string, args []string) error {
 	fmt.Fprintf(a.stdout, "principal: %s\n", k.Principal)
 	fmt.Fprintf(a.stdout, "ops:       %s\n", strings.Join(k.Ops, ","))
 	fmt.Fprintf(a.stdout, "paths:     %s\n", strings.Join(k.Paths, " "))
+	if k.MaxLevel != nil {
+		fmt.Fprintf(a.stdout, "max_level: %s\n", levelText(a.levelsForDisplay(ctx, c, k), k.MaxLevel))
+	}
 	if k.ExpiresAt != nil {
 		fmt.Fprintf(a.stdout, "expires:   %s\n", *k.ExpiresAt)
 	}

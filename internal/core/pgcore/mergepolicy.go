@@ -83,7 +83,7 @@ func (s *Service) preparePolicy(ctx context.Context, c core.Caller, in *mergeInp
 		if o.newBlob != nil {
 			b, _, err := s.contentOf(ctx, s.pool, *o.newBlob)
 			if err != nil {
-				return nil, err
+				return nil, reclaimedAt(err, o.path, draftVersion(in.d.id, in.d.rev), draftNext(in.d.id, o.path)...)
 			}
 			p, err := PolicyParser{}.Parse(r.prefix, b, s.levels)
 			if err != nil {
