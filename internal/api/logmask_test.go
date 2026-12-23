@@ -171,7 +171,9 @@ func TestMaskTokens(t *testing.T) {
 		{"no paths here", "no paths here"},
 		{"read /hum/open/a.md failed", "read /hum/open/a.md failed"},
 		{"read /hum/secret/a.md: boom", "read <restricted:/hum/secret/a.md>: boom"},
-		{`key (path)=(/hum/secret/a.md) exists`, "key (path)=(<restricted:/hum/secret/a.md>) exists"},
+		// A name below a concealed directory may hold a bracket, so the
+		// mask goes past it (fail closed).
+		{`key (path)=(/hum/secret/a.md) exists`, "key (path)=(<restricted:/hum/secret/a.md) exists>"},
 		{`"/hum/secret/a.md","/hum/open/b"`, `"<restricted:/hum/secret/a.md>","/hum/open/b"`},
 		{"dir /hum/secret.", "dir <restricted:/hum/secret>."},
 		{"root / only", "root / only"},
@@ -190,9 +192,12 @@ func TestMaskTokens(t *testing.T) {
 		// A concealed directory whose own name has a space and a comma is
 		// found as the policy's prefix, not cut at the first space.
 		{"lock /hum/q3 board, notes/plan.md: busy", "lock <restricted:/hum/q3 board, notes/plan.md>: busy"},
-		{"dir /hum/q3 board, notes; retry", "dir <restricted:/hum/q3 board, notes>; retry"},
+		{"dir /hum/q3 board, notes; retry", "dir <restricted:/hum/q3 board, notes; retry>"},
 		// Paths on open levels with spaces stay as they are.
 		{"read /hum/open/a b.md: boom", "read /hum/open/a b.md: boom"},
+		// A URL after a path ends the path's run: its "//" does not make
+		// the open path before it look concealed.
+		{"read /hum/open/a.md via http://host/x: boom", "read /hum/open/a.md via http://host/x: boom"},
 		// Relative paths are not recognised (core logs absolute paths
 		// only); "/secret/a.md" is not under a concealed prefix.
 		{"read hum/secret/a.md", "read hum/secret/a.md"},
@@ -216,9 +221,11 @@ var concealedSpecialDirs = []string{
 // the policy's prefix: the run is not cut where the character is (#193
 // review: "merge /hum/R&D/plan.md: boom" was logged as it is).
 func TestMaskTokensSpecialDirNames(t *testing.T) {
+	// Like the real levelName: a name without its slash is looked up as a
+	// directory too.
 	lv := func(p string) (string, bool) {
 		for _, d := range concealedSpecialDirs {
-			if strings.HasPrefix(p, d) {
+			if strings.HasPrefix(p, d) || p+"/" == d {
 				return "restricted", true
 			}
 		}
@@ -252,12 +259,120 @@ func TestMaskTokensSpecialDirNames(t *testing.T) {
 	for _, c := range []struct{ in, want string }{
 		{"merge /hum/R&D/plan.md: boom", "merge <restricted:/hum/R&D/plan.md>: boom"},
 		{`copy "/hum/R&D/plan.md": boom`, `copy "<restricted:/hum/R&D/plan.md>": boom`},
-		{"dir /hum/salary (2026)/ gone", "dir <restricted:/hum/salary (2026)/> gone"},
+		{"dir /hum/salary (2026)/ gone", "dir <restricted:/hum/salary (2026)/ gone>"},
+		// Named without its slash: the real levelName looks the name up as a
+		// directory too.
+		{"dir /hum/R&D: gone", "dir <restricted:/hum/R&D>: gone"},
+		{"dir /hum/salary (2026): gone", "dir <restricted:/hum/salary (2026)>: gone"},
 		{"read /hum/open/R&D/a.md ok", "read /hum/open/R&D/a.md ok"},
 	} {
 		if got := maskTokens(c.in, lv, tok); got != c.want {
 			t.Errorf("maskTokens(%q)\n got %q\nwant %q", c.in, got, c.want)
 		}
+	}
+}
+
+// specialChildNames are names below a concealed directory that hold a
+// hard-stop character or a space (#193 second review).
+var specialChildNames = []string{
+	"R&D/plan.md", "it's.md", "a (1).md", "[x].md", "a=b.md", "q#4.md", "a;b.md",
+	"x?y.md", "a|b.md", "<x>.md", "{x}.md", "my plan.md", "q3 board/plan.md",
+}
+
+// nameParts are the parts of a relative name that must not be logged: its
+// "/"- and space-separated words, longer than one byte (one letter can be
+// part of a token's hex hash).
+func nameParts(n string) []string {
+	var out []string
+	for _, p := range strings.FieldsFunc(n, func(r rune) bool { return r == '/' || r == ' ' }) {
+		if len(p) > 1 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// A name below a concealed directory is masked whole, whatever it holds,
+// under a plain concealed directory and under one with a hard stop in its
+// own name.
+func TestMaskTokensSpecialChildNames(t *testing.T) {
+	lv := func(p string) (string, bool) {
+		for _, d := range append([]string{"/hum/secret/"}, concealedSpecialDirs...) {
+			if strings.HasPrefix(p, d) || p+"/" == d {
+				return "restricted", true
+			}
+		}
+		return "", false
+	}
+	hidden := func(p, l string) string { return fmt.Sprintf("<%s:%d>", l, len(p)) }
+	for _, dir := range []string{"/hum/secret/", "/hum/R&D/", "/hum/salary (2026)/"} {
+		for _, n := range specialChildNames {
+			for _, in := range []string{
+				"merge " + dir + n + ": boom",
+				fmt.Sprintf("copy %q: boom", dir+n),
+			} {
+				got := maskTokens(in, lv, hidden)
+				for _, part := range nameParts(n) {
+					if strings.Contains(got, part) {
+						t.Errorf("maskTokens(%q) leaks %q: %q", in, part, got)
+					}
+				}
+				if !strings.HasSuffix(got, ": boom") {
+					t.Errorf("maskTokens(%q) lost the error after the path: %q", in, got)
+				}
+			}
+		}
+	}
+}
+
+// One line of many paths costs lookups in proportion to the paths, not
+// their square (#193 second review: 4 KB took a second, 100 KB 74 s).
+func TestMaskTokensLongLine(t *testing.T) {
+	calls := 0
+	lv := func(p string) (string, bool) {
+		calls++
+		if strings.HasPrefix(p, "/hum/secret/") {
+			return "restricted", true
+		}
+		return "", false
+	}
+	tok := func(p, l string) string { return "<" + l + ">" }
+	var line strings.Builder
+	for k := 0; k < 400; k++ {
+		fmt.Fprintf(&line, "/hum/f%03d.md ", k)
+	}
+	t0 := time.Now()
+	got := maskTokens(line.String(), lv, tok)
+	if d := time.Since(t0); d > 10*time.Millisecond {
+		t.Errorf("400 paths (%d bytes) took %v", line.Len(), d)
+	}
+	if calls > 8*400 {
+		t.Errorf("400 paths cost %d lookups", calls)
+	}
+	if got != line.String() {
+		t.Error("open paths changed")
+	}
+
+	// Past maxMaskLookups every further path is masked (fail closed), and
+	// a 100 KB line stays cheap.
+	calls = 0
+	line.Reset()
+	for line.Len() < 100<<10 {
+		line.WriteString("/hum/a/b/c.md /hum/secret/x.md ")
+	}
+	t0 = time.Now()
+	got = maskTokens(line.String(), lv, tok)
+	if d := time.Since(t0); d > time.Second {
+		t.Errorf("100 KB line took %v", d)
+	}
+	if calls > maxMaskLookups {
+		t.Errorf("%d lookups, want at most %d", calls, maxMaskLookups)
+	}
+	if strings.Contains(got, "/hum/secret") {
+		t.Error("a concealed path is left in the 100 KB line")
+	}
+	if !strings.Contains(got, "<unknown>") {
+		t.Error("paths past the lookup limit are not masked as unknown")
 	}
 }
 
@@ -269,7 +384,18 @@ func TestMaskErrorSpecialDirNames(t *testing.T) {
 	for _, d := range concealedSpecialDirs {
 		snap[d] = 2
 	}
+	snap["/hum/secret/"] = 2
 	h, _, _ := newMaskedHarness(t, snap, nil)
+	for _, n := range specialChildNames {
+		for _, dir := range []string{"/hum/secret/", "/hum/R&D/"} {
+			got := h.srv.MaskError(fmt.Errorf("merge %s: %w", dir+n, errors.New("boom")))
+			assertNoSecret(t, got, nameParts(n)...)
+		}
+	}
+	for _, d := range []string{"/hum/R&D", "/hum/salary (2026)"} {
+		got := h.srv.MaskError(fmt.Errorf("dir %s: %w", d, errors.New("gone")))
+		assertNoSecret(t, got, strings.TrimPrefix(d, "/hum/"))
+	}
 	for _, d := range concealedSpecialDirs {
 		name := strings.TrimSuffix(strings.TrimPrefix(d, "/hum/"), "/")
 		for _, err := range []error{
