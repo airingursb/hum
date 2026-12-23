@@ -38,6 +38,16 @@ type Options struct {
 	KeyPrefix string
 }
 
+// concealNote and levelNote tell agents how confidentiality levels show
+// in the read tools (13.4, v0.2): a path on a concealed level above the
+// key's max_level is answered exactly like a missing one, and a path on
+// another level above it is PATH_FORBIDDEN with need_level.
+const (
+	concealNote = "A path your key may not read on a concealed level behaves as if it does not exist."
+	levelNote   = concealNote + " A path on another level above your key's max_level fails as PATH_FORBIDDEN " +
+		"with need_level (the level needed) in details; that needs a different key, not a retry."
+)
+
 // New builds the MCP server with the hum_* tools on top of b.
 func New(b Backend, opts *Options) *mcp.Server {
 	s := &session{backend: b, lastSeen: map[string]string{}}
@@ -50,33 +60,41 @@ func New(b Backend, opts *Options) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "hum_read",
 		Description: "Read one file from hum, optionally only some lines (lines: \"10-40,80-\"). " +
-			"ref defaults to main; draft/<id> reads a draft's view. The result carries the file's blob " +
-			"and hints about other drafts touching it (active_changes).",
+			"ref defaults to main; draft/<id> reads a draft's view. The result carries the file's blob, " +
+			"its confidentiality level (a number) and hints about other drafts touching it (active_changes). " +
+			levelNote,
 	}, s.read)
 	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "hum_read_many",
-		Description: "Read several files at one version in one call. Missing files come back with exists: false.",
+		Name: "hum_read_many",
+		Description: "Read several files at one version in one call. Missing files come back with exists: false. " +
+			concealNote,
 	}, s.readMany)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "hum_list",
 		Description: "List a directory (path ends in /; one is added if missing). depth > 1 nests children. " +
-			"Pass next_cursor back as cursor for the next page.",
+			"Each entry carries its confidentiality level (a number). Pass next_cursor back as cursor for the next page. " +
+			concealNote,
 	}, s.list)
 	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "hum_log",
-		Description: "Change history of one file, newest first. Pass next_cursor back as cursor for more.",
+		Name: "hum_log",
+		Description: "Change history of one file, newest first. Pass next_cursor back as cursor for more. " +
+			concealNote,
 	}, s.log)
 	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "hum_diff",
-		Description: "What changed under a prefix between two versions (from exclusive, to inclusive), e.g. main@1230 to main@1237.",
+		Name: "hum_diff",
+		Description: "What changed under a prefix between two versions (from exclusive, to inclusive), e.g. main@1230 to main@1237. " +
+			concealNote,
 	}, s.diff)
 	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "hum_show",
-		Description: "Show one changeset, e.g. main@1237: message, who made it, the files it changed.",
+		Name: "hum_show",
+		Description: "Show one changeset, e.g. main@1237: message, who made it, the files it changed. " +
+			"Files your key cannot read are left out. When it can read none of them the result is only " +
+			"{hidden: true, ref, seq, created_at}: a change you cannot see, with nothing more to read about it.",
 	}, s.show)
 	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "hum_active",
-		Description: "Which other live drafts are changing or have declared these paths. Hints only; nothing is locked.",
+		Name: "hum_active",
+		Description: "Which other live drafts are changing or have declared these paths. Hints only; nothing is locked. " +
+			concealNote,
 	}, s.active)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "hum_draft_open",
