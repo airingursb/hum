@@ -49,6 +49,20 @@ type IssueKeyRequest struct {
 	MaxLevel *int `json:"max_level,omitempty"`
 }
 
+// MarshalJSON keeps the two meanings of Labels apart (13.3, D43): nil is
+// left out, so the key inherits the issuer's labels; an empty, non-nil map
+// is sent as {}, a key with none (omitempty alone would drop it).
+func (r IssueKeyRequest) MarshalJSON() ([]byte, error) {
+	type plain IssueKeyRequest
+	if r.Labels == nil || len(r.Labels) > 0 {
+		return json.Marshal(plain(r))
+	}
+	return json.Marshal(struct {
+		plain
+		Labels map[string]string `json:"labels"`
+	}{plain(r), r.Labels})
+}
+
 // KeyIssued is the body of a 201 from POST /keys. Secret is shown only here.
 type KeyIssued struct {
 	Key    Key    `json:"key"`
