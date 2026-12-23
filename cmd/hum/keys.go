@@ -188,13 +188,20 @@ func (a *app) printKey(k *client.Key) {
 	if k.RevokedAt != nil {
 		fmt.Fprintf(a.stdout, "revoked:   %s\n", *k.RevokedAt)
 	}
+	if k.Paused() {
+		fmt.Fprintf(a.stdout, "paused:    %s (%s); writes stop until hum key resume %s\n",
+			*k.WritesPausedAt, deref(k.WritesPausedReason), k.KeyID)
+	}
 }
 
-// key list: GET /keys.
+// key list: GET /keys. --paused keeps only keys whose writes are paused;
+// GET /keys has no such filter (D47), so it pages through every key from
+// --cursor on and prints them as one page without next_cursor.
 func (a *app) keyList(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
 	principal := fs.String("principal", "", "only keys of this principal")
 	revoked := fs.Bool("include-revoked", false, "list revoked keys too")
+	paused := fs.Bool("paused", false, "only keys whose writes are paused (reads every page)")
 	limit := fs.Int("limit", 0, "keys per page (server default 100)")
 	cursor := fs.String("cursor", "", "cursor from next_cursor")
 	pos, err := parse(fs, cmd, args)
@@ -208,8 +215,13 @@ func (a *app) keyList(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
-	kl, err := c.ListKeys(ctx, client.ListKeysRequest{Principal: *principal, IncludeRevoked: *revoked,
-		Limit: *limit, Cursor: *cursor})
+	req := client.ListKeysRequest{Principal: *principal, IncludeRevoked: *revoked, Limit: *limit, Cursor: *cursor}
+	var kl *client.KeyList
+	if *paused {
+		kl, err = pausedKeys(ctx, c, req)
+	} else {
+		kl, err = c.ListKeys(ctx, req)
+	}
 	if err != nil {
 		return err
 	}
@@ -217,16 +229,53 @@ func (a *app) keyList(ctx context.Context, cmd string, args []string) error {
 		return a.emit(kl.Raw)
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "KEY\tKIND\tPRINCIPAL\tOPS\tPATHS\tEXPIRES\tREVOKED")
+	fmt.Fprintln(tw, "KEY\tKIND\tPRINCIPAL\tOPS\tPATHS\tEXPIRES\tREVOKED\tPAUSED")
 	for _, k := range kl.Keys {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", k.KeyID, k.Kind, k.Principal, strings.Join(k.Ops, ","),
-			strings.Join(k.Paths, " "), deref(k.ExpiresAt), deref(k.RevokedAt))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", k.KeyID, k.Kind, k.Principal, strings.Join(k.Ops, ","),
+			strings.Join(k.Paths, " "), deref(k.ExpiresAt), deref(k.RevokedAt), deref(k.WritesPausedAt))
 	}
 	_ = tw.Flush()
 	if kl.NextCursor != nil && *kl.NextCursor != "" {
 		fmt.Fprintf(a.stdout, "more: hum key list --cursor %s\n", *kl.NextCursor)
 	}
 	return nil
+}
+
+// pausedKeys reads every page of GET /keys from req.Cursor on and keeps
+// the keys whose writes are paused, each as the server sent it.
+func pausedKeys(ctx context.Context, c *client.Client, req client.ListKeysRequest) (*client.KeyList, error) {
+	out := &client.KeyList{Keys: []client.Key{}}
+	raws := []json.RawMessage{}
+	seen := map[string]bool{}
+	for {
+		page, err := c.ListKeys(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		var body struct {
+			Keys []json.RawMessage `json:"keys"`
+		}
+		if err := json.Unmarshal(page.Raw, &body); err != nil || len(body.Keys) != len(page.Keys) {
+			return nil, localError(apierr.Internal, "cannot decode the key list")
+		}
+		for i, k := range page.Keys {
+			if k.Paused() {
+				out.Keys = append(out.Keys, k)
+				raws = append(raws, body.Keys[i])
+			}
+		}
+		if page.NextCursor == nil || *page.NextCursor == "" || seen[*page.NextCursor] {
+			break
+		}
+		seen[*page.NextCursor] = true
+		req.Cursor = *page.NextCursor
+	}
+	raw, err := json.Marshal(map[string]any{"keys": raws, "next_cursor": nil})
+	if err != nil {
+		return nil, localError(apierr.Internal, err.Error())
+	}
+	out.Raw = raw
+	return out, nil
 }
 
 // key show: GET /keys/{id}; without an id, the calling key (GET /whoami).
@@ -282,5 +331,36 @@ func (a *app) keyRevoke(ctx context.Context, cmd string, args []string) error {
 		return a.emit(k.Raw)
 	}
 	fmt.Fprintf(a.stdout, "revoked %s and every key it issued\n", k.KeyID)
+	return nil
+}
+
+// key resume: POST /keys/{id}/resume. It lifts the write pause of the
+// key's agent session (9.8, D47), so the id of any key of that session
+// works, revoked or expired ones too.
+func (a *app) keyResume(ctx context.Context, cmd string, args []string) error {
+	fs, g := a.flags(cmd)
+	pos, err := parse(fs, cmd, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef(cmd, "hum key resume takes one key id, like hum key resume k_01JF...")
+	}
+	c, err := a.client(g)
+	if err != nil {
+		return err
+	}
+	k, err := c.ResumeKey(ctx, pos[0], g.idemKey)
+	if err != nil {
+		return err
+	}
+	if !g.human {
+		return a.emit(k.Raw)
+	}
+	who := k.KeyID
+	if k.AgentSession != nil && *k.AgentSession != "" {
+		who = "session " + *k.AgentSession + " (" + k.KeyID + ")"
+	}
+	fmt.Fprintf(a.stdout, "writes of %s are not paused\n", who)
 	return nil
 }

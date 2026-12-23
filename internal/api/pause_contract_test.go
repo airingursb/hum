@@ -10,9 +10,9 @@ import (
 
 // Contract of the write pause (#83, D47): the SESSION_PAUSED details the
 // access layer sends match SessionPausedDetails, the Key wire type carries
-// the two pause fields of the openapi Key, the subject string core keeps a
-// pause under is the access layer's pause subject, and the resume route
-// answers 503 until it is wired.
+// the two pause fields of the openapi Key, and the subject string core
+// keeps a pause under is the access layer's pause subject. The resume route
+// itself is tested in resume_test.go.
 
 func TestSessionPausedDetailsMatchOpenAPI(t *testing.T) {
 	spec := loadSpec(t)
@@ -79,18 +79,5 @@ func TestWritePauseSubjectMatchesAccessLayer(t *testing.T) {
 		if want := PauseSubject(c).String(); got != want {
 			t.Errorf("%+v: core subject %q, access layer %q", c, got, want)
 		}
-	}
-}
-
-// Placeholder until the access layer wires ResumeWrites: the route checks
-// issue, answers 503 and never reaches core.
-func TestResumeKeyWritesUnavailable(t *testing.T) {
-	h := newHarness(t)
-	path := "/api/v1/keys/k_01JFR3ZB8W1V2Q6X7Y8Z9A0B3E/resume"
-	h.do("POST", path, secretAdmin, "r1", nil).errObj(t, 503, apierr.Unavailable)
-	h.do("POST", path, secretWriter, "r2", nil).errObj(t, 403, apierr.OpForbidden)
-	h.do("POST", path, secretAdmin, "", nil).errObj(t, 400, apierr.IdemKeyRequired)
-	if n := h.core.count("ResumeWrites"); n != 0 {
-		t.Fatalf("ResumeWrites calls %d, want 0", n)
 	}
 }

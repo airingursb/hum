@@ -211,6 +211,23 @@ func (c *Client) RevokeKey(ctx context.Context, keyID, reason, idemKey string) (
 	return &out, nil
 }
 
+// ResumeKey lifts the write pause that covers a key: POST
+// /keys/{id}/resume (`hum key resume`, 9.8, D47). The pause is the key's
+// agent session's, so any key of that session, revoked or expired ones
+// included, lifts it. A key that is not paused comes back unchanged.
+// Allowed for the key's issuer chain and admins; a paused session's own
+// call answers SESSION_PAUSED.
+func (c *Client) ResumeKey(ctx context.Context, keyID, idemKey string) (*Key, error) {
+	var out Key
+	res, err := c.do(ctx, call{method: http.MethodPost, path: "/keys/" + url.PathEscape(keyID) + "/resume",
+		idemKey: c.idemKey(idemKey)}, &out)
+	if err != nil {
+		return nil, err
+	}
+	out.Raw = res.body
+	return &out, nil
+}
+
 // ListAudit pages through the operation log in id order: GET /audit.
 func (c *Client) ListAudit(ctx context.Context, r AuditQuery) (*AuditList, error) {
 	q := url.Values{}

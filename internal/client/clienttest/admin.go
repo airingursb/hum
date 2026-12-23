@@ -87,6 +87,8 @@ func auditAction(method, path string) string {
 		return "draft." + action
 	case method == http.MethodPost && path == "/keys":
 		return "key.issue"
+	case method == http.MethodPost && strings.HasPrefix(path, "/keys/") && strings.HasSuffix(path, "/resume"):
+		return "key.resume"
 	case method == http.MethodDelete && strings.HasPrefix(path, "/keys/"):
 		return "key.revoke"
 	}
@@ -121,7 +123,7 @@ func (s *Server) recordAudit(method, path, idemKey string, status int, body []by
 	case path == "/keys":
 		target = "key/" + resp.Key.KeyID
 	default:
-		target = "key/" + strings.TrimPrefix(path, "/keys/")
+		target = "key/" + strings.TrimSuffix(strings.TrimPrefix(path, "/keys/"), "/resume")
 	}
 	result, code := "ok", ""
 	if status >= 400 {
@@ -252,7 +254,8 @@ func (s *Server) refs(w http.ResponseWriter) {
 func (s *Server) callerKey() map[string]any {
 	return map[string]any{"key_id": fakeKeyID, "kind": "person",
 		"principal": "user:tester", "paths": []string{"/hum/"}, "ops": s.ops(), "can_merge": s.CanMerge,
-		"max_level": s.MaxLevel, "created_at": "2026-12-18T00:00:00Z"}
+		"max_level": s.MaxLevel, "writes_paused_at": nil, "writes_paused_reason": nil,
+		"created_at": "2026-12-18T00:00:00Z"}
 }
 
 // issueKey serves POST /keys: paths under /hum/, ops a subset of the
@@ -316,7 +319,7 @@ func (s *Server) issueKey(w http.ResponseWriter, body []byte) {
 	s.keys[id] = &issuedKey{body: k}
 	s.keyOrder = append(s.keyOrder, id)
 	secret := "hum_" + fmt.Sprintf("%043d", s.nextID)
-	writeJSON(w, 201, map[string]any{"key": k, "secret": secret})
+	writeJSON(w, 201, map[string]any{"key": s.keyJSON(id, s.keys[id]), "secret": secret})
 }
 
 func contains(xs []string, x string) bool {
@@ -335,7 +338,7 @@ func (s *Server) keysRoute(w http.ResponseWriter, r *http.Request, path string) 
 		keys := []any{}
 		for _, id := range s.keyOrder {
 			if k := s.keys[id]; include || !k.revoked {
-				keys = append(keys, k.body)
+				keys = append(keys, s.keyJSON(id, k))
 			}
 		}
 		writeJSON(w, 200, map[string]any{"keys": keys, "next_cursor": nil})
@@ -357,5 +360,5 @@ func (s *Server) keysRoute(w http.ResponseWriter, r *http.Request, path string) 
 			k.body["revoked_at"] = "2026-12-18T01:00:00Z"
 		}
 	}
-	writeJSON(w, 200, k.body)
+	writeJSON(w, 200, s.keyJSON(id, k))
 }

@@ -139,11 +139,28 @@ func (rc *reqCtx) issueKey() (writeOp, error) {
 	}, nil
 }
 
-// resumeKeyWritesOff answers POST /keys/{key_id}/resume until the access
-// layer wires it to core.Keys.ResumeWrites (#83, D47). Like the retention
-// placeholders it fails before the Idempotency-Key is reserved.
-func (rc *reqCtx) resumeKeyWritesOff() (writeOp, error) {
-	return writeOp{}, featureOff("resuming key writes")
+// resumeKeyWrites serves POST /keys/{key_id}/resume (`hum key resume`;
+// 9.8, D47). Who may lift the pause (issuer chain, admins, never the
+// paused session itself) is core's (Keys.ResumeWrites). A paused session
+// never gets here: the route costs a write, so the access layer answers
+// SESSION_PAUSED before the Idempotency-Key is reserved. The route takes
+// no body; one that is sent is ignored, like DELETE /keys/{key_id}'s.
+//
+// When core lifted a pause, the same subject is also lifted in the
+// server's Pauser if it keeps pauses of its own (MemPauser), so a resume
+// is seen by the next request whichever Pauser humd runs with.
+func (rc *reqCtx) resumeKeyWrites() (writeOp, error) {
+	id := rc.r.PathValue("key_id")
+	return writeOp{
+		run: func(ctx context.Context, idem *core.Idempotency) (any, error) {
+			k, err := rc.s.core.ResumeWrites(ctx, rc.caller, id, idem)
+			if err == nil {
+				rc.s.liftPause(k)
+			}
+			return k, err
+		},
+		wire: wireAs(func(k core.KeyInfo) any { return toKey(k) }),
+	}, nil
 }
 
 func (rc *reqCtx) revokeKey() (writeOp, error) {

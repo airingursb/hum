@@ -50,8 +50,8 @@
 | 评审 | `hum review status` | 还差谁批、哪些文件规则自动放行、缺什么验证证据 | `hum review status d_01JFR2` | 后面 |
 | 评审 | `hum review approve` / `request-changes` | 批准或要求修改，绑定当前修订 | `hum review approve d_01JFR2 --rev 3` | 后面 |
 | 钥匙和仓 | `hum key create` | 签一把钥匙：路径范围、能做的操作（`--ops read,write,merge,…`）、过期时间。`--can-merge=false` 是简写，等于 `--ops read,write`（见 D6）。钥匙明文只打印这一次 | `hum key create --paths /hum/docs/ --can-merge=false --ttl 12h --out ~/.hum/keys/docs` | 有 |
-| 钥匙和仓 | `hum key list` / `show` / `revoke` | 列出、查看、吊销（连同它签出的钥匙）。`hum key show` 不带钥匙号时看当前这把 | `hum key show`<br>`hum key revoke k_01JF…` | 有 |
-| 钥匙和仓 | `hum key resume` | 解除被限流暂停的会话写入（`POST /keys/{id}/resume`，9.8）：暂停记在会话上，给这个会话的任何一把钥匙号都行，钥匙过期了也行。签发链上的人、管理员能跑；`hum key show` 显示 `writes_paused_at`、`writes_paused_reason`（D47） | `hum key resume k_01JF…` | v0.2 |
+| 钥匙和仓 | `hum key list` / `show` / `revoke` | 列出、查看、吊销（连同它签出的钥匙）。`hum key show` 不带钥匙号时看当前这把。v0.2 起输出带 `writes_paused_at`、`writes_paused_reason`（JSON 就是服务端返回的；`-H` 时 `show` 多一行 `paused:`，`list` 多一列 `PAUSED`）；`hum key list --paused` 只列写入被暂停的钥匙：`GET /keys` 没有这个筛选（D47），命令行从 `--cursor` 起翻完所有页在本地筛，打成一页、不带 `next_cursor` | `hum key show`<br>`hum key list --paused`<br>`hum key revoke k_01JF…` | 有（`--paused` v0.2） |
+| 钥匙和仓 | `hum key resume` | 解除被限流暂停的会话写入（`POST /keys/{id}/resume`，9.8）：暂停记在会话上，给这个会话的任何一把钥匙号都行，钥匙过期了也行。签发链上的人、管理员能跑；被暂停的会话自己跑回 `SESSION_PAUSED`（退出码 7）。要幂等键（`--idempotency-key` 可以给），没在暂停的钥匙也回 0、原样打出钥匙；`-H` 打一行 `writes of session <会话> (<钥匙>) are not paused`。`hum key show` 显示 `writes_paused_at`、`writes_paused_reason`（D47）；是哪把钥匙触发的暂停看写入时回的 `SESSION_PAUSED`：`details.key_id` 和 `next` 里的 `hum key resume <钥匙>` 都是那一把（`Caller.WritesPausedKeyID`），`Key` 里没有这个字段，所以 `show` 不显示 | `hum key resume k_01JF…` | v0.2 |
 | 钥匙和仓 | `hum repo create` / `list` | 建仓（命名空间里的一个顶层目录）、列仓 | `hum repo create hum` | 有 |
 | git 桥 | `hum import-git` | 把一个 git 仓连全部历史导进来（第十二节）。v0.1 由服务端自己去拉，只收服务端访问得到的地址（https 或服务器上的路径），拉取凭据放服务端的部署配置（见 D22）；加 `--as-draft` 时把一个分支相对主线的累计改动变成一个草稿 | `hum import-git https://github.com/airingursb/hum.git --to /hum/`<br>`hum import-git ./repo --branch feat/x --as-draft` | 有（从本地目录导、`--as-draft` 后面） |
 | git 桥 | `hum export-git` | 把一个仓的主线确定性地导出成 git 提交，推到指定远端；`--bundle` 打成一个 git bundle 文件 | `hum export-git /hum/ --push git@github.com:airingursb/hum.git` | 有（`--bundle` 后面） |
@@ -73,7 +73,7 @@
 
 `hum import-git` / `hum export-git` 对应 `POST /imports`、`POST /exports`，返回的是作业（202）。不带 `--wait` 时打出作业、立刻返回；`--wait` 每隔 `--poll`（默认 2 秒）读一次 `GET /imports/{作业号}`，到成功或失败为止，最多等 `--timeout`（默认 1 小时，到点报 `UNAVAILABLE`，作业照常在服务端跑）。`--job <作业号>` 读一个已有的作业（可以配 `--wait`），不再新开。作业失败时，错误对象的 `code`、`message`、`next` 取作业自己的 `error`，`details.job` 是整个作业，退出码按那个错误码走。`hum export-git` 给 `--push <远端>` 推到这个远端，`--no-push` 只导出不推，两个都不给时按仓的配置走。
 
-`hum events` 不带 `--follow` 时读一页（`--jsonl` 一行一条）；`--follow` 带 `wait=30` 一直拉，每次从上一页的 `next_after` 接着拉，一行一条事件，按 Ctrl-C 退出（退出码 0）。`hum webhook add` 的返回里带签名密钥，只出现这一次；`hum webhook rm` 成功时接口回 204，命令行打出 `{"ok":true,"hook_id":…,"deleted":true}`。`hum webhook create` / `delete` 是 `add` / `rm` 的别名。
+`hum events --types` 和 `hum webhook add --types` 收 openapi `EventType` 里的全部类型，`--help` 里列出来，包括 v0.2 起发的 `policy.changed`、`reclassify.done`、`retention.pruned`、`session.paused`、`session.resumed`（`session.*` 谁收得到见 D47 第 3 条）。`hum events` 不带 `--follow` 时读一页（`--jsonl` 一行一条）；`--follow` 带 `wait=30` 一直拉，每次从上一页的 `next_after` 接着拉，一行一条事件，按 Ctrl-C 退出（退出码 0）。`hum webhook add` 的返回里带签名密钥，只出现这一次；`hum webhook rm` 成功时接口回 204，命令行打出 `{"ok":true,"hook_id":…,"deleted":true}`。`hum webhook create` / `delete` 是 `add` / `rm` 的别名。
 
 `hum auth set` 只写配置文件（默认 `~/.hum/config.yaml`，`HUM_CONFIG` 可以改位置，权限 600），记 `server`、`key_file` 和 `output`，不读不存钥匙本身；`--key-file` 指向的文件必须已经存在，路径存成绝对路径。原文件里的其他行和注释保留。
 

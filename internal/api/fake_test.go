@@ -70,6 +70,7 @@ type fakeCore struct {
 	rebase       func(core.Caller, core.RebaseRequest) (core.WriteChangesResult, error)
 	resolve      func(core.Caller, core.ResolveRequest) (core.WriteChangesResult, error)
 	abandon      func(core.Caller, string) (core.Draft, error)
+	resumeWrites func(core.Caller, string) (core.KeyInfo, error)
 	levels       func() core.LevelConfig
 	issueKey     func(core.Caller, core.IssueKeyRequest) (core.IssuedKey, error)
 	listReclass  func(core.Caller, core.ListReclassifyRequest) (core.ReclassifyPage, error)
@@ -206,6 +207,9 @@ func (f *fakeCore) PauseWrites(_ context.Context, req core.PauseWritesRequest) e
 
 func (f *fakeCore) ResumeWrites(_ context.Context, c core.Caller, id string, idem *core.Idempotency) (core.KeyInfo, error) {
 	f.record("ResumeWrites", idem)
+	if f.resumeWrites != nil {
+		return f.resumeWrites(c, id)
+	}
 	return core.KeyInfo{KeyID: id, Kind: core.KeySession, Principal: c.Principal, CreatedAt: t0}, nil
 }
 
