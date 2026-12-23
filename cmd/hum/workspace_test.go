@@ -358,3 +358,38 @@ func TestSyncTarget(t *testing.T) {
 		t.Error("syncTarget(main@7) on a legacy/x workspace: no error")
 	}
 }
+
+// A sync that stopped while placing files is finished where it was going:
+// hum sync without --to goes there, another --to is refused.
+func TestResumeTarget(t *testing.T) {
+	w := &workspace{st: &wsState{Line: "main", BaseSeq: 10}}
+	if got, err := w.resumeTarget(""); err != nil || got != "" {
+		t.Errorf("no pending sync: resumeTarget(\"\") = %q, %v", got, err)
+	}
+	// recorded before a rebase, not placing yet: --to is taken as given
+	w.st.Sync = &wsPendingSync{Draft: "d_1", To: "main@12"}
+	if got, err := w.resumeTarget("13"); err != nil || got != "main@13" {
+		t.Errorf("not placing: resumeTarget(13) = %q, %v", got, err)
+	}
+	w.st.Sync.Placing = true
+	for _, to := range []string{"", "12", "main@12"} {
+		if got, err := w.resumeTarget(to); err != nil || got != "main@12" {
+			t.Errorf("placing: resumeTarget(%q) = %q, %v; want main@12", to, got, err)
+		}
+	}
+	for _, to := range []string{"13", "main@10", "main"} {
+		got, err := w.resumeTarget(to)
+		ce, ok := client.AsError(err)
+		if !ok || ce.Code != apierr.InvalidArgument || got != "" {
+			t.Errorf("placing: resumeTarget(%q) = %q, %v; want INVALID_ARGUMENT", to, got, err)
+			continue
+		}
+		if len(ce.Next) != 2 || !strings.HasPrefix(ce.Next[0], "hum sync  #") || ce.Next[1] != "hum sync --to main@12" {
+			t.Errorf("placing: resumeTarget(%q) next = %q", to, ce.Next)
+		}
+	}
+	// another line is still refused as such
+	if _, err := w.resumeTarget("legacy/x@5"); err == nil {
+		t.Error("placing: resumeTarget(legacy/x@5): no error")
+	}
+}

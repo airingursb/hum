@@ -502,6 +502,85 @@ func TestWorkspaceE2ESyncResumesAfterRebase(t *testing.T) {
 	}
 }
 
+// A hum sync --to that stops while placing files is finished where it was
+// going: q.txt is placed at main@12 and z.txt fails, then main@13 puts
+// q.txt back as at the base, so it is not in a 10 -> 13 diff. hum sync
+// without --to finishes at 12 (and a later one goes on to 13); another
+// --to, the old base or the head, is refused instead of leaving q.txt on
+// 12 unreported (Yuting's review on #86).
+func TestWorkspaceE2EResumedSyncKeepsItsTarget(t *testing.T) {
+	for _, how := range []string{"no --to", "same --to", "other --to"} {
+		t.Run(how, func(t *testing.T) {
+			e := startWS(t)
+			base := e.commit(map[string]string{"/ws/q.txt": "q base\n", "/ws/z.txt": "z base\n"})
+			tmp := t.TempDir()
+			e.humOK(tmp, "checkout", "/ws/", "--dir", "w")
+			dir := filepath.Join(tmp, "w")
+			mid := e.commit(map[string]string{"/ws/q.txt": "q mid\n", "/ws/z.txt": "z mid\n"})
+			head := e.commit(map[string]string{"/ws/q.txt": "q base\n"})
+
+			var fail atomic.Bool
+			fail.Store(true)
+			e.placeHook = func(rel string) error {
+				if rel == "z.txt" && fail.CompareAndSwap(true, false) {
+					return errors.New("injected failure")
+				}
+				return nil
+			}
+			if r := e.hum(dir, "sync", "--to", itoa(mid)); r.code == 0 {
+				t.Fatalf("sync that cannot place z.txt: %s", r.stdout)
+			}
+			if readFileT(t, filepath.Join(dir, "q.txt")) != "q mid\n" || readFileT(t, filepath.Join(dir, "z.txt")) != "z base\n" {
+				t.Fatal("the failed sync did not stop between q.txt and z.txt")
+			}
+
+			if how == "other --to" {
+				for _, to := range []string{itoa(head), "main@" + itoa(base), "main"} {
+					r := e.hum(dir, "sync", "--to", to)
+					if r.code == 0 || r.errCode(t) != string(apierr.InvalidArgument) {
+						t.Fatalf("sync --to %s mid-sync: %d %s", to, r.code, r.stdout)
+					}
+					next, _ := r.out(t)["error"].(map[string]any)["next"].([]any)
+					if len(next) != 2 || next[1] != "hum sync --to main@"+itoa(mid) {
+						t.Fatalf("sync --to %s mid-sync: next = %v", to, next)
+					}
+				}
+				if st := e.humOK(dir, "status"); st["sync_interrupted"] != true || st["base"] != "main@"+itoa(base) {
+					t.Fatalf("status after the refused syncs: %v", st)
+				}
+				if readFileT(t, filepath.Join(dir, "q.txt")) != "q mid\n" || readFileT(t, filepath.Join(dir, "z.txt")) != "z base\n" {
+					t.Fatal("a refused sync changed files")
+				}
+			}
+
+			args := []string{"sync"}
+			if how == "same --to" {
+				args = append(args, "--to", "main@"+itoa(mid))
+			}
+			if ws := e.humOK(dir, args...)["workspace"].(map[string]any); ws["to"] != "main@"+itoa(mid) {
+				t.Fatalf("resumed sync went to %v, want main@%d", ws["to"], mid)
+			}
+			if readFileT(t, filepath.Join(dir, "q.txt")) != "q mid\n" || readFileT(t, filepath.Join(dir, "z.txt")) != "z mid\n" {
+				t.Fatal("the resumed sync did not leave the files at main@mid")
+			}
+			if st := e.humOK(dir, "status"); st["base"] != "main@"+itoa(mid) || st["sync_interrupted"] != false {
+				t.Fatalf("status after the resumed sync: %v", st)
+			}
+
+			// from a whole main@mid, the next sync goes on to the head
+			if ws := e.humOK(dir, "sync")["workspace"].(map[string]any); ws["to"] != "main@"+itoa(head) {
+				t.Fatalf("next sync went to %v, want main@%d", ws["to"], head)
+			}
+			if readFileT(t, filepath.Join(dir, "q.txt")) != "q base\n" || readFileT(t, filepath.Join(dir, "z.txt")) != "z mid\n" {
+				t.Fatal("the files are not as at the head")
+			}
+			if st := e.humOK(dir, "status"); st["base"] != "main@"+itoa(head) || len(st["changes"].([]any)) != 0 {
+				t.Fatalf("status at the head: %v", st)
+			}
+		})
+	}
+}
+
 // hum sync that stops while placing files (here z.txt cannot be written)
 // keeps what it placed; the next hum sync finishes without wrapping the
 // conflict markers it already wrote in a second layer, for a conflict in
