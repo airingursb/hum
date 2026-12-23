@@ -283,6 +283,8 @@ type Key struct {
 	// MaxLevel is the highest level the key may read or write (v0.2); nil
 	// from older servers.
 	MaxLevel *int `json:"max_level,omitempty"`
+	// Labels are the key's labels (13.3); nil when it has none.
+	Labels map[string]string `json:"labels,omitempty"`
 
 	Raw json.RawMessage `json:"-"`
 }
