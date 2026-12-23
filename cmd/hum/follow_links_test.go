@@ -142,7 +142,7 @@ func TestFollowLinkUnreadable(t *testing.T) {
 	if err := f.update(context.Background()); err != nil {
 		t.Fatalf("readable again: %v", err)
 	}
-	if readLocal(t, fx.dir, "l") != "a\n" {
+	if followReadLocal(t, fx.dir, "l") != "a\n" {
 		t.Error("l not placed once readable")
 	}
 }

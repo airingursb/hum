@@ -500,7 +500,7 @@ func (f *follower) update(ctx context.Context) error {
 		if !ok || rel == "" {
 			continue
 		}
-		if err := checkRel(rel); err != nil {
+		if err := followCheckRel(rel); err != nil {
 			return err
 		}
 		if e.NewBlob == nil {
@@ -825,7 +825,7 @@ func (f *follower) manifest(ctx context.Context, seq int64) (map[string]followFi
 			for _, e := range tr.Entries {
 				p := dir + e.Name
 				rel := strings.TrimPrefix(p, f.prefix)
-				if err := checkRel(rel); err != nil {
+				if err := followCheckRel(rel); err != nil {
 					return nil, err
 				}
 				switch {
@@ -872,8 +872,8 @@ func entryFile(mode, blob string) (followFile, bool) {
 	return followFile{}, false
 }
 
-// checkRel refuses relative paths that could leave dir.
-func checkRel(rel string) error {
+// followCheckRel refuses relative paths that could leave dir.
+func followCheckRel(rel string) error {
 	if rel == "" || strings.HasPrefix(rel, "/") || strings.ContainsRune(rel, 0) || strings.Contains(rel, "\\") {
 		return localError(apierr.InvalidPath, fmt.Sprintf("refusing path %q from the server", rel))
 	}

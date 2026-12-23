@@ -74,9 +74,9 @@ func (fx *followFixture) readState(t *testing.T) followState {
 	return st
 }
 
-// fetched returns the paths read through POST /files:batchGet in requests
+// followFetched returns the paths read through POST /files:batchGet in requests
 // [from:], and the number of signed-URL downloads.
-func fetched(t *testing.T, srv *clienttest.Server, from int) (paths []string, downloads int) {
+func followFetched(t *testing.T, srv *clienttest.Server, from int) (paths []string, downloads int) {
 	t.Helper()
 	for _, r := range srv.Requests()[from:] {
 		switch {
@@ -126,7 +126,7 @@ func expectedHash(files map[string]string, modes map[string]string) string {
 	return followTreeHash(m)
 }
 
-func readLocal(t *testing.T, dir, rel string) string {
+func followReadLocal(t *testing.T, dir, rel string) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
 	if err != nil {
@@ -161,7 +161,7 @@ func TestFollowCheckout(t *testing.T) {
 		t.Fatalf("tree hash %v, want %s", out["tree_hash"], want)
 	}
 	for _, rel := range []string{"a.md", "sub/b.md", "sub/deep/c.md", "sub/same-as-a.md", "bin/run.sh"} {
-		if got := readLocal(t, fx.dir, rel); got != files[kb+rel] {
+		if got := followReadLocal(t, fx.dir, rel); got != files[kb+rel] {
 			t.Errorf("%s = %q", rel, got)
 		}
 	}
@@ -178,7 +178,7 @@ func TestFollowCheckout(t *testing.T) {
 		t.Error("a file outside the prefix was written")
 	}
 	// alpha is fetched once for a.md and sub/same-as-a.md
-	paths, _ := fetched(t, fx.srv, 0)
+	paths, _ := followFetched(t, fx.srv, 0)
 	if len(paths) != 5 || out["downloaded"] != float64(5) || out["reused"] != float64(1) {
 		t.Errorf("fetched %v, summary %v", paths, out)
 	}
@@ -193,7 +193,7 @@ func TestFollowCheckout(t *testing.T) {
 	// a second run with nothing new downloads nothing
 	n := len(fx.srv.Requests())
 	out = fx.mustOnce(t)
-	if paths, _ := fetched(t, fx.srv, n); len(paths) != 0 || out["applied_seq"] != float64(seq) {
+	if paths, _ := followFetched(t, fx.srv, n); len(paths) != 0 || out["applied_seq"] != float64(seq) {
 		t.Errorf("idle run fetched %v: %v", paths, out)
 	}
 }
@@ -234,7 +234,7 @@ func TestFollowRefusesForeignDirAndSecondProcess(t *testing.T) {
 	if r.code == 0 || !strings.Contains(r.stdout, "not empty") {
 		t.Fatalf("non-empty dir: exit %d %s", r.code, r.stdout)
 	}
-	if readLocal(t, fx.dir, "mine.txt") != "x" {
+	if followReadLocal(t, fx.dir, "mine.txt") != "x" {
 		t.Fatal("user file touched")
 	}
 
@@ -276,7 +276,7 @@ func TestFollowLiveUpdate(t *testing.T) {
 	n := len(fx.srv.Requests())
 	fx.srv.Commit(map[string]*string{"/hum/other.md": clienttest.Str("outside 2\n")}, nil)
 	time.Sleep(50 * time.Millisecond)
-	if paths, _ := fetched(t, fx.srv, n); len(paths) != 0 {
+	if paths, _ := followFetched(t, fx.srv, n); len(paths) != 0 {
 		t.Fatalf("outside change fetched %v", paths)
 	}
 
@@ -298,7 +298,7 @@ func TestFollowLiveUpdate(t *testing.T) {
 	cancel()
 	wg.Wait()
 
-	paths, _ := fetched(t, fx.srv, n)
+	paths, _ := followFetched(t, fx.srv, n)
 	want := []string{"/hum/kb/a.md", "/hum/kb/new.md"}
 	if !reflect.DeepEqual(paths, want) {
 		t.Errorf("fetched %v, want %v", paths, want)
@@ -315,10 +315,10 @@ func TestFollowLiveUpdate(t *testing.T) {
 	if diffs != 1 {
 		t.Errorf("%d diff calls", diffs)
 	}
-	if readLocal(t, fx.dir, "a.md") != "alpha 2\n" || readLocal(t, fx.dir, "copy.md") != "bravo\n" {
+	if followReadLocal(t, fx.dir, "a.md") != "alpha 2\n" || followReadLocal(t, fx.dir, "copy.md") != "bravo\n" {
 		t.Error("contents wrong after update")
 	}
-	if readLocal(t, fx.dir, "sub/deep/c.md") != "tampered\n" {
+	if followReadLocal(t, fx.dir, "sub/deep/c.md") != "tampered\n" {
 		t.Error("the update read a path it did not touch")
 	}
 	for _, r := range fx.srv.Requests()[n:] {
@@ -399,10 +399,10 @@ func TestFollowReconnectAfterGap(t *testing.T) {
 			break
 		}
 	}
-	if !strings.Contains(firstEvents, "after="+itoa(saved.Cursor)) {
+	if !strings.Contains(firstEvents, "after="+followItoa(saved.Cursor)) {
 		t.Errorf("first events call %q does not start at the saved cursor %d", firstEvents, saved.Cursor)
 	}
-	paths, _ := fetched(t, fx.srv, n)
+	paths, _ := followFetched(t, fx.srv, n)
 	if want := []string{"/hum/kb/a.md", "/hum/kb/added.md"}; !reflect.DeepEqual(paths, want) {
 		t.Errorf("fetched %v, want only %v", paths, want)
 	}
@@ -425,7 +425,7 @@ func TestFollowReconnectAfterGap(t *testing.T) {
 	}
 }
 
-func itoa(n int64) string { b, _ := json.Marshal(n); return string(b) }
+func followItoa(n int64) string { b, _ := json.Marshal(n); return string(b) }
 
 func TestFollowCursorExpired(t *testing.T) {
 	fx := newFollowFixture(t, kbFiles())
@@ -444,7 +444,7 @@ func TestFollowCursorExpired(t *testing.T) {
 	if !strings.Contains(r.stderr, "cleaned up") {
 		t.Errorf("no warning: %s", r.stderr)
 	}
-	paths, _ := fetched(t, fx.srv, n)
+	paths, _ := followFetched(t, fx.srv, n)
 	if want := []string{"/hum/kb/a.md", "/hum/kb/z.md"}; !reflect.DeepEqual(paths, want) {
 		t.Errorf("fetched %v, want %v", paths, want)
 	}
@@ -478,11 +478,11 @@ func TestFollowLocalChanges(t *testing.T) {
 	if !strings.Contains(r.stderr, "a.md was changed locally") || !strings.Contains(r.stderr, "sub/b.md was changed locally") {
 		t.Errorf("warnings: %s", r.stderr)
 	}
-	if readLocal(t, fx.dir, "a.md") != "alpha\n" || perm(t, fx.dir, "a.md") != 0o444 || perm(t, fx.dir, "sub/b.md") != 0o444 {
+	if followReadLocal(t, fx.dir, "a.md") != "alpha\n" || perm(t, fx.dir, "a.md") != 0o444 || perm(t, fx.dir, "sub/b.md") != 0o444 {
 		t.Error("local changes not replaced by main's")
 	}
 	// a.md is copied from sub/same-as-a.md; c.md has no copy on disk
-	if paths, _ := fetched(t, fx.srv, n); !reflect.DeepEqual(paths, []string{"/hum/kb/sub/deep/c.md"}) {
+	if paths, _ := followFetched(t, fx.srv, n); !reflect.DeepEqual(paths, []string{"/hum/kb/sub/deep/c.md"}) {
 		t.Errorf("fetched %v", paths)
 	}
 	if out := r.out(t); out["tree_hash"] != expectedHash(kbFiles(), nil) {
@@ -498,7 +498,7 @@ func TestFollowLocalChanges(t *testing.T) {
 	if r.code == 0 || !strings.Contains(r.stdout, "sub/notes.txt") {
 		t.Fatalf("extra file: exit %d %s", r.code, r.stdout)
 	}
-	if readLocal(t, fx.dir, "sub/notes.txt") != "mine" {
+	if followReadLocal(t, fx.dir, "sub/notes.txt") != "mine" {
 		t.Error("user file removed")
 	}
 }
@@ -510,7 +510,7 @@ func TestFollowLocalChanges(t *testing.T) {
 func TestFollowCrashMidWrite(t *testing.T) {
 	files := map[string]string{}
 	for i := 0; i < 150; i++ {
-		files[kb+"many/f"+string(rune('a'+i/26))+string(rune('a'+i%26))+".md"] = "file " + itoa(int64(i)) + "\n"
+		files[kb+"many/f"+string(rune('a'+i/26))+string(rune('a'+i%26))+".md"] = "file " + followItoa(int64(i)) + "\n"
 	}
 	big := strings.Repeat("big file\n", 100)
 	files[kb+"zz-big.bin"] = big
@@ -543,7 +543,7 @@ func TestFollowCrashMidWrite(t *testing.T) {
 
 	n := len(fx.srv.Requests())
 	out := fx.mustOnce(t)
-	paths, downloads := fetched(t, fx.srv, n)
+	paths, downloads := followFetched(t, fx.srv, n)
 	if !reflect.DeepEqual(paths, []string{kb + "zz-big.bin"}) || downloads != 1 {
 		t.Errorf("after restart fetched %v and %d downloads", paths, downloads)
 	}
@@ -554,7 +554,7 @@ func TestFollowCrashMidWrite(t *testing.T) {
 	if st2 := fx.readState(t); len(st2.TempTokens) != 1 || st2.TempTokens[0] == st.TempTokens[0] {
 		t.Errorf("temp tokens after restart %v (crashed run %v)", st2.TempTokens, st.TempTokens)
 	}
-	if readLocal(t, fx.dir, "zz-big.bin") != big {
+	if followReadLocal(t, fx.dir, "zz-big.bin") != big {
 		t.Error("big file wrong")
 	}
 	if out["tree_hash"] != expectedHash(files, nil) || out["files"] != float64(151) {
@@ -577,12 +577,12 @@ func TestFollowExpiredDownloadURL(t *testing.T) {
 	fx.srv.InlineLimit = 1000
 	fx.srv.FailDownloads(1)
 	out := fx.mustOnce(t)
-	paths, downloads := fetched(t, fx.srv, 0)
+	paths, downloads := followFetched(t, fx.srv, 0)
 	// first batch has both; the fresh URL is asked for big.bin alone
 	if !reflect.DeepEqual(paths, []string{kb + "big.bin", kb + "big.bin", kb + "small.md"}) || downloads != 2 {
 		t.Errorf("fetched %v, %d downloads", paths, downloads)
 	}
-	if readLocal(t, fx.dir, "big.bin") != big || out["downloaded"] != float64(2) {
+	if followReadLocal(t, fx.dir, "big.bin") != big || out["downloaded"] != float64(2) {
 		t.Errorf("summary %v", out)
 	}
 }

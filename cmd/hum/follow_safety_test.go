@@ -155,7 +155,7 @@ func TestFollowRefusesLinkChainOutside(t *testing.T) {
 		fx.srv.Commit(map[string]*string{kb + "sub/up": clienttest.Str("../a.md"), kb + "sub/dir": clienttest.Str(".."),
 			kb + "via": clienttest.Str("sub/dir/sub/b.md")}, sym(kb+"sub/up", kb+"sub/dir", kb+"via"))
 		fx.mustOnce(t)
-		if readLocal(t, fx.dir, "via") != "b\n" || readLocal(t, fx.dir, "sub/up") != "a\n" {
+		if followReadLocal(t, fx.dir, "via") != "b\n" || followReadLocal(t, fx.dir, "sub/up") != "a\n" {
 			t.Error("links inside not placed")
 		}
 	})
@@ -312,7 +312,7 @@ func TestFollowSkipsPrunedFile(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(fx.dir, "sub", "b.md")); err == nil {
 		t.Error("skipped file written")
 	}
-	if readLocal(t, fx.dir, "sub/deep/c.md") != "charlie\n" {
+	if followReadLocal(t, fx.dir, "sub/deep/c.md") != "charlie\n" {
 		t.Error("the rest not applied")
 	}
 	st := fx.readState(t)
@@ -323,10 +323,10 @@ func TestFollowSkipsPrunedFile(t *testing.T) {
 	fx.srv.FailFile(kb+"sub/b.md", "")
 	n := len(fx.srv.Requests())
 	out = fx.mustOnce(t)
-	if paths, _ := fetched(t, fx.srv, n); !reflect.DeepEqual(paths, []string{kb + "sub/b.md"}) {
+	if paths, _ := followFetched(t, fx.srv, n); !reflect.DeepEqual(paths, []string{kb + "sub/b.md"}) {
 		t.Errorf("next check fetched %v", paths)
 	}
-	if readLocal(t, fx.dir, "sub/b.md") != "bravo\n" || len(out["skipped"].([]any)) != 0 {
+	if followReadLocal(t, fx.dir, "sub/b.md") != "bravo\n" || len(out["skipped"].([]any)) != 0 {
 		t.Errorf("not fetched again: %v", out)
 	}
 
@@ -346,10 +346,10 @@ func TestFollowKeepsTempLookalikes(t *testing.T) {
 	fx.mustOnce(t)
 	n := len(fx.srv.Requests())
 	fx.mustOnce(t)
-	if paths, _ := fetched(t, fx.srv, n); len(paths) != 0 {
+	if paths, _ := followFetched(t, fx.srv, n); len(paths) != 0 {
 		t.Errorf("second run fetched %v: files were removed at start", paths)
 	}
-	if readLocal(t, fx.dir, ".hum-tmp-notes.md") != "notes\n" || readLocal(t, fx.dir, "sub/.hum-tmp-x") != "x\n" {
+	if followReadLocal(t, fx.dir, ".hum-tmp-notes.md") != "notes\n" || followReadLocal(t, fx.dir, "sub/.hum-tmp-x") != "x\n" {
 		t.Error("lookalikes changed")
 	}
 }
@@ -373,7 +373,7 @@ func TestFollowPlaceLimit(t *testing.T) {
 	if err := f.place("x.bin", want, strings.NewReader(data), int64(len(data))); err != nil {
 		t.Fatal(err)
 	}
-	if readLocal(t, fx.dir, "x.bin") != data {
+	if followReadLocal(t, fx.dir, "x.bin") != data {
 		t.Error("content")
 	}
 }
@@ -417,7 +417,7 @@ func TestFollowPeriodicVerify(t *testing.T) {
 	}
 	cancel()
 	wg.Wait()
-	if readLocal(t, fx.dir, "sub/deep/c.md") != "charlie\n" {
+	if followReadLocal(t, fx.dir, "sub/deep/c.md") != "charlie\n" {
 		t.Fatalf("not repaired: %s", res.stderr)
 	}
 	if !strings.Contains(res.stderr, "sub/deep/c.md was changed locally") {
