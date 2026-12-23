@@ -82,6 +82,16 @@ const (
 	// prune job ships; details are core.VersionPrunedDetails. In batch reads it
 	// marks single items instead of failing the request.
 	VersionPruned Code = "VERSION_PRUNED"
+
+	// SessionPaused: writes of this caller's agent session (or of this key,
+	// for a session key without a session) are paused after its own rate
+	// limit was hit 10 times within an hour (initial value; 9.8, DECISIONS
+	// D47). Sent
+	// from v0.2 to writes, uploads and merges; reads go on. Not retryable:
+	// it lasts until the issuer chain or an admin runs `hum key resume`.
+	// Never stored as an idempotency result (like RATE_LIMITED). Details
+	// are {key_id, agent_session, paused_at, reason}.
+	SessionPaused Code = "SESSION_PAUSED"
 )
 
 // Codes reserved for later versions. They are listed so names do not get
@@ -92,7 +102,6 @@ const (
 	SecretBlocked   Code = "SECRET_BLOCKED"    // 13.8
 	Purged          Code = "PURGED"            // 13.9
 	MountReadOnly   Code = "MOUNT_READ_ONLY"   // 12.3 shadow run
-	SessionPaused   Code = "SESSION_PAUSED"    // 9.8
 	ChildDraftsOpen Code = "CHILD_DRAFTS_OPEN" // 7.6 child drafts
 	UseFold         Code = "USE_FOLD"          // 7.6 child drafts
 )
@@ -143,13 +152,13 @@ var Specs = map[Code]Spec{
 	SecretNotReplayable: {http.StatusConflict, ExitUsage, false, true, []string{"hum key revoke <key_id>  # or hum webhook rm <webhook_id>; then create it again"}},
 
 	VersionPruned: {http.StatusGone, ExitNotFound, false, false, []string{"hum cat <path> --ref <oldest_kept>", "hum log <path>"}},
+	SessionPaused: {http.StatusTooManyRequests, ExitWaitHuman, false, false, []string{"hum key resume <key>  # run by the key owner"}},
 
 	ReviewRequired:  {http.StatusConflict, ExitWaitHuman, false, false, []string{"hum review status <draft>"}},
 	ChecksRequired:  {http.StatusConflict, ExitWaitHuman, false, false, []string{"hum review status <draft>"}},
 	SecretBlocked:   {http.StatusConflict, ExitReread, false, false, []string{"hum write <path> --draft <draft>  # after removing the secret"}},
 	Purged:          {http.StatusGone, ExitNotFound, false, false, nil},
 	MountReadOnly:   {http.StatusLocked, ExitWaitHuman, false, false, []string{"keep writing on the source git platform until cutover"}},
-	SessionPaused:   {http.StatusTooManyRequests, ExitWaitHuman, false, false, []string{"hum key resume <key>  # run by the key owner"}},
 	ChildDraftsOpen: {http.StatusConflict, ExitWaitHuman, false, false, []string{"hum draft list --parent <draft>"}},
 	UseFold:         {http.StatusConflict, ExitUsage, false, false, []string{"hum fold <draft>"}},
 }

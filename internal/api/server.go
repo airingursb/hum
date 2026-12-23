@@ -311,6 +311,9 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/keys", ops: I, read: (*reqCtx).listKeys},
 		{method: "GET", path: "/keys/{key_id}", read: (*reqCtx).getKey},
 		{method: "DELETE", path: "/keys/{key_id}", ops: I, write: (*reqCtx).revokeKey},
+		// Write pause (#83 contract, D47): a placeholder that answers 503
+		// until the handler lands with the access layer and pgcore.
+		{method: "POST", path: "/keys/{key_id}/resume", ops: I, write: (*reqCtx).resumeKeyWritesOff},
 	}
 }
 

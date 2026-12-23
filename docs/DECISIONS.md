@@ -230,7 +230,12 @@
 | 事件长轮询最长 | 60 秒 | 接口 `wait` |
 | 事件里最多带几个文件 | 200 | `core.EventFilesLimit` |
 | webhook 重试退避上限 | 10 分钟 | 部署配置 |
-| 限流 | 按钥匙、进程内存里计数 | v0.1 单实例够用，多实例时再放进 PG 或 Redis |
+| 限流 | 按钥匙、进程内存里计数 | v0.1 单实例够用，多实例时再放进 PG 或 Redis（v0.2 也只做单实例，D47） |
+| 限流：每个会话写请求 / 合入 / 读文件 | 每分钟 60 次 / 10 次 / 3,000 个 | `api.DefaultRateLimit`，v0.2（D47） |
+| 限流：每个会话上传 | 每小时 200 MB | 同上 |
+| 限流：每个人（名下所有钥匙合计） | 会话额度的 5 倍 | 同上（`PersonFactor`） |
+| 限流：服务钥匙没单独配时 | 会话额度的 5 倍，每把钥匙一份 | 同上（`Service`） |
+| 限流：暂停一个会话的写入 | 一小时内撞上自己的额度 10 次 | 同上（`PauseAfter`、`PauseWindow`） |
 | 保留策略：版本被替换后最短保留多久才可回收 | 24 小时 | `core.RetentionMinAge`（部署配置 `HUM_RETENTION_MIN_AGE`），v0.2 用 |
 | 保留策略：区间行删掉到内容删掉的宽限期 | 7 天 | `core.RetentionGracePeriod`（部署配置 `HUM_RETENTION_GRACE`），v0.2 用 |
 | 保留策略：回收作业每批几个路径 | 500 | `core.RetentionBatchPaths`，v0.2 用 |
@@ -438,6 +443,34 @@
   7. **回收作业保护绿线**　和绿线一起做。推进作业上线之前，6.13 的回收作业要先能保护各仓绿线指向的版本：一个仓的绿线只保护这个仓下的路径（6.13 第 2 步）。
 - **理由**　改动合入主线后，CI 可能还没跑完，也可能已经失败。保留上一次通过检查的版本，开草稿时就能选它作基线。草稿也可能在 CI 返回前又改过，只按草稿号记结果会把旧内容的检查结论用到新内容上。这两条规则对应[路线图 20.2](design/20-roadmap.md#202-hum-本体v01-之后每一版做什么)的两项验收。
 - **实现范围**　[接口定义](../internal/core/attest.go)把证据读写、指针查询、检查配置解析和绿线推进分开。只有 humd 调用 `GreenJobs` 的 `AdvanceGreen`。本次只约定行为，[9.2 的五个新接口](design/09-api-v1.md#92-全部接口)在处理函数实现前返回 503 `UNAVAILABLE`。
+
+### D47. 限流多次后暂停会话写入、`hum key resume`（#83，Airing 定，第 3 条 sosonawang 提、Airing 定）
+
+- 背景：#83 是 siyao 的 v0.2 限流方案。计数和中间件（方案第 1、2 节）在 #92 里已经合进 `main`（只是 Refs，#83 不关），超限回 `RATE_LIMITED`，暂停先用接入层内存里的 `Pauser` 顶着。这一条是第 3 节「暂停和恢复」要的 contract：接口、错误码、核心接口、迁移文件的形状。之后 Airing 接过来，在 #83 评论里回了方案「要谁点头」那几条。
+- **决定：**
+  - **1. 暂停按会话记**（`principal` + `agent_session`），不按单把钥匙记：15.7 的每轮钥匙一轮一把，只停那一把，下一轮换新钥匙就绕过去了。没有会话号的钥匙按钥匙记（`key:<key_id>`）。主体的写法是 `core.WritePauseSubject`，和接入层 `api.PauseSubject` 一致（有测试核对）。#92 里人的钥匙和服务钥匙只限流、不暂停，所以没有「父钥匙被暂停」的情况，**不顺着签发链连带**。
+  - **2. 额度**：合入单独一个桶，每个会话每分钟 10 次；服务钥匙没单独配时，默认按会话额度的 5 倍（和人的倍数 `HUM_RATELIMIT_PERSON_FACTOR` 一样），每把服务钥匙一份。#92 的 `api.DefaultRateLimit` 里本来就是这两个值，这里定下来，初值见 D26 表。
+  - **4. v0.2 只做单实例内存计数**（D26）：多实例的计数方案等上多实例时再定。暂停状态本身放 PG（`write_pauses`），多实例都看得到；只有「一小时内超了几次」这个计数在内存里，实例重启或请求落到别的实例会少算，只会晚暂停，不会误停。
+- **contract 里有什么：**
+  - 接口：新路由 `POST /keys/{key_id}/resume`（`x-hum-ops: [issue]`，要幂等键，没有请求体，返回 `Key`）；`Key` 加可空的 `writes_paused_at`、`writes_paused_reason`；`SESSION_PAUSED` 从预留挪到「v0.2 发」，`details` 是 `SessionPausedDetails {key_id, agent_session, paused_at, reason}`，写进所有写接口、上传、合入的 `x-hum-errors`（和 `RATE_LIMITED` 并列；以后新加的写路由同样要列，#211 跟上 main 时补了 #201 的两个 attestations 写路由）。`details.key_id` 是触发暂停的那把钥匙，可能是同一会话更早的一把，不一定是这次请求的：`Caller` 加 `WritesPausedKeyID`，`Authenticate` 从同一行 `write_pauses` 读出 `key_id`，接入层原样放进 details（siyao 审 #211 时指出，Airing 定）；新事件类型 `session.paused`、`session.resumed`。`TooManyRequests` 的说明里写明 `SESSION_PAUSED` 不带 `Retry-After`。
+  - 错误码三处（`internal/apierr`、`openapi.yaml`、`docs/errors.md`）一起改，`SESSION_PAUSED` 不再是预留，HTTP 429、退出码 7、不重试照旧。没有加别的码。
+  - 核心：`core.Keys` 加 `PauseWrites(ctx, PauseWritesRequest)`（接入层调，没有路由、没有 `Caller`）和 `ResumeWrites(ctx, c, keyID, idem)`；`Caller` 加 `WritesPausedAt`、`WritesPausedReason`，`Authenticate` 同一条查询带出来；`KeyInfo` 加同样两个字段；事件常量 `EventSessionPaused`、`EventSessionResumed` 和 `SessionPausedData`、`SessionResumedData`；操作记录动作 `key.pause`、`key.resume`。pgcore 先放占位（`pause_stub.go`，回 503），接入层的 `:resume` 处理函数也先回 503。
+  - 迁移：`migrations/0008_write_pauses.sql`，只有一张表 `write_pauses`（主键 `subject`）。
+- **起草时自己定的（请确认）：**
+  - **路由写成 `/keys/{key_id}/resume`，不是方案里的 `/keys/{key_id}:resume`**：Go 的 `http.ServeMux` 要求路径参数占满一整段，`{key_id}:resume` 注册时直接报错；草稿的动作已经是 `/drafts/{id}/merge`、`/abandon`、`/restore` 这种写法，照它来。要坚持冒号写法，就得给这一个路由单独写分发，`TestRoutesMatchOpenAPI` 也要改。
+  - **`PauseWrites` 收一个结构体**（`KeyID`、`Reason`、`Class`、`Count`），不是方案里的 `(keyID, reason string)`：方案要 `session.paused` 带 `class`、`count`，只给钥匙号和原因的话核心拿不到这两个值。
+  - **谁能解除**：和 `RevokeKey` 一样，签发链上的钥匙和管理员能调，看不到的钥匙回 404；但钥匙自己、以及暂停主体和被暂停的一样的调用方回 403 `OP_FORBIDDEN`（`RevokeKey` 允许钥匙吊销自己，解除不能照搬，否则被停的会话能给自己解除）。接入层本来就会拦住被停会话的这个写请求，核心这一条是兜底。方案验收里「别人的钥匙调 resume 回 403」：没有 `issue` 的回 403（`x-hum-ops`）；有 `issue` 但不在签发链上的按 `RevokeKey` 回 404。
+  - **没在暂停的钥匙调解除**：回 200 原样返回，记一条 `key.resume`、结果 `unchanged`（沿用 `AuditUnchanged`），不发事件。**已经在暂停的再暂停**：什么都不做，不记操作记录，不发事件，保留第一次的 `paused_at`、`reason`、`key_id`。
+  - **钥匙过期或吊销了照样能解除**：暂停记在会话上，每轮钥匙到有人来解除时多半已经过期，不解除的话这个会话下一轮新签的钥匙还是被拦。
+  - **`session.paused` 的 `actor` 是系统身份 `app:humd`**（照 D42 回收作业），`key.pause` 操作记录的主体也是它；`session.resumed` 的 `actor` 是解除的那把钥匙。`session.resumed` 的 `data` 不带 `class`、`count`（表里不存这两个值，解除时也没意义），换成 `paused_at`；`session.paused` 另带一个 `reason`（和 `SESSION_PAUSED` 的 details 一致）。
+  - **一个主体一行**：解除过又被暂停就覆盖那一行，历史看操作记录；主键 `subject` 同时就是 `Authenticate` 查暂停用的索引，不另建索引。
+  - **不加 `access_keys.rate_limits`**：方案里给服务钥匙单独配额度的列，contract 现在用不上（没有设置的入口，`Caller` 里也不用带），以后要加就另开一个迁移。在那之前所有服务钥匙都用默认的 5 倍。
+  - **`GET /keys` 不加 `paused` 参数**：`Key` 里已经有 `writes_paused_at`，`hum key list --paused` 可以在客户端筛。要服务端筛再加可选参数，不算不兼容。
+- **3. `session.*` 事件发给被暂停钥匙签发链上的钥匙和管理员**（方案 a，sosonawang 在 #211 提，Airing 定）：这两种事件不带路径，D38 按路径过滤管不到，照原来的 `KeyAccess.Visible` / `visibleTo` 只有路径范围盖住 `/` 的钥匙收得到。改成投递时按 `SessionPausedData.key_id` 沿 `access_keys` 的签发关系往上找，签发链上的钥匙和管理员收得到，别人收不到。理由：收到事件的人正好是能解除的人（解除是 `x-hum-ops: [issue]`，同样限签发链和管理员）；不带路径，同目录能读的同事看不到谁被停、为什么停；不用加字段，钥匙后来过期或吊销了签发链照样查得到。这是存储那边的可见性规则，不改接口形状；实现归存储（sosonawang）。
+- **编号**：D44 在 #201、D45 在 #203、D46 在 #207 的分支上，都还没进 `main`，这条从 D47 编。迁移同理：0005（#201）、0006（#203）、0007（#207）要先合进 `main`；这个文件先合、或者别人占了 0008，合之前要改号（goose 不接受比已执行的版本号小的新文件）。新库上 0001～0004 之后直接跑 0008 没问题。
+- **分工**：contract（这一条）Airing；接入层（`:resume` 的处理函数、把 `Pauser` 接到 `core.Keys.PauseWrites` 和 `Caller.WritesPausedAt`、`hum key resume` 命令和客户端方法、`hum key list`/`show` 显示暂停状态、`cmd/hum` 的事件类型说明）siyao 做；核心 pgcore 的 `PauseWrites`、`ResumeWrites`、`Authenticate`（以及 `GetKey`、`ListKeys`）读暂停状态、操作记录和待发事件 Airing；存储的迁移文件（本 PR 先放了形状，有意见直接改）和 `KeyAccess.Visible` sosonawang。
+- 影响：设计稿 6.1、6.7、9.2、9.7、9.8、9.10、10.1、13.1、13.6、15.2、16.5、20 随这一条改了；D26 表加了限流的初值。
+
 
 ### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
 

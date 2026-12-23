@@ -135,6 +135,9 @@ var tables = []tableSpec{
 	// restore; evidence rows are the record of what was checked.
 	{"pointers", ModeSnapshot, "repo_id, name"},
 	{"attestations", ModeSnapshot, "attestation_id"},
+	// Write pauses (0008, 9.8, D47): a restore without them would quietly
+	// lift every pause.
+	{"write_pauses", ModeSnapshot, "subject"},
 }
 
 // seedTables hold rows the migrations insert (0001: main, the root path,

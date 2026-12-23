@@ -71,6 +71,7 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 管理 | `GET /keys` | 列出自己签的钥匙（`admin` 看全部），从不带明文 | issue | 有 |
 | 管理 | `GET /keys/{id}` | 看一把钥匙（不带明文）。钥匙自己、签发链上的人、`admin` 能看 | 不要额外权限 | 有 |
 | 管理 | `DELETE /keys/{id}` | 吊销这把钥匙和它签出的所有钥匙，下一个请求就生效。签发链上的人、`admin` 能吊销 | issue | 有 |
+| 管理 | `POST /keys/{id}/resume` | 解除这把钥匙所在会话的写入暂停（9.8）：暂停记在会话（`principal` + `agent_session`）上，解除后这个会话的所有钥匙都能写；钥匙已过期、已吊销也照样解除。要幂等键，没有请求体，返回这把钥匙（`writes_paused_at` 变成 `null`）。签发链上的人、`admin` 能调，和吊销同一套判法（看不到的钥匙回 404）；钥匙自己、同一个会话的钥匙不能给自己解除（403 `OP_FORBIDDEN`）。没在暂停的钥匙回 200、原样返回，操作记录记一条 `unchanged`，不发事件。`Key` 从 v0.2 起带 `writes_paused_at`、`writes_paused_reason`，`GET /keys/{id}`、`GET /keys` 都看得到。命令行 `hum key resume <钥匙>`（D47） | issue | v0.2 |
 | 管理 | `POST /imports`、`GET /imports/{id}` | 从一个 git 仓导入全部历史（后台任务），查进度和校验结果。服务端自己去拉，只收它访问得到的地址（https 或服务器上的路径），拉取凭据放部署配置、不从接口传（见 D22） | admin | 有 |
 | 管理 | `POST /exports`、`GET /exports/{id}` | 把某个仓的主线确定性地导出成 git 提交并推到指定远端（后台任务），查进度。推送凭据同样放部署配置 | admin | 有 |
 | 管理 | `GET /mounts` | 各挂载（命名空间前缀 ↔ 外部 git 仓）的模式：影子 / 主 / 冻结，导出落后多少 | admin | 后面 |
@@ -392,7 +393,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | `request_id` | 附加 | 和响应头 `X-Request-Id` 一样，报问题时带上 |
 | `retryable` | 附加 | `true` 表示原样重发（带同一个幂等键）是安全的 |
 
-下表是全部错误码（32 个 v0.1 会返回的、1 个 v0.2 才返回的、8 个预留的），和 `docs/errors.md`、`internal/apierr` 是同一份。「退出码」是命令行 `hum` 遇到这个码时的退出码（9.10）。第 7.12 节早先用过的几个名字和这里的对照，见 `docs/errors.md` 第七节。
+下表是全部错误码（32 个 v0.1 会返回的、2 个 v0.2 才返回的、7 个预留的），和 `docs/errors.md`、`internal/apierr` 是同一份。「退出码」是命令行 `hum` 遇到这个码时的退出码（9.10）。第 7.12 节早先用过的几个名字和这里的对照，见 `docs/errors.md` 第七节。
 
 | HTTP | 错误码 | 什么时候出 | 下一步命令（`next`） | 退出码 | v0.1 |
 |---|---|---|---|---|---|
@@ -429,6 +430,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | 500 | `INTERNAL` | 服务端 bug | 带 `request_id` 报 bug；写操作可以带同一个幂等键重试一次 | 1 | 有 |
 | 503 | `UNAVAILABLE` | 暂时不可用（PG 切主、对象存储出错） | 带同一个幂等键重试，指数退避 | 6 | 有 |
 | 410 | `VERSION_PRUNED` | 这个路径配了「只保留最近几版」，要读的版本已经被回收作业回收（6.13）。`details` 带 `path`、`version`、被回收的那一段 `pruned`（`from`、`to`、`changes`）、最早还能读的版本 `oldest_kept`、用的哪条策略 `rule`；批量读、列目录、看历史、比差异里只标在那几个路径上，不让整个请求失败（8.6） | `hum cat <路径> --ref <oldest_kept>`；`hum log <路径>` 看改动记录 | 5 | 后面（码先定，回收作业 v0.2 做） |
+| 429 | `SESSION_PAUSED` | 同一个会话一小时内撞上自己的额度 10 次（初值），这个会话的写入被暂停，已发事件 `session.paused`。之后这个会话的写接口（要幂等键的那些）、上传、合入都回它，读照常，直到有人解除。只有会话钥匙会被暂停；没有会话号的会话钥匙按钥匙记。`details` 是 `key_id`（触发暂停的那把）、`agent_session`、`paused_at`、`reason`（v0.2 只有 `rate_limited`）。不带 `Retry-After` | 等钥匙主人或签发人处理：`hum key resume <key_id>` | 7 | v0.2（D47） |
 | 409 | `REVIEW_REQUIRED` | 评审规则要求的批准没齐（第十四节）。`details` 写还差谁 | `hum review status <草稿>` | 7 | 预留 |
 | 409 | `CHECKS_REQUIRED` | 规则要求的检查没过，或者这个修订、这个基线上还没有验证证据 | `hum review status <草稿>` 看缺哪项，跑完检查再合 | 7 | 预留 |
 | 409 | `SECRET_BLOCKED` | 草稿里有疑似密钥的内容（能存进草稿，合不进任何线）；自动合并出的新内容也会重扫 | 去掉密钥后 `hum write`；确认是误报找管理员放行 | 4 | 预留 |
@@ -436,7 +438,6 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | 409 | `USE_FOLD` | 子草稿要收回父草稿，不能直接合入主线（7.6） | 改用收回子草稿的命令 | 2 | 预留 |
 | 410 | `PURGED` | 这份内容已被彻底删除，只剩记录（第十三节） | 不重试 | 5 | 预留 |
 | 423 | `MOUNT_READ_ONLY` | 这个前缀还在影子运行，源头是别的 git 平台，hum 里只能读（第十二节） | 照旧在原平台改；切换后再用 hum | 7 | 预留 |
-| 429 | `SESSION_PAUSED` | 同一个会话一小时内超限 10 次，这个会话的写入被暂停，已通知钥匙主人 | 等主人处理：`hum key resume <钥匙>` | 7 | 预留 |
 
 几处说明：
 
@@ -446,6 +447,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 - **部署没开的功能回 503 `UNAVAILABLE`**：事件（`GET /events`）、推送地址（`/webhooks`）、git 导入导出（`/imports`、`/exports`）不在核心里，由 humd 按部署配置接上（`internal/api` 里的 `Events`、`Webhooks`、`Jobs` 接口）。没接上时这些接口在验完钥匙和权限后回 503 `UNAVAILABLE`，`message` 写「<功能> is not enabled on this server」，`details` 为空，不占用幂等键。没有单独设「未实现」的码，免得多一个码；客户端照 503 退避，管理员从报错和服务端日志看出是配置没开。
 - **路径里的编号格式不对当作找不到**：`/imports/{job_id}`、`/exports/{job_id}`、`DELETE /webhooks/{hook_id}` 的编号不符合格式时直接回 404 `NOT_FOUND`，不调后端、不占用幂等键；`GET /imports/{job_id}` 查到的是导出任务（或反过来）也回 404。
 - **`DELETE /webhooks/{hook_id}` 回 204、没有返回体**；同一个幂等键重放也是 204 空体，幂等记录里的返回体存空。
+- **`SESSION_PAUSED` 和 `RATE_LIMITED` 都是 429**：`RATE_LIMITED` 等 `Retry-After` 秒后原样重发就行；`SESSION_PAUSED` 要等人解除，不该重试（退出码 7）。两个码都在占幂等键之前判，都不存进幂等记录，所以解除以后用同一个幂等键重发，照常执行一次（D47）。
 - **客户端对没见过的错误码按 HTTP 状态处理**：429 和 503 退避后用同一个幂等键重试；其它 4xx 不重试；5xx 当内部错误。所以 v1 里加新错误码不算破坏兼容。
 
 ## 9.8 分页、限流、接口版本
@@ -459,17 +461,36 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 
 ### 限流（初值，上线后按实测调）
 
-| 谁 | 写请求 | 上传 | 读文件 |
-|---|---|---|---|
-| 每个短期会话钥匙（一个 agent 会话） | 每分钟 60 次 | 每小时 200 MB | 每分钟 3,000 个 |
-| 每个人（他名下所有钥匙合计） | 会话额度的 5 倍 | 会话额度的 5 倍 | 会话额度的 5 倍 |
-| 长期服务钥匙（后台程序） | 按钥匙单独配 | 按钥匙单独配 | 按钥匙单独配 |
+| 谁 | 写请求 | 合入 | 上传 | 读文件 |
+|---|---|---|---|---|
+| 每个短期会话钥匙（一个 agent 会话） | 每分钟 60 次 | 每分钟 10 次 | 每小时 200 MB | 每分钟 3,000 个 |
+| 每个人（他名下所有钥匙合计） | 会话额度的 5 倍 | 会话额度的 5 倍 | 会话额度的 5 倍 | 会话额度的 5 倍 |
+| 长期服务钥匙（后台程序） | 每把钥匙单独一份，默认会话额度的 5 倍 | 同左 | 同左 | 同左 |
+
+会话额度按 `principal` + `agent_session` 算：同一个会话先后用的几把钥匙（15.7 的每轮钥匙）共用一份。服务钥匙「按钥匙单独配」要等有了配置入口再做（D47），在那之前每把服务钥匙都用默认值。会话每小时 200 MB 的上传额度比单个文件的上限小得多，大文件要用人的钥匙或服务钥匙传。
 
 上传按字节计（`upload_bytes`，#92），不按次数计：`new_blob` 只认本草稿传过的内容以后，库里已有的内容也要重传（D41），按次数计会让正常的重传先撞上限流。遮蔽不影响计数。
 
-超限回 429 `RATE_LIMITED`，带 `Retry-After`；每个响应带 `RateLimit-Limit`、`RateLimit-Remaining`、`RateLimit-Reset` 头，客户端可以提前放慢。同一会话一小时内超限 10 次，暂停这个会话的写入并推一条事件通知钥匙主人（v0.1 只做到 429，暂停和 `SESSION_PAUSED` 后面做）。v0.1 按钥匙计数，计数放在单个 humd 进程的内存里；多实例以后改成放 PG 或 Redis，或按钥匙固定落到一个实例（待定，见 D26）。
+超限回 429 `RATE_LIMITED`，带 `Retry-After`；每个响应带 `RateLimit-Limit`、`RateLimit-Remaining`、`RateLimit-Reset` 头，客户端可以提前放慢。计数放在单个 humd 进程的内存里（v0.2 也只做单实例）；多实例以后改成放 PG 或 Redis，或按钥匙固定落到一个实例，上多实例时再定（D26、D47）。
 
-怎么计：
+**暂停写入**（v0.2，D47）：同一个会话一小时内撞上自己的额度 10 次（初值），接入层调核心的 `PauseWrites`，把这个会话的写入暂停，在同一个事务里写一条 `key.pause` 操作记录和一条 `session.paused` 事件。暂停记在 `write_pauses` 表里（6.7），按会话记，不按钥匙记：每轮钥匙一轮一把，只停一把，下一轮换新钥匙就绕过去了。暂停以后：
+
+- 这个会话的写接口（要幂等键的那些，包括签钥匙、吊销钥匙、`POST /keys/{id}/resume`）、上传（`PUT .../uploads/{sha256}`）、合入都回 429 `SESSION_PAUSED`；读照常（`uploads:check` 按读计，也照常）。`Authenticate` 查钥匙时顺带查出暂停状态，不多一次往返。
+- 签发链上的钥匙或管理员跑 `hum key resume <钥匙>`（`POST /keys/{id}/resume`）解除，写一条 `key.resume` 操作记录和一条 `session.resumed` 事件。不会自动解除。
+- 不顺着签发链连带：人的钥匙和服务钥匙只限流、不暂停，所以不会出现「父钥匙被暂停」。
+- 已经在暂停的会话再被要求暂停，什么都不做。
+- `session.*` 事件只推给被暂停钥匙签发链上的钥匙和管理员（D47 第 3 条）：这两种事件不带路径，按路径过滤（D38）决定不了，投递时按 `key_id` 沿签发关系往上找。
+
+怎么计（每个接口算哪一类）：
+
+| 接口 | 算哪一类、算几个 | 暂停时拦不拦 |
+|---|---|---|
+| 读接口：`GET /refs`、`/tree`、`/files`、`/diff`、`/changesets/{seq}`、`/history`、`/resolve`、`/active-changes`、`/retention`、`/levels`、`/drafts`、`/drafts/{id}`、`/drafts/{id}/diff`、`/drafts/{id}/conflicts`、`/repos`、`/keys`、`/keys/{id}`、`/imports/{id}`、`/exports/{id}`、`/audit`、`/admin/*` 的读、`/events`、`/webhooks`，以及只读的 POST `uploads:check`、`audit:verify` | 读文件 1 个 | 不拦 |
+| `POST /files:batchGet` | 读文件，按请求里的文件数（最多 100） | 不拦 |
+| 要幂等键的写接口（草稿的写、建仓、签钥匙、吊销钥匙、`/keys/{id}/resume`、导入导出、回收暂停、推送地址） | 写请求 1 次 | 拦 |
+| `POST /drafts/{id}/merge` | 写请求 1 次 + 合入 1 次 | 拦 |
+| `PUT /drafts/{id}/uploads/{sha256}` | 上传，按 `Content-Length` 的字节数 | 拦 |
+| `/healthz`、`/readyz`、`/whoami` | 不计 | 不拦 |
 
 - 上传（`PUT .../uploads/{sha256}`）按 `Content-Length` 计进上传额度。没有字节可计的上传（空文件、没带长度、长度超过上限，后两种会回 400 或 413）记 1 次写请求，不白送。计数在服务端看内容之前，所以这个草稿已经有的内容再传一遍（回 200）照样计。
 - 带同一个幂等键重发的写请求（9.6）也计 1 次写请求：限流在查幂等记录之前，服务端这时还不知道是不是重放。被限流的请求没占幂等键，等 `Retry-After` 后原样重发就行。
@@ -535,6 +556,6 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | 4 | 冲突、看到的内容过期 | `BASE_MISMATCH`、`BASE_TOO_OLD`、`MERGE_CONFLICT`、`CONFLICT_UNRESOLVED`、`CASE_COLLISION`、`FILE_DIR_CONFLICT`、`REV_MISMATCH`、`BLOB_MISSING`；预留的 `SECRET_BLOCKED` | 照 `next` 重新读、同步、解决冲突 |
 | 5 | 不存在或已关闭 | `NOT_FOUND`、`ALREADY_EXISTS`、`DRAFT_CLOSED`；v0.2 的 `VERSION_PRUNED`；预留的 `PURGED` | 换目标，或恢复草稿 |
 | 6 | 稍后原样重发 | `REF_MOVED`、`IDEM_IN_PROGRESS`、`HASH_MISMATCH`、`RATE_LIMITED`、`UNAVAILABLE`；没见过的 429、503 码 | 原样重跑（幂等键不变） |
-| 7 | 要等人或等状态 | `STACK_NOT_READY`、`FROZEN`；预留的 `REVIEW_REQUIRED`、`CHECKS_REQUIRED`、`MOUNT_READ_ONLY`、`SESSION_PAUSED`、`CHILD_DRAFTS_OPEN` | 别重试，等别人动作 |
+| 7 | 要等人或等状态 | `STACK_NOT_READY`、`FROZEN`；v0.2 的 `SESSION_PAUSED`；预留的 `REVIEW_REQUIRED`、`CHECKS_REQUIRED`、`MOUNT_READ_ONLY`、`CHILD_DRAFTS_OPEN` | 别重试，等别人动作 |
 
 命令行自己会对退出码 6 的情况先退避重试 3 次（初值，间隔周六一起定，见 D1）再报给调用方，所以 agent 看到 6 时已经是重试过的。
