@@ -254,4 +254,5 @@ env = { HUM_SERVER = "https://hum.example.com", HUM_KEY_FILE = "/home/me/.hum/ke
 - 一个 `hum mcp` 进程对应一个 agent 会话：它在进程里记住「当前草稿」和「每个文件上次读到的哈希」，所以 `hum_write` 可以不带 `base_blob`。进程重启就忘了，agent 要重新读。
 - 一个文件上次「读到」的哈希也包括本会话刚写进草稿的、`hum_sync` 和 `hum_resolve` 之后草稿里的那一版，所以连着两次 `hum_write` 同一个文件不用再读；本会话没见过的文件，`hum_write` 当新增文件写。
 - 幂等键是 `mcp-<进程号>-<进程启动时的 ULID>:<第几次写调用>`。加 ULID 是因为进程号会被重用（容器里常常就是 1）：重启后拿到同一个进程号的新进程，不该在 14 天内撞上旧进程的键、拿回旧结果（9.6）。同一次工具调用里 HTTP 客户端自己的重试用同一个键；agent 把同一个工具调用再发一次，`hum mcp` 收到的是一次新调用，用新键，这时靠 `expected_rev` 和 `base_blob` 防止重复生效（9.6 第 6 条）。
+- 保密级别（13.4，v0.2）：工具照 9.9 返回接口原样，所以 `hum_list` 的每一项、`hum_read` 的结果带 `level`（编号），`hum_show` 碰到一个文件都看不到的变更集返回的就是占位 `{hidden: true, ref, seq, created_at}`。工具描述里写明：读不到的隐藏级别路径和不存在一样；其它级别不够时是 `PATH_FORBIDDEN`，details 里的 `need_level` 是要的级别，要换钥匙，重试没用；`hidden: true` 是一次看不到的改动，没有更多可读的。MCP 不读 `GET /levels` 去换级别名，也不加命令行那样的提示。
 - 会话来源（哪个人、哪个会话、哪个模型）不由 `hum mcp` 自报，而是从钥匙里来：要记到会话级，就用对接件替这个会话签的短期会话钥匙（第十三、十五节）。

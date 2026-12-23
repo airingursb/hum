@@ -511,6 +511,8 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 
 工具故意保持十来个：只放 agent 改代码、改文档要用的，管理类（发钥匙、建仓、导入导出、操作记录）不进 MCP，只能用命令行。原因：MCP 里的工具会被 agent 自己决定调用，管理操作不该让它自己去点。工具出错时返回的就是 9.7 那个错误对象，`next` 里的命令 agent 可以照着做。
 
+保密级别（13.4，v0.2）也照原样走：`hum_list`、`hum_read`、`hum_read_many` 的返回里带接口给的 `level`（编号），`hum_show` 碰到一个文件都看不到的变更集返回接口的占位 `{hidden: true, ref, seq, created_at}`，`hum mcp` 不改、不补。读类工具（`hum_read`、`hum_read_many`、`hum_list`、`hum_log`、`hum_diff`、`hum_active`）的描述里写明「读不到的隐藏级别路径和不存在一样」，`hum_read` 还写明级别不够时的 `PATH_FORBIDDEN` 带 `need_level`、要换钥匙，`hum_show` 写明 `hidden: true` 的意思，`hum_list` 写明每一项带级别。命令行那边怎么显示级别见 10.1。
+
 ## 9.10 命令行输出约定
 
 | 约定 | 说明 |
