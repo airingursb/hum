@@ -81,10 +81,11 @@ info:
       to a draft, a line range, a version or a path; notes on versions of
       main; GET /activity (the event log, newest first, filterable); agent
       sessions as a resource. A thread or note is classified like a file at
-      its anchor: a key sees it only while it may read the anchored paths
-      now (paths, level, agent condition; concealed = 404), and for draft
-      anchors also the draft. Commenting needs `read`; notes need `write`
-      on their prefix. The same rule filters their events (D38).
+      its anchor: a key sees it only while it may read each anchored path
+      itself now, as a file there (paths, level, agent condition;
+      concealed = 404), and for draft anchors also the draft. Commenting
+      needs `read`; notes need `write` on their prefix. The same rule
+      filters their events, all or nothing (not D38's partial filter).
 
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
     GET /snapshots, POST /blobs/{sha256}:uploadUrl (multipart > 100 MB),
@@ -2170,7 +2171,7 @@ paths:
         Resolving a resolved thread succeeds and changes nothing. Writes
         `thread.state_changed`.
       x-hum-ops: [read]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/ThreadIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -2187,8 +2188,6 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '413': { $ref: '#/components/responses/PayloadTooLarge' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -2200,7 +2199,7 @@ paths:
       summary: Reopen a resolved thread
       description: v0.3 (D51). Same rules as resolve. Reopening an open thread succeeds and changes nothing.
       x-hum-ops: [read]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/ThreadIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -2217,8 +2216,6 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '413': { $ref: '#/components/responses/PayloadTooLarge' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -2274,7 +2271,7 @@ paths:
         keeps its order; activity items and later reads drop its text.
         Deleting a deleted comment succeeds and changes nothing.
       x-hum-ops: [read]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/CommentIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -2291,8 +2288,6 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '413': { $ref: '#/components/responses/PayloadTooLarge' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -2307,9 +2302,12 @@ paths:
         exports skip /kb/state/**"). `main` is pinned to the head. Agents read
         the notes on their base before they start (GET /notes). Because notes
         steer every agent working under `prefix`, creating one needs `write`
-        on `prefix` (403 PATH_FORBIDDEN otherwise; concealed and unreadable
-        is 404). Notes are not edited; delete and post again. Writes
-        `note.created`.
+        on `prefix`. Checks, in this order: `prefix` is read like a file at
+        that path (not covered: 403 PATH_FORBIDDEN; on a concealed level:
+        404); then it must exist at `main@N` (404, the same answer as a
+        concealed one, so a key cannot tell them apart); then `write` on it
+        (403 PATH_FORBIDDEN). Notes are not edited; delete and post again.
+        Writes `note.created`.
       x-hum-ops: [write]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
@@ -2344,7 +2342,8 @@ paths:
       description: |
         v0.3 (D51). What an agent reads before branching from `main@N`:
         `GET /notes?path=/hum/internal/core/&to_seq=N`. Notes whose
-        `prefix` the key may not read now are left out.
+        `prefix` the key may not read now (read like a file at that path,
+        see `Thread.paths`) are left out.
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
@@ -2388,7 +2387,7 @@ paths:
         get 403 OP_FORBIDDEN (`need: admin`). A note the key may not see is
         404. The audit log keeps who deleted what.
       x-hum-ops: [read]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - name: note_id
           in: path
@@ -2403,8 +2402,6 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '413': { $ref: '#/components/responses/PayloadTooLarge' }
-        '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
@@ -3914,7 +3911,7 @@ components:
           minItems: 1
           items: { $ref: '#/components/schemas/Op' }
         expires_in: { type: integer, minimum: 60, description: 'Seconds; required for session keys.' }
-        agent_session: { type: string }
+        agent_session: { type: string, minLength: 1, maxLength: 200, pattern: '^[A-Za-z0-9._:-]{1,200}$', description: 'Same rules as SessionId (D51): letters, digits and `._:-`, with a random part, since it is unique per deployment from v0.3.' }
         agent_runtime: { type: string }
         agent_model: { type: string }
         ticket: { type: string }
@@ -4317,8 +4314,13 @@ components:
         v0.3 (D51). `thread.created` and `comment.added`: `comment_id` and
         `excerpt` (the comment's first 280 characters) are set.
         `thread.state_changed`: `from` and `to` are set. Sent only to keys
-        that may see the thread now (D38 with thread visibility: the
-        thread's `paths` and, for draft anchors, the draft).
+        that may see the thread now (thread visibility, see `Thread.paths`),
+        all or nothing: unlike D38's default, the event is never sent with
+        the entries the key cannot read taken out. The event filter for
+        these types lands before pgcore starts writing them. Read through
+        GET /events or GET /activity after the comment was deleted,
+        `excerpt` is the empty string; deliveries already made to webhooks
+        cannot be taken back.
       required: [thread_id, anchor, paths]
       properties:
         thread_id: { $ref: '#/components/schemas/ThreadId' }
@@ -4330,7 +4332,11 @@ components:
         to: { $ref: '#/components/schemas/ThreadState' }
     NoteCreatedData:
       type: object
-      description: v0.3 (D51). Sent only to keys that may read `prefix` now.
+      description: |
+        v0.3 (D51). Sent only to keys that may read `prefix` itself now, as a
+        file at that path is read (see `Thread.paths`), all or nothing. Read
+        through GET /events or GET /activity after the note was deleted,
+        `excerpt` is the empty string.
       required: [note_id, version, prefix, excerpt]
       properties:
         note_id: { $ref: '#/components/schemas/NoteId' }
@@ -4493,7 +4499,8 @@ components:
       type: string
       minLength: 1
       maxLength: 200
-      description: The `agent_session` of session keys (13.1), e.g. `s_9f2c`. Unique per deployment from v0.3 (D51).
+      pattern: '^[A-Za-z0-9._:-]{1,200}$'
+      description: The `agent_session` of session keys (13.1), e.g. `s_9f2c`. Unique per deployment from v0.3 (D51), so it should carry a random part. Keys issued before v0.3 with an id outside this pattern still list in GET /sessions; reading one by id is 404.
     AnchorKind:
       type: string
       enum: [draft, line, version, path]
@@ -4604,9 +4611,15 @@ components:
           type: array
           description: |
             What visibility is decided on, now (D51): the anchor's path or
-            prefix; for draft anchors the draft's declared paths. A key sees
-            the thread only if it may read every entry (paths, level, agent
-            condition) and, for draft and draft-line anchors, the draft.
+            prefix; for draft anchors the draft's declared paths, as they
+            were when the thread was created (a later PUT
+            /drafts/{draft_id}/scope does not change them). A key sees the
+            thread only if, for every entry, it may read the entry itself,
+            as a file at that path is read: its `paths` cover the whole
+            entry and the level and agent condition at the entry pass. Not
+            "some path under it" (the D38 default for prefixes) and not
+            "every path under it". For draft and draft-line anchors the key
+            must also be able to read the draft.
           items: { $ref: '#/components/schemas/PathOrPrefix' }
         state: { $ref: '#/components/schemas/ThreadState' }
         position:
