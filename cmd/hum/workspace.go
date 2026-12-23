@@ -88,7 +88,9 @@ type wsPendingSync struct {
 	// DraftRev is the draft's revision before the rebase: draft/<id>@r<rev>
 	// is still the old clean side of the files this workspace wrote.
 	DraftRev int `json:"draft_rev"`
-	// To is the version asked for ("" for the head), for the record.
+	// To is the version asked for ("" for the head) until the sync stops
+	// while placing files; then it is the version they were placed at
+	// (<line>@<seq>), and the next hum sync finishes there (resumeTarget).
 	To string `json:"to,omitempty"`
 	// Placing is set when the sync stopped while placing files: some
 	// index entries already follow the new version, so nothing is

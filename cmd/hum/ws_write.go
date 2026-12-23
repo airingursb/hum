@@ -473,7 +473,7 @@ type wsConflict struct {
 // does not merge gets conflict markers (10.1). to is "" for the head.
 // w must be locked.
 func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace, draftID, to, idemKey string) (*wsSyncReport, error) {
-	to, err := w.syncTarget(to)
+	to, err := w.resumeTarget(to)
 	if err != nil {
 		return nil, err
 	}
@@ -832,8 +832,11 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 	}
 	if err := place(); err != nil {
 		if w.st.Sync == nil {
-			w.st.Sync = &wsPendingSync{Draft: draftID, To: to}
+			w.st.Sync = &wsPendingSync{Draft: draftID}
 		}
+		// the files placed so far follow newBase: the next hum sync has
+		// to finish there (resumeTarget), whatever --to or the head says
+		w.st.Sync.To = newBase
 		w.st.Sync.Placing = true
 		if serr := w.save(); serr != nil {
 			return nil, serr
@@ -849,6 +852,31 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 		return nil, err
 	}
 	return rep, nil
+}
+
+// resumeTarget is syncTarget for hum sync, which must finish a sync that
+// stopped while placing files where it was going: some index entries
+// already follow that version, and a sync anywhere else would diff from
+// the old base and leave them there unreported (10.2.1). With no --to it
+// returns that version; a different --to is INVALID_ARGUMENT.
+func (w *workspace) resumeTarget(asked string) (string, error) {
+	to, err := w.syncTarget(asked)
+	if err != nil {
+		return "", err
+	}
+	ps := w.st.Sync
+	if ps == nil || !ps.Placing || ps.To == "" {
+		return to, nil
+	}
+	switch {
+	case asked == "":
+		return ps.To, nil
+	case to != ps.To:
+		return "", localError(apierr.InvalidArgument, fmt.Sprintf("a hum sync to %s stopped half way: "+
+			"some files are on %s, the workspace is still on %s; finish that sync before --to %s", ps.To, ps.To, w.base(), asked),
+			"hum sync  # finishes the sync to "+ps.To+"; then hum sync --to "+asked, "hum sync --to "+ps.To)
+	}
+	return to, nil
 }
 
 // syncTarget checks hum sync's --to against the workspace's line and
