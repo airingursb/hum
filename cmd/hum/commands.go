@@ -181,8 +181,19 @@ func (a *app) ls(ctx context.Context, cmd string, args []string) error {
 	if !g.human {
 		return a.emit(page.Raw)
 	}
+	// A v0.2 humd sends every entry's level (13.4); then -H adds a LEVEL
+	// column, named from GET /levels when that can be read.
+	var levels *client.LevelList
+	withLevel := treeHasLevel(page.Entries)
+	if withLevel {
+		levels = a.levelNames(ctx, c)
+	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintf(tw, "TYPE\tSIZE\tNAME\n")
+	if withLevel {
+		fmt.Fprintf(tw, "TYPE\tSIZE\tLEVEL\tNAME\n")
+	} else {
+		fmt.Fprintf(tw, "TYPE\tSIZE\tNAME\n")
+	}
 	var walk func(es []client.TreeEntry, indent string)
 	walk = func(es []client.TreeEntry, indent string) {
 		for _, e := range es {
@@ -192,7 +203,11 @@ func (a *app) ls(ctx context.Context, cmd string, args []string) error {
 			} else {
 				size = fmt.Sprint(e.Size)
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s%s\n", e.Type, size, indent, name)
+			if withLevel {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s%s\n", e.Type, size, levelText(levels, e.Level), indent, name)
+			} else {
+				fmt.Fprintf(tw, "%s\t%s\t%s%s\n", e.Type, size, indent, name)
+			}
 			walk(e.Children, indent+"  ")
 		}
 	}
@@ -202,6 +217,17 @@ func (a *app) ls(ctx context.Context, cmd string, args []string) error {
 		fmt.Fprintf(a.stdout, "more: hum ls %s --cursor %s\n", dir, *page.NextCursor)
 	}
 	return nil
+}
+
+// treeHasLevel reports whether any entry, nested ones included, carries a
+// level: humd before v0.2 sends none.
+func treeHasLevel(es []client.TreeEntry) bool {
+	for _, e := range es {
+		if e.Level != nil || treeHasLevel(e.Children) {
+			return true
+		}
+	}
+	return false
 }
 
 // draft new: POST /drafts.

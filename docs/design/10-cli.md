@@ -71,6 +71,10 @@
 
 `hum show`、`hum diff <草稿>`、`hum diff <从> <到>` 不带 `--patch` 时只出文件清单（JSON 是接口返回原样加 `ok`，`-H` 是一张表）。接口的 `format=unified` 在 `GET /diff` 和 `GET /drafts/{id}/diff` 上都有了（9.2），`hum diff <从> <到> --patch` 和 `hum diff <草稿> --patch` 带上逐行 diff（JSON 里是每条的 `unified`；`-H` 时接口没给逐行 diff 的文件各打一行说明：只改了权限位、空文件、一头内容被保留策略回收、二进制或超过 1 MB，最后一种附上 `hum cat <路径> --ref <版本>`）。`hum show <线>@<号> --patch` 另读一次 `GET /diff`（`from=<线>@<号-1>`、`to=<线>@<号>`、`prefix` 取变更集里这些文件共同的最深目录、`format=unified`）：JSON 是变更集原样加 `ok`，再加一项 `diff`，值是那次 `GET /diff` 的返回原样；`-H` 在文件表后面打出补丁，没有逐行 diff 的文件说明同上。`hum show` 不带线名时当 `main`（`hum show 1237` 就是 `main@1237`）。
 
+保密级别在命令行里怎么显示（13.4，v0.2）。JSON 输出照旧是接口返回原样：级别是编号，命令行不加级别名，也不把服务端没给的路径补回来。级别名都从 `GET /levels` 读，读不到（老的 humd、钥匙没有 `read`）就只打编号，不报错。
+
+- `hum ls -H` 的表在 humd 给了 `level` 时多一列 `LEVEL`（`internal (1)`，`--depth` 展开的子项也有）；老的 humd 不给 `level`，表还是原来三列，也不读 `GET /levels`。看不到的隐藏级别目录接口本来就不列，命令行也不列。不另加 `-l`：`-H` 本来就是给人看的。
+
 `hum resolve-git` 收 `hum resolve-git <仓> <提交号>` 和 `hum resolve-git <提交号>` 两种写法（提交号 7 到 40 位十六进制，前面可以带 `git:`）；不给仓时，命名空间里只有一个仓就用它，有多个就报 `INVALID_ARGUMENT`，下一步是 `hum repo list`。
 
 `hum import-git` / `hum export-git` 对应 `POST /imports`、`POST /exports`，返回的是作业（202）。不带 `--wait` 时打出作业、立刻返回；`--wait` 每隔 `--poll`（默认 2 秒）读一次 `GET /imports/{作业号}`，到成功或失败为止，最多等 `--timeout`（默认 1 小时，到点报 `UNAVAILABLE`，作业照常在服务端跑）。`--job <作业号>` 读一个已有的作业（可以配 `--wait`），不再新开。作业失败时，错误对象的 `code`、`message`、`next` 取作业自己的 `error`，`details.job` 是整个作业，退出码按那个错误码走。`hum export-git` 给 `--push <远端>` 推到这个远端，`--no-push` 只导出不推，两个都不给时按仓的配置走。

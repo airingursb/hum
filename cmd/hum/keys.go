@@ -224,11 +224,7 @@ func (a *app) levelsForDisplay(ctx context.Context, c *client.Client, keys ...*c
 	if !need {
 		return nil
 	}
-	l, err := c.Levels(ctx)
-	if err != nil {
-		return nil
-	}
-	return l
+	return a.levelNames(ctx, c)
 }
 
 // levelText is a max_level for -H output: "internal (1)", or the bare id
