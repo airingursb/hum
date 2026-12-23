@@ -299,28 +299,38 @@ func walkStrings(v any, f func(string)) {
 	}
 }
 
-// maskTokens replaces each "/"-led run of text that is a concealed path.
+// maskTokens replaces each "/"-led part of text that names a concealed
+// path.
 //
-// A run ends at a hard stop (isHardStop: quotes, a backslash as in a JSON
-// escape \", ";", brackets, a line break, and ": " as in Go's wrapped
-// errors), and at a space or comma that is followed by "/" (the next path
-// starts there). Inside the run, a space or comma is a soft stop: a path
-// name may contain one, but so may the prose after a path, so the run alone
-// does not say where the path ends.
+// A run (runEndAt) ends at a hard stop (quotes, a backslash as in a JSON
+// escape \", ";", brackets, a line break, ": " as in Go's wrapped errors)
+// and where the next path starts (" /", ",/"). tok is the run up to its
+// first space or comma. A path is concealed when tok, the run, or a
+// "/"-ended prefix of the run is (concealedRun), or when a longer prefix is:
+// a directory's name may hold a hard-stop character or a space
+// ("/hum/R&D/", "/hum/salary (2026)/"; pgcore refuses only a backslash and
+// control characters in a path), so concealedPrefix looks past the run's
+// end, to where the next path starts.
 //
-// The policy decides: the word up to the first soft stop (tok), the whole
-// run, and every "/"-ended prefix of the run (a restricted directory whose
-// name has spaces or commas, matched as the policy's prefix rather than cut
-// at the first space) are looked up. When any is concealed, the whole run is
-// masked as one token: the name may go on past a space, so the run is
-// masked through to its end rather than risk logging the rest of the name
-// (fail closed; the prose after it on the same run is lost). When none is,
-// the "/"-ended prefixes past the run's end are looked up too
-// (concealedPrefix): a directory's name may hold a hard-stop character. A
-// concealed one is masked through to the next space or quote after it.
-// Otherwise only tok is passed through and the scan goes on after it.
-// Trailing punctuation (".,:;!") is not part of a path.
+// A concealed path is masked as one token through to maskEnd: the next
+// double quote, backslash, line break, ": ", " /" or ",/". A name below a
+// concealed directory may hold anything else, so the prose after it on the
+// same part is masked with it (fail closed). Otherwise only tok is passed
+// through and the scan goes on after it. Trailing punctuation (".,:;!") is
+// not part of a path.
+//
+// Each text costs at most maxMaskLookups policy lookups. Past that, every
+// further path counts as concealed under "unknown" (fail closed), so a long
+// line of paths costs time in proportion to its length.
 func maskTokens(text string, levelName func(string) (string, bool), token func(path, level string) string) string {
+	lookups := 0
+	look := func(p string) (string, bool) {
+		if lookups >= maxMaskLookups {
+			return "unknown", true
+		}
+		lookups++
+		return levelName(p)
+	}
 	var b strings.Builder
 	i := 0
 	for i < len(text) {
@@ -342,13 +352,13 @@ func maskTokens(text string, levelName func(string) (string, bool), token func(p
 			continue
 		}
 		b.WriteString(text[i:start])
-		if name, ok := concealedRun(tok, run, levelName); ok {
-			b.WriteString(token(run, name))
-			i = start + len(run)
-			continue
+		name, ok := concealedRun(tok, run, look)
+		hitEnd := start
+		if !ok {
+			hitEnd, name, ok = concealedPrefix(text, start, look)
 		}
-		if end, name, ok := concealedPrefix(text, start, levelName); ok {
-			masked := trimPathEnd(text[start:pathEndAfter(text, end)])
+		if ok {
+			masked := trimPathEnd(text[start:maskEnd(text, hitEnd)])
 			b.WriteString(token(masked, name))
 			i = start + len(masked)
 			continue
@@ -359,6 +369,9 @@ func maskTokens(text string, levelName func(string) (string, bool), token func(p
 	b.WriteString(text[i:])
 	return b.String()
 }
+
+// maxMaskLookups bounds the policy lookups maskTokens makes for one text.
+const maxMaskLookups = 4096
 
 // concealedRun says whether tok, run or a "/"-ended prefix of run longer
 // than tok is concealed, and under which level name.
@@ -382,46 +395,70 @@ func concealedRun(tok, run string, levelName func(string) (string, bool)) (strin
 // maxPrefixScan bounds how far concealedPrefix looks ahead from a "/".
 const maxPrefixScan = 4096
 
-// concealedPrefix looks for a concealed "/"-ended prefix of the text that
-// starts at start, past the characters a run stops at: a directory name may
-// hold any of them ("/hum/R&D/", "/hum/salary (2026)/"; pgcore refuses only
-// a backslash and control characters in a path), and a policy rule's
-// prefix always ends with "/" (policy refuses one that does not). So a
-// concealed path always has a "/"-ended prefix that is itself concealed.
-// It looks to the end of the line, at most maxPrefixScan bytes, and
-// returns where the first concealed prefix ends.
+// concealedPrefix looks for a concealed prefix of the text from start,
+// past the characters a run stops at, up to scanEnd (where the next path
+// starts). It looks up every "/"-ended prefix (a policy rule's prefix
+// always ends with "/"), and the text before each space, ": " and scanEnd
+// as a directory named without its slash (levelName adds it). It returns
+// where the concealed prefix ends.
 func concealedPrefix(text string, start int, levelName func(string) (string, bool)) (int, string, bool) {
-	limit := min(len(text), start+maxPrefixScan)
-	for k := start + 1; k < limit; k++ {
-		switch text[k] {
-		case '\n', '\r':
-			return 0, "", false
-		case '/':
+	end := scanEnd(text, start)
+	for k := start + 1; k <= end; k++ {
+		switch {
+		case k < end && text[k] == '/':
 			if name, ok := levelName(text[start : k+1]); ok {
 				return k + 1, name, true
+			}
+		case k == end || text[k] == ' ' || (text[k] == ':' && k+1 < len(text) && text[k+1] == ' '):
+			if p := trimPathEnd(text[start:k]); len(p) > 1 && !strings.HasSuffix(p, "/") {
+				if name, ok := levelName(p); ok {
+					return k, name, true
+				}
 			}
 		}
 	}
 	return 0, "", false
 }
 
-// pathEndAfter is where a concealed path whose prefix ends at end ends: the
-// next white space, quote, backslash (as in a JSON escape) or ": " (a
-// wrapped Go error's part). The rest of the name may hold anything else, so
-// it is masked through to there (fail closed).
-func pathEndAfter(text string, end int) int {
-	for end < len(text) {
-		switch c := text[end]; c {
-		case ' ', '\t', '\n', '\r', '"', '\'', '`', '\\':
-			return end
+// scanEnd is where concealedPrefix stops looking: where the next path
+// starts (" /", ",/"), a line break, a backslash (paths never hold one), a
+// URL's "://", or maxPrefixScan bytes on.
+func scanEnd(text string, start int) int {
+	limit := min(len(text), start+maxPrefixScan)
+	for k := start + 1; k < limit; k++ {
+		switch c := text[k]; {
+		case c == '\n' || c == '\r' || c == '\\':
+			return k
+		case (c == ' ' || c == ',') && k+1 < len(text) && text[k+1] == '/':
+			return k
+		case c == ':' && strings.HasPrefix(text[k:], "://"):
+			return k
+		}
+	}
+	return limit
+}
+
+// maskEnd is where a concealed path whose matched part ends at from is
+// masked to: the next double quote, backslash (as in a JSON escape), line
+// break, ": " (a wrapped Go error's part), " /" or ",/" (the next path).
+// It does not stop at a hard stop or a space: a name below a concealed
+// directory may hold one (fail closed).
+func maskEnd(text string, from int) int {
+	for e := from; e < len(text); e++ {
+		switch c := text[e]; c {
+		case '"', '\\', '\n', '\r':
+			return e
 		case ':':
-			if end+1 < len(text) && text[end+1] == ' ' {
-				return end
+			if e+1 < len(text) && text[e+1] == ' ' {
+				return e
+			}
+		case ' ', ',':
+			if e+1 < len(text) && text[e+1] == '/' {
+				return e
 			}
 		}
-		end++
 	}
-	return end
+	return len(text)
 }
 
 // runEndAt is where the "/"-led run starting at start ends.
@@ -435,8 +472,9 @@ func runEndAt(text string, start int) int {
 		if end+1 < len(text) {
 			next := text[end+1]
 			// ": " ends a wrapped Go error's part; " /" and ",/" start
-			// the next path.
-			if c == ':' && next == ' ' {
+			// the next path; "://" is a URL's, not a path's (its "//"
+			// would put every prefix after it at the highest level).
+			if c == ':' && (next == ' ' || strings.HasPrefix(text[end:], "://")) {
 				break
 			}
 			if (c == ' ' || c == ',') && next == '/' {
