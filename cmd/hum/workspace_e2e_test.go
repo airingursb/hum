@@ -607,6 +607,39 @@ func TestWorkspaceE2ESyncToOtherLine(t *testing.T) {
 	}
 }
 
+// hum write --draft d2 after files were written into d1 writes them into
+// d2 too: what went into d1 is not d2's clean side.
+func TestWorkspaceE2EWriteRetargetsDraft(t *testing.T) {
+	e := startWS(t)
+	e.commit(map[string]string{"/ws/a.txt": threeLines, "/ws/b.txt": threeLines})
+	tmp := t.TempDir()
+	e.humOK(tmp, "checkout", "/ws/", "--dir", "w")
+	dir := filepath.Join(tmp, "w")
+	writeFileT(t, filepath.Join(dir, "a.txt"), "A1\n")
+	d1 := e.humOK(dir, "write", "-m", "a")["draft_id"].(string)
+	ctx := context.Background()
+	d2, err := e.c.OpenDraft(ctx, client.OpenDraftRequest{Title: "second", Paths: []string{"/ws/"}, Base: "main@1"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileT(t, filepath.Join(dir, "b.txt"), "B1\n")
+	out := e.humOK(dir, "write", "--draft", d2.DraftID)
+	ws := out["workspace"].(map[string]any)
+	if ws["draft_id"] != d2.DraftID || len(ws["written"].([]any)) != 2 {
+		t.Fatalf("write --draft %s: %v", d2.DraftID, out)
+	}
+	noHints := false
+	for p, want := range map[string]string{"/ws/a.txt": "A1\n", "/ws/b.txt": "B1\n"} {
+		f, err := e.c.ReadFile(ctx, client.ReadFileRequest{Path: p, Ref: "draft/" + d2.DraftID, Hints: &noHints})
+		if err != nil || f.Content == nil || *f.Content != want {
+			t.Fatalf("%s in %s: %+v %v, want %q", p, d2.DraftID, f, err, want)
+		}
+	}
+	if st := e.humOK(dir, "status"); st["unwritten"].(float64) != 0 || st["draft"].(map[string]any)["draft_id"] != d2.DraftID {
+		t.Fatalf("status after the retarget (d1 was %s): %v", d1, st)
+	}
+}
+
 func sameMap(a, b map[string]string) bool {
 	if len(a) != len(b) {
 		return false

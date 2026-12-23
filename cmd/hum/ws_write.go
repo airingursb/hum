@@ -78,42 +78,51 @@ func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace
 		return nil, localError(apierr.BaseMismatch, "a hum sync stopped half way: some files are on the new version, "+
 			"the workspace is still on "+w.base(), "hum sync  # finishes it")
 	}
-	res := &wsWriteResult{Written: []string{}, Skipped: []map[string]string{}}
-	// new files the server would refuse (10.4) or that are too large are
-	// left out up front, so one bad name does not fail a later batch
-	// after earlier batches landed
-	for _, s := range sr.skipped {
-		res.Skipped = append(res.Skipped, map[string]string{"path": s.Path, "reason": s.Reason})
-	}
+	res := &wsWriteResult{Written: []string{}}
 	collides := caseCollisions(sr.found)
-	var todo []wsChange
-	for _, ch := range w.changes(sr.found, true) {
-		f := w.st.Files[ch.Rel]
-		if ch.local.exists && ch.local.size > maxUpload {
-			res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
-				"reason": fmt.Sprintf("%d bytes, over the 100 MB upload limit of v0.1", ch.local.size)})
-			continue
+	// collect lists what to write: what differs from the clean side
+	// (what this workspace wrote into its draft, else the base), less the
+	// files left out and why. It runs again after adopting another draft,
+	// which makes everything written into the old one a change again.
+	collect := func() []wsChange {
+		// new files the server would refuse (10.4) or that are too large
+		// are left out up front, so one bad name does not fail a later
+		// batch after earlier batches landed
+		res.Skipped = []map[string]string{}
+		for _, s := range sr.skipped {
+			res.Skipped = append(res.Skipped, map[string]string{"path": s.Path, "reason": s.Reason})
 		}
-		if other := collides[ch.Rel]; other != "" && ch.Status == "added" {
-			res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
-				"reason": "differs only in case from " + w.abs(other) + " (CASE_COLLISION); rename one of them"})
-			continue
-		}
-		if f != nil && f.Conflict == conflictServer {
-			res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
-				"reason": "the draft has a conflict here; remove the markers, then hum resolve " + ch.Rel})
-			continue
-		}
-		if f != nil && f.Conflict == conflictLocal && ch.local.exists {
-			data, err := readLocal(w.diskPath(ch.Rel), ch.local.mode)
-			if err == nil && hasMarkers(data) {
+		var todo []wsChange
+		for _, ch := range w.changes(sr.found, true) {
+			f := w.st.Files[ch.Rel]
+			if ch.local.exists && ch.local.size > maxUpload {
 				res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
-					"reason": "still has conflict markers from hum sync; edit them out and write again"})
+					"reason": fmt.Sprintf("%d bytes, over the 100 MB upload limit of v0.1", ch.local.size)})
 				continue
 			}
+			if other := collides[ch.Rel]; other != "" && ch.Status == "added" {
+				res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
+					"reason": "differs only in case from " + w.abs(other) + " (CASE_COLLISION); rename one of them"})
+				continue
+			}
+			if f != nil && f.Conflict == conflictServer {
+				res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
+					"reason": "the draft has a conflict here; remove the markers, then hum resolve " + ch.Rel})
+				continue
+			}
+			if f != nil && f.Conflict == conflictLocal && ch.local.exists {
+				data, err := readLocal(w.diskPath(ch.Rel), ch.local.mode)
+				if err == nil && hasMarkers(data) {
+					res.Skipped = append(res.Skipped, map[string]string{"path": ch.Path,
+						"reason": "still has conflict markers from hum sync; edit them out and write again"})
+					continue
+				}
+			}
+			todo = append(todo, ch)
 		}
-		todo = append(todo, ch)
+		return todo
 	}
+	todo := collect()
 
 	id := w.wsDraftID(a, draftFlag)
 	rev := 0
@@ -163,11 +172,14 @@ func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace
 				"hum sync  # moves the draft and the workspace to the same version")
 		}
 		if id != w.st.Draft {
-			// adopting another draft: nothing in it came from this workspace
+			// adopting another draft: nothing in it came from this
+			// workspace, so what was written into the old one is a
+			// change again
 			w.st.Draft, w.st.DraftOpened = id, false
 			for _, f := range w.st.Files {
 				f.Draft, f.DraftMode = "", ""
 			}
+			todo = collect()
 		}
 		rev = d.Rev
 		res.DraftID = id
