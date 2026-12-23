@@ -2173,12 +2173,16 @@ components:
     Gone:
       description: |
         VERSION_PRUNED: the version was reclaimed by retention (8.6).
-        details: VersionPrunedDetails. Content of a closed draft's revision
-        has no pruned range: details then carry only `path` and `version`,
-        and `next` points to `hum draft show <draft>` / `hum log <path>` (D42).
+        details: VersionPrunedDetails. When the content of a closed draft's
+        revision itself was reclaimed, there is no pruned range: details
+        then carry only `path` and `version` (`draft/<id>@rN`), and `next`
+        points to `hum draft show <draft>` / `hum log <path>` (D42).
         When a draft's base has the path pruned, `version` is the main
         version the draft is based on (`main@<base_seq>`), the same line as
-        `pruned` and `oldest_kept` (D50).
+        `pruned` and `oldest_kept` (D50); `next` is then chosen as on main:
+        `hum cat <path> --ref <oldest_kept>` and `hum log <path>`, or only
+        `hum log <path>` without `oldest_kept`. A write on a draft always
+        gets `hum sync <draft>`.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -2559,9 +2563,10 @@ components:
     VersionPrunedDetails:
       type: object
       description: |
-        Reads on `main` carry `pruned`, `oldest_kept` and `rule`. Content read
-        through a closed draft's revision or a draft diff has no pruned range:
-        only `path` and `version` are sent (D42).
+        Reads on `main` carry `pruned`, `oldest_kept` and `rule`. When the
+        content of a closed draft's revision itself was reclaimed, or one
+        side of a draft diff, there is no pruned range: only `path` and
+        `version` are sent (D42).
         When a draft's base has the path pruned (a write or `copy_from` on
         the draft, a read of the draft or of one of its revisions), the
         pruned range is on main and `version` is the main version the draft

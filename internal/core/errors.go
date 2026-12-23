@@ -119,9 +119,9 @@ type RefMovedDetails struct {
 
 // VersionPrunedDetails is the details object of VERSION_PRUNED (8.6) and the
 // per-item mark in batch reads. Sent from v0.2. Path and Version are always
-// set. Content read through a closed draft's revision or a draft diff has no
-// pruned_ranges row (D42): Pruned, OldestKept and Rule are then zero and are
-// left out of the JSON. With a pruned range, Version is the line version
+// set. When the content of a closed draft's revision itself was reclaimed,
+// or one side of a draft diff, there is no pruned_ranges row (D42): Pruned,
+// OldestKept and Rule are then zero and are left out of the JSON. With a pruned range, Version is the line version
 // the range covers: for a draft or one of its revisions whose base has the
 // path pruned, the main version it is based on, main@<base_seq>, not
 // draft/<id>@rN (D50).

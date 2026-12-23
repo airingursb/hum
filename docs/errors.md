@@ -102,7 +102,7 @@
 
 | 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
 |---|---|---|---|---|---|---|
-| `VERSION_PRUNED` | 410 | 5 | 读一个配了保留策略的路径的旧版本，而这一版已经被回收作业回收了（第 8.6 节）。批量读、列目录、看历史、比差异时不让整个请求失败，只在那几个文件上标出来。另外两种情况也回它：读已关闭草稿某个修订（`draft/<草稿>@rN`）时内容已被回收；草稿写入时基线视图里这个路径已被回收（显式旧基线的草稿和回收作业同时发生时），或 copy 的源版本已被回收 | 主线上：`hum cat <路径> --ref <最早还能读的版本>`；`hum log <路径>`。草稿修订：`hum draft show <草稿>`；`hum log <路径>`。草稿写入：`hum sync <草稿>` | `VersionPrunedDetails`：一定有 `path`、`version`；主线上还有 `pruned`（被回收的那一段 `from`、`to`、`changes`）、`oldest_kept`（这个路径在主线上最早还能读的版本，和 `GET /retention` 一致）、`rule`（哪条策略）。草稿修订的内容没有对应的回收段，只有 `path`、`version`（这时 `version` 是 `draft/<草稿>@rN`）。草稿的基线上这个路径已被回收（草稿写入、copy、读草稿或它的修订）时，回收段在主线上，`version` 是草稿所基于的主线版本 `main@<base_seq>`，和 `pruned`、`oldest_kept` 是同一条线（D50） | 否（v0.2 发） |
+| `VERSION_PRUNED` | 410 | 5 | 读一个配了保留策略的路径的旧版本，而这一版已经被回收作业回收了（第 8.6 节）。批量读、列目录、看历史、比差异时不让整个请求失败，只在那几个文件上标出来。另外两种情况也回它：读已关闭草稿某个修订（`draft/<草稿>@rN`）时内容已被回收；草稿写入时基线视图里这个路径已被回收（显式旧基线的草稿和回收作业同时发生时），或 copy 的源版本已被回收 | 主线上，以及草稿或它的修订的基线上被回收（D50）：有 `oldest_kept` 时 `hum cat <路径> --ref <oldest_kept>`、`hum log <路径>`；没有 `oldest_kept` 时只给 `hum log <路径>`。已关闭草稿的修订自己的内容被回收（`version` 是 `draft/<草稿>@rN`）：`hum draft show <草稿>`；`hum log <路径>`。草稿写入：`hum sync <草稿>` | `VersionPrunedDetails`：一定有 `path`、`version`；主线上还有 `pruned`（被回收的那一段 `from`、`to`、`changes`）、`oldest_kept`（这个路径在主线上最早还能读的版本，和 `GET /retention` 一致）、`rule`（哪条策略）。草稿修订的内容没有对应的回收段，只有 `path`、`version`（这时 `version` 是 `draft/<草稿>@rN`）。草稿的基线上这个路径已被回收（草稿写入、copy、读草稿或它的修订）时，回收段在主线上，`version` 是草稿所基于的主线版本 `main@<base_seq>`，和 `pruned`、`oldest_kept` 是同一条线（D50） | 否（v0.2 发） |
 
 为什么是 410 不是 404：404 的意思是「这里没有」，agent 会以为路径写错了去别处找；410 的意思是「有过、但没了」，下一步命令直接让它去读最早还在的那一版。
 
