@@ -49,7 +49,7 @@
 | 合入 | `hum revert` | 给一个变更集生成回滚草稿 | `hum revert main@1237` | 后面 |
 | 评审 | `hum review status` | 还差谁批、哪些文件规则自动放行、缺什么验证证据 | `hum review status d_01JFR2` | 后面 |
 | 评审 | `hum review approve` / `request-changes` | 批准或要求修改，绑定当前修订 | `hum review approve d_01JFR2 --rev 3` | 后面 |
-| 钥匙和仓 | `hum key create` | 签一把钥匙：路径范围、能做的操作（`--ops read,write,merge,…`）、过期时间。`--can-merge=false` 是简写，等于 `--ops read,write`（见 D6）。钥匙明文只打印这一次 | `hum key create --paths /hum/docs/ --can-merge=false --ttl 12h --out ~/.hum/keys/docs` | 有 |
+| 钥匙和仓 | `hum key create` | 签一把钥匙：路径范围、能做的操作（`--ops read,write,merge,…`）、过期时间、最高保密级别（`--max-level`，v0.2）。`--can-merge=false` 是简写，等于 `--ops read,write`（见 D6）。钥匙明文只打印这一次 | `hum key create --paths /hum/docs/ --can-merge=false --ttl 12h --out ~/.hum/keys/docs` | 有 |
 | 钥匙和仓 | `hum key list` / `show` / `revoke` | 列出、查看、吊销（连同它签出的钥匙）。`hum key show` 不带钥匙号时看当前这把 | `hum key show`<br>`hum key revoke k_01JF…` | 有 |
 | 钥匙和仓 | `hum key resume` | 恢复被限流暂停的会话钥匙 | `hum key resume k_01JF…` | 后面 |
 | 钥匙和仓 | `hum repo create` / `list` | 建仓（命名空间里的一个顶层目录）、列仓 | `hum repo create hum` | 有 |
@@ -65,7 +65,9 @@
 
 `hum audit verify` 的输出和退出码：标准输出是 `POST /audit:verify` 的报告原样（报告里本来就有 `ok`，不再另加）。链完好时退出码 0。有一处对不上时，报告的 `ok` 是 `false`，命令行再加两项：`next`（下一步去看哪：操作记录链是 `hum audit list --after <编号-1> --limit 2 -H`，变更集链是 `hum show <线>@<号>`，外加一句「和库外的锚点核对、找管理员」，13.10），和 `record`（操作记录链出错时，用 `GET /audit` 读出的那一条现在库里的样子；读不到就不加）；退出码 1。接口本身出错（没权限、连不上）照 9.10 的错误对象和退出码走。
 
-`hum key create` 不给 `--ops` 也不给 `--can-merge` 时，操作是 `read,write,merge`（`--can-merge=false` 才去掉 `merge`，D6）；`--ops` 和 `--can-merge` 不能同时给。种类默认 `person`，带 `--session` 时默认 `session`（会话钥匙必须带 `--ttl`）。`--ttl` 收 Go 的时长写法，外加 `7d` 这样的整天数，最少 1 分钟。给了 `--out` 时明文写进这个新文件（权限 600，文件已存在就拒绝、不覆盖），标准输出里不带 `secret`，换成 `secret_file`。`--principal user:<名>|app:<名>` 是钥匙给谁（不给就是签发人自己，给别人签要 `admin`）；`--author-name`、`--author-email` 是这把钥匙合入的变更集和导出的 git 提交上的作者（不给就沿用签发人的，带了 `--principal` 也一样）。管理员给别人签钥匙时三个都要给，不然那人的合入在操作记录和导出里都算管理员的。
+`hum key create` 不给 `--ops` 也不给 `--can-merge` 时，操作是 `read,write,merge`（`--can-merge=false` 才去掉 `merge`，D6）；`--ops` 和 `--can-merge` 不能同时给。种类默认 `person`，带 `--session` 时默认 `session`（会话钥匙必须带 `--ttl`）。`--ttl` 收 Go 的时长写法，外加 `7d` 这样的整天数，最少 1 分钟。给了 `--out` 时明文写进这个新文件（权限 600，文件已存在就拒绝、不覆盖），标准输出里不带 `secret`，换成 `secret_file`。`--principal user:<名>|app:<名>` 是钥匙给谁（不给就是签发人自己，给别人签要 `admin`）；`--author-name`、`--author-email` 是这把钥匙合入的变更集和导出的 git 提交上的作者（不给就沿用签发人的，带了 `--principal` 也一样）。管理员给别人签钥匙时三个都要给，不然那人的合入在操作记录和导出里都算管理员的。`--max-level <级别>` 是这把钥匙能读写的最高保密级别（13.3「签钥匙」、13.4，v0.2）：给数字就当级别编号原样放进 `POST /keys` 的 `max_level`（0 到 32767，超出是参数错误，不发请求；配没配这一档、是不是高于签发人的由服务端判）；给名字先读 `GET /levels` 换成编号，名字不认识报 `INVALID_ARGUMENT`（退出码 2），说明里列出部署配置的全部级别名，不签钥匙。只给编号时不读 `GET /levels`，所以没有 `read` 的签发钥匙也能用编号。不给就不带 `max_level`，服务端取签发人和部署 `key_default` 里小的那个。命令行不收 `labels`，签出的钥匙照接口默认继承父钥匙的 labels。
+
+`hum key create`、`hum key show`、`hum key list`、`hum whoami`（`hum auth status`）的 JSON 输出是接口返回原样，钥匙里带 `max_level`（级别编号）。`-H` 时多一行 `max_level: internal (1)`（`hum key list` 多一列 `MAX_LEVEL`），名字从 `GET /levels` 读；读不到（老的 humd、钥匙没有 `read`）就只打编号，不报错。
 
 `hum show`、`hum diff <草稿>`、`hum diff <从> <到>` 不带 `--patch` 时只出文件清单（JSON 是接口返回原样加 `ok`，`-H` 是一张表）。接口的 `format=unified` 在 `GET /diff` 和 `GET /drafts/{id}/diff` 上都有了（9.2），`hum diff <从> <到> --patch` 和 `hum diff <草稿> --patch` 带上逐行 diff（JSON 里是每条的 `unified`；`-H` 时接口没给逐行 diff 的文件各打一行说明：只改了权限位、空文件、一头内容被保留策略回收、二进制或超过 1 MB，最后一种附上 `hum cat <路径> --ref <版本>`）。`hum show <线>@<号> --patch` 另读一次 `GET /diff`（`from=<线>@<号-1>`、`to=<线>@<号>`、`prefix` 取变更集里这些文件共同的最深目录、`format=unified`）：JSON 是变更集原样加 `ok`，再加一项 `diff`，值是那次 `GET /diff` 的返回原样；`-H` 在文件表后面打出补丁，没有逐行 diff 的文件说明同上。`hum show` 不带线名时当 `main`（`hum show 1237` 就是 `main@1237`）。
 
