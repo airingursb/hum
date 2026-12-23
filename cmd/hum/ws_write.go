@@ -73,6 +73,10 @@ func (a *app) writeWorkspace(ctx context.Context, c *client.Client, w *workspace
 	if err := sr.mustBeReadable(cmd); err != nil {
 		return nil, err
 	}
+	if w.st.Sync != nil && w.st.Sync.Placing {
+		return nil, localError(apierr.BaseMismatch, "a hum sync stopped half way: some files are on the new version, "+
+			"the workspace is still on "+w.base(), "hum sync  # finishes it")
+	}
 	res := &wsWriteResult{Written: []string{}, Skipped: []map[string]string{}}
 	// new files the server would refuse (10.4) or that are too large are
 	// left out up front, so one bad name does not fail a later batch
@@ -518,8 +522,9 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 		}
 	}
 	if !live {
-		// no draft, or it was merged or abandoned: forget it
-		w.st.Draft, w.st.DraftRev, w.st.DraftOpened = "", 0, false
+		// no draft, or it was merged or abandoned: it is forgotten once
+		// every file is placed (a merged draft is still the clean side of
+		// what it wrote if this sync stops half way)
 		if to != "" {
 			_, seq, err := parseLineSeq("sync", to)
 			if err != nil {
@@ -628,123 +633,148 @@ func (a *app) syncWorkspace(ctx context.Context, c *client.Client, w *workspace,
 		}
 	}
 
-	for _, rel := range rels {
-		p := w.abs(rel)
-		f := w.st.Files[rel]
-		if f == nil {
-			f = &wsFile{}
-			w.st.Files[rel] = f
-		}
-		nw := newSide[p]
-		nb := baseSide[p]
-		if f.Skipped != "" {
-			inWay := strings.HasPrefix(f.Skipped, skippedInTheWay)
-			if !inWay || !nw.exists || w.inTheWay(rel) {
-				f.Blob, f.Mode = nb.blob, nb.mode
-				if !nb.exists {
-					delete(w.st.Files, rel)
-				} else if inWay {
-					if nw.exists {
-						a.saveTarget(w, rel, nw.data)
+	// Each file's index entry follows the new version as soon as it is
+	// placed, so a sync that stops half way (a file it cannot write) is
+	// saved as it stands: placed files are not placed again, and conflict
+	// markers already in a file are not wrapped in a second layer.
+	place := func() error {
+		for _, rel := range rels {
+			p := w.abs(rel)
+			f := w.st.Files[rel]
+			if f == nil {
+				f = &wsFile{}
+				w.st.Files[rel] = f
+			}
+			nw := newSide[p]
+			nb := baseSide[p]
+			if f.Skipped != "" {
+				inWay := strings.HasPrefix(f.Skipped, skippedInTheWay)
+				if !inWay || !nw.exists || w.inTheWay(rel) {
+					f.Blob, f.Mode = nb.blob, nb.mode
+					if !nb.exists {
+						delete(w.st.Files, rel)
+					} else if inWay {
+						if nw.exists {
+							a.saveTarget(w, rel, nw.data)
+						}
+						rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "in_the_way", Where: "local",
+							Next: "move " + rel + " away (it is not in the workspace's files), then hum sync"})
 					}
-					rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "in_the_way", Where: "local",
-						Next: "move " + rel + " away (it is not in the workspace's files), then hum sync"})
+					continue
 				}
+				// what was in the way is gone: place the file now
+				f.Skipped, f.Conflict = "", ""
+				if err := w.putSide(rel, f, nw, localFile{}); err != nil {
+					return err
+				}
+				rep.Updated = append(rep.Updated, p)
+				w.followIndex(f, rel, live, nw, nb)
 				continue
 			}
-			// what was in the way is gone: place the file now
-			f.Skipped, f.Conflict = "", ""
-			if err := w.putSide(rel, f, nw, localFile{}); err != nil {
-				return nil, err
-			}
-			rep.Updated = append(rep.Updated, p)
-			w.followIndex(f, rel, live, nw, nb)
-			continue
-		}
-		lf := found[rel]
-		cb, cm, cok := f.clean()
-		localEdited := lf.exists != cok || cok && (lf.blob != cb || lf.mode != cm)
-
-		switch {
-		case serverConflicts[p] && f.Conflict == conflictServer && lf.exists && fileHasMarkers(w, rel, lf):
-			// already shown as markers and not settled yet: leave the file
-			rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "text", Where: "server",
-				Next: "edit " + rel + ", then hum resolve " + rel})
-		case serverConflicts[p]:
-			// the draft keeps its content and records the conflict; show
-			// it as markers: draft side (local file if edited) vs target
-			ours := oldClean[p]
-			if localEdited && lf.exists {
+			lf := found[rel]
+			cb, cm, cok := f.clean()
+			localEdited := lf.exists != cok || cok && (lf.blob != cb || lf.mode != cm)
+			switch {
+			case serverConflicts[p] && f.Conflict == conflictServer && lf.exists && fileHasMarkers(w, rel, lf):
+				// already shown as markers and not settled yet: leave the file
+				rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "text", Where: "server",
+					Next: "edit " + rel + ", then hum resolve " + rel})
+			case serverConflicts[p]:
+				// the draft keeps its content and records the conflict; show
+				// it as markers: draft side (local file if edited) vs target
+				ours := oldClean[p]
+				if localEdited && lf.exists {
+					data, err := readLocal(w.diskPath(rel), lf.mode)
+					if err != nil {
+						return localError(apierr.Internal, "read "+rel+": "+err.Error(), "hum sync  # again; it resumes")
+					}
+					ours = fetched{exists: true, data: data, mode: lf.mode}
+				}
+				kind := a.writeConflict(w, rel, oldBaseSide[p], ours, nb)
+				f.Conflict = conflictServer
+				rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: kind, Where: "server",
+					Next: "edit " + rel + ", then hum resolve " + rel})
+			case !lf.exists && nw.exists && !(cok && nw.blob == cb && nw.mode == cm) && w.inTheWay(rel):
+				// an ignored file or a directory that is not in the index
+				// sits where the new version has a file: never overwrite it;
+				// the path is not placed (and not scanned) until it is moved
+				// away, the other side is kept in .hum/local/conflicts/
+				a.saveTarget(w, rel, nw.data)
+				f.Seen = nil
+				if !localEdited {
+					f.Skipped = skippedInTheWay + ": something not in the workspace's files is at this path"
+					f.Conflict = conflictLocal
+				}
+				rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "in_the_way", Where: "local",
+					Next: "move " + rel + " away (it is not in the workspace's files), then hum sync"})
+			case !localEdited:
+				if err := w.putSide(rel, f, nw, lf); err != nil {
+					return err
+				}
+				if nw.blob != lf.blob || nw.exists != lf.exists || nw.mode != lf.mode {
+					rep.Updated = append(rep.Updated, p)
+				}
+				f.Conflict = ""
+			case nw.exists == cok && (!cok || nw.blob == cb && nw.mode == cm):
+				// the clean side did not move: local edits stay as they are;
+				// markers an earlier sync left (one that stopped half way
+				// included) are still reported
+				if f.Conflict == conflictLocal && lf.exists && fileHasMarkers(w, rel, lf) {
+					rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "text", Where: "local",
+						Next: "edit " + rel + ", then hum write"})
+				}
+			case !lf.exists:
+				// deleted here, changed upstream: bring the new version back
+				if err := w.putSide(rel, f, nw, lf); err != nil {
+					return err
+				}
+				rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "deleted_changed", Where: "local",
+					Next: "rm " + rel + " again if it should go, then hum write"})
+			case !nw.exists:
+				// changed here, deleted upstream: keep the local file
+				rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "changed_deleted", Where: "local",
+					Next: "rm " + rel + " to accept the delete, or hum write to keep it"})
+			default:
 				data, err := readLocal(w.diskPath(rel), lf.mode)
 				if err != nil {
-					return nil, localError(apierr.Internal, "read "+rel+": "+err.Error(), "hum sync  # again; it resumes")
+					return localError(apierr.Internal, "read "+rel+": "+err.Error(), "hum sync  # again; it resumes")
 				}
-				ours = fetched{exists: true, data: data, mode: lf.mode}
-			}
-			kind := a.writeConflict(w, rel, oldBaseSide[p], ours, nb)
-			f.Conflict = conflictServer
-			rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: kind, Where: "server",
-				Next: "edit " + rel + ", then hum resolve " + rel})
-		case !lf.exists && nw.exists && !(cok && nw.blob == cb && nw.mode == cm) && w.inTheWay(rel):
-			// an ignored file or a directory that is not in the index
-			// sits where the new version has a file: never overwrite it;
-			// the path is not placed (and not scanned) until it is moved
-			// away, the other side is kept in .hum/local/conflicts/
-			a.saveTarget(w, rel, nw.data)
-			f.Seen = nil
-			if !localEdited {
-				f.Skipped = skippedInTheWay + ": something not in the workspace's files is at this path"
-				f.Conflict = conflictLocal
-			}
-			rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "in_the_way", Where: "local",
-				Next: "move " + rel + " away (it is not in the workspace's files), then hum sync"})
-		case !localEdited:
-			if err := w.putSide(rel, f, nw, lf); err != nil {
-				return nil, err
-			}
-			if nw.blob != lf.blob || nw.exists != lf.exists || nw.mode != lf.mode {
-				rep.Updated = append(rep.Updated, p)
-			}
-			f.Conflict = ""
-		case nw.exists == cok && (!cok || nw.blob == cb && nw.mode == cm):
-			// the clean side did not move: local edits stay as they are
-		case !lf.exists:
-			// deleted here, changed upstream: bring the new version back
-			if err := w.putSide(rel, f, nw, lf); err != nil {
-				return nil, err
-			}
-			rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "deleted_changed", Where: "local",
-				Next: "rm " + rel + " again if it should go, then hum write"})
-		case !nw.exists:
-			// changed here, deleted upstream: keep the local file
-			rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: "changed_deleted", Where: "local",
-				Next: "rm " + rel + " to accept the delete, or hum write to keep it"})
-		default:
-			data, err := readLocal(w.diskPath(rel), lf.mode)
-			if err != nil {
-				return nil, localError(apierr.Internal, "read "+rel+": "+err.Error(), "hum sync  # again; it resumes")
-			}
-			base := oldClean[p]
-			mode := lf.mode
-			if lf.mode == cm {
-				mode = nw.mode
-			}
-			merged, clean := mergeText(base.data, data, nw.data)
-			if clean {
-				seen, _, err := w.placeFile(rel, merged, mode)
-				if err != nil {
-					return nil, localError(apierr.Internal, "write "+rel+": "+err.Error())
+				base := oldClean[p]
+				mode := lf.mode
+				if lf.mode == cm {
+					mode = nw.mode
 				}
-				_ = seen // local edits stay unwritten: Seen is refreshed by the next scan
-				rep.Merged = append(rep.Merged, p)
-			} else {
-				kind := a.writeConflict(w, rel, base, fetched{exists: true, data: data, mode: mode}, nw)
-				f.Conflict = conflictLocal
-				rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: kind, Where: "local",
-					Next: "edit " + rel + ", then hum write"})
+				merged, clean := mergeText(base.data, data, nw.data)
+				if clean {
+					seen, _, err := w.placeFile(rel, merged, mode)
+					if err != nil {
+						return localError(apierr.Internal, "write "+rel+": "+err.Error())
+					}
+					_ = seen // local edits stay unwritten: Seen is refreshed by the next scan
+					rep.Merged = append(rep.Merged, p)
+				} else {
+					kind := a.writeConflict(w, rel, base, fetched{exists: true, data: data, mode: mode}, nw)
+					f.Conflict = conflictLocal
+					rep.Conflicts = append(rep.Conflicts, wsConflict{Path: p, Kind: kind, Where: "local",
+						Next: "edit " + rel + ", then hum write"})
+				}
 			}
+			w.followIndex(f, rel, live, nw, nb)
 		}
-		w.followIndex(f, rel, live, nw, nb)
+		return nil
+	}
+	if err := place(); err != nil {
+		if w.st.Sync == nil {
+			w.st.Sync = &wsPendingSync{Draft: draftID, To: to}
+		}
+		w.st.Sync.Placing = true
+		if serr := w.save(); serr != nil {
+			return nil, serr
+		}
+		return nil, err
+	}
+	if !live {
+		w.st.Draft, w.st.DraftRev, w.st.DraftOpened = "", 0, false
 	}
 	w.st.BaseSeq = newSeq
 	w.st.Sync = nil

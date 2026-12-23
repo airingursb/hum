@@ -101,6 +101,9 @@ type app struct {
 	// wd, if set, is the working directory a workspace is looked for
 	// from (tests); else os.Getwd.
 	wd string
+	// placeHook, if set, is given to the workspace (tests: fail placing
+	// a file).
+	placeHook func(rel string) error
 }
 
 func (a *app) now() time.Time {

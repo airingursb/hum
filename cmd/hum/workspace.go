@@ -90,6 +90,11 @@ type wsPendingSync struct {
 	DraftRev int `json:"draft_rev"`
 	// To is the version asked for ("" for the head), for the record.
 	To string `json:"to,omitempty"`
+	// Placing is set when the sync stopped while placing files: some
+	// index entries already follow the new version, so nothing is
+	// written until hum sync finishes. (A sync without a live draft
+	// records itself only then; Draft is the draft it forgot, if any.)
+	Placing bool `json:"placing,omitempty"`
 }
 
 // wsFile is one path of the index.
@@ -137,6 +142,9 @@ type workspace struct {
 	root  string // absolute
 	st    *wsState
 	locks *wsLock
+	// placeHook, if set, runs before each file is placed and can fail
+	// it (tests).
+	placeHook func(rel string) error
 }
 
 func (w *workspace) localDir() string { return filepath.Join(w.root, filepath.FromSlash(wsLocalDir)) }
@@ -684,6 +692,11 @@ func (w *workspace) inTheWay(rel string) bool {
 // Symlinks whose target leaves the workspace are not placed (10.4):
 // skipped says why.
 func (w *workspace) placeFile(rel string, data []byte, mode string) (seen *wsSeen, skipped string, err error) {
+	if w.placeHook != nil {
+		if err := w.placeHook(rel); err != nil {
+			return nil, "", err
+		}
+	}
 	if mode == "gitlink" {
 		return nil, "gitlink (submodule) entries are not checked out", nil
 	}

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -31,6 +32,8 @@ type wsEnv struct {
 	c    *client.Client // the admin key
 	home string
 	url  string // what hum talks to: the server, or a proxy in front of it
+	// placeHook, if set, goes to every hum run (fail placing a file)
+	placeHook func(rel string) error
 }
 
 func startWS(t *testing.T) *wsEnv {
@@ -60,7 +63,7 @@ func (e *wsEnv) hum(dir string, args ...string) result {
 		"HUM_CONFIG": filepath.Join(e.home, "none.yaml")}
 	var stdout, stderr bytes.Buffer
 	a := &app{wd: dir, stdin: strings.NewReader(""), stdout: &stdout, stderr: &stderr,
-		getenv: func(k string) string { return vars[k] }}
+		getenv: func(k string) string { return vars[k] }, placeHook: e.placeHook}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	code := a.run(ctx, args)
@@ -495,6 +498,82 @@ func TestWorkspaceE2ESyncResumesAfterRebase(t *testing.T) {
 	}
 	if s := e.humOK(dir, "submit"); s["merged"] != true || e.mainFile("/ws/a.txt") != "MINE1\nl2\nl3\nl4\nUP5\n" {
 		t.Fatalf("submit: %v", s)
+	}
+}
+
+// hum sync that stops while placing files (here z.txt cannot be written)
+// keeps what it placed; the next hum sync finishes without wrapping the
+// conflict markers it already wrote in a second layer, for a conflict in
+// the draft (a.txt) and one in unwritten edits (c.txt) alike.
+func TestWorkspaceE2ESyncResumesMidPlacement(t *testing.T) {
+	for _, withDraft := range []bool{true, false} {
+		t.Run(map[bool]string{true: "draft", false: "no draft"}[withDraft], func(t *testing.T) {
+			e := startWS(t)
+			five := "l1\nl2\nl3\nl4\nl5\n"
+			e.commit(map[string]string{"/ws/a.txt": five, "/ws/c.txt": five, "/ws/z.txt": five})
+			tmp := t.TempDir()
+			e.humOK(tmp, "checkout", "/ws/", "--dir", "w")
+			dir := filepath.Join(tmp, "w")
+			if withDraft {
+				writeFileT(t, filepath.Join(dir, "a.txt"), "MINE1\nl2\nl3\nl4\nl5\n")
+				e.humOK(dir, "write", "-m", "a")
+			}
+			writeFileT(t, filepath.Join(dir, "c.txt"), "MINE1\nl2\nl3\nl4\nl5\n") // not written
+			seq := e.commit(map[string]string{"/ws/a.txt": "UP1\nl2\nl3\nl4\nl5\n", "/ws/c.txt": "UP1\nl2\nl3\nl4\nl5\n",
+				"/ws/z.txt": "z up\n"})
+
+			var fail atomic.Bool
+			fail.Store(true)
+			e.placeHook = func(rel string) error {
+				if rel == "z.txt" && fail.CompareAndSwap(true, false) {
+					return errors.New("injected failure")
+				}
+				return nil
+			}
+			if r := e.hum(dir, "sync"); r.code == 0 || r.errCode(t) == string(apierr.MergeConflict) {
+				t.Fatalf("sync that cannot place z.txt: %d %s", r.code, r.stdout)
+			}
+			if readFileT(t, filepath.Join(dir, "z.txt")) != five {
+				t.Fatal("z.txt was placed after all")
+			}
+			if st := e.humOK(dir, "status"); st["sync_interrupted"] != true {
+				t.Fatalf("status after the failed sync: %v", st)
+			}
+			if r := e.hum(dir, "write"); r.errCode(t) != string(apierr.BaseMismatch) {
+				t.Fatalf("write mid-sync: %d %s", r.code, r.stdout)
+			}
+
+			r := e.hum(dir, "sync")
+			if r.code != apierr.ExitReread || r.errCode(t) != string(apierr.MergeConflict) {
+				t.Fatalf("resumed sync: %d %s", r.code, r.stdout)
+			}
+			var det wsSyncReport
+			raw, _ := json.Marshal(r.out(t)["error"].(map[string]any)["details"])
+			_ = json.Unmarshal(raw, &det)
+			want := 1
+			if withDraft {
+				want = 2
+			}
+			if det.To != "main@"+itoa(seq) || len(det.Conflicts) != want {
+				t.Fatalf("resumed sync report: %+v", det)
+			}
+			files := []string{"c.txt"}
+			if withDraft {
+				files = append(files, "a.txt")
+			}
+			for _, name := range files {
+				b := readFileT(t, filepath.Join(dir, name))
+				if strings.Count(b, "<<<<<<< ") != 1 || strings.Count(b, ">>>>>>> ") != 1 || !strings.Contains(b, "MINE1\n") || !strings.Contains(b, "UP1\n") {
+					t.Fatalf("%s after the resumed sync:\n%s", name, b)
+				}
+			}
+			if readFileT(t, filepath.Join(dir, "z.txt")) != "z up\n" {
+				t.Fatal("z.txt not updated by the resumed sync")
+			}
+			if st := e.humOK(dir, "status"); st["base"] != "main@"+itoa(seq) || st["sync_interrupted"] != false {
+				t.Fatalf("status after the resumed sync: %v", st)
+			}
+		})
 	}
 }
 

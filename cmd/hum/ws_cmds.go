@@ -30,7 +30,11 @@ func (a *app) workdir() string {
 // openWorkspace finds the workspace around the working directory; nil
 // when there is none.
 func (a *app) openWorkspace() (*workspace, error) {
-	return findWorkspace(a.workdir())
+	w, err := findWorkspace(a.workdir())
+	if w != nil {
+		w.placeHook = a.placeHook
+	}
+	return w, err
 }
 
 func (a *app) emitJSON(v any) error {
@@ -282,7 +286,7 @@ func (a *app) wsStatus(ctx context.Context, cmd string, g *globals, draftFlag st
 			fmt.Fprintln(a.stdout, "hum write, sync and submit refuse until every path can be read")
 		}
 		if w.st.Sync != nil {
-			fmt.Fprintf(a.stdout, "an interrupted hum sync of %s; next: hum sync\n", w.st.Sync.Draft)
+			fmt.Fprintln(a.stdout, "an interrupted hum sync; next: hum sync")
 		}
 		return nil
 	}
