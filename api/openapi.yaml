@@ -77,6 +77,15 @@ info:
       valid CI pass from that repo's evidence; a failed version is never
       reached. Events
       `attestation.added`, `ref.green_advanced`.
+    - Discussion and activity (v0.3, D51): threads with comments anchored
+      to a draft, a line range, a version or a path; notes on versions of
+      main; GET /activity (the event log, newest first, filterable); agent
+      sessions as a resource. A thread or note is classified like a file at
+      its anchor: a key sees it only while it may read each anchored path
+      itself now, as a file there (paths, level, agent condition;
+      concealed = 404), and for draft anchors also the draft. Commenting
+      needs `read`; notes need `write` on their prefix. The same rule
+      filters their events, all or nothing (not D38's partial filter).
 
     Not in this file (after v0.1, see plan 9.2 and section 20): GET /blame,
     GET /snapshots, POST /blobs/{sha256}:uploadUrl (multipart > 100 MB),
@@ -108,6 +117,10 @@ tags:
     description: Repos, keys, git import/export, audit, retention job (sections 6.8, 6.13, 12, 13).
   - name: events
     description: Event pull and webhooks (section 15).
+  - name: discussion
+    description: Threads, comments and version notes (v0.3, D51).
+  - name: activity
+    description: Activity feed and agent sessions (v0.3, D51).
 
 paths:
   /healthz:
@@ -1409,8 +1422,15 @@ paths:
         `labels` (D43): omitted = the caller's labels; `{}` = none. Otherwise
         every pair must be in the caller's labels, unless the caller has
         `admin`; else 403 OP_FORBIDDEN with `need: admin`.
+
+        `agent_session` (v0.3, D51) names one session in the deployment
+        (GET /sessions/{session_id}): a key whose `agent_session` is already
+        carried by a key of another principal is 409 ALREADY_EXISTS, details
+        `{kind: agent_session, id}` with the requested id only, never the
+        other principal. Adapters put a random part in the id (the runtime's
+        own session id), so the answer does not help guess other sessions.
       x-hum-ops: [issue]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, ALREADY_EXISTS, IDEM_IN_PROGRESS, SECRET_NOT_REPLAYABLE, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1946,6 +1966,626 @@ paths:
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
+  # ---------- discussion, notes, activity, sessions (v0.3, D51) ----------
+  /api/v1/threads:
+    post:
+      tags: [discussion]
+      operationId: createThread
+      summary: Start a discussion thread with its first comment
+      description: |
+        v0.3 (D51). `anchor` names exactly one of: a draft (optionally one
+        revision), a line range of a file at a version or draft revision, a
+        version `main@N` with a prefix, or a path. Moving names (`main`,
+        `draft/d_...`) are pinned when the thread is created and the pinned
+        form is returned. The anchored file or directory must exist at that
+        version; lines must lie inside a text file.
+
+        Needs only `read`: a comment changes no content and gates nothing
+        (approvals are 14.3, `review` op). The anchor is checked like a read:
+        paths not covered by the key are 403 PATH_FORBIDDEN; covered but
+        failing level or agent condition is 404 on a `conceal` level, else
+        403. A draft anchor (and a line anchor in a draft revision) also
+        needs the draft to be readable by the key (owner, or `merge` on all
+        its paths, as GET /drafts/{draft_id}); otherwise 404.
+
+        A thread is classified like a file at its anchor: who may see it is
+        decided by the current policy for the thread's `paths`, every time
+        (13.3, D43). Writes `thread.created`.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, VERSION_PRUNED, TOO_LARGE, IDEM_KEY_REUSED, NOT_TEXT, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateThreadRequest' }
+            example:
+              anchor: { kind: line, path: /hum/api/openapi.yaml, version: main, lines: { from: 624, to: 626 } }
+              body: 'Should restricted levels answer `need: true` even when we hold the content?'
+      responses:
+        '201':
+          description: Thread and its first comment.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ThreadDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [discussion]
+      operationId: listThreads
+      summary: List threads the key may see
+      description: |
+        v0.3 (D51). Newest thread first, ordered by `thread_id` (a ULID, so
+        by creation), and the cursor is the last `thread_id` of the page:
+        a comment added while a client pages does not move a thread, so no
+        thread is skipped or listed twice. To see what changed, pass
+        `updated_after`: only threads with a comment or state change after
+        it, in the same order. Threads the key may not see now
+        are left out and not counted; a filter on a path the key cannot read
+        returns an empty list, never 403 or 404. Line threads carry
+        `position` at `at`.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: draft_id
+          in: query
+          description: Threads anchored to this draft, its revisions or lines in them.
+          schema: { $ref: '#/components/schemas/DraftId' }
+        - name: path
+          in: query
+          description: Threads whose anchor path or prefix equals this or lies under it (line, path and version anchors).
+          schema: { $ref: '#/components/schemas/PathOrPrefix' }
+        - name: version
+          in: query
+          description: '`main@N`: version anchors on N and line anchors pinned at N.'
+          schema: { type: string, examples: ['main@1840'] }
+        - name: kind
+          in: query
+          style: form
+          explode: false
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/AnchorKind' }
+        - name: state
+          in: query
+          description: Default both.
+          schema: { $ref: '#/components/schemas/ThreadState' }
+        - name: author
+          in: query
+          description: Principal that started the thread.
+          schema: { $ref: '#/components/schemas/Principal' }
+        - name: session
+          in: query
+          description: Agent session that started the thread.
+          schema: { $ref: '#/components/schemas/SessionId' }
+        - name: updated_after
+          in: query
+          description: Only threads with a comment or a state change after this time.
+          schema: { $ref: '#/components/schemas/Timestamp' }
+        - $ref: '#/components/parameters/ThreadAt'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Threads, each with its first and last comment.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ThreadList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/threads/{thread_id}:
+    get:
+      tags: [discussion]
+      operationId: getThread
+      summary: One thread with its comments, oldest first
+      description: |
+        v0.3 (D51). A thread the key may not see now is 404 NOT_FOUND
+        whatever the reason: a thread id names no path, and 403 would
+        confirm that it exists. `cursor` and `limit` page the comments.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+        - $ref: '#/components/parameters/ThreadAt'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Thread.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ThreadDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/threads/{thread_id}/comments:
+    post:
+      tags: [discussion]
+      operationId: addComment
+      summary: Reply in a thread
+      description: |
+        v0.3 (D51). Any key that may see the thread may reply, also on a
+        resolved thread (the thread stays resolved). `read` only, as for
+        POST /threads. Writes `comment.added`.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CommentBody' }
+      responses:
+        '201':
+          description: Comment added.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Comment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/threads/{thread_id}/resolve:
+    post:
+      tags: [discussion]
+      operationId: resolveThread
+      summary: Mark a thread resolved
+      description: |
+        v0.3 (D51). Allowed for the thread's starter (the session key that
+        started it, or a key of its principal without `agent_session`), the
+        owner of an anchored draft, and keys with `write` covering all of the
+        thread's `paths`; others get 403 OP_FORBIDDEN (`need: write`).
+        Resolving a resolved thread succeeds and changes nothing. Writes
+        `thread.state_changed`.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The thread after the change.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/threads/{thread_id}/reopen:
+    post:
+      tags: [discussion]
+      operationId: reopenThread
+      summary: Reopen a resolved thread
+      description: v0.3 (D51). Same rules as resolve. Reopening an open thread succeeds and changes nothing.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/ThreadIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The thread after the change.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Thread' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/comments/{comment_id}:
+    patch:
+      tags: [discussion]
+      operationId: editComment
+      summary: Edit one's own comment
+      description: |
+        v0.3 (D51). Only the author may edit: the session key that wrote it,
+        or a key of the author's principal without `agent_session` (a person
+        may fix what their agent sessions wrote; another session of the same
+        person may not). Others get 403 OP_FORBIDDEN. Last
+        write wins; `edited_at` is set. The thread must still be visible to
+        the key (404 otherwise). No event; the audit log keeps the change.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/CommentIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CommentBody' }
+      responses:
+        '200':
+          description: The comment after the edit.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Comment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    delete:
+      tags: [discussion]
+      operationId: deleteComment
+      summary: Delete a comment (author or admin)
+      description: |
+        v0.3 (D51). The author (as for PATCH) or a key with `admin` may
+        delete; others get 403 OP_FORBIDDEN (`need: admin`). The comment
+        stays as a tombstone (`deleted: true`, empty `body`) so the thread
+        keeps its order; activity items and later reads drop its text.
+        Deleting a deleted comment succeeds and changes nothing.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/CommentIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The tombstone.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Comment' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/notes:
+    post:
+      tags: [discussion]
+      operationId: createNote
+      summary: Leave a note on a version of main
+      description: |
+        v0.3 (D51). A short note on `main@N` about `prefix` ("R1 lands here;
+        exports skip /kb/state/**"). `main` is pinned to the head. Agents read
+        the notes on their base before they start (GET /notes). Because notes
+        steer every agent working under `prefix`, creating one needs `write`
+        on `prefix`. Checks, in this order: `prefix` is read like a file at
+        that path (not covered: 403 PATH_FORBIDDEN; on a concealed level:
+        404); then it must exist at `main@N` (404, the same answer as a
+        concealed one, so a key cannot tell them apart); then `write` on it
+        (403 PATH_FORBIDDEN). Notes are not edited; delete and post again.
+        Writes `note.created`.
+      x-hum-ops: [write]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateNoteRequest' }
+      responses:
+        '201':
+          description: Note.
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VersionNote' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+    get:
+      tags: [discussion]
+      operationId: listNotes
+      summary: Notes on versions of main, newest version first
+      description: |
+        v0.3 (D51). What an agent reads before branching from `main@N`:
+        `GET /notes?path=/hum/internal/core/&to_seq=N`. Notes whose
+        `prefix` the key may not read now (read like a file at that path,
+        see `Thread.paths`) are left out.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: path
+          in: query
+          description: Notes whose prefix contains this path or lies under it.
+          schema: { $ref: '#/components/schemas/PathOrPrefix' }
+        - name: from_seq
+          in: query
+          description: Inclusive.
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: to_seq
+          in: query
+          description: Inclusive.
+          schema: { type: integer, format: int64, minimum: 0 }
+        - name: author
+          in: query
+          schema: { $ref: '#/components/schemas/Principal' }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Notes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VersionNoteList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/notes/{note_id}:
+    delete:
+      tags: [discussion]
+      operationId: deleteNote
+      summary: Delete a note (author or admin)
+      description: |
+        v0.3 (D51). The author (as for comments) or a key with `admin`; others
+        get 403 OP_FORBIDDEN (`need: admin`). A note the key may not see is
+        404. The audit log keeps who deleted what.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, IDEM_IN_PROGRESS, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: note_id
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/NoteId' }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204':
+          description: Deleted.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/activity:
+    get:
+      tags: [activity]
+      operationId: listActivity
+      summary: Activity across repos and lines, newest first
+      description: |
+        v0.3 (D51). A read view of the event log behind GET /events: the
+        same events (same `id`, `type`, `actor`, `data`), newest first, with
+        filters the pull API has not, plus `repo` and a display `title`.
+        Filtered exactly as GET /events (D38, now including thread
+        visibility); an event's `id` is both its activity id and its event
+        cursor. Covers what the event log still keeps (D51: at least
+        HUM_ACTIVITY_DAYS, default 180). Poll for newer items with `after`.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: repo
+          in: query
+          schema: { $ref: '#/components/schemas/RepoName' }
+        - name: prefix
+          in: query
+          schema: { $ref: '#/components/schemas/PathOrPrefix' }
+        - name: types
+          in: query
+          style: form
+          explode: false
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/EventType' }
+        - name: principal
+          in: query
+          description: Matches `actor.principal` or `actor.on_behalf`.
+          schema: { $ref: '#/components/schemas/Principal' }
+        - name: session
+          in: query
+          schema: { $ref: '#/components/schemas/SessionId' }
+        - name: actor_kind
+          in: query
+          style: form
+          explode: false
+          description: '`agent` = items written with a session key.'
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/ActorKind' }
+        - name: draft_id
+          in: query
+          schema: { $ref: '#/components/schemas/DraftId' }
+        - name: after
+          in: query
+          description: Only items with `id` greater than this (refresh); still newest first.
+          schema: { type: integer, format: int64, minimum: 0 }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Items.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActivityList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/sessions:
+    get:
+      tags: [activity]
+      operationId: listSessions
+      summary: Agent sessions the key may see
+      description: |
+        v0.3 (D51). A session is every key carrying the same
+        `agent_session`. The key sees a session when it has `admin` or when
+        it issued one of the session's keys (issuer chain, as GET
+        /keys/{key_id}). Otherwise it depends on the caller: a key without
+        `agent_session` (a person's or a service's) sees the sessions of its
+        own principal; a session key sees only its own session, not the
+        other sessions of its principal. Others are left out. Last used
+        first. An id that keys of several principals shared before v0.3 is
+        listed once per principal.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - name: principal
+          in: query
+          schema: { $ref: '#/components/schemas/Principal' }
+        - name: runtime
+          in: query
+          schema: { type: string }
+        - name: model
+          in: query
+          schema: { type: string }
+        - name: state
+          in: query
+          schema: { $ref: '#/components/schemas/SessionState' }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Sessions.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentSessionList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/sessions/{session_id}:
+    get:
+      tags: [activity]
+      operationId: getSession
+      summary: One agent session, its keys and what it did
+      description: |
+        v0.3 (D51). Same visibility as GET /sessions; a session the key may
+        not see is 404. `keys` lists only the keys the caller may see as GET
+        /keys/{key_id} does. `drafts` and `merges` list only what the key may
+        read now; `counts` cover the whole session. For an id that keys of
+        several principals shared before v0.3, the caller gets the one it may
+        see; when it may see more than one it must pass `principal`, else 400
+        INVALID_ARGUMENT naming the principals it may see.
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/SessionIdPath'
+        - name: principal
+          in: query
+          description: Which principal's session, for an id that keys of several principals shared before v0.3.
+          schema: { $ref: '#/components/schemas/Principal' }
+      responses:
+        '200':
+          description: Session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentSession' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/sessions/{session_id}/timeline:
+    get:
+      tags: [activity]
+      operationId: getSessionTimeline
+      summary: The session's audit entries, newest first
+      description: |
+        v0.3 (D51). Audit entries whose `agent_session` is this session,
+        accepted and denied. Same visibility as GET /sessions. Without
+        `admin`, entries whose target the key may not read now are left out
+        and `detail` is not sent; hashes are never sent (use GET /audit and
+        POST /audit:verify).
+      x-hum-ops: [read]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/SessionIdPath'
+        - name: action
+          in: query
+          schema: { type: string, examples: [draft.merge] }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Entries.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionTimeline' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
 webhooks:
   humEvent:
     post:
@@ -2040,6 +2680,30 @@ components:
       in: path
       required: true
       schema: { type: string, pattern: '^j_[0-9A-HJKMNP-TV-Z]{26}$' }
+    ThreadIdPath:
+      name: thread_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/ThreadId' }
+    CommentIdPath:
+      name: comment_id
+      in: path
+      required: true
+      schema: { $ref: '#/components/schemas/CommentId' }
+    SessionIdPath:
+      name: session_id
+      in: path
+      required: true
+      description: URL-escaped `agent_session`.
+      schema: { $ref: '#/components/schemas/SessionId' }
+    ThreadAt:
+      name: at
+      in: query
+      description: |
+        v0.3. Version to place line anchors at (`Thread.position`); any
+        version of the same path. Default: head of main for main anchors, the
+        draft's current revision for draft anchors.
+      schema: { $ref: '#/components/schemas/Version' }
 
   headers:
     XHumSeq:
@@ -2094,7 +2758,8 @@ components:
               retryable: false
     NotFound:
       description: |
-        NOT_FOUND (path, version, draft, changeset, key, job, repo). Also a
+        NOT_FOUND (path, version, draft, changeset, key, job, repo; from v0.3
+        thread, comment, note, session). Also a
         path, draft or repo on a concealed level the key may not read
         (v0.2); then the reply is the same as for one that does not exist.
       content:
@@ -2197,7 +2862,9 @@ components:
         SECRET_NOT_REPLAYABLE (details: SecretNotReplayableDetails): this
         Idempotency-Key and body already created a key or webhook, whose
         secret was shown only in that first reply. Sent with
-        `Idempotent-Replayed: true`. Also IDEM_IN_PROGRESS (with Retry-After).
+        `Idempotent-Replayed: true`. Also IDEM_IN_PROGRESS (with Retry-After)
+        and, on POST /keys from v0.3, ALREADY_EXISTS for an `agent_session`
+        bound to another principal (D51).
       headers:
         Retry-After: { $ref: '#/components/headers/RetryAfter' }
       content:
@@ -2356,8 +3023,13 @@ components:
       enum: [main, release, legacy]
     EventType:
       type: string
-      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned, attestation.added, ref.green_advanced]
-      description: '`retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43), `attestation.added` and `ref.green_advanced` (D44) are sent from v0.2.'
+      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned, attestation.added, ref.green_advanced, thread.created, comment.added, thread.state_changed, note.created, import.completed, export.completed]
+      description: |
+        `retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43),
+        `attestation.added` and `ref.green_advanced` (D44) are sent from v0.2.
+        `thread.created`, `comment.added`, `thread.state_changed`,
+        `note.created`, `import.completed` and `export.completed` are sent
+        from v0.3 (D51).
     ReclassifyState:
       type: string
       enum: [pending, running, done, superseded, failed]
@@ -3239,7 +3911,7 @@ components:
           minItems: 1
           items: { $ref: '#/components/schemas/Op' }
         expires_in: { type: integer, minimum: 60, description: 'Seconds; required for session keys.' }
-        agent_session: { type: string }
+        agent_session: { type: string, minLength: 1, maxLength: 200, pattern: '^[A-Za-z0-9._:-]{1,200}$', description: 'Same rules as SessionId (D51): letters, digits and `._:-`, with a random part, since it is unique per deployment from v0.3.' }
         agent_runtime: { type: string }
         agent_model: { type: string }
         ticket: { type: string }
@@ -3520,6 +4192,9 @@ components:
         model: { type: [string, 'null'] }
         ticket: { type: [string, 'null'] }
         labels: { $ref: '#/components/schemas/Labels' }
+        actor_kind:
+          allOf: [{ $ref: '#/components/schemas/ActorKind' }]
+          description: v0.3 (D51). `agent` when the key is a session key. Not sent before the v0.3 implementation; until then events leave it out.
     ChangesetMergedData:
       type: object
       required: [ref, seq, hash, kind, prefixes, files, files_truncated]
@@ -3633,6 +4308,54 @@ components:
         from_seq: { type: integer, format: int64, description: '0 on the first move.' }
         to_seq: { type: integer, format: int64 }
         attestations: { type: array, items: { type: string, pattern: '^at_[0-9A-HJKMNP-TV-Z]{26}$' } }
+    ThreadEventData:
+      type: object
+      description: |
+        v0.3 (D51). `thread.created` and `comment.added`: `comment_id` and
+        `excerpt` (the comment's first 280 characters) are set.
+        `thread.state_changed`: `from` and `to` are set. Sent only to keys
+        that may see the thread now (thread visibility, see `Thread.paths`),
+        all or nothing: unlike D38's default, the event is never sent with
+        the entries the key cannot read taken out. The event filter for
+        these types lands before pgcore starts writing them. Read through
+        GET /events or GET /activity after the comment was deleted,
+        `excerpt` is the empty string; deliveries already made to webhooks
+        cannot be taken back.
+      required: [thread_id, anchor, paths]
+      properties:
+        thread_id: { $ref: '#/components/schemas/ThreadId' }
+        anchor: { $ref: '#/components/schemas/ThreadAnchor' }
+        paths: { type: array, items: { $ref: '#/components/schemas/PathOrPrefix' } }
+        comment_id: { $ref: '#/components/schemas/CommentId' }
+        excerpt: { type: string, maxLength: 280 }
+        from: { $ref: '#/components/schemas/ThreadState' }
+        to: { $ref: '#/components/schemas/ThreadState' }
+    NoteCreatedData:
+      type: object
+      description: |
+        v0.3 (D51). Sent only to keys that may read `prefix` itself now, as a
+        file at that path is read (see `Thread.paths`), all or nothing. Read
+        through GET /events or GET /activity after the note was deleted,
+        `excerpt` is the empty string.
+      required: [note_id, version, prefix, excerpt]
+      properties:
+        note_id: { $ref: '#/components/schemas/NoteId' }
+        version: { type: string, examples: ['main@1840'] }
+        prefix: { $ref: '#/components/schemas/PathOrPrefix' }
+        excerpt: { type: string, maxLength: 280 }
+    JobCompletedData:
+      type: object
+      description: |
+        v0.3 (D51). `import.completed` / `export.completed`: a git import or
+        export job ended (12). Sent only to keys that may read `/<repo>/`.
+      required: [job_id, repo, state]
+      properties:
+        job_id: { type: string, pattern: '^j_[0-9A-HJKMNP-TV-Z]{26}$' }
+        repo: { $ref: '#/components/schemas/RepoName' }
+        state: { type: string, enum: [succeeded, failed] }
+        to_seq: { type: [integer, 'null'], format: int64, description: 'Export: last main seq exported. Import: main seq of the snapshot.' }
+        head: { oneOf: [{ $ref: '#/components/schemas/GitSha' }, { type: 'null' }], description: 'git commit at the end of the job.' }
+        error_code: { type: [string, 'null'] }
     Event:
       type: object
       description: Same envelope for webhooks and GET /events (15.3). No file contents, no secrets.
@@ -3655,6 +4378,9 @@ components:
             - $ref: '#/components/schemas/ReclassifyDoneData'
             - $ref: '#/components/schemas/AttestationAddedData'
             - $ref: '#/components/schemas/RefGreenAdvancedData'
+            - $ref: '#/components/schemas/ThreadEventData'
+            - $ref: '#/components/schemas/NoteCreatedData'
+            - $ref: '#/components/schemas/JobCompletedData'
     EventList:
       type: object
       required: [events, next_after]
@@ -3758,6 +4484,283 @@ components:
         oldest_kept: { type: string, description: 'Oldest version still readable.' }
         pruned_ranges: { type: integer, description: 'Always 0 in v0.1.' }
         pruned_changes: { type: integer, format: int64, description: 'Always 0 in v0.1.' }
+
+    # ---------- discussion, notes, activity, sessions (v0.3, D51) ----------
+    ThreadId:
+      type: string
+      pattern: '^th_[0-9A-HJKMNP-TV-Z]{26}$'
+    CommentId:
+      type: string
+      pattern: '^cm_[0-9A-HJKMNP-TV-Z]{26}$'
+    NoteId:
+      type: string
+      pattern: '^vn_[0-9A-HJKMNP-TV-Z]{26}$'
+    SessionId:
+      type: string
+      minLength: 1
+      maxLength: 200
+      pattern: '^[A-Za-z0-9._:-]{1,200}$'
+      description: The `agent_session` of session keys (13.1), e.g. `s_9f2c`. Unique per deployment from v0.3 (D51), so it should carry a random part. Keys issued before v0.3 with an id outside this pattern still list in GET /sessions; reading one by id is 404.
+    AnchorKind:
+      type: string
+      enum: [draft, line, version, path]
+    ThreadState:
+      type: string
+      enum: [open, resolved]
+    SessionState:
+      type: string
+      enum: [active, ended]
+      description: '`active` while some key of the session is neither revoked nor expired.'
+    ThreadAnchorDraft:
+      type: object
+      description: The draft as a whole, or one revision when `rev` is set.
+      required: [kind, draft_id]
+      properties:
+        kind: { type: string, const: draft }
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+        rev: { type: [integer, 'null'], minimum: 1 }
+    ThreadAnchorLine:
+      type: object
+      description: |
+        Lines `from`-`to` of a text file at a version. Request: `version` is
+        `main`, `main@N`, `draft/d_...` or `draft/d_...@rN`. Response: the
+        pinned form (`main@N` or `draft/d_...@rN`), with `blob` and, for
+        drafts, `draft_id`. The origin never changes; where the lines are
+        now is `Thread.position` (D51).
+      required: [kind, path, version, lines]
+      properties:
+        kind: { type: string, const: line }
+        path: { $ref: '#/components/schemas/Path' }
+        version: { $ref: '#/components/schemas/Version' }
+        lines: { $ref: '#/components/schemas/LineRange' }
+        blob: { $ref: '#/components/schemas/Sha256' }
+        draft_id: { $ref: '#/components/schemas/DraftId' }
+    ThreadAnchorVersion:
+      type: object
+      description: |
+        A version of main, about the part of it under `prefix`. The thread is
+        classified like a file at `prefix`.
+      required: [kind, version, prefix]
+      properties:
+        kind: { type: string, const: version }
+        version: { type: string, pattern: '^main@[0-9]+$', examples: ['main@1840'] }
+        prefix: { $ref: '#/components/schemas/PathOrPrefix' }
+    ThreadAnchorPath:
+      type: object
+      description: A file or directory, not tied to a version. It must exist at the head of main when the thread starts.
+      required: [kind, path]
+      properties:
+        kind: { type: string, const: path }
+        path: { $ref: '#/components/schemas/PathOrPrefix' }
+    ThreadAnchor:
+      description: Exactly one anchor (D51).
+      oneOf:
+        - $ref: '#/components/schemas/ThreadAnchorDraft'
+        - $ref: '#/components/schemas/ThreadAnchorLine'
+        - $ref: '#/components/schemas/ThreadAnchorVersion'
+        - $ref: '#/components/schemas/ThreadAnchorPath'
+      discriminator:
+        propertyName: kind
+        mapping:
+          draft: '#/components/schemas/ThreadAnchorDraft'
+          line: '#/components/schemas/ThreadAnchorLine'
+          version: '#/components/schemas/ThreadAnchorVersion'
+          path: '#/components/schemas/ThreadAnchorPath'
+    LinePosition:
+      type: object
+      description: |
+        Where a line anchor's lines are in the path's content at `at`,
+        computed on read from a line diff of the anchored blob and the blob
+        at `at` (D51). `current`: unchanged, same numbers. `moved`: unchanged
+        lines, new numbers. `outdated`: no `lines`; `reason` says why.
+      required: [at, state, lines]
+      properties:
+        at: { type: string, description: 'Pinned version the position is for.', examples: ['main@1847'] }
+        state: { type: string, enum: [current, moved, outdated] }
+        lines: { oneOf: [{ $ref: '#/components/schemas/LineRange' }, { type: 'null' }] }
+        reason:
+          type: [string, 'null']
+          enum: [changed, deleted, pruned, not_text, null]
+          description: 'outdated only: an anchored line was changed or removed; the file is gone at `at`; one side''s content was reclaimed (6.13); the file is no longer text.'
+    CommentBody:
+      type: object
+      required: [body]
+      properties:
+        body: { type: string, minLength: 1, maxLength: 20000, description: 'Markdown. Stored as sent.' }
+    Comment:
+      type: object
+      required: [comment_id, thread_id, author, body, deleted, created_at]
+      properties:
+        comment_id: { $ref: '#/components/schemas/CommentId' }
+        thread_id: { $ref: '#/components/schemas/ThreadId' }
+        author: { $ref: '#/components/schemas/EventActor' }
+        body: { type: string, description: 'Empty when deleted.' }
+        deleted: { type: boolean }
+        posted_on:
+          type: [string, 'null']
+          description: 'Draft anchors and draft line anchors: the draft''s revision when posted (`draft/d_...@r3`); other anchors: main@<head> when posted.'
+        edited_at: { type: [string, 'null'], format: date-time }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    Thread:
+      type: object
+      required: [thread_id, anchor, paths, state, created_by, comment_count, created_at, last_activity_at]
+      properties:
+        thread_id: { $ref: '#/components/schemas/ThreadId' }
+        anchor: { $ref: '#/components/schemas/ThreadAnchor' }
+        paths:
+          type: array
+          description: |
+            What visibility is decided on, now (D51): the anchor's path or
+            prefix; for draft anchors the draft's declared paths, as they
+            were when the thread was created (a later PUT
+            /drafts/{draft_id}/scope does not change them). A key sees the
+            thread only if, for every entry, it may read the entry itself,
+            as a file at that path is read: its `paths` cover the whole
+            entry and the level and agent condition at the entry pass. Not
+            "some path under it" (the D38 default for prefixes) and not
+            "every path under it". For draft and draft-line anchors the key
+            must also be able to read the draft.
+          items: { $ref: '#/components/schemas/PathOrPrefix' }
+        state: { $ref: '#/components/schemas/ThreadState' }
+        position:
+          allOf: [{ $ref: '#/components/schemas/LinePosition' }]
+          description: 'Line anchors only. Default `at`: head of main for main anchors, the draft''s current revision for draft anchors.'
+        created_by: { $ref: '#/components/schemas/EventActor' }
+        resolved_by: { oneOf: [{ $ref: '#/components/schemas/EventActor' }, { type: 'null' }] }
+        resolved_at: { type: [string, 'null'], format: date-time }
+        comment_count: { type: integer, description: 'Without deleted comments.' }
+        first_comment: { $ref: '#/components/schemas/Comment' }
+        last_comment: { $ref: '#/components/schemas/Comment' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        last_activity_at: { $ref: '#/components/schemas/Timestamp' }
+    ThreadList:
+      type: object
+      required: [threads, next_cursor]
+      properties:
+        threads: { type: array, items: { $ref: '#/components/schemas/Thread' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
+    ThreadDetail:
+      type: object
+      required: [thread, comments, next_cursor]
+      properties:
+        thread: { $ref: '#/components/schemas/Thread' }
+        comments: { type: array, items: { $ref: '#/components/schemas/Comment' }, description: 'Oldest first, tombstones included.' }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
+    CreateThreadRequest:
+      type: object
+      required: [anchor, body]
+      properties:
+        anchor: { $ref: '#/components/schemas/ThreadAnchor' }
+        body: { type: string, minLength: 1, maxLength: 20000, description: 'First comment, Markdown.' }
+    VersionNote:
+      type: object
+      required: [note_id, version, seq, prefix, body, author, created_at]
+      properties:
+        note_id: { $ref: '#/components/schemas/NoteId' }
+        version: { type: string, examples: ['main@1840'] }
+        seq: { type: integer, format: int64 }
+        prefix: { $ref: '#/components/schemas/PathOrPrefix' }
+        body: { type: string }
+        author: { $ref: '#/components/schemas/EventActor' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    VersionNoteList:
+      type: object
+      required: [notes, next_cursor]
+      properties:
+        notes: { type: array, items: { $ref: '#/components/schemas/VersionNote' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
+    CreateNoteRequest:
+      type: object
+      required: [version, prefix, body]
+      properties:
+        version: { type: string, pattern: '^main(@[0-9]+)?$', description: '`main` is pinned to the head.', examples: [main, 'main@1840'] }
+        prefix: { $ref: '#/components/schemas/PathOrPrefix' }
+        body: { type: string, minLength: 1, maxLength: 4000, description: 'Markdown.' }
+    ActivityItem:
+      description: An event (same envelope as GET /events) plus display fields.
+      allOf:
+        - $ref: '#/components/schemas/Event'
+        - type: object
+          required: [repo, title]
+          properties:
+            repo:
+              oneOf: [{ $ref: '#/components/schemas/RepoName' }, { type: 'null' }]
+              description: First repo the event touches; null when it touches none.
+            title:
+              type: [string, 'null']
+              description: |
+                One line for display, at most 200 characters: the changeset
+                message's first line, the draft title, the comment or note
+                text. null when there is none or the comment or note was
+                deleted.
+    ActivityList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/ActivityItem' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
+    SessionCounts:
+      type: object
+      description: Whole session, not filtered by what the caller may read.
+      required: [drafts, revisions, merges, conflicts, comments, denied]
+      properties:
+        drafts: { type: integer, description: 'Drafts opened.' }
+        revisions: { type: integer, description: 'Draft revisions written (changes, rebase, resolve).' }
+        merges: { type: integer }
+        conflicts: { type: integer, description: 'draft.conflict events on its drafts.' }
+        comments: { type: integer, description: 'Threads started plus comments added.' }
+        denied: { type: integer, description: 'Audit entries with result `denied`.' }
+    AgentSession:
+      type: object
+      required: [session_id, principal, state, keys, counts, first_seen_at]
+      properties:
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        principal: { $ref: '#/components/schemas/Principal' }
+        on_behalf_of: { type: [string, 'null'] }
+        runtime: { type: [string, 'null'] }
+        model: { type: [string, 'null'] }
+        ticket: { type: [string, 'null'] }
+        state: { $ref: '#/components/schemas/SessionState' }
+        keys: { type: array, description: 'Newest first, never secrets. Only keys the caller may see as GET /keys/{key_id} (the key itself, its issuer chain, admin).', items: { $ref: '#/components/schemas/Key' } }
+        counts: { $ref: '#/components/schemas/SessionCounts' }
+        drafts:
+          type: array
+          description: Drafts it opened or wrote, newest first, at most 100; only drafts the caller may read. Omitted in lists.
+          items: { $ref: '#/components/schemas/DraftId' }
+        merges:
+          type: array
+          description: Versions it merged, newest first, at most 100, e.g. `main@1840`; hidden changesets (13.4) left out. Omitted in lists.
+          items: { type: string }
+        first_seen_at: { $ref: '#/components/schemas/Timestamp' }
+        last_used_at: { type: [string, 'null'], format: date-time }
+        expires_at: { type: [string, 'null'], format: date-time, description: 'Latest expiry among its keys.' }
+    AgentSessionList:
+      type: object
+      required: [sessions, next_cursor]
+      properties:
+        sessions: { type: array, items: { $ref: '#/components/schemas/AgentSession' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
+    SessionTimelineEntry:
+      type: object
+      description: An AuditEntry without hashes; `detail` only for `admin` keys.
+      required: [audit_id, at, action, target, result]
+      properties:
+        audit_id: { type: integer, format: int64 }
+        at: { $ref: '#/components/schemas/Timestamp' }
+        key_id: { type: [string, 'null'] }
+        action: { type: string, examples: [draft.merge, thread.create] }
+        target: { type: string }
+        result: { type: string, enum: [ok, denied, unchanged] }
+        error_code: { type: [string, 'null'] }
+        idem_key: { type: [string, 'null'] }
+        detail: { type: [object, 'null'] }
+    SessionTimeline:
+      type: object
+      required: [session_id, entries, next_cursor]
+      properties:
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        entries: { type: array, items: { $ref: '#/components/schemas/SessionTimelineEntry' } }
+        next_cursor: { $ref: '#/components/schemas/Cursor' }
 
     # ---------- confidentiality levels (13.4, v0.2) ----------
     LevelDef:

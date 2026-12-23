@@ -64,7 +64,7 @@
 | `OP_FORBIDDEN` | 403 | 3 | 钥匙没有这个操作（比如只有 read 去写）；v0.1 里改了 `.hum/merge.yaml` 保留策略那一段的草稿，合入要带 admin 的钥匙（见 DECISIONS D30）；v0.2 起改了 `.hum/policy.yaml` 编译结果的草稿同样要 admin；签子钥匙时 `labels` 不是自己 labels 的子集也要 admin（D43）；v0.4 起构建钥匙给签发时绑定的修订或版本以外的对象报验证证据（D44） | `hum key show` | `PathForbiddenDetails`：`need`、`key_ops` | 是 |
 | `MERGE_NOT_ALLOWED` | 403 | 3 | 钥匙有 write 没有 merge，却去合入。草稿状态不变 | 让有 merge 的人跑 `hum submit <草稿> --rev <版本>` | `PathForbiddenDetails` | 是 |
 | `NOT_FOUND` | 404 | 5 | 路径、版本、草稿、变更、钥匙、任务、仓不存在；v0.2 起某个仓的绿线还没推进过时按它读或开草稿（`{kind: pointer, id: main-green/<仓>}`，D44）。v0.2 起：钥匙路径范围包括、但级别或 agent 条件不过的路径，如果这一档是隐藏的（`conceal`），读的时候也回它，和真的不存在一模一样，不带 details（见 DECISIONS D43） | `hum ls <上级目录>`；`hum draft list` | `{}` 或 `{kind, id}`；隐藏级别时是 `{}` | 是 |
-| `ALREADY_EXISTS` | 409 | 5 | 建仓重名；仓已经导入过 | `hum repo list` | `{kind, id}` | 是（新加） |
+| `ALREADY_EXISTS` | 409 | 5 | 建仓重名；仓已经导入过；v0.3 起 `POST /keys` 的 `agent_session` 已经被另一个主体的钥匙用了（D51） | `hum repo list`；会话钥匙重名时换一个会话 id | `{kind, id}`；会话 id 重名时是 `{kind: agent_session, id}`，`id` 是请求里的那个，不说另一个主体是谁（v0.3） | 是（新加） |
 | `BASE_MISMATCH` | 409 | 4 | 写入时带的 `base_blob` 和草稿里这个文件现在的内容不一样：你改的是旧内容 | `hum cat <路径> --ref draft/<草稿>`；`hum sync <草稿>` | `BaseMismatchDetails`：每个路径的 `expected`、`actual` | 是 |
 | `BASE_TOO_OLD` | 409 | 4 | 基线落后主线太多。门槛没定，v0.1 默认不开（见 D10） | `hum sync <草稿>`；`hum submit <草稿>` | `{base_seq, head_seq, limit}` | 是（默认关） |
 | `MERGE_CONFLICT` | 409 | 4 | 合入或同步时有文件三方合并合不上。验收第 7 条 | `hum conflicts <草稿>`；`hum sync <草稿>`；`hum resolve <草稿> <路径> --take draft\|target\|file` | `ConflictDetails`（见第五节） | 是 |

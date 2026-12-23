@@ -70,7 +70,7 @@ HUM_SERVER=$HUM HUM_KEY_FILE=admin.key hum key create --paths /hum/ --kind perso
 
 把 `.key` 文件私下交给本人，交完把管理员手里这份删掉。之后谁的钥匙丢了就 `hum key revoke <key>`，不影响别人。
 
-v0.1 里 agent 直接用这个人的钥匙。想让每个 agent 用自己的短期钥匙（撤一个不影响这个人），发钥匙时加 `--ops read,write,merge,issue`，本人再用自己的钥匙签：`hum key create --paths /hum/ --kind session --session <会话名> --ttl 12h --out agent.key`。
+v0.1 里 agent 直接用这个人的钥匙。想让每个 agent 用自己的短期钥匙（撤一个不影响这个人），发钥匙时加 `--ops read,write,merge,issue`，本人再用自己的钥匙签：`hum key create --paths /hum/ --kind session --session <会话名> --ttl 12h --out agent.key`。会话名在整个部署里唯一（v0.3 起，D51），只能用字母、数字和 `._:-`，最多 200 个字符；带上一段随机的部分，比如 `review-$(openssl rand -hex 4)`，免得和别人起的 `review` 撞上回 409。
 
 ## 4. 导入（切换那一刻做）
 

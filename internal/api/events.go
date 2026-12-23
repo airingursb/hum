@@ -117,7 +117,9 @@ func featureOff(name string) error {
 // eventTypes are the EventType values of api/openapi.yaml.
 var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConflict, core.EventDraftCreated,
 	core.EventDraftRevised, core.EventDraftStateChanged, core.EventRetentionPruned,
-	core.EventPolicyChanged, core.EventReclassifyDone, core.EventAttestationAdded, core.EventRefGreenAdvanced}
+	core.EventPolicyChanged, core.EventReclassifyDone, core.EventAttestationAdded, core.EventRefGreenAdvanced,
+	core.EventThreadCreated, core.EventCommentAdded, core.EventThreadStateChanged,
+	core.EventNoteCreated, core.EventImportCompleted, core.EventExportCompleted}
 
 // attestationsOff, attestationsWriteOff and greenLineOff answer the
 // verification evidence and pointer routes until their handlers land (D44).
@@ -130,6 +132,17 @@ func (rc *reqCtx) attestationsWriteOff() (writeOp, error) {
 }
 
 func (rc *reqCtx) greenLineOff() (int, any, error) { return 0, nil, featureOff("green line") }
+
+// expressionOff and expressionWriteOff answer the v0.3 discussion,
+// activity and session routes (D51, #195) until their handlers land: the
+// contract is in api/openapi.yaml, the feature is not built yet.
+func (rc *reqCtx) expressionOff() (int, any, error) {
+	return 0, nil, featureOff("discussion, activity and sessions")
+}
+
+func (rc *reqCtx) expressionWriteOff() (writeOp, error) {
+	return writeOp{}, featureOff("discussion, activity and sessions")
+}
 
 func parseEventTypes(field string, in []string) ([]core.EventType, error) {
 	out := make([]core.EventType, 0, len(in))

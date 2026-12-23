@@ -41,6 +41,15 @@ const (
 	// main-green (7.10, 14.7, v0.2, D44); data RefGreenAdvancedData. 6.7 and
 	// 7.10 called it pointer.moved; the 15.2 name is used.
 	EventRefGreenAdvanced EventType = "ref.green_advanced"
+	// v0.3 (D51): discussion and job events. Thread and note events are
+	// filtered by thread or note visibility (D38 with the thread's paths
+	// and, for draft anchors, the draft); job events by `/<repo>/`.
+	EventThreadCreated      EventType = "thread.created"
+	EventCommentAdded       EventType = "comment.added"
+	EventThreadStateChanged EventType = "thread.state_changed"
+	EventNoteCreated        EventType = "note.created"
+	EventImportCompleted    EventType = "import.completed"
+	EventExportCompleted    EventType = "export.completed"
 )
 
 // EventActor is the "actor" object of every event, taken from the key.

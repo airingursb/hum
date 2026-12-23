@@ -281,6 +281,24 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/webhooks", ops: A, read: (*reqCtx).listWebhooks},
 		{method: "DELETE", path: "/webhooks/{hook_id}", ops: A, write: (*reqCtx).deleteWebhook},
 
+		// Discussion, activity and sessions (v0.3, D51, #195): placeholders
+		// that answer 503 until the handlers land.
+		{method: "POST", path: "/threads", ops: R, write: (*reqCtx).expressionWriteOff},
+		{method: "GET", path: "/threads", ops: R, read: (*reqCtx).expressionOff},
+		{method: "GET", path: "/threads/{thread_id}", ops: R, read: (*reqCtx).expressionOff},
+		{method: "POST", path: "/threads/{thread_id}/comments", ops: R, write: (*reqCtx).expressionWriteOff},
+		{method: "POST", path: "/threads/{thread_id}/resolve", ops: R, write: (*reqCtx).expressionWriteOff},
+		{method: "POST", path: "/threads/{thread_id}/reopen", ops: R, write: (*reqCtx).expressionWriteOff},
+		{method: "PATCH", path: "/comments/{comment_id}", ops: R, write: (*reqCtx).expressionWriteOff},
+		{method: "DELETE", path: "/comments/{comment_id}", ops: R, write: (*reqCtx).expressionWriteOff},
+		{method: "POST", path: "/notes", ops: W, write: (*reqCtx).expressionWriteOff},
+		{method: "GET", path: "/notes", ops: R, read: (*reqCtx).expressionOff},
+		{method: "DELETE", path: "/notes/{note_id}", ops: R, write: (*reqCtx).expressionWriteOff},
+		{method: "GET", path: "/activity", ops: R, read: (*reqCtx).expressionOff},
+		{method: "GET", path: "/sessions", ops: R, read: (*reqCtx).expressionOff},
+		{method: "GET", path: "/sessions/{session_id}", ops: R, read: (*reqCtx).expressionOff},
+		{method: "GET", path: "/sessions/{session_id}/timeline", ops: R, read: (*reqCtx).expressionOff},
+
 		{method: "GET", path: "/whoami", read: (*reqCtx).whoami, free: true},
 		{method: "POST", path: "/keys", ops: I, write: (*reqCtx).issueKey},
 		{method: "GET", path: "/keys", ops: I, read: (*reqCtx).listKeys},
