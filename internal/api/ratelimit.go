@@ -24,7 +24,7 @@ const (
 	ClassReadFiles   Class = "read_files"   // files read (batchGet counts each)
 	ClassWrite       Class = "write"        // write requests
 	ClassMerge       Class = "merge"        // merges (also charged as a write)
-	ClassUploadBytes Class = "upload_bytes" // bytes of PUT .../uploads/{sha256}
+	ClassUploadBytes Class = "upload_bytes" // bytes of PUT .../uploads/{sha256}, and the declared size of uploads:start
 )
 
 // SubjectKind is who a bucket belongs to. It is also the "subject" sent in

@@ -430,10 +430,10 @@
   - **FSStore 也做分片**（sosonawang 定，#191 已实现）：分片先写临时文件，完成时拼接，签名用 HMAC、和下载签名分开。所以本机目录部署也走分片，不回 503，单次 PUT 也不放到 2 GB。只有部署的对象存储没实现 `core.MultipartStore` 时，分片接口回 503 `UNAVAILABLE`（「multipart uploads are not enabled on this server」，9.7）。
   - **`core.MultipartStore` 照 #191 定**：六个方法 `CreateMultipart`、`SignPart`、`ListParts`、`CompleteMultipart`、`AbortMultipart`、`ListMultipartUploads`，签名和 #191 一样。`PartPlan`、`SignedPart`、`Part`、`PartPage`、`CompletedPart`、`PendingUpload`、`UploadPage` 这几个类型放在 `internal/core`（`internal/store` 引用 `core`，反过来不行），#191 改成类型别名（`type PartPlan = core.PartPlan` 等），`PartPlan.check` 改成普通函数。`PlanParts`、`FinishMultipart`、`VerifyStaged`、`DiscardUpload`、`Reaper` 这些辅助函数留在 `internal/store`。
   - **核心接口**：`core.Drafts` 加 `StartUpload`、`SignUploadParts`、`CompleteUpload`、`GetUpload`、`AbortUpload`，和后台用的 `VerifyUploads`（校验）、`ExpireUploads`（过期和草稿关闭后作废、中止、删除）、`StagingKeyLive`（给 `store.Reaper` 判断一个暂存位置还有没有用）。
+  - **限流**（接入层定，原来的待定第 2 条）：`uploads:start` 按声明的 `size` 扣上传字节（`upload_bytes`），大小不在 100 MB～2 GiB 之间或请求体解析不了的记 1 次写；`/sign` 记 1 次写（不按读算：暂停只拦写、合入、上传字节三类，算读的话被暂停的会话还能签地址、往存储里传字节）；`/complete`、`DELETE` 各 1 次写；`GET` 1 次读。会话钥匙每小时 200 MB，一次 2 GiB 并不是「永远扣不下」：单次请求比额度还大时，限流要求额度是满的、一次扣光就放行（#92 的通用规则），所以不用开例外，也不用限定钥匙种类。
   - **合入时少读**：文本文件超过 `HUM_MERGE_MAX_TEXT_BYTES`（默认 16 MiB）不做三方合并，`text`、`append` 都按 `none` 判，两边都改就冲突（`kind: both_modified`、`strategy: none`，不带冲突段落）；二进制看 `blobs` 的 `is_text`、`size` 直接判冲突，不读内容。是部署配置，接口不变（7.5）。
   - **表**：新迁移 `0007_multipart.sql` 给 `uploads` 加 `part_size`、`verified_at`、`void_reason` 三列，`multipart_id`（0001 预留）开始用。片数由大小和片大小算，不存；每片的 ETag 不存，以存储列出的为准（#181 3c）。0005（#201）、0006（#203）要先合，否则编号要改：goose 不肯在高版本之后补低版本。
   - **分工**（#181 第 6 节）：存储（`internal/store`）sosonawang；核心（pgcore、`cmd/humd`：流式 PUT、五个方法、后台校验和清理、合入少读）Airing；接入层（`internal/api`、`internal/client`、`cmd/hum`）siyao，回来后做。这份接口约定由 Airing 起。
 - **待定：**
   - pgcore 现在只依赖 `apierr`、`auth`、`core`，不引用 `internal/store`。`VerifyStaged`、`FinishMultipart`、`PlanParts` 是直接 import `internal/store`，还是把纯计算的几个挪进 `core`，核心那张单里定。
-  - 限流按 `start` 声明的大小扣上传字节（9.8），可会话钥匙的上传额度是每小时 200 MB，一次 2 GiB 的上传按现在的做法永远扣不下。是给单次上传开例外、只扣到额度上限，还是大文件只能用人的钥匙和服务钥匙，接入层（siyao）定。
 - 影响：`api/openapi.yaml`（五个接口、`Upload` 加字段、`UploadStateDetails`、`BlobMissingDetails` 加字段）、`docs/errors.md`、`internal/core` 的接口和类型、pgcore 的占位实现、`internal/api` 的路由占位（回 503）、0007 迁移在这一条的约定 PR 里一起改；设计稿 6.5、7.3、7.5、9.2、9.6、9.7、9.8、15.8 随这一条改了。

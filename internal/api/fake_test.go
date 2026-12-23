@@ -62,15 +62,21 @@ type fakeCore struct {
 	setScope     func(core.Caller, core.ScopeRequest) (core.ScopeResult, error)
 	checkUploads func(core.Caller, string, []core.UploadProbe) ([]core.UploadProbeResult, error)
 	upload       func(core.Caller, string, core.Hash, int64, io.Reader) (core.UploadResult, error)
-	changeset    func(core.Caller, string, int64) (core.Changeset, error)
-	resolveGit   func(core.Caller, string, string) (core.GitResolution, error)
-	retention    func(core.Caller, string, string) (core.RetentionInfo, error)
-	listAudit    func(core.Caller, core.AuditQuery) (core.AuditPage, error)
-	verifyAudit  func(core.Caller, core.VerifyOptions) (core.VerifyReport, error)
-	rebase       func(core.Caller, core.RebaseRequest) (core.WriteChangesResult, error)
-	resolve      func(core.Caller, core.ResolveRequest) (core.WriteChangesResult, error)
-	abandon      func(core.Caller, string) (core.Draft, error)
-	levels       func() core.LevelConfig
+	// multipart uploads (multipart_test.go)
+	startUpload    func(core.Caller, core.StartUploadRequest) (core.UploadStatus, error)
+	signParts      func(core.Caller, core.SignUploadPartsRequest) ([]core.SignedPart, error)
+	completeUpload func(core.Caller, string, string) (core.UploadStatus, error)
+	getUpload      func(core.Caller, string, string) (core.UploadStatus, error)
+	abortUpload    func(core.Caller, string, string) error
+	changeset      func(core.Caller, string, int64) (core.Changeset, error)
+	resolveGit     func(core.Caller, string, string) (core.GitResolution, error)
+	retention      func(core.Caller, string, string) (core.RetentionInfo, error)
+	listAudit      func(core.Caller, core.AuditQuery) (core.AuditPage, error)
+	verifyAudit    func(core.Caller, core.VerifyOptions) (core.VerifyReport, error)
+	rebase         func(core.Caller, core.RebaseRequest) (core.WriteChangesResult, error)
+	resolve        func(core.Caller, core.ResolveRequest) (core.WriteChangesResult, error)
+	abandon        func(core.Caller, string) (core.Draft, error)
+	levels         func() core.LevelConfig
 }
 
 func newFakeCore() *fakeCore {
