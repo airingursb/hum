@@ -96,6 +96,9 @@ type app struct {
 	// sleepFn and nowFn, if set, replace the clock for polling (tests).
 	sleepFn func(context.Context, time.Duration) error
 	nowFn   func() time.Time
+	// last is the client the command built, for error hints that read
+	// more from humd (levelErrorHint); nil before a.client.
+	last *client.Client
 }
 
 func (a *app) now() time.Time {
@@ -260,7 +263,7 @@ func (a *app) run(ctx context.Context, args []string) int {
 			// the report is already on stdout
 			return apierr.ExitOther
 		}
-		return a.fail(human, err)
+		return a.failHint(human, err, a.levelErrorHint(ctx, err))
 	}
 	return apierr.ExitOK
 }
@@ -342,6 +345,7 @@ func (a *app) client(g *globals) (*client.Client, error) {
 	if a.tune != nil {
 		a.tune(c)
 	}
+	a.last = c
 	return c, nil
 }
 
@@ -398,6 +402,11 @@ func compact(raw json.RawMessage) ([]byte, error) {
 
 // fail prints err and returns its exit code.
 func (a *app) fail(human bool, err error) int {
+	return a.failHint(human, err, "")
+}
+
+// failHint is fail with a hint to print when errorHint has none.
+func (a *app) failHint(human bool, err error, extra string) int {
 	var ce *client.Error
 	var ue *usageError
 	switch {
@@ -409,6 +418,9 @@ func (a *app) fail(human bool, err error) int {
 	}
 	code := ce.ExitCode()
 	hint := errorHint(ce)
+	if hint == "" {
+		hint = extra
+	}
 	if human {
 		fmt.Fprintf(a.stdout, "error: %s: %s\n", ce.Code, ce.Message)
 		if hint != "" {
