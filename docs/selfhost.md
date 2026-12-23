@@ -25,9 +25,10 @@ cp deploy/.env.example deploy/.env
 
 改 `deploy/.env`：
 
-- `HUM_PG_PASSWORD`、`HUM_S3_SECRET_KEY`：换成随机值。
+- `HUM_PG_PASSWORD`、`HUM_S3_SECRET_KEY`：各自运行一次 `openssl rand -hex 24`，换成生成的随机值。密码直接插入 PostgreSQL DSN 和 SeaweedFS JSON 配置，hex 只含 `0-9`、`a-f`，无需额外转义或 URL 编码，也避免 base64 的 `/`、`+`、`=` 在 DSN 中造成解析问题。
 - `HUM_MASTER_KEY`：`openssl rand -hex 32` 的结果。丢了它，已注册的 webhook 密钥就解不开了，单独存一份。
 - `HUM_PUBLIC_URL`、`HUM_S3_PUBLIC_ENDPOINT`：三个人从外面访问用的地址。
+- `HUM_BIND`：默认 `127.0.0.1`，humd 和 S3 的映射端口只供本机访问。同机的 HTTPS 反向代理可以直接连接；需要其它机器直连这两个端口时，显式设置 `HUM_BIND=0.0.0.0`，并给两个公开地址配置客户端能访问的 HTTPS 入口。
 - `HUM_GIT_HOST=github.com`、`HUM_GIT_USERNAME=airingursb`：凭据只会发给 `github.com`，请求里写别的远端地址也拿不到它。
 - 令牌不写进 `.env`，单独放一个文件，用 `HUM_GIT_PASSWORD_FILE_HOST=./git_password` 指过去；compose 把它挂成容器里的 `/run/secrets/git_password`，`docker inspect` 看不到。humd 在容器里是 uid 65532，文件要它能读：`sudo chown 65532 deploy/git_password && chmod 400 deploy/git_password`。`deploy/.env` 里还有别的密钥，也 `chmod 600`。不用 docker、直接跑 humd 的，用 `HUM_GIT_PASSWORD_FILE=<文件>`，效果一样。
 - `HUM_GIT_COMMITTER_NAME` / `HUM_GIT_COMMITTER_EMAIL`：导出提交的提交者，比如 `hum` / `hum@ursb.me`。**切换后不要再改**：提交者是提交号的一部分，改了以后同一段历史再导出，提交号会对不上。
@@ -38,6 +39,8 @@ curl -fsS $HUM/readyz      # {"status":"ok",...,"pg":"ok","object_store":"ok"}
 ```
 
 对外开放前在前面加一层 https（Caddy、nginx 都行），humd 本身只说 http。
+
+compose 为 humd 留 `30s` 停机宽限时间，覆盖 `HUM_SHUTDOWN_TIMEOUT` 默认的 `20s`。`deploy/git_password` 和 `*.key` 已加入 git 与 Docker 的忽略规则，避免工作区里的凭据进入提交或镜像构建上下文。
 
 ## 2. 管理员钥匙和仓
 

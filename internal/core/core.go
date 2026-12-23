@@ -55,7 +55,7 @@ const (
 	OpAdmin  Op = "admin"   // repos, imports, exports, audit, webhooks
 	OpIssue  Op = "issue"   // issue and revoke keys narrower than one's own
 	OpReview Op = "review"  // reserved: section 14
-	OpAttest Op = "attest"  // reserved: 7.10
+	OpAttest Op = "attest"  // v0.2: report verification evidence (14.6, D44)
 	OpActFor Op = "act_for" // reserved: write on behalf of another principal
 )
 
@@ -110,9 +110,14 @@ type Caller struct {
 	// that has no resumed_at. Authenticate reads it in the same round trip
 	// as the key. The access layer then answers 429 SESSION_PAUSED to
 	// writes, uploads and merges; reads go on. WritesPausedReason is that
-	// row's reason ("" when not paused).
+	// row's reason ("" when not paused). WritesPausedKeyID is that row's
+	// key_id: the key whose request tipped the session over, which may be
+	// an earlier key of the same session, not this one. The access layer
+	// sends it as key_id in SESSION_PAUSED details (SessionPausedDetails);
+	// Authenticate reads it from the same write_pauses row.
 	WritesPausedAt     *time.Time
 	WritesPausedReason string
+	WritesPausedKeyID  string
 }
 
 // Idempotency ties one write to the placeholder row that internal/api reserved

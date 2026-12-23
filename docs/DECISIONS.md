@@ -50,7 +50,7 @@
 - 理由：
   1. 绿线（`main-green`，指「最近一次检查全过的主线版本」）要靠检查结果，v0.1 不做检查结果，也就没有绿线；`pointers` 表这次不建。
   2. 传了不认的名字就报错，比悄悄退回主线安全：agent 以为自己对着绿线写，其实对着最新主线，出了问题查不出来。
-  3. v0.2 加绿线时，默认值要不要改成绿线，到时再定；接口里 `base` 字段已经是字符串，加取值不破坏老客户端。
+  3. v0.2 加绿线时，默认值要不要改成绿线，到时再定；接口里 `base` 字段已经是字符串，加取值不破坏老客户端。（已由 D44 定：默认仍是主线最新版。）
 - 开草稿的响应里 `base.requested` 记着客户端要的是什么（没传就是 `main`），`base.seq` 是实际用的版本号。
 
 ### D4. 钥匙格式
@@ -222,6 +222,10 @@
 | 分页默认 / 最大 | 100 / 1000 | `core.DefaultPageLimit` / `MaxPageLimit` |
 | 列目录最多几层 | 8 | `core.MaxTreeDepth` |
 | 下载链接有效期 | 5 分钟 | `core.DownloadURLLifetime` |
+| 行合并（`text`、`append`）单侧最大字节 | 16 MiB | `merge.MaxTextBytes`，超过按整文件冲突；合入时先按部署配置 `HUM_MERGE_MAX_TEXT_BYTES`（默认同值、不能更大）判，不读内容（#85） |
+| 行合并单侧最多行数 | 1048576 | `merge.MaxLines`，每行一个切片头，限住拆行的内存 |
+| 行合并最大编辑距离 | 2000 行 | `merge.MaxEditDistance`，Myers 每轮存一份前沿，内存随它的平方涨（到上限约 16 MB）；超过按整文件冲突 |
+| 冲突段落内联文字上限 | 16 KiB | `merge.HunkTextLimit`，一段的 base + 主线 + 草稿超过就只给行号、`truncated: true`，agent 按行区间读 |
 | 会话钥匙最长有效期 | 12 小时（建议） | 发钥匙时检查 |
 | 事件长轮询最长 | 60 秒 | 接口 `wait` |
 | 事件里最多带几个文件 | 200 | `core.EventFilesLimit` |
@@ -422,15 +426,33 @@
 - 编号：D41 在 #108 的分支上还没进 `main`，D42 是回收作业（#129），这条从 D43 编。
 - 影响：0004 迁移、openapi、`docs/errors.md`、`internal/core` 的类型和接口在 #130 C-0 里一起改；pgcore 的实现（K-0～K-5）、接入层（I-6、I-7）、存储（S-1～S-5）各自开 issue。设计稿 6.1、6.5、6.8、7.3、8.1、8.3、9.2、9.3、9.7、9.8、13.2、13.3、13.4、13.5、15.2、22 节随这一条改了。
 
+### D44. 绿线与验证证据（v0.2）
+
+- **决定（契约，Airing 12-20 定了原「待定」七条）**　每个仓各有一条绿线（`main-green`）。只有这个仓配置的全部必需检查都有有效的 CI 通过记录，主线版本才能成为这个仓的绿线。后台作业选其中最新的一版。草稿上的检查结果只对受检修订有效，不能用来推进绿线。
+  - **记录证据**　迁移 [0005](../migrations/0005_green_line.sql) 建 `attestations` 和 `pointers` 两张表。每次检查的结果单独存一行，重跑也保留原记录。服务端根据钥匙设置 `self_reported`。个人和会话钥匙提交的结果算自报，服务和构建钥匙提交的结果算 CI 证据。一条证据的 `watch` 必须全部落在同一个仓里，这个仓记在 `repo_id`；跨仓回 400 `INVALID_ARGUMENT`。
+  - **判断草稿证据是否有效**　写入时必须指定实际检查的 `rev`，服务端从这个修订取 `base_seq`。读取时，只有草稿未关闭且 `draft_rev` 等于当前修订号，`current` 才为 `true`。同步基线也会生成新修订。草稿未关闭时，晚到的旧修订结果仍记在原修订上，返回 `current: false`（[14.6](design/14-review-and-release.md#146-验证证据attestations)）。
+  - **推进绿线**　后台作业对每个仓分别计算，只用这个仓主线版本上的 CI 证据。某项必需检查在 `main@N` 的判定结果为 `fail` 时，该项检查之前的通过记录最多有效到 N 的前一版。N 不在所有必需检查有效区间的交集里，这个仓的绿线就不能指向 N。后续版本满足全部检查时可以继续推进（[7.10](design/07-write-path.md#710-绿线怎么推进)）。
+  - **读取绿线**　某个仓的 `main-green` 在首次推进时创建。此前 `GET /pointers` 的列表里没有它，按它读或开草稿返回 404 `NOT_FOUND`。每次推进都在 `reason` 里记下所依据的证据编号，每项必需检查一个。
+- **已定的七条**
+  1. **开草稿的默认基线**　省略 `base` 仍用主线最新版（D3）。要用绿线就显式传 `base: "main-green"`。
+  2. **绿线的范围**　每个仓一条，按 14.2。接口和事件里的仓一律写仓名（`RepoName`，如 `kb`），不写前缀。`pointers` 的主键是（`repo_id`, `name`），每个仓一行 `main-green`；`attestations` 加 `repo_id`，推进作业只读本仓的证据和本仓 `.hum/review.yaml` 的 `green_checks`。版本写法：`main-green/<仓>` 指这个仓的绿线，和 `legacy/<仓>` 同一种写法；带路径的调用（读文件、列目录、看历史、带前缀的差异、开草稿）也接受只写 `main-green`，取路径所在仓的绿线，路径跨仓回 400 `INVALID_ARGUMENT`；不带路径的地方只写 `main-green` 回 400 `INVALID_ARGUMENT`；用 `main-green/A` 读、列、看历史或比较 B 仓的路径同样回 400 `INVALID_ARGUMENT`。`GET /pointers?repo=` 给的仓不存在、或钥匙在这个仓下读不到任何路径，都回同一个 404 `NOT_FOUND`，不暴露仓是否存在。`ref.green_advanced` 的 `prefixes` 是 `/<仓>/`，按 D38 投递：钥匙在这个仓下能读到任何路径就收得到。标签以后也落在同一张表，按仓还是全局另定。理由：全局一条的话，任何一个仓的 CI 变红，所有仓的绿线都推不动。
+  3. **先失败后通过**　同一版本同一项检查有多条结果时，按最新一条算。失败和通过两条记录都保留。
+  4. **快照哈希**　取受检内容在 `watch` 范围内的每个文件，按绝对路径的字节序排序。每个文件编码成「UTF-8 路径 + 一个 `0x00` 字节 + 32 字节内容哈希」，全部拼接后算 SHA-256（`core.ViewHashOf`，写进 14.6）。核对不符回 400 `INVALID_ARGUMENT`，details 的 `field` 是 `view_hash`，不另加错误码。
+  5. **构建钥匙**（v0.4）　签发时绑定一个检查对象：某个草稿的某个修订，或主线的某个版本 `main@N`（合入后检查和二分用，14.9）。写证据时除了校验 `attest` 操作和 `watch` 的路径范围，还核对对象：草稿号和修订号、或版本号要和签发时的一致，否则回 403 `OP_FORBIDDEN`。
+  6. **手动推进**　只有后台作业能推进绿线，管理员也不能手动改。客户端只能查。
+  7. **回收作业保护绿线**　和绿线一起做。推进作业上线之前，6.13 的回收作业要先能保护各仓绿线指向的版本：一个仓的绿线只保护这个仓下的路径（6.13 第 2 步）。
+- **理由**　改动合入主线后，CI 可能还没跑完，也可能已经失败。保留上一次通过检查的版本，开草稿时就能选它作基线。草稿也可能在 CI 返回前又改过，只按草稿号记结果会把旧内容的检查结论用到新内容上。这两条规则对应[路线图 20.2](design/20-roadmap.md#202-hum-本体v01-之后每一版做什么)的两项验收。
+- **实现范围**　[接口定义](../internal/core/attest.go)把证据读写、指针查询、检查配置解析和绿线推进分开。只有 humd 调用 `GreenJobs` 的 `AdvanceGreen`。本次只约定行为，[9.2 的五个新接口](design/09-api-v1.md#92-全部接口)在处理函数实现前返回 503 `UNAVAILABLE`。
+
 ### D47. 限流多次后暂停会话写入、`hum key resume`（#83，Airing 定，第 3 条 sosonawang 提、Airing 定）
 
-- 背景：#83 是 siyao 的 v0.2 限流方案。计数和中间件（方案第 1、2 节）在 #92 里已经合进 `main`（只是 Refs，#83 不关），超限回 `RATE_LIMITED`，暂停先用接入层内存里的 `Pauser` 顶着。这一条是第 3 节「暂停和恢复」要的 contract：接口、错误码、核心接口、迁移文件的形状。siyao 休假，Airing 接手，在 #83 评论里回了方案「要谁点头」那几条。
+- 背景：#83 是 siyao 的 v0.2 限流方案。计数和中间件（方案第 1、2 节）在 #92 里已经合进 `main`（只是 Refs，#83 不关），超限回 `RATE_LIMITED`，暂停先用接入层内存里的 `Pauser` 顶着。这一条是第 3 节「暂停和恢复」要的 contract：接口、错误码、核心接口、迁移文件的形状。之后 Airing 接过来，在 #83 评论里回了方案「要谁点头」那几条。
 - **决定：**
   - **1. 暂停按会话记**（`principal` + `agent_session`），不按单把钥匙记：15.7 的每轮钥匙一轮一把，只停那一把，下一轮换新钥匙就绕过去了。没有会话号的钥匙按钥匙记（`key:<key_id>`）。主体的写法是 `core.WritePauseSubject`，和接入层 `api.PauseSubject` 一致（有测试核对）。#92 里人的钥匙和服务钥匙只限流、不暂停，所以没有「父钥匙被暂停」的情况，**不顺着签发链连带**。
   - **2. 额度**：合入单独一个桶，每个会话每分钟 10 次；服务钥匙没单独配时，默认按会话额度的 5 倍（和人的倍数 `HUM_RATELIMIT_PERSON_FACTOR` 一样），每把服务钥匙一份。#92 的 `api.DefaultRateLimit` 里本来就是这两个值，这里定下来，初值见 D26 表。
   - **4. v0.2 只做单实例内存计数**（D26）：多实例的计数方案等上多实例时再定。暂停状态本身放 PG（`write_pauses`），多实例都看得到；只有「一小时内超了几次」这个计数在内存里，实例重启或请求落到别的实例会少算，只会晚暂停，不会误停。
 - **contract 里有什么：**
-  - 接口：新路由 `POST /keys/{key_id}/resume`（`x-hum-ops: [issue]`，要幂等键，没有请求体，返回 `Key`）；`Key` 加可空的 `writes_paused_at`、`writes_paused_reason`；`SESSION_PAUSED` 从预留挪到「v0.2 发」，`details` 是 `SessionPausedDetails {key_id, agent_session, paused_at, reason}`，写进所有写接口、上传、合入的 `x-hum-errors`（和 `RATE_LIMITED` 并列，共 18 个操作）；新事件类型 `session.paused`、`session.resumed`。`TooManyRequests` 的说明里写明 `SESSION_PAUSED` 不带 `Retry-After`。
+  - 接口：新路由 `POST /keys/{key_id}/resume`（`x-hum-ops: [issue]`，要幂等键，没有请求体，返回 `Key`）；`Key` 加可空的 `writes_paused_at`、`writes_paused_reason`；`SESSION_PAUSED` 从预留挪到「v0.2 发」，`details` 是 `SessionPausedDetails {key_id, agent_session, paused_at, reason}`，写进所有写接口、上传、合入的 `x-hum-errors`（和 `RATE_LIMITED` 并列；以后新加的写路由同样要列，#211 跟上 main 时补了 #201 的两个 attestations 写路由）。`details.key_id` 是触发暂停的那把钥匙，可能是同一会话更早的一把，不一定是这次请求的：`Caller` 加 `WritesPausedKeyID`，`Authenticate` 从同一行 `write_pauses` 读出 `key_id`，接入层原样放进 details（siyao 审 #211 时指出，Airing 定）；新事件类型 `session.paused`、`session.resumed`。`TooManyRequests` 的说明里写明 `SESSION_PAUSED` 不带 `Retry-After`。
   - 错误码三处（`internal/apierr`、`openapi.yaml`、`docs/errors.md`）一起改，`SESSION_PAUSED` 不再是预留，HTTP 429、退出码 7、不重试照旧。没有加别的码。
   - 核心：`core.Keys` 加 `PauseWrites(ctx, PauseWritesRequest)`（接入层调，没有路由、没有 `Caller`）和 `ResumeWrites(ctx, c, keyID, idem)`；`Caller` 加 `WritesPausedAt`、`WritesPausedReason`，`Authenticate` 同一条查询带出来；`KeyInfo` 加同样两个字段；事件常量 `EventSessionPaused`、`EventSessionResumed` 和 `SessionPausedData`、`SessionResumedData`；操作记录动作 `key.pause`、`key.resume`。pgcore 先放占位（`pause_stub.go`，回 503）；接入层的处理函数直接调 `ResumeWrites`，pgcore 接上之前也就回 503。
   - 迁移：`migrations/0008_write_pauses.sql`，只有一张表 `write_pauses`（主键 `subject`）。
@@ -449,10 +471,11 @@
 - **接入层实现时定的（siyao，叠在 #211 上）：**
   - `POST /keys/{key_id}/resume` 按默认算 1 次 `write`（和吊销一样）：被暂停的会话调它，接入层在占幂等键之前就回 `SESSION_PAUSED`，不进核心；请求体不看（和 `DELETE /keys/{key_id}` 一样）。
   - 核心解除成功后，接入层顺手把服务端 `Pauser` 里自己记的同一个主体也解除（`MemPauser` 这种有自己状态的；按核心返回的钥匙算 `PauseSubject`）。不然 humd 用内存 `Pauser` 时，`hum key resume` 成功了写入还是被拦。
-  - 核心版 `Pauser` 是 `api.CorePauser`：`PauseWrites` 转给 `core.Keys.PauseWrites`（`KeyID`、`Reason`、`Class`、`Count`），`WritesPaused` 只看 `Caller.WritesPausedAt`、`WritesPausedReason`，不多一次往返，多实例看到的是同一份暂停。humd 还没接（`DefaultRateLimit().Pauser` 仍是 nil），等 pgcore 的 `PauseWrites` 和 `Authenticate` 读暂停合进来再接。`Caller` 不带触发暂停的钥匙号，所以走 `CorePauser` 时 `SESSION_PAUSED` 的 `details.key_id` 是这次请求的钥匙，和 `SessionPausedDetails` 的文字「触发暂停的那把」不一致；同一个会话的哪把钥匙拿去 `hum key resume` 都一样，但契约要二选一：`Caller` 加 `WritesPausedKeyID`（倾向这个），或者改文字。
+  - 核心版 `Pauser` 是 `api.CorePauser`：`PauseWrites` 转给 `core.Keys.PauseWrites`（`KeyID`、`Reason`、`Class`、`Count`），`WritesPaused` 只看 `Caller.WritesPausedAt`、`WritesPausedReason`，不多一次往返，多实例看到的是同一份暂停。humd 还没接（`DefaultRateLimit().Pauser` 仍是 nil），等 pgcore 的 `PauseWrites` 和 `Authenticate` 读暂停合进来再接。
   - `hum key list --paused` 从 `--cursor` 起翻完所有页、在本地筛，打成一页，`next_cursor` 是 `null`（筛完再分页会让每页条数忽多忽少，翻页游标也对不上）。
-- **分工**：contract（这一条）Airing；接入层（`:resume` 的处理函数、把 `Pauser` 接到 `core.Keys.PauseWrites` 和 `Caller.WritesPausedAt`、`hum key resume` 命令和客户端方法、`hum key list`/`show` 显示暂停状态、`cmd/hum` 的事件类型说明）siyao 休假回来做；核心 pgcore 的 `PauseWrites`、`ResumeWrites`、`Authenticate`（以及 `GetKey`、`ListKeys`）读暂停状态、操作记录和待发事件 Airing；存储的迁移文件（本 PR 先放了形状，有意见直接改）和 `KeyAccess.Visible` sosonawang。
+- **分工**：contract（这一条）Airing；接入层（`:resume` 的处理函数、把 `Pauser` 接到 `core.Keys.PauseWrites` 和 `Caller.WritesPausedAt`、`hum key resume` 命令和客户端方法、`hum key list`/`show` 显示暂停状态、`cmd/hum` 的事件类型说明）siyao 做；核心 pgcore 的 `PauseWrites`、`ResumeWrites`、`Authenticate`（以及 `GetKey`、`ListKeys`）读暂停状态、操作记录和待发事件 Airing；存储的迁移文件（本 PR 先放了形状，有意见直接改）和 `KeyAccess.Visible` sosonawang。
 - 影响：设计稿 6.1、6.7、9.2、9.7、9.8、9.10、10.1、13.1、13.6、15.2、16.5、20 随这一条改了；D26 表加了限流的初值。
+
 
 ### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
 

@@ -9,10 +9,10 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-// TestMigrate0008UpDownUp: 0008 applies on a schema at 0004 (the files in
-// between are not on main yet, D47), only adds write_pauses, keeps one row
-// per subject, its Down puts the schema back exactly as 0004 left it, and
-// it applies again after that.
+// TestMigrate0008UpDownUp: 0008 applies on the schema of every migration
+// before it (up to 7: 0006 and 0007 may land first, #203 and #207), only adds
+// write_pauses, keeps one row per subject, its Down puts the schema back
+// exactly as it was, and it applies again after that.
 func TestMigrate0008UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	db := pgtest.NewEmpty(t)
@@ -28,7 +28,7 @@ func TestMigrate0008UpDownUp(t *testing.T) {
 		}
 	}
 
-	if err := store.MigrateUpTo(ctx, db.Pool, 4); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 7); err != nil {
 		t.Fatal(err)
 	}
 	before := schemaShape(t, db)
@@ -101,8 +101,8 @@ func TestMigrate0008UpDownUp(t *testing.T) {
 		}
 	}
 
-	// Down drops the table with its rows and leaves the schema as 0004 did.
-	if err := store.MigrateDown(ctx, db.Pool, 4); err != nil {
+	// Down drops the table with its rows and leaves the schema as before.
+	if err := store.MigrateDown(ctx, db.Pool, 7); err != nil {
 		t.Fatal(err)
 	}
 	sameShape(t, "after down", before, schemaShape(t, db))

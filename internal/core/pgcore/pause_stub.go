@@ -10,7 +10,8 @@ import (
 // Placeholders for the write pause methods added to core.Keys by the #83
 // contract (DECISIONS D47), so the package builds before the
 // implementation lands. Authenticate does not read write_pauses yet, so
-// Caller.WritesPausedAt stays nil and no key is ever paused. Replace this
+// Caller.WritesPausedAt stays nil (and WritesPausedReason, WritesPausedKeyID
+// empty) and no key is ever paused. Replace this
 // file with the real implementation (PauseWrites, ResumeWrites, and the
 // write_pauses lookup in Authenticate, GetKey and ListKeys).
 

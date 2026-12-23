@@ -58,7 +58,8 @@ type Keys interface {
 	// core does not check the kind, the access layer only calls it for
 	// session keys. Nothing cascades along the issuer chain.
 	//
-	// While paused, Authenticate fills Caller.WritesPausedAt and the access
+	// While paused, Authenticate fills Caller.WritesPausedAt (with the
+	// pause's reason and the key_id that tipped it) and the access
 	// layer answers 429 SESSION_PAUSED to every write (routes that take an
 	// Idempotency-Key, POST /keys/{key_id}/resume included), upload and
 	// merge of the session's keys; reads go on. SESSION_PAUSED is decided

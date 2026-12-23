@@ -46,6 +46,9 @@ type FileResult struct {
 	Truncated   bool            `json:"truncated,omitempty"`
 	Error       string          `json:"error,omitempty"`
 	Pruned      json.RawMessage `json:"pruned,omitempty"`
+	// Level is the path's current level when Exists (v0.2); nil from older
+	// servers. Names come from GET /levels.
+	Level *int `json:"level,omitempty"`
 }
 
 // FileResponse is the body of GET /files.
@@ -100,6 +103,7 @@ type TreeEntry struct {
 	Size     int64       `json:"size,omitempty"`
 	Children []TreeEntry `json:"children,omitempty"`
 	Pruned   bool        `json:"pruned,omitempty"`
+	Level    *int        `json:"level,omitempty"` // current level (v0.2); nil from older servers
 }
 
 // TreeRequest holds the query of GET /tree.
@@ -281,6 +285,9 @@ type Key struct {
 	WritesPausedAt     *string `json:"writes_paused_at,omitempty"`
 	WritesPausedReason *string `json:"writes_paused_reason,omitempty"`
 	CreatedAt          string  `json:"created_at"`
+	// MaxLevel is the highest level the key may read or write (v0.2); nil
+	// from older servers.
+	MaxLevel *int `json:"max_level,omitempty"`
 
 	Raw json.RawMessage `json:"-"`
 }
@@ -378,8 +385,11 @@ type ChangesetFile struct {
 	MergeKind string  `json:"merge_kind,omitempty"`
 }
 
-// Changeset is the body of GET /changesets/{seq}.
+// Changeset is the body of GET /changesets/{seq}. With Hidden set (the key
+// can read none of its files, v0.2) it is a HiddenChangeset: only Ref, Seq
+// and CreatedAt are filled.
 type Changeset struct {
+	Hidden          bool            `json:"hidden,omitempty"`
 	Ref             string          `json:"ref"`
 	Seq             int64           `json:"seq"`
 	Hash            string          `json:"hash"`

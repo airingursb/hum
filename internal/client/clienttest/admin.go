@@ -254,23 +254,29 @@ func (s *Server) refs(w http.ResponseWriter) {
 func (s *Server) callerKey() map[string]any {
 	return map[string]any{"key_id": fakeKeyID, "kind": "person",
 		"principal": "user:tester", "paths": []string{"/hum/"}, "ops": s.ops(), "can_merge": s.CanMerge,
-		"writes_paused_at": nil, "writes_paused_reason": nil, "created_at": "2026-12-18T00:00:00Z"}
+		"max_level": s.MaxLevel, "writes_paused_at": nil, "writes_paused_reason": nil,
+		"created_at": "2026-12-18T00:00:00Z"}
 }
 
 // issueKey serves POST /keys: paths under /hum/, ops a subset of the
 // caller's.
 func (s *Server) issueKey(w http.ResponseWriter, body []byte) {
 	var req struct {
-		Name         string   `json:"name"`
-		Kind         string   `json:"kind"`
-		Paths        []string `json:"paths"`
-		Ops          []string `json:"ops"`
-		ExpiresIn    int64    `json:"expires_in"`
-		AgentSession string   `json:"agent_session"`
-		Ticket       string   `json:"ticket"`
+		Name         string          `json:"name"`
+		Kind         string          `json:"kind"`
+		Paths        []string        `json:"paths"`
+		Ops          []string        `json:"ops"`
+		ExpiresIn    int64           `json:"expires_in"`
+		AgentSession string          `json:"agent_session"`
+		Ticket       string          `json:"ticket"`
+		MaxLevel     json.RawMessage `json:"max_level"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil || req.Kind == "" || len(req.Paths) == 0 || len(req.Ops) == 0 {
 		s.writeError(w, 400, apierr.InvalidArgument, "kind, paths and ops are required", nil)
+		return
+	}
+	maxLevel, ok := s.issueMaxLevel(w, req.MaxLevel)
+	if !ok {
 		return
 	}
 	if req.Kind == "session" && (req.AgentSession == "" || req.ExpiresIn == 0) {
@@ -297,7 +303,7 @@ func (s *Server) issueKey(w http.ResponseWriter, body []byte) {
 	s.nextID++
 	id := fmt.Sprintf("k_01JFR4%020d", s.nextID)
 	k := map[string]any{"key_id": id, "kind": req.Kind, "principal": "user:tester", "paths": req.Paths,
-		"ops": req.Ops, "can_merge": contains(req.Ops, "merge"), "created_at": "2026-12-18T00:00:00Z"}
+		"ops": req.Ops, "can_merge": contains(req.Ops, "merge"), "max_level": maxLevel, "created_at": "2026-12-18T00:00:00Z"}
 	if req.Name != "" {
 		k["name"] = req.Name
 	}

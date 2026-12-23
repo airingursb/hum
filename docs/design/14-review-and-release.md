@@ -133,6 +133,7 @@ CREATE INDEX approvals_draft ON approvals (draft_id);
 CREATE TABLE attestations (
   attestation_id text PRIMARY KEY,              -- 'at_' + ULID
   subject_kind   smallint NOT NULL,             -- 1 draft rev 2 ref version 3 merge result
+  repo_id        smallint NOT NULL,             -- repo every watch entry lies in
   draft_id       text,                          -- set when subject_kind is 1 or 3
   draft_rev      int,
   ref_id         smallint NOT NULL,             -- line the base belongs to
@@ -149,23 +150,24 @@ CREATE TABLE attestations (
   created_at     timestamptz NOT NULL
 );
 CREATE INDEX att_draft ON attestations (draft_id, draft_rev);
-CREATE INDEX att_ref   ON attestations (check_name, ref_id, base_seq) WHERE subject_kind = 2;
+CREATE INDEX att_ref   ON attestations (repo_id, check_name, ref_id, base_seq) WHERE subject_kind = 2;
 ```
 
 - **两种来源**：agent 在本机跑过的检查，交改动时一起附上（`self_reported = true`，用会话钥匙提交）；流水线跑的，用构建钥匙或服务钥匙提交（`self_reported = false`）。规则里 `require_attestations` 默认只认流水线报的，可以写明哪些检查接受自报。
-- **失效**：草稿交了新修订、或者基线挪了（同步到新版本），旧证据不再算数，但留着做记录。
-- **快照哈希**：证据里带检查时那份内容的指纹（`view_hash`：`watch_prefixes` 下所有（路径, 内容哈希）按路径排序后的 sha256），hum 核对它确实等于这个修订（或这个主线版本）的样子，防止「在别的代码上跑绿了来充数」。
-- 合入后检查的结果也记在这张表：主线某个版本上的结果就是 `subject_kind = 2` 的证据（14.9），不另建表。
+- **v0.2 的范围**　自报和 CI 都通过[证据接口](09-api-v1.md#92-全部接口)单独提交。随改动附上证据和按证据自动放行留待后续版本。服务端按钥匙种类填写 `self_reported`。个人和会话钥匙为 `true`，服务和构建钥匙为 `false`。
+- **评审时看哪次检查**　只有草稿仍开着，且证据上的修订号等于当前修订号，`current` 才为 `true`。例如，CI 检查第 2 个修订期间，作者提交了第 3 个修订。CI 随后报告的 `rev: 2` 即使是 `pass`，也只保留在第 2 个修订下，不能算第 3 个修订通过。同步基线同样生成新修订，旧证据随之失效。
+- **核对受检内容**　两种写入请求都可带 `url`、`summary` 和 `view_hash`。提供 `view_hash` 时，服务端取受检修订或主线版本在 `watch` 范围内的每个文件，按绝对路径的字节序排序，每个文件编码成「UTF-8 路径 + 一个 `0x00` 字节 + 32 字节内容哈希」，拼接后计算 SHA-256（`core.ViewHashOf`）。目录和受检内容里不存在的路径不计入。结果不符返回 400 `INVALID_ARGUMENT`，`field` 是 `view_hash`，不写入证据（[D44](../DECISIONS.md#d44-绿线与验证证据v02)）。
+- **合入后检查**　主线证据与草稿证据共用这张表。检查 `main@N` 时，`subject_kind = 2`，`base_seq = N`。这类证据的 `current` 始终为 `true`，检查是否通过要看 `status`。
 
 ## 14.7 绿线
 
 从另一个 agent 的分析里采纳：把「最新合入」和「验证过的版本」分开。
 
-- 绿线 `main-green` 不是一条线，自己不存变更集，只是一个指向主线某个版本的指针，存在 `pointers` 表里（`kind = 1`，第 6.3 节），**只往前走**。推进时对那一行比较并交换，防两个后台任务同时挪。
-- 推进规则：主线某个版本 main@N 上，`green_checks` 要求的检查全部通过，且 N 比当前绿线新，就把绿线推到 N。N 之前某个版本失败过不要紧：N 已经包含了之后的修复。具体算法（每项检查的有效区间取交集）见第 7.10 节。
-- agent 开草稿可以基于绿线，不基于主线最新版本：别人把主线打红了，不会连累正在开工的 agent。代价是基线更旧一点，合入时冲突略多。**默认基于绿线还是主线，等做绿线时再定**；v0.1 没有绿线，开草稿不写基线时用主线最新版，传 `main-green` 回 `INVALID_ARGUMENT`（见 docs/DECISIONS.md 的 D3）。高危目录无论哪种都在合并后的结果上跑合入前检查。
+- 绿线 `main-green` 不是一条线，自己不存变更集，只是一个指向主线某个版本的指针，存在 `pointers` 表里（`kind = 1`，第 6.3 节），**只往前走**。**每个仓各一条**，按这个仓 `.hum/review.yaml` 的 `green_checks` 和这个仓的证据推进：一个仓的检查变红，不拖住别的仓。推进时对那一行比较并交换，防两个后台任务同时挪；只有后台作业能推进，管理员也不能手动改。
+- 推进时只认主线上的 CI 证据。某项必需检查失败，之前的通过记录就不能再用于该版和后续版本。该检查再次通过后，从通过的版本起重新计算有效区间。检查结果的有效区间按配置里的路径计算，详见 [7.10](07-write-path.md#710-绿线怎么推进)。
+- agent 可以指定 `base: "main-green"`（声明路径所在仓的绿线）或 `main-green/<仓>`，在主线最新版本尚未通过检查时从已验证的版本开工。基线可能较旧，合入时冲突也可能更多。省略 `base` 仍取主线头（[D44](../DECISIONS.md#d44-绿线与验证证据v02)）。高危目录无论哪种都在合并后的结果上跑合入前检查。
 - 绿线推进时发 `ref.green_advanced` 事件（第十五节）。
-- v0.1 不做绿线，`pointers` 表也不建（D25）。
+- v0.1 不建 `pointers`，指定 `main-green` 返回 `INVALID_ARGUMENT`（D3、D25）。v0.2 可用 `GET /pointers` 查看各仓绿线及其依据。某个仓首次推进前，指定它的绿线开草稿返回 `NOT_FOUND`。
 
 ## 14.8 合入前检查
 

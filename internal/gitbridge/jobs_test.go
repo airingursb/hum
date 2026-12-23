@@ -6,7 +6,9 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -71,7 +73,7 @@ func TestRunnerImportJobResumes(t *testing.T) {
 	}
 	// Simulate a crash mid-job: claim it, run it ourselves (it fails at
 	// commit 5 after saving progress), then hand it back to the queue.
-	claimed, ok, _ := store.ClaimJob(context.Background(), r.now())
+	claimed, ok, _ := store.ClaimJob(context.Background(), r.now(), r.Holder())
 	if !ok {
 		t.Fatal("nothing to claim")
 	}
@@ -200,5 +202,100 @@ func TestRunnerRechecksScopeWhenJobRuns(t *testing.T) {
 	}
 	if fc.repos["kb"].LastExportedSHA != nil {
 		t.Fatal("export recorded")
+	}
+}
+
+// takeoverStore hands the job to another holder the first time the runner
+// records progress, as if the runner had stalled past its lease.
+type takeoverStore struct {
+	*MemJobStore
+	once atomic.Bool
+}
+
+func (s *takeoverStore) UpdateProgress(ctx context.Context, id, holder string, p json.RawMessage, now time.Time) error {
+	if s.once.CompareAndSwap(false, true) {
+		s.MemJobStore.Requeue(id)
+		if _, ok, err := s.MemJobStore.ClaimJob(ctx, now, "runner:other"); !ok || err != nil {
+			panic("takeover claim failed")
+		}
+	}
+	return s.MemJobStore.UpdateProgress(ctx, id, holder, p, now)
+}
+
+// A runner that lost its job's lease stops, writes no result and reports
+// ErrLeaseLost; the job stays with the new holder.
+func TestRunnerStopsWhenLeaseIsLost(t *testing.T) {
+	src := buildSourceRepo(t)
+	fc := newFakeCore()
+	fc.addRepo("hum")
+	store := &takeoverStore{MemJobStore: NewMemJobStore()}
+	r := newRunner(t, fc, store)
+	j, err := r.StartImport(context.Background(), admin, "hum", ImportParams{RemoteURL: src.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran, err := r.RunOnce(context.Background())
+	if !ran || !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("RunOnce %v %v, want ErrLeaseLost", ran, err)
+	}
+	got, _ := store.GetJob(context.Background(), j.ID)
+	if got.State != JobRunning || got.FinishedAt != nil || got.Result != nil {
+		t.Fatalf("job after losing the lease %+v", got)
+	}
+	// The new holder still owns it and can finish it.
+	if err := store.FinishJob(context.Background(), j.ID, "runner:other", JobSucceeded, nil, "", "", r.now()); err != nil {
+		t.Fatalf("new holder finish: %v", err)
+	}
+}
+
+// renewStore counts renewals and loses the lease on the third.
+type renewStore struct {
+	*MemJobStore
+	n atomic.Int32
+}
+
+func (s *renewStore) RenewJob(ctx context.Context, id, holder string, now time.Time) error {
+	if s.n.Add(1) >= 3 {
+		return ErrLeaseLost
+	}
+	return s.MemJobStore.RenewJob(ctx, id, holder, now)
+}
+
+// keepLease renews on its own clock and calls lost when a renewal finds the
+// lease gone.
+func TestRunnerKeepLeaseRenewsUntilLost(t *testing.T) {
+	store := &renewStore{MemJobStore: NewMemJobStore()}
+	r := newRunner(t, newFakeCore(), store)
+	r.renewEvery = 5 * time.Millisecond
+	if err := store.CreateJob(context.Background(), Job{ID: "j_1", Kind: JobExport, Repo: "kb", State: JobQueued,
+		Params: json.RawMessage(`{}`), CreatedAt: r.now(), UpdatedAt: r.now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := store.ClaimJob(context.Background(), r.now(), r.Holder()); !ok || err != nil {
+		t.Fatalf("claim %v %v", ok, err)
+	}
+	lost := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		r.keepLease(context.Background(), "j_1", func() { close(lost) })
+		close(done)
+	}()
+	select {
+	case <-lost:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lease loss not noticed")
+	}
+	<-done
+	if n := store.n.Load(); n != 3 {
+		t.Fatalf("renewals %d, want 3 (two kept the lease, the third found it gone)", n)
+	}
+}
+
+// The lease defaults follow the store: a third of its TTL.
+func TestRunnerRenewsAtAThirdOfTheLease(t *testing.T) {
+	m := NewMemJobStore()
+	m.TTL = 9 * time.Minute
+	if r := newRunner(t, newFakeCore(), m); r.renewEvery != 3*time.Minute || !strings.HasPrefix(r.Holder(), "runner:") {
+		t.Fatalf("renewEvery %v holder %q", r.renewEvery, r.Holder())
 	}
 }
