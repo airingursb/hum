@@ -60,6 +60,9 @@ type wsWriteResult struct {
 	Skipped []map[string]string `json:"skipped"`
 
 	last *client.RevisionResult
+	// mergedAlready: hum submit found the draft merged by an earlier run
+	// and wrote nothing.
+	mergedAlready bool
 }
 
 // writeWorkspace writes every changed file of the workspace into its draft
@@ -1131,6 +1134,13 @@ func (a *app) wsSubmit(ctx context.Context, g *globals, w *workspace, draftFlag 
 		return err
 	}
 	defer w.unlock()
+	m, err := a.mergedAlready(ctx, c, g, w, draftFlag)
+	if err != nil {
+		return err
+	}
+	if m != nil {
+		return a.afterMerge(ctx, c, g, w, w.st.Draft, w.st.DraftRev, m, &wsWriteResult{Written: []string{}, mergedAlready: true})
+	}
 	wr, err := a.writeWorkspace(ctx, c, w, "submit", draftFlag, "", "")
 	if err != nil {
 		return err
@@ -1150,18 +1160,67 @@ func (a *app) wsSubmit(ctx context.Context, g *globals, w *workspace, draftFlag 
 	if r < 0 {
 		r = wr.Rev
 	}
-	m, err := c.Merge(ctx, id, r, g.idemKey)
+	m, err = c.Merge(ctx, id, r, g.idemKey)
 	if err != nil {
 		return err
 	}
+	return a.afterMerge(ctx, c, g, w, id, r, m, wr)
+}
+
+// mergedAlready answers for a hum submit run again after the first one's
+// merge answer was lost: when the workspace's draft is merged already and
+// nothing is left to write, it returns the merge (replayed under the same
+// --idempotency-key when one is given, else as GET /drafts/{id} reports
+// it) so the workspace just moves on. It returns nil when the draft is not
+// merged, so the submit goes on as usual.
+func (a *app) mergedAlready(ctx context.Context, c *client.Client, g *globals, w *workspace, draftFlag string) (*client.MergeResponse, error) {
+	id := w.wsDraftID(a, draftFlag)
+	if id == "" || id != w.st.Draft {
+		return nil, nil
+	}
+	d, err := c.GetDraft(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if d.State != "merged" || d.MergedSeq == nil {
+		return nil, nil
+	}
+	sr, err := w.scan()
+	if err != nil {
+		return nil, err
+	}
+	if err := sr.mustBeReadable("submit"); err != nil {
+		return nil, err
+	}
+	if left := w.changes(sr.found, true); len(left) > 0 {
+		return nil, localError(apierr.DraftClosed, fmt.Sprintf("draft %s is merged already as %s@%d, and %d changed file(s) were not in it",
+			id, d.Base.Ref, *d.MergedSeq, len(left)),
+			"hum sync  # moves the workspace on and keeps the edits", "hum submit  # then, for the rest")
+	}
+	if g.idemKey != "" {
+		if m, err := c.Merge(ctx, id, d.Rev, g.idemKey); err == nil {
+			return m, nil
+		}
+	}
+	m := &client.MergeResponse{Merged: true, Unchanged: d.MergedUnchanged, Ref: d.Base.Ref, Seq: *d.MergedSeq, AutoMerged: []client.AutoMerged{}}
+	m.Raw, _ = json.Marshal(m)
+	return m, nil
+}
+
+// afterMerge moves the workspace onto the version draft id was merged as
+// and reports the submit.
+func (a *app) afterMerge(ctx context.Context, c *client.Client, g *globals, w *workspace, id string, r int, m *client.MergeResponse, wr *wsWriteResult) error {
 	// The draft is in main now: move the workspace onto that version.
 	// Every file it wrote is clean against what it wrote, so files the
 	// merge changed further (auto-merged with others) are replaced.
 	rep, serr := a.syncWorkspace(ctx, c, w, id, fmt.Sprintf("%s@%d", m.Ref, m.Seq), "")
 	if g.human {
-		if m.Unchanged {
+		switch {
+		case wr.mergedAlready:
+			fmt.Fprintf(a.stdout, "%s was merged already as %s@%d\n", id, m.Ref, m.Seq)
+		case m.Unchanged:
 			fmt.Fprintf(a.stdout, "%s already matched %s@%d; closed without a new version\n", id, m.Ref, m.Seq)
-		} else {
+		default:
 			fmt.Fprintf(a.stdout, "merged %s rev %d as %s@%d\n", id, r, m.Ref, m.Seq)
 		}
 		for _, x := range m.AutoMerged {
@@ -1175,6 +1234,9 @@ func (a *app) wsSubmit(ctx context.Context, g *globals, w *workspace, draftFlag 
 		return nil
 	}
 	info := map[string]any{"written": wr.Written, "opened": wr.Opened}
+	if wr.mergedAlready {
+		info["merged_already"] = true
+	}
 	if serr != nil {
 		info["sync_error"] = serr.Error()
 		info["base"] = w.base()

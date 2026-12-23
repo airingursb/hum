@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -687,6 +688,83 @@ func TestWorkspaceE2EWriteUploadCheckIsAdvice(t *testing.T) {
 	f, err := e.c.ReadFile(context.Background(), client.ReadFileRequest{Path: "/ws/big.txt", Ref: "draft/" + id, Hints: &noHints})
 	if err != nil || f.Blob != client.BlobOf([]byte(big)) {
 		t.Fatalf("big.txt in %s: %+v %v", id, f, err)
+	}
+}
+
+// hum submit run again after the first one's merge answer was lost (the
+// draft is merged, the workspace does not know): it writes nothing and
+// moves the workspace onto the merged version instead of DRAFT_CLOSED,
+// with the same --idempotency-key (the merge is replayed) or without one.
+func TestWorkspaceE2ESubmitAfterLostMergeAnswer(t *testing.T) {
+	for _, c := range []struct {
+		key  string
+		edit bool
+	}{{"ws-submit-1", false}, {"", false}, {"", true}} {
+		key := c.key
+		t.Run(fmt.Sprintf("key=%s,edit=%v", c.key, c.edit), func(t *testing.T) {
+			e := startWS(t)
+			e.commit(map[string]string{"/ws/a.txt": threeLines})
+			var loseMerge atomic.Bool
+			target, _ := url.Parse(e.srv.URL)
+			rp := httputil.NewSingleHostReverseProxy(target)
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/merge") && loseMerge.CompareAndSwap(true, false) {
+					rec := httptest.NewRecorder()
+					rp.ServeHTTP(rec, r) // merged on the server; the answer is lost
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"ok":false,"error":{"code":"INVALID_ARGUMENT","message":"injected lost answer","next":[]}}`))
+					return
+				}
+				rp.ServeHTTP(w, r)
+			}))
+			defer proxy.Close()
+			e.url = proxy.URL
+
+			tmp := t.TempDir()
+			e.humOK(tmp, "checkout", "/ws/", "--dir", "w")
+			dir := filepath.Join(tmp, "w")
+			writeFileT(t, filepath.Join(dir, "a.txt"), "MINE\n")
+			args := []string{"submit"}
+			if key != "" {
+				args = append(args, "--idempotency-key", key)
+			}
+			loseMerge.Store(true)
+			if r := e.hum(dir, args...); r.code == 0 {
+				t.Fatalf("submit with a lost merge answer: %s", r.stdout)
+			}
+			if e.mainFile("/ws/a.txt") != "MINE\n" {
+				t.Fatal("the first submit did not merge")
+			}
+			if c.edit {
+				// an edit since then was not in the merged draft: refused,
+				// and kept by hum sync for the next submit
+				writeFileT(t, filepath.Join(dir, "b.txt"), "B\n")
+				if r := e.hum(dir, args...); r.errCode(t) != string(apierr.DraftClosed) {
+					t.Fatalf("submit again with an unwritten edit: %d %s", r.code, r.stdout)
+				}
+				e.humOK(dir, "sync")
+				if out := e.humOK(dir, "submit"); out["seq"] != float64(3) || e.mainFile("/ws/b.txt") != "B\n" {
+					t.Fatalf("submit after sync: %v", out)
+				}
+				return
+			}
+			out := e.humOK(dir, args...)
+			ws := out["workspace"].(map[string]any)
+			if out["merged"] != true || ws["merged_already"] != true || ws["base"] != "main@2" {
+				t.Fatalf("submit again: %v", out)
+			}
+			st := e.humOK(dir, "status")
+			if st["base"] != "main@2" || st["draft"] != nil || len(st["changes"].([]any)) != 0 {
+				t.Fatalf("status after the second submit: %v", st)
+			}
+			// the workspace goes on as after any submit: the next one opens a new draft
+			writeFileT(t, filepath.Join(dir, "a.txt"), "MINE2\n")
+			e.humOK(dir, "submit")
+			if e.mainFile("/ws/a.txt") != "MINE2\n" {
+				t.Fatal("the next submit did not merge")
+			}
+		})
 	}
 }
 
