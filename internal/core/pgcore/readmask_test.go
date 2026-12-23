@@ -330,10 +330,19 @@ func TestHistoryByLevel(t *testing.T) {
 	if len(h2.Entries) != 1 {
 		t.Fatalf("level-2 history %+v", h2.Entries)
 	}
-	_, err = f.svc.History(f.ctx, f.r1, core.HistoryRequest{Path: "/kb/secret/s.md"})
-	wantNotFound(t, err)
-	_, err = f.svc.History(f.ctx, f.r1, core.HistoryRequest{Path: "/kb/secret/none.md"})
-	wantNotFound(t, err)
+	// concealed answers exactly like a path never written (D48)
+	missing, err := f.svc.History(f.ctx, f.r1, core.HistoryRequest{Path: "/kb/pub/none.md"})
+	must(t, err)
+	for _, p := range []string{"/kb/secret/s.md", "/kb/secret/none.md"} {
+		got, err := f.svc.History(f.ctx, f.r1, core.HistoryRequest{Path: p})
+		must(t, err)
+		if !reflect.DeepEqual(got, missing) || got.Entries == nil || len(got.Entries) != 0 {
+			t.Fatalf("%s: %+v, want what a missing path gets: %+v", p, got, missing)
+		}
+	}
+	// the version and cursor are still checked
+	_, err = f.svc.History(f.ctx, f.r1, core.HistoryRequest{Path: "/kb/secret/s.md", Page: core.Page{Cursor: "x"}})
+	wantCode(t, err, apierr.InvalidArgument)
 	_, err = f.svc.History(f.ctx, f.r0, core.HistoryRequest{Path: "/kb/int/b.md"})
 	wantForbidden(t, err, "/kb/int/b.md", lv(1))
 	_, err = f.svc.History(f.ctx, f.sess, core.HistoryRequest{Path: "/kb/agent/x.md"})

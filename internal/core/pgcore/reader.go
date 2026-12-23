@@ -520,7 +520,10 @@ func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRe
 	if err != nil {
 		return page, err
 	}
-	if d := ra.file(p); !d.OK {
+	// A concealed path answers like one never written (D48): the version
+	// and cursor are still checked, then the page is empty.
+	d := ra.file(p)
+	if !d.OK && !d.Conceal {
 		return page, ra.deny(p, d)
 	}
 	rv, _, err := s.resolve(ctx, s.pool, c, req.Version)
@@ -538,6 +541,9 @@ func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRe
 		}
 	}
 	page.Entries = []core.HistoryEntry{}
+	if !d.OK {
+		return page, nil
+	}
 	ids, err := s.pathIDsOf(ctx, s.pool, []string{p})
 	if err != nil {
 		return page, err
