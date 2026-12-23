@@ -149,3 +149,35 @@ func TestLevelHintText(t *testing.T) {
 		}
 	}
 }
+
+func TestShowHidden(t *testing.T) {
+	srv := clienttest.New(map[string]string{"/hum/sec/a.md": "a\n"})
+	defer srv.Close()
+	mergeOne(t, srv, "/hum/sec/a.md", "a2\n")
+	srv.SetLevel("/hum/sec/", clienttest.LevelRestricted)
+
+	// JSON is the placeholder as sent, also with --patch, which reads no diff.
+	n := len(srv.Requests())
+	r := run(t, srv, nil, "", "show", "main@2", "--patch")
+	m := r.out(t)
+	if r.code != 0 || m["hidden"] != true || m["seq"] != float64(2) || m["diff"] != nil || m["files"] != nil {
+		t.Fatalf("json: exit %d: %s", r.code, r.stdout)
+	}
+	reqs := srv.Requests()[n:]
+	if len(reqs) != 1 || reqs[0].Path != "/changesets/2" {
+		t.Fatalf("requests: %+v", reqs)
+	}
+
+	for _, args := range [][]string{{"show", "-H", "main@2"}, {"show", "-H", "2", "--patch"}} {
+		n = len(srv.Requests())
+		r = run(t, srv, nil, "", args...)
+		want := "changeset main@2  (hidden: no readable files)\nat:      2026-12-18T00:00:00Z\n\n" +
+			"    a change you cannot see: your key can read none of its files\n"
+		if r.code != 0 || r.stdout != want {
+			t.Fatalf("%v: exit %d:\n%q", args, r.code, r.stdout)
+		}
+		if got := len(srv.Requests()) - n; got != 1 {
+			t.Fatalf("%v: %d requests, want only GET /changesets/2", args, got)
+		}
+	}
+}

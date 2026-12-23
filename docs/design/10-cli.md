@@ -75,6 +75,7 @@
 
 - `hum ls -H` 的表在 humd 给了 `level` 时多一列 `LEVEL`（`internal (1)`，`--depth` 展开的子项也有）；老的 humd 不给 `level`，表还是原来三列，也不读 `GET /levels`。看不到的隐藏级别目录接口本来就不列，命令行也不列。不另加 `-l`：`-H` 本来就是给人看的。
 - 出错时 details 里有 `need_level`（`PATH_FORBIDDEN`、`OP_FORBIDDEN`、`MERGE_NOT_ALLOWED`），命令行另读 `GET /levels` 和 `GET /whoami`（最多等 5 秒），在提示里写出级别：`hint: /hum/hr/a.md needs level internal (1); this key has public (0); use a key whose max_level is internal or higher (hum key create --max-level internal, from a key that has that level)`。只有 `need_level`、没有 `path_level` 的是签钥匙时 `--max-level` 高于签发钥匙，提示写「a key issues keys only up to its own max_level, unless it has admin」。`GET /whoami` 读不到就不写「this key has」那半句。`-H` 时提示打在 `hint:` 一行；JSON 时标准输出还是接口的错误对象原样，提示和 `SECRET_NOT_REPLAYABLE` 的提示一样打到标准错误（`hum: …`），给读的人看。没有 `need_level` 的（隐藏级别回的 404、写隐藏级别的 403、agent 条件不满足）不加提示，也不多发请求。
+- `hum show` 碰到 `hidden: true`（一个文件都看不到的变更集）：JSON 是占位原样加 `ok`；`-H` 打 `changeset main@N  (hidden: no readable files)`、`at:` 和一句「a change you cannot see: your key can read none of its files」，不打空的哈希、种类、作者。带 `--patch` 也不再读 `GET /diff`，JSON 里没有 `diff` 一项。`hum log` 不用改：历史是按能读的路径查的，接口不会回隐藏的条目（13.4）。
 
 `hum resolve-git` 收 `hum resolve-git <仓> <提交号>` 和 `hum resolve-git <提交号>` 两种写法（提交号 7 到 40 位十六进制，前面可以带 `git:`）；不给仓时，命名空间里只有一个仓就用它，有多个就报 `INVALID_ARGUMENT`，下一步是 `hum repo list`。
 
