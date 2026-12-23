@@ -54,6 +54,10 @@ func TestRenderDetailsMatchesOpenAPI(t *testing.T) {
 		{"VersionPrunedDetails", &core.VersionPrunedDetails{Path: "/kb/x.json", Version: "main@1200",
 			Pruned: core.PrunedRange{From: "main@1003", To: "main@1388", Changes: 1}, OldestKept: "main@1388"},
 			[]string{"oldest_kept", "path", "pruned", "version"}},
+		// A closed draft's revision has no pruned range (D42): only path and
+		// version, nothing empty.
+		{"VersionPrunedDetails", &core.VersionPrunedDetails{Path: "/kb/x.json", Version: "draft/" + draftID + "@r3"},
+			[]string{"path", "version"}},
 		{"ConfigInvalidDetails", &core.ConfigInvalidDetails{File: "/kb/.hum/merge.yaml", Line: 7, Field: "retention[1].keep_versions", Reason: "below_minimum"},
 			[]string{"field", "file", "line", "reason"}},
 		{"ConfigInvalidDetails", &core.ConfigInvalidDetails{File: "/kb/.hum/merge.yaml", Line: 1, Reason: "syntax"}, []string{"file", "line", "reason"}},
@@ -104,12 +108,16 @@ func TestRenderDetailsMatchesOpenAPI(t *testing.T) {
 	if got["merged_seq"] != nil || got["state"] != "abandoned" || got["unchanged"] != false || got["restore_until"] != nil {
 		t.Errorf("draft closed: %v", got)
 	}
-	got = jsonOf(t, renderDetails(&core.VersionPrunedDetails{Rule: core.RetentionRuleRef{Repo: "/kb/", Pattern: "*", KeepDays: 30}})).(map[string]any)
+	got = jsonOf(t, renderDetails(&core.VersionPrunedDetails{Pruned: core.PrunedRange{From: "main@3", To: "main@9", Changes: 6},
+		Rule: core.RetentionRuleRef{Repo: "/kb/", Pattern: "*", KeepDays: 30}})).(map[string]any)
 	if r := got["rule"].(map[string]any); r["keep_versions"] != nil || r["keep_days"] != float64(30) {
 		t.Errorf("rule: %v", r)
 	}
 	if p := got["pruned"].(map[string]any); p["first_at"] != nil {
 		t.Errorf("zero first_at must be left out: %v", p)
+	}
+	if _, ok := got["oldest_kept"]; ok {
+		t.Errorf("empty oldest_kept must be left out: %v", got)
 	}
 }
 

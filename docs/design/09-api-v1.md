@@ -59,7 +59,11 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 草稿 | `POST /drafts/{id}/fork` | 从这个草稿的某个修订派生一个平行草稿（想试两种做法时用） | write | 后面 |
 | 草稿 | `POST /drafts/{id}/children` | 开子草稿：子草稿合入时合进父草稿，不进主线 | write | 后面 |
 | 草稿 | `POST /drafts/{id}/fold` | 把子草稿收回父草稿 | write | 后面 |
-| 草稿 | `POST /drafts/{id}/attestations` | 挂验证证据：跑了什么检查、在哪个基线上、结果和链接，绑在（草稿、修订、基线版本）上 | attest（CI 的服务钥匙） | 后面 |
+| 草稿 | `POST /drafts/{draft_id}/attestations` | 提交 `rev`、`check`、`status`、`watch`，`watch` 全部在同一个仓里。服务端取该修订的基线。修订不存在返回 404 `NOT_FOUND`，草稿已关闭返回 409 `DRAFT_CLOSED` | attest，覆盖全部 `watch` | v0.2（[D44](../DECISIONS.md#d44-绿线与验证证据v02)） |
+| 草稿 | `GET /drafts/{draft_id}/attestations` | 查当前修订的证据。可用 `rev` 指定修订，或用 `all=true` 查全部修订。每条结果带 `current` | read，能读该草稿 | v0.2 |
+| 主线 | `POST /attestations` | 提交 `version`、`check`、`status`、`watch`，`watch` 全部在同一个仓里。`version` 只接受 `main@N`，传 `main` 返回 400 `INVALID_ARGUMENT`，N 超过主线头返回 404 `NOT_FOUND` | attest，覆盖全部 `watch` | v0.2 |
+| 主线 | `GET /attestations?version=main@N` | 查指定版本的证据，可按 `check` 过滤。两种证据查询都按时间从新到旧返回 | read，只列能读全 `watch` 的记录 | v0.2 |
+| 读 | `GET /pointers` | 每个仓一条：`main-green` 指向的版本、推进者、推进时间和所用的证据编号。仓的绿线首次推进前不列出。可用 `repo` 只查一个仓 | read | v0.2 |
 | 直接写 | `POST /commit` | 后台程序一次请求完成写入：建临时草稿 → 写入 → 按规则自动放行 → 合入 | write + merge，且规则允许免评审 | 后面 |
 | 直接写 | `POST /revert` | 给指定变更集生成回滚草稿 | write | 后面 |
 | 评审 | `POST /drafts/{id}/approvals` | 批准或要求修改，绑定修订号和当时那些文件的内容哈希 | review | 后面 |
@@ -188,7 +192,7 @@ Idempotency-Key: sess-7f3a:turn-4:1
 ```
 
 - `paths` 是这个草稿打算改的路径范围（学 Lit 的「先声明意图」），文件或以 `/` 结尾的目录前缀，不支持通配符，最多 200 个。开的时候就对着钥匙查一遍权限，范围外的路径直接 403，不用等写到一半才发现；也靠它算活跃改动提示。之后往范围外写回 422 `OUT_OF_DRAFT_SCOPE`，要扩范围就再开草稿或用 `hum draft scope --add`（对应 `POST /drafts/{id}/scope`，会重新查权限、重新给提示）。
-- `base` 不填时用主线最新版，`base.requested` 记着客户端要的是什么（没传就是 `main`），`base.seq` 是实际用的版本号。v0.1 没有检查结果，也就没有绿线，传 `main-green` 回 400 `INVALID_ARGUMENT`；v0.2 加绿线时默认值要不要改成绿线再定（见 D3、第二十三节）。
+- `base` 不填时用主线最新版，`base.requested` 记着客户端要的是什么（没传就是 `main`），`base.seq` 是实际用的版本号。v0.1 没有检查结果，也就没有绿线，传 `main-green` 回 400 `INVALID_ARGUMENT`；v0.2 已定默认仍是主线最新版，绿线要显式传 `main-green` 或 `main-green/<仓>`（见 D3、D44、第二十三节）。
 - `stacked_on` 填另一个草稿号就是叠草稿：基线跟着那个草稿的最新修订走（这时 `base` 不看），那个草稿没合入之前这个草稿不能合入（第七节）。最多叠 4 层。
 - `ticket` 只在钥匙上没带工单号时才用；来源以钥匙为准。
 - 草稿 14 天没有动静就过期（`expires_at`），过期或放弃后 30 天内能恢复。
@@ -471,7 +475,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 
 怎么计：
 
-- 上传（`PUT .../uploads/{sha256}`）按 `Content-Length` 计进上传额度；分片上传在 `uploads:start` 时按声明的大小计；字节直接进对象存储，不再按字节计，签地址、`complete`、放弃（`DELETE`）各记 1 次写请求，查状态（`GET`）记 1 次读（v0.2，D46）。签地址算写不算读，是为了让被暂停的会话签不到地址、不能接着往存储里传字节。声明的大小比额度还大（会话钥匙一次 2 GiB，额度每小时 200 MB）时，要求额度是满的、一次扣光（和单次请求比额度大的通用规则一样），所以会话钥匙一小时能开一份超额的大文件，不用给大文件开例外，也不用限定只有人和服务钥匙能传。`uploads:start` 的大小不在 100 MB～2 GiB 之间、或者请求体解析不了，记 1 次写请求（会回 400 或 413）。没有字节可计的上传（空文件、没带长度、长度超过上限，后两种会回 400 或 413）记 1 次写请求，不白送。计数在服务端看内容之前，所以这个草稿已经有的内容再传一遍（回 200）照样计。
+- 上传（`PUT .../uploads/{sha256}`）按 `Content-Length` 计进上传额度；分片上传在 `uploads:start` 时按声明的大小计（超过 2 GiB 或解析不了的记 1 次写请求），签地址记 1 次写请求（不是读：被暂停的会话不能再签地址往存储里传），`complete`、放弃各记 1 次写请求，查状态记 1 次读文件（v0.2，D46）。一次比上传额度还大的分片上传不用开例外：桶满的时候扣光整个桶放行（#92），所以一个会话一小时最多开一份。没有字节可计的上传（空文件、没带长度、长度超过上限，后两种会回 400 或 413）记 1 次写请求，不白送。计数在服务端看内容之前，所以这个草稿已经有的内容再传一遍（回 200）照样计。
 - 带同一个幂等键重发的写请求（9.6）也计 1 次写请求：限流在查幂等记录之前，服务端这时还不知道是不是重放。被限流的请求没占幂等键，等 `Retry-After` 后原样重发就行。
 - 只有短期会话钥匙会被暂停，而且只算这个会话自己额度的超限：因为「这个人合计」的额度满了而被拒，是同一个人别的会话用掉的，不算这个会话超限。人的钥匙和服务钥匙只限流、不暂停。
 - 长轮询（`GET /events?wait=`）在开始时计 1 次读，等多久都不再计。
@@ -510,6 +514,8 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 表里没列的几个可选参数：`hum_list`、`hum_log` 收 `cursor`（翻页），`hum_delete` 收 `base_blob`，`hum_abandon` 收 `reason`。成功时每个工具返回对应接口的返回体，原样不改；`hum_draft_status` 返回 `{"draft": …, "diff": …, "conflicts": …}`，三个值分别是三个接口的原样返回体。`hum_write`、`hum_resolve` 的 `content` 是文本，超过 1 MB 在本机就报 413 `TOO_LARGE`，不发到服务端。
 
 工具故意保持十来个：只放 agent 改代码、改文档要用的，管理类（发钥匙、建仓、导入导出、操作记录）不进 MCP，只能用命令行。原因：MCP 里的工具会被 agent 自己决定调用，管理操作不该让它自己去点。工具出错时返回的就是 9.7 那个错误对象，`next` 里的命令 agent 可以照着做。
+
+保密级别（13.4，v0.2）也照原样走：`hum_list`、`hum_read`、`hum_read_many` 的返回里带接口给的 `level`（编号），`hum_show` 碰到一个文件都看不到的变更集返回接口的占位 `{hidden: true, ref, seq, created_at}`，`hum mcp` 不改、不补。读类工具（`hum_read`、`hum_read_many`、`hum_list`、`hum_log`、`hum_diff`、`hum_active`）的描述里写明「读不到的隐藏级别路径和不存在一样」，`hum_read` 还写明级别不够时的 `PATH_FORBIDDEN` 带 `need_level`、要换钥匙，`hum_show` 写明 `hidden: true` 的意思，`hum_list` 写明每一项带级别。命令行那边怎么显示级别见 10.1。
 
 ## 9.10 命令行输出约定
 

@@ -121,7 +121,8 @@ type Server struct {
 	keyOrder  []string
 
 	// NoAdmin makes admin routes (repos create, imports, exports,
-	// webhooks, audit) answer 403 OP_FORBIDDEN, as for a key without admin.
+	// webhooks, audit, reclassifications, retention admin) answer 403 OP_FORBIDDEN, as for a
+	// key without admin.
 	NoAdmin bool
 	// JobFailure, when set, makes every import and export job end failed
 	// with this code.
@@ -135,6 +136,10 @@ type Server struct {
 	events    []map[string]any
 	hooks     map[string]map[string]any
 	hookOrder []string
+
+	retentionOn bool                     // GET /admin/retention "enabled"
+	holds       map[string]retentionHold // repo name -> hold
+	pruned      map[string][]prunedRange // path -> pruned ranges (PruneHistory)
 	// staged is each draft's upload area: draft id -> blob -> content.
 	staged map[string]map[string]string
 	// blobRule is which content counts as available to a draft.
@@ -149,12 +154,20 @@ type Server struct {
 	mpCorrupt int
 	mpDir     string // staged parts, removed by Close
 	mpKey     []byte // signs part URLs
+
+	// MaxLevel is the caller key's max_level (v0.2); default 1 (internal).
+	// Paths above it are 403 PATH_FORBIDDEN with need_level, or on the
+	// concealed level 2 answered as missing (levels.go).
+	MaxLevel int
+	levels   map[string]int // prefix -> level, SetLevel
+	reclass  []ReclassifyJob
 }
 
 // New starts a fake humd with the given files on main at seq 1.
 func New(files map[string]string) *Server {
 	s := &Server{
 		CanMerge:  true,
+		MaxLevel:  defaultLevel,
 		seq:       1,
 		main:      map[string]string{},
 		versions:  map[int64]map[string]string{},
@@ -396,10 +409,15 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.listRepos(w)
 	case r.Method == "GET" && path == "/events":
 		s.listEvents(w, r)
+	case r.Method == "GET" && path == "/levels":
+		s.listLevels(w)
 	case isAdminRoute(r.Method, path) && s.NoAdmin:
 		s.writeError(w, 403, apierr.OpForbidden, "the key has no admin", []string{"hum key show"})
 	case r.Method == "POST" && path == "/repos":
 		s.createRepo(w, body)
+	case (r.Method == "GET" && path == "/admin/retention") ||
+		(r.Method == "POST" && (path == "/admin/retention:hold" || path == "/admin/retention:release")):
+		s.retentionAdmin(w, r, path, body)
 	case r.Method == "POST" && (path == "/imports" || path == "/exports"):
 		s.startJob(w, strings.TrimSuffix(strings.TrimPrefix(path, "/"), "s"), body)
 	case r.Method == "GET" && (strings.HasPrefix(path, "/imports/") || strings.HasPrefix(path, "/exports/")):
@@ -407,6 +425,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 		s.getJob(w, strings.TrimSuffix(kind, "s"), id)
 	case path == "/webhooks" || strings.HasPrefix(path, "/webhooks/"):
 		s.webhooksRoute(w, r, path, body)
+	case r.Method == "GET" && path == "/admin/reclassifications":
+		s.listReclassifications(w, r)
 	case strings.HasPrefix(path, "/drafts/"):
 		rest := strings.TrimPrefix(path, "/drafts/")
 		id, action, _ := strings.Cut(rest, "/")
@@ -500,11 +520,11 @@ func (s *Server) view(ref string) (map[string]string, *draft, error) {
 
 func (s *Server) fileResult(view map[string]string, path string) map[string]any {
 	c, ok := view[path]
-	if !ok {
+	if !ok || s.hidden(path) {
 		return map[string]any{"path": path, "exists": false}
 	}
 	return map[string]any{"path": path, "exists": true, "blob": Blob(c), "mode": "file",
-		"size": len(c), "is_text": true, "total_lines": strings.Count(c, "\n"), "content": c}
+		"size": len(c), "is_text": true, "total_lines": strings.Count(c, "\n"), "content": c, "level": s.levelOf(path)}
 }
 
 func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
@@ -515,8 +535,18 @@ func (s *Server) readFile(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, 400, apierr.InvalidArgument, err.Error(), nil)
 		return
 	}
-	if _, ok := view[path]; !ok {
+	// A concealed path is checked first: pruned or not, it gets exactly
+	// the reply of a missing one, never 410.
+	if !s.hidden(path) && s.prunedRead(w, path, ref) {
+		return
+	}
+	if _, ok := view[path]; !ok || s.hidden(path) {
+		// A concealed path gets exactly the reply of a missing one.
 		s.writeError(w, 404, apierr.NotFound, path+" does not exist", []string{"hum ls " + parent(path)})
+		return
+	}
+	if !s.canRead(path) {
+		s.levelForbidden(w, path, "read")
 		return
 	}
 	res := s.fileResult(view, path)
@@ -547,6 +577,11 @@ func (s *Server) batchGet(w http.ResponseWriter, body []byte) {
 	}
 	files := []any{}
 	for _, f := range req.Files {
+		// Above the caller's level and not concealed fails the whole call.
+		if !s.canRead(f.Path) && !s.hidden(f.Path) {
+			s.levelForbidden(w, f.Path, "read")
+			return
+		}
 		files = append(files, s.fileResult(view, f.Path))
 	}
 	writeJSON(w, 200, map[string]any{"ref": refName(req.Ref), "seq": s.seq, "draft_rev": nil,
@@ -570,10 +605,14 @@ func (s *Server) tree(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
+		if s.hidden(p) {
+			continue // concealed: left out of listings
+		}
 		if name, _, isDir := strings.Cut(rest, "/"); isDir {
-			seen[name] = map[string]any{"name": name, "type": "dir"}
+			seen[name] = map[string]any{"name": name, "type": "dir", "level": s.levelOf(dir + name + "/")}
 		} else {
-			seen[rest] = map[string]any{"name": rest, "type": "file", "mode": "file", "blob": Blob(c), "size": len(c)}
+			seen[rest] = map[string]any{"name": rest, "type": "file", "mode": "file", "blob": Blob(c), "size": len(c),
+				"level": s.levelOf(p)}
 		}
 	}
 	if len(seen) == 0 && dir != "/" {
@@ -929,6 +968,14 @@ func deref(s *string) string {
 
 func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("path")
+	if s.hidden(path) {
+		s.writeError(w, 404, apierr.NotFound, path+" has no history", []string{"hum ls " + parent(path)})
+		return
+	}
+	if !s.canRead(path) {
+		s.levelForbidden(w, path, "read")
+		return
+	}
 	entries := []any{}
 	for seq := s.seq; seq >= 1; seq-- {
 		cs := s.csets[seq]
@@ -946,6 +993,9 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 	if len(entries) == 0 {
 		s.writeError(w, 404, apierr.NotFound, path+" has no history", []string{"hum ls " + parent(path)})
 		return
+	}
+	if r.URL.Query().Get("expand") != "true" {
+		entries = s.foldPruned(path, entries)
 	}
 	writeJSON(w, 200, map[string]any{"path": path, "entries": entries, "next_cursor": nil})
 }
@@ -999,8 +1049,14 @@ func (s *Server) changesetJSON(w http.ResponseWriter, r *http.Request, seqText s
 	if cs.draftRev > 0 {
 		draftRev = cs.draftRev
 	}
+	visible := s.visibleFiles(cs.files)
+	if len(cs.files) > 0 && len(visible) == 0 {
+		// None of its files readable: the HiddenChangeset placeholder.
+		writeJSON(w, 200, map[string]any{"hidden": true, "ref": "main", "seq": seq, "created_at": "2026-12-18T00:00:00Z"})
+		return
+	}
 	files := []any{}
-	for _, f := range cs.files {
+	for _, f := range visible {
 		cf := map[string]any{}
 		for k, v := range f {
 			cf[k] = v

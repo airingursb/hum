@@ -4,7 +4,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -40,7 +39,7 @@ func TestWriteMultipart(t *testing.T) {
 	}
 
 	r = run(t, srv, env{"HUM_DRAFT": id}, "", "write", "/hum/big.bin", "--from", file, "-H")
-	if r.code != 0 || !strings.Contains(r.stdout, "uploaded "+itoa(len(data))+" bytes as "+blob+" in 13 parts\n") ||
+	if r.code != 0 || !strings.Contains(r.stdout, "uploaded "+itoa(int64(len(data)))+" bytes as "+blob+" in 13 parts\n") ||
 		!strings.Contains(r.stdout, "wrote /hum/big.bin to "+id+" (add), now rev 1") {
 		t.Fatalf("write: exit %d: %s\n%s", r.code, r.stdout, r.stderr)
 	}
@@ -63,7 +62,7 @@ func TestWriteMultipart(t *testing.T) {
 	// Piped on stdin: spooled to a temporary file, then the same upload.
 	// The draft already has the content, so nothing is sent again.
 	r = run(t, srv, env{"HUM_DRAFT": id}, data, "write", "/hum/copy.bin", "-H")
-	if r.code != 0 || !strings.Contains(r.stdout, blob+" ("+itoa(len(data))+" bytes) is already in "+id) {
+	if r.code != 0 || !strings.Contains(r.stdout, blob+" ("+itoa(int64(len(data)))+" bytes) is already in "+id) {
 		t.Fatalf("stdin: exit %d: %s\n%s", r.code, r.stdout, r.stderr)
 	}
 	// Other content on stdin goes up in parts.
@@ -79,5 +78,3 @@ func TestWriteMultipart(t *testing.T) {
 		t.Fatal("stdin content not staged as piped")
 	}
 }
-
-func itoa(n int) string { return strconv.Itoa(n) }

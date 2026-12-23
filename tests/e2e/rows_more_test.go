@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,78 +33,286 @@ import (
 // Row 3: import git history. 19.7: import hum's own GitHub repo with its
 // whole history; the commit count and every file's content match.
 //
-// The source is a small repo built here (adds, edits, a delete, a nested
-// directory, an executable bit), or HUM_E2E_IMPORT_REPO (a local clone with
-// full history, e.g. of hum itself). HUM_E2E_IMPORT_BRANCH picks the branch
-// to import; without it the server imports the source's default branch, which
-// a clone with a detached HEAD (a CI checkout) does not have. The import runs
-// on the server through POST /imports, so the source path must be readable by
-// the server.
+// The source defaults to this module's own repository with full history.
+// A shallow or non-git checkout falls back to a small generated repository;
+// HUM_E2E_IMPORT_REPO overrides the source. HUM_E2E_IMPORT_BRANCH picks a
+// branch, otherwise HEAD is used. A detached HEAD is exposed as a branch in
+// a temporary bare repository without changing the source checkout. The
+// import runs through POST /imports, so the server must be able to read it.
 func TestRow03Import(t *testing.T) {
 	r := row(t, 3, "import git history: commit count and every file match")
-	src := os.Getenv("HUM_E2E_IMPORT_REPO")
-	if src == "" {
-		src = makeGitRepo(r)
-	} else {
-		r.note("source repo from HUM_E2E_IMPORT_REPO")
+	started := time.Now()
+	src, branch := row3ImportBranch(r, row3ImportSource(r, E.root))
+	head := strings.TrimSpace(git(r, src, "rev-parse", "refs/heads/"+branch))
+	shas := gitLines(r, src, "rev-list", "--first-parent", "--reverse", head)
+	total, err := strconv.Atoi(strings.TrimSpace(git(r, src, "rev-list", "--count", head)))
+	if err != nil || len(shas) == 0 {
+		r.Fatalf("invalid source history: total count error %v, first-parent commits %d", err, len(shas))
 	}
+	r.note("source history at %s: %d total commits, %d first-parent commits", head, total, len(shas))
 	if E.srv == nil {
 		r.note("external server: it must be able to read %s", src)
-	}
-	head := "HEAD"
-	branch := os.Getenv("HUM_E2E_IMPORT_BRANCH")
-	if branch != "" {
-		head = "refs/heads/" + branch
-		r.note("branch %s from HUM_E2E_IMPORT_BRANCH", branch)
 	}
 	repo := repoName(3)
 	E.createRepo(r, repo)
 	E.cliNote(r, "import-git", "POST /imports")
-	body := map[string]any{"repo": repo, "remote_url": src}
-	if branch != "" {
-		body["branch"] = branch
-	}
+	body := map[string]any{"repo": repo, "remote_url": src, "branch": branch}
+	importStarted := time.Now()
 	job := E.startJob(r, "imports", body, "imp-"+repo)
 	if again := E.startJob(r, "imports", body, "imp-"+repo); again.JobID != job.JobID || !again.replayed {
 		r.Fatalf("POST /imports replayed with the same Idempotency-Key gave job %s (replayed %v), want %s", again.JobID, again.replayed, job.JobID)
 	}
 	job = E.waitJob(r, "imports", job.JobID)
+	r.note("POST /imports completed in %s", time.Since(importStarted).Round(time.Millisecond))
 	var res struct {
-		CommitsImported int    `json:"commits_imported"`
-		FilesVerified   int    `json:"files_verified"`
-		TreeMismatches  int    `json:"tree_mismatches"`
-		LegacyRef       string `json:"legacy_ref"`
-		SnapshotSeq     int64  `json:"snapshot_seq"`
-		SourceHead      string `json:"source_head"`
+		CommitsImported   int    `json:"commits_imported"`
+		SideCommitsMapped *int   `json:"side_commits_mapped"`
+		FilesVerified     int    `json:"files_verified"`
+		TreeMismatches    int    `json:"tree_mismatches"`
+		LegacyRef         string `json:"legacy_ref"`
+		SnapshotSeq       int64  `json:"snapshot_seq"`
+		SourceHead        string `json:"source_head"`
 	}
 	decode(r, job.Result, &res)
-	shas := gitLines(r, src, "rev-list", "--first-parent", "--reverse", head)
-	if res.CommitsImported != len(shas) || res.TreeMismatches != 0 || res.SourceHead != shas[len(shas)-1] {
-		r.Fatalf("import result %s: git has %d commits on the first-parent chain, head %s", job.Result, len(shas), shas[len(shas)-1])
+	if res.CommitsImported != len(shas) || res.TreeMismatches != 0 || res.SourceHead != head {
+		r.Fatalf("import result %s: git has %d commits on the first-parent chain, head %s", job.Result, len(shas), head)
+	}
+	if res.SideCommitsMapped == nil || *res.SideCommitsMapped < 0 || total != len(shas)+*res.SideCommitsMapped {
+		r.Fatalf("import result %s: git rev-list --count is %d, want %d first-parent commits + side_commits_mapped", job.Result, total, len(shas))
 	}
 	r.ok("POST /imports job %s succeeded: %d commits imported, as many as git rev-list --first-parent, 0 tree mismatches, %d files verified by the server; the same Idempotency-Key replays the job",
 		job.JobID, res.CommitsImported, res.FilesVerified)
 
+	// Read back: the first commit in full, then for every later first-parent
+	// commit only the paths git reports changed against the previous one
+	// (a path missing from the commit must be gone in hum too), then HEAD in
+	// full on both git:<head> and main. Contents come from one long-lived
+	// git cat-file --batch.
 	key := E.writerKey(r, repo)
 	c := E.client(key)
-	checked := 0
-	for _, sha := range shas {
-		for _, f := range gitLines(r, src, "ls-tree", "-r", "--name-only", sha) {
-			want := gitOut(r, src, "show", sha+":"+f)
-			got := readMain(r, c, "/"+repo+"/"+f, "git:"+sha)
-			if got != want {
+	row3Resolve(r, c, repo, src, head, shas, total, *res.SideCommitsMapped)
+	blobs := openGitBlobs(r, src)
+	defer blobs.close()
+	readbackStarted := time.Now()
+	checkAll := func(sha, ref string) int {
+		r.Helper()
+		files := gitPaths(r, src, "ls-tree", "-r", "--name-only", "-z", sha)
+		for _, f := range files {
+			want, ok := blobs.read(r, sha, f)
+			if !ok {
+				r.Fatalf("%s at %s: listed by git ls-tree but git cat-file reports it missing", f, sha[:12])
+			}
+			if readMain(r, c, "/"+repo+"/"+f, ref) != want {
+				r.Fatalf("%s at %q: hum and git %s differ", f, ref, sha[:12])
+			}
+		}
+		return len(files)
+	}
+	reads, deleted := checkAll(shas[0], "git:"+shas[0]), 0
+	for i := 1; i < len(shas); i++ {
+		sha := shas[i]
+		for _, f := range gitPaths(r, src, "diff-tree", "-r", "--no-commit-id", "--name-only", "-z", shas[i-1], sha) {
+			want, ok := blobs.read(r, sha, f)
+			if !ok {
+				readGone(r, c, "/"+repo+"/"+f, "git:"+sha)
+				deleted++
+				continue
+			}
+			if readMain(r, c, "/"+repo+"/"+f, "git:"+sha) != want {
 				r.Fatalf("%s at %s: hum and git differ", f, sha[:12])
 			}
-			checked++
+			reads++
 		}
 	}
-	for _, f := range gitLines(r, src, "ls-tree", "-r", "--name-only", head) {
-		if readMain(r, c, "/"+repo+"/"+f, "main") != gitOut(r, src, "show", head+":"+f) {
-			r.Fatalf("%s on main differs from git %s", f, head)
-		}
-	}
-	r.ok("every file of every imported commit reads back identical by git sha (%d reads), and main equals %s", checked, head)
+	headFiles := checkAll(head, "git:"+head)
+	checkAll(head, "main")
+	r.ok("the first commit in full, then every changed file of the other %d first-parent commits read back identical by git sha (%d reads, %d deletions confirmed absent); all %d files of %s read back identical by git sha and on main",
+		len(shas)-1, reads, deleted, headFiles, head)
+	r.note("file readback took %s; row 3 completed in %s", time.Since(readbackStarted).Round(time.Millisecond), time.Since(started).Round(time.Millisecond))
 	r.finish()
+}
+
+// row3Resolve asks GET /resolve for every commit reachable from head, so
+// the commit count is checked against the git_map rows hum stored, not
+// against the importer's own count. A first-parent commit maps one to one,
+// with seq strictly increasing along the chain; a side commit maps
+// side_merge to the changeset of the first-parent merge that brought it in,
+// the commits git rev-list <other parents> ^<first parent> lists for it.
+func row3Resolve(r *R, c *client.Client, repo, src, head string, shas []string, total, sideMapped int) {
+	r.Helper()
+	started := time.Now()
+	resolve := func(sha string) *client.GitResolution {
+		r.Helper()
+		ctx, cancel := ctxT()
+		defer cancel()
+		g, err := c.ResolveGit(ctx, repo, sha)
+		if err != nil {
+			r.Fatalf("GET /resolve %s in %s: %v", sha[:12], repo, err)
+		}
+		return g
+	}
+	seqs := make(map[string]int64, len(shas))
+	var prev int64
+	for _, sha := range shas {
+		g := resolve(sha)
+		if g.Relation != "one_to_one" || g.Seq <= prev {
+			r.Fatalf("GET /resolve %s: relation %q seq %d, want one_to_one with seq above %d (the previous first-parent commit): %s", sha[:12], g.Relation, g.Seq, prev, g.Raw)
+		}
+		prev = g.Seq
+		seqs[sha] = g.Seq
+	}
+	side := 0
+	for _, line := range strings.Split(strings.TrimSpace(git(r, src, "log", "--first-parent", "--format=%H %P", head)), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue // not a merge
+		}
+		merge, parents := f[0], f[1:]
+		args := append([]string{"rev-list"}, parents[1:]...)
+		args = append(args, "^"+parents[0], "--")
+		for _, sha := range gitLines(r, src, args...) {
+			g := resolve(sha)
+			if g.Relation != "side_merge" || g.Seq != seqs[merge] {
+				r.Fatalf("GET /resolve %s: relation %q seq %d, want side_merge at seq %d, the changeset of merge %s: %s", sha[:12], g.Relation, g.Seq, seqs[merge], merge[:12], g.Raw)
+			}
+			side++
+		}
+	}
+	if side != sideMapped || len(shas)+side != total {
+		r.Fatalf("GET /resolve found %d first-parent + %d side commits, git rev-list --count is %d and the import reported %d side commits", len(shas), side, total, sideMapped)
+	}
+	r.ok("all %d reachable git commits resolve through GET /resolve: %d first-parent commits one_to_one with increasing seq, %d side commits side_merge to the changeset of the merge that brought them in (%s)",
+		total, len(shas), side, time.Since(started).Round(time.Millisecond))
+}
+
+// readGone checks that path does not exist at ref: GET /files answers 200
+// with exists false (as the batch read does) or NOT_FOUND.
+func readGone(r *R, c *client.Client, path, ref string) {
+	r.Helper()
+	ctx, cancel := ctxT()
+	defer cancel()
+	no := false
+	f, err := c.ReadFile(ctx, client.ReadFileRequest{Path: path, Ref: ref, Hints: &no})
+	if err == nil {
+		if f.Exists {
+			r.Fatalf("read %s at %q: exists in hum, but git has no such file there: %s", path, ref, f.Raw)
+		}
+		return
+	}
+	if ce, ok := client.AsError(err); !ok || ce.Code != apierr.NotFound {
+		r.Fatalf("read %s at %q: %v, want exists false or NOT_FOUND since git has no such file there", path, ref, err)
+	}
+}
+
+// gitBlobs reads file contents from one long-lived git cat-file --batch.
+type gitBlobs struct {
+	cmd *exec.Cmd
+	in  io.WriteCloser
+	out *bufio.Reader
+}
+
+func openGitBlobs(r *R, dir string) *gitBlobs {
+	r.Helper()
+	cmd := exec.Command("git", "-C", dir, "cat-file", "--batch")
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "HOME="+E.tmp)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		r.Fatalf("git cat-file --batch: %v", err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		r.Fatalf("git cat-file --batch: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		r.Fatalf("git cat-file --batch: %v", err)
+	}
+	return &gitBlobs{cmd: cmd, in: in, out: bufio.NewReaderSize(out, 1<<16)}
+}
+
+// read returns the blob at rev:path, or false if rev has no such path.
+func (b *gitBlobs) read(r *R, rev, path string) (string, bool) {
+	r.Helper()
+	if strings.ContainsAny(path, "\n") {
+		r.Fatalf("git cat-file --batch cannot name %q: path contains a newline", path)
+	}
+	if _, err := io.WriteString(b.in, rev+":"+path+"\n"); err != nil {
+		r.Fatalf("git cat-file --batch: write %s:%s: %v", rev, path, err)
+	}
+	line, err := b.out.ReadString('\n')
+	if err != nil {
+		r.Fatalf("git cat-file --batch: read header for %s:%s: %v", rev, path, err)
+	}
+	line = strings.TrimSuffix(line, "\n")
+	if strings.HasSuffix(line, " missing") {
+		return "", false
+	}
+	// <oid> SP <type> SP <size> LF <contents> LF
+	parts := strings.Split(line, " ")
+	if len(parts) != 3 {
+		r.Fatalf("git cat-file --batch: %s:%s: unexpected header %q", rev, path, line)
+	}
+	if parts[1] != "blob" {
+		r.Fatalf("git cat-file --batch: %s:%s is a %s, not a file", rev, path, parts[1])
+	}
+	size, err := strconv.Atoi(parts[2])
+	if err != nil {
+		r.Fatalf("git cat-file --batch: %s:%s: bad size in %q", rev, path, line)
+	}
+	buf := make([]byte, size+1)
+	if _, err := io.ReadFull(b.out, buf); err != nil {
+		r.Fatalf("git cat-file --batch: read %s:%s: %v", rev, path, err)
+	}
+	return string(buf[:size]), true
+}
+
+func (b *gitBlobs) close() {
+	b.in.Close()
+	b.cmd.Wait()
+}
+
+func row3ImportSource(r *R, root string) string {
+	r.Helper()
+	if src := os.Getenv("HUM_E2E_IMPORT_REPO"); src != "" {
+		r.note("source repo from HUM_E2E_IMPORT_REPO: %s", src)
+		return src
+	}
+	cmd := exec.Command("git", "-C", root, "rev-parse", "--is-shallow-repository")
+	out, err := cmd.Output()
+	if err == nil && strings.TrimSpace(string(out)) == "false" {
+		r.note("source is hum's own repository with full history: %s", root)
+		return root
+	}
+	if err == nil && strings.TrimSpace(string(out)) == "true" {
+		r.note("module checkout is shallow: falling back to a generated 4-commit repo")
+		r.gap("hum's own repository with its whole history: the checkout is shallow (check out with fetch-depth 0, or set HUM_E2E_IMPORT_REPO)")
+	} else {
+		r.note("module root is not an available git repository: falling back to a generated 4-commit repo")
+		r.gap("hum's own repository with its whole history: the module root is not a git repository (set HUM_E2E_IMPORT_REPO to a full clone)")
+	}
+	return makeGitRepo(r)
+}
+
+// row3ImportBranch picks the branch of src to import: HUM_E2E_IMPORT_BRANCH,
+// else the checked-out branch. The importer only fetches refs/heads/<branch>,
+// so a detached HEAD (a CI checkout) is fetched into a temporary bare repo as
+// branch e2e-import, with all of its history and without touching src.
+func row3ImportBranch(r *R, src string) (string, string) {
+	r.Helper()
+	if branch := os.Getenv("HUM_E2E_IMPORT_BRANCH"); branch != "" {
+		r.note("branch %s from HUM_E2E_IMPORT_BRANCH", branch)
+		return src, branch
+	}
+	branch := strings.TrimSpace(git(r, src, "rev-parse", "--abbrev-ref", "HEAD"))
+	if branch != "HEAD" {
+		return src, branch
+	}
+	bare := r.TempDir()
+	branch = "e2e-import"
+	git(r, "", "init", "-q", "--bare", "-b", branch, bare)
+	git(r, bare, "fetch", "--no-tags", "--quiet", "--", src, "HEAD:refs/heads/"+branch)
+	r.note("detached source HEAD exposed as %s in a temporary bare repo", branch)
+	return bare, branch
 }
 
 // jobReply is a bridge job as GET /imports|exports/{job_id} returns it.
@@ -178,7 +387,7 @@ func (e *env) cliNote(r *R, cmd, route string) {
 // makeGitRepo builds a small first-parent history and returns its path.
 func makeGitRepo(r *R) string {
 	r.Helper()
-	dir := filepath.Join(E.tmp, "src-"+runID)
+	dir := r.TempDir()
 	steps := []struct {
 		msg   string
 		write map[string]string
@@ -237,11 +446,20 @@ func git(r *R, dir string, args ...string) string {
 	return string(out)
 }
 
-func gitOut(r *R, dir string, args ...string) string { r.Helper(); return git(r, dir, args...) }
-
 func gitLines(r *R, dir string, args ...string) []string {
 	r.Helper()
 	return strings.Fields(git(r, dir, args...))
+}
+
+// gitPaths runs a git command given -z and splits its NUL-terminated path
+// list, so names with spaces or non-ASCII bytes come back unquoted.
+func gitPaths(r *R, dir string, args ...string) []string {
+	r.Helper()
+	out := strings.TrimSuffix(git(r, dir, args...), "\x00")
+	if out == "" {
+		return nil
+	}
+	return strings.Split(out, "\x00")
 }
 
 // Row 8: concurrency loses nothing. 19.7: 20 processes submit
@@ -423,7 +641,7 @@ func exportedTree(r *R, repo, head string) []string {
 	matches, _ := filepath.Glob(filepath.Join(E.tmp, "remote-"+repo+"-*.git"))
 	for _, m := range matches {
 		if strings.TrimSpace(git(r, m, "rev-parse", "refs/heads/main")) == head {
-			return gitLines(r, m, "ls-tree", "-r", "--name-only", head)
+			return gitPaths(r, m, "ls-tree", "-r", "--name-only", "-z", head)
 		}
 	}
 	r.Fatalf("no remote with head %s", head)
@@ -670,7 +888,6 @@ func TestRow16Webhook(t *testing.T) {
 	r.ok("receiver down: %d refused attempts; after recovery main@%d arrived on attempt %s, in order, nothing duplicated", refused.Load(), s2, last.attempt)
 	lastEvent := last.id
 
-	x = E.do(r, http.MethodGet, "/api/v1/webhooks", E.adminKey, nil, "")
 	type hookRow struct {
 		HookID string `json:"hook_id"`
 		Cursor int64  `json:"cursor"`
@@ -679,11 +896,20 @@ func TestRow16Webhook(t *testing.T) {
 	var hooks struct {
 		Webhooks []hookRow `json:"webhooks"`
 	}
-	decode(r, x.body, &hooks)
-	i := slices.IndexFunc(hooks.Webhooks, func(h hookRow) bool { return h.HookID == hookID })
-	if x.status != http.StatusOK || i < 0 || hooks.Webhooks[i].Cursor < lastEvent || hooks.Webhooks[i].State != "active" {
-		r.Fatalf("GET /webhooks: HTTP %d %s; want %s active with cursor >= %d", x.status, x.body, hookID, lastEvent)
-	}
+	i := -1
+	// The receiver has the event as soon as it answers 200; the dispatcher
+	// writes the hook's cursor and state back after that, so poll until
+	// the row catches up instead of reading it once.
+	wait(fmt.Sprintf("GET /webhooks to show %s active with cursor >= %d", hookID, lastEvent), func() bool {
+		x = E.do(r, http.MethodGet, "/api/v1/webhooks", E.adminKey, nil, "")
+		if x.status != http.StatusOK {
+			r.Fatalf("GET /webhooks: HTTP %d %s", x.status, x.body)
+		}
+		hooks.Webhooks = nil
+		decode(r, x.body, &hooks)
+		i = slices.IndexFunc(hooks.Webhooks, func(h hookRow) bool { return h.HookID == hookID })
+		return i >= 0 && hooks.Webhooks[i].Cursor >= lastEvent && hooks.Webhooks[i].State == "active"
+	})
 	r.ok("GET /webhooks shows the hook active with its cursor at event %d", hooks.Webhooks[i].Cursor)
 
 	// Pull: the same events by cursor, filtered by the key's paths.
