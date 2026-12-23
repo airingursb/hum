@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -325,6 +326,54 @@ func TestMaskTokensSpecialChildNames(t *testing.T) {
 	}
 }
 
+// quotedNameDirs are concealed directories whose names %q escapes: a
+// double quote (\") and a full-width space (\u3000).
+var quotedNameDirs = []string{"/hum/a\"b/", "/hum/q3\u3000board/"}
+
+// leaksName reports whether text holds name as it is or as %q writes it.
+func leaksName(text, name string) bool {
+	q := strconv.Quote(name)
+	return strings.Contains(text, name) || strings.Contains(text, q[1:len(q)-1])
+}
+
+// A name %q escapes is unquoted before it is looked up, and the mask goes
+// on past escapes (Airing on #193: "/hum/a\"b/" and a full-width space
+// leaked in %q form; a quoted file name leaked its second half).
+func TestMaskTokensQuotedNames(t *testing.T) {
+	lv := func(p string) (string, bool) {
+		for _, d := range append([]string{"/hum/secret/"}, quotedNameDirs...) {
+			if strings.HasPrefix(p, d) || p+"/" == d {
+				return "restricted", true
+			}
+		}
+		return "", false
+	}
+	hidden := func(p, l string) string { return fmt.Sprintf("<%s:%d>", l, len(p)) }
+	for _, dir := range append([]string{"/hum/secret/"}, quotedNameDirs...) {
+		for _, n := range []string{"plan.md", `say "hi" now.md`, "a\u3000b.md"} {
+			p := dir + n
+			for _, in := range []string{
+				"merge " + p + ": boom",
+				fmt.Sprintf("copy %q: boom", p),
+				fmt.Sprintf("copy %q, then %q: boom", p, "/hum/open/x.md"),
+			} {
+				got := maskTokens(in, lv, hidden)
+				for _, part := range append(nameParts(n), strings.TrimSuffix(strings.TrimPrefix(dir, "/hum/"), "/")) {
+					if leaksName(got, part) {
+						t.Errorf("maskTokens(%q) leaks %q: %q", in, part, got)
+					}
+				}
+				if !strings.HasSuffix(got, ": boom") {
+					t.Errorf("maskTokens(%q) lost the error after the path: %q", in, got)
+				}
+				if strings.Contains(in, "/hum/open/x.md") && !strings.Contains(got, "/hum/open/x.md") {
+					t.Errorf("maskTokens(%q) masked the open path too: %q", in, got)
+				}
+			}
+		}
+	}
+}
+
 // One line of many paths costs lookups in proportion to the paths, not
 // their square (#193 second review: 4 KB took a second, 100 KB 74 s).
 func TestMaskTokensLongLine(t *testing.T) {
@@ -385,7 +434,23 @@ func TestMaskErrorSpecialDirNames(t *testing.T) {
 		snap[d] = 2
 	}
 	snap["/hum/secret/"] = 2
+	for _, d := range quotedNameDirs {
+		snap[d] = 2
+	}
 	h, _, _ := newMaskedHarness(t, snap, nil)
+	for _, d := range quotedNameDirs {
+		for _, err := range []error{
+			fmt.Errorf("copy %q: %w", d+`say "hi".md`, errors.New("boom")),
+			fmt.Errorf("merge %s: %w", d+"plan.md", errors.New("boom")),
+		} {
+			got := h.srv.MaskError(err)
+			for _, part := range []string{strings.TrimSuffix(strings.TrimPrefix(d, "/hum/"), "/"), "say", "plan.md"} {
+				if leaksName(got, part) {
+					t.Fatalf("MaskError(%q) leaks %q: %q", err, part, got)
+				}
+			}
+		}
+	}
 	for _, n := range specialChildNames {
 		for _, dir := range []string{"/hum/secret/", "/hum/R&D/"} {
 			got := h.srv.MaskError(fmt.Errorf("merge %s: %w", dir+n, errors.New("boom")))
