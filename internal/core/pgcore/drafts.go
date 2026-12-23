@@ -606,6 +606,11 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 		switch {
 		case src.readErr != nil:
 			return res, cerr(apierr.InvalidArgument, "could not read upload body")
+		case putErr != nil && !src.eof:
+			// The store failed before it read the body to its end (cannot
+			// connect, an early 403 or 5xx, a full disk): a storage fault,
+			// not the caller's content (16 ops: 503 UNAVAILABLE).
+			return res, &core.Error{Code: apierr.Unavailable, Message: "object storage write failed", Cause: putErr}
 		case src.check(sum) != nil:
 			return res, src.check(sum)
 		default:

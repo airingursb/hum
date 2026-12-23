@@ -30,6 +30,10 @@ type uploadReader struct {
 	git     hash.Hash
 	head    []byte
 	readErr error // from the body itself; io.EOF is not one
+	// eof says the body was read to its end: the reader returned io.EOF,
+	// or more than size bytes came. Until then a short or wrong body cannot
+	// be told from a store that stopped reading early.
+	eof bool
 }
 
 func newUploadReader(body io.Reader, size int64) *uploadReader {
@@ -49,6 +53,9 @@ func (u *uploadReader) Read(p []byte) (int, error) {
 			u.head = append(u.head, p[:min(n, textProbeBytes-len(u.head))]...)
 		}
 		u.n += int64(n)
+	}
+	if err == io.EOF || u.n > u.size {
+		u.eof = true
 	}
 	if err != nil && err != io.EOF && u.readErr == nil {
 		u.readErr = err

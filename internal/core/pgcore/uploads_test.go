@@ -47,6 +47,9 @@ func TestUploadAlreadyStaged(t *testing.T) {
 	// the body is still checked against the declared hash
 	_, err = e.svc.Upload(e.ctx, a, d.Draft.ID, sum, size, strings.NewReader(strings.Repeat("other!\n", 8)))
 	wantCode(t, err, apierr.HashMismatch)
+	// a body that fails while it is read is the caller's: INVALID_ARGUMENT
+	_, err = e.svc.Upload(e.ctx, a, d.Draft.ID, sum, size, &countingReader{r: strings.NewReader(body), failAfter: 10})
+	wantCode(t, err, apierr.InvalidArgument)
 
 	// attached to a write (state 4): still the same upload
 	e.write(a, d.Draft.ID, 0, core.Change{Path: "/kb/big.md", Op: core.OpAdd, NewBlob: &sum})

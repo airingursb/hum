@@ -232,3 +232,45 @@ func TestUploadMemoryFlat(t *testing.T) {
 		t.Fatalf("100 MB upload allocated %d bytes, 10 MB %d: grows with the size", big, small)
 	}
 }
+
+// brokenStore reads part of the body and then fails, as a store does that
+// loses its connection or fills its disk half way.
+type brokenStore struct {
+	*memStore
+	after int64
+}
+
+func (s brokenStore) Put(ctx context.Context, key string, size int64, body io.Reader) error {
+	if _, err := io.CopyN(io.Discard, body, s.after); err != nil {
+		return err
+	}
+	return errors.New("disk full")
+}
+
+// A store that fails before it has read the whole body is a storage fault:
+// 503 UNAVAILABLE, not HASH_MISMATCH, and nothing is left behind (#205).
+func TestUploadStoreFailsMidway(t *testing.T) {
+	e := newEnv(t)
+	e.repo("kb")
+	a := e.agent("/kb/")
+	body := strings.Repeat("content\n", 1000)
+	sum, size := h(body), int64(len(body))
+	for name, after := range map[string]int64{"at once": 0, "after a few KB": 4096} {
+		t.Run(name, func(t *testing.T) {
+			svc, err := New(Config{Pool: e.pool, Objects: brokenStore{e.obj, after}, Merger: &testMerger{}})
+			must(t, err)
+			d := e.open(a, "broken-"+strings.ReplaceAll(name, " ", "-"))
+			before := e.obj.count()
+			_, err = svc.Upload(e.ctx, a, d.Draft.ID, sum, size, strings.NewReader(body))
+			wantCode(t, err, apierr.Unavailable)
+			if n := e.obj.count(); n != before {
+				t.Fatalf("objects %d -> %d", before, n)
+			}
+			var rows int
+			must(t, e.pool.QueryRow(e.ctx, `SELECT count(*) FROM uploads WHERE draft_id = $1`, d.Draft.ID).Scan(&rows))
+			if rows != 0 {
+				t.Fatalf("%d upload rows", rows)
+			}
+		})
+	}
+}
