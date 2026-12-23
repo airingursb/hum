@@ -140,6 +140,17 @@ func TestStartUpload(t *testing.T) {
 	h.do("POST", "/api/v1/drafts/d_gone/uploads:start", secretWriter, "k-gone", body).errObj(t, 404, apierr.NotFound)
 }
 
+// The temporary draft of a POST /commit in flight refuses uploads:start
+// with 423 FROZEN (D45, D46); the handler passes core's answer on.
+func TestStartUploadFrozen(t *testing.T) {
+	h := newHarness(t)
+	h.core.startUpload = func(core.Caller, core.StartUploadRequest) (core.UploadStatus, error) {
+		return core.UploadStatus{}, &core.Error{Code: apierr.Frozen, Message: "this draft belongs to a commit in flight"}
+	}
+	h.do("POST", uploadsPath(":start"), secretWriter, "k-frozen",
+		map[string]any{"path": "/hum/a", "sha256": hashStr(hashOf(1)), "size": 200 << 20}).errObj(t, 423, apierr.Frozen)
+}
+
 func TestMultipartUnavailable(t *testing.T) {
 	// Core without a MultipartStore (or pgcore before it lands) answers
 	// UNAVAILABLE; the handlers pass it on with Retry-After.
@@ -362,8 +373,11 @@ func TestRateLimitMultipart(t *testing.T) {
 		t.Fatalf("start 2 GiB: %d %s", r.status, r.body)
 	}
 	checkLimited(t, start("k2", 101<<20), ClassUploadBytes, SubjectSession, 200<<20, time.Hour)
-	// Requests the handler refuses cost a write, not bytes.
-	start("k3", 1).errObj(t, 400, apierr.InvalidArgument)
+	// A declared size is charged even when the handler would refuse it as
+	// too small for multipart (9.8: only over 2 GiB or unparsable is a write).
+	checkLimited(t, start("k3", 1), ClassUploadBytes, SubjectSession, 200<<20, time.Hour)
+	// No bytes to charge, or over 2 GiB: a write, and the handler answers.
+	start("k4", 0).errObj(t, 400, apierr.InvalidArgument)
 	// Sign costs one write: after the refused start one write is left, sign passes, then the next
 	// write is limited.
 	if r := h.do("POST", uploadsPath("/"+uploadID+"/sign"), secretS1, "", map[string]any{"parts": []int{1}}); r.status != 200 {

@@ -385,17 +385,18 @@ func costUpload(rc *reqCtx) []cost {
 // costStartUpload charges a multipart upload's declared size against
 // upload_bytes when it starts (POST uploads:start, D46): the bytes go
 // straight to object storage, so this is the only point the access layer
-// sees them. A body that does not parse, or a size outside
-// (MaxUploadSize, MaxMultipartSize], which the handler answers with 400 or
-// 413, costs one write instead. A size larger than the bucket drains a full
-// bucket (MemLimiter.Take), so a session key can still start one 2 GiB
-// upload an hour.
+// sees them. A body that does not parse, a size with no bytes to charge
+// (missing, zero or negative) or one over MaxMultipartSize (413) costs one
+// write instead (9.8). A size of 100 MB or less is still charged as
+// declared, though the handler answers it with 400. A size larger than the
+// bucket drains a full bucket (MemLimiter.Take), so a session key can
+// still start one 2 GiB upload an hour.
 func costStartUpload(rc *reqCtx) []cost {
 	var req struct {
 		Size *int64 `json:"size"`
 	}
 	if json.Unmarshal(rc.body, &req) != nil || req.Size == nil ||
-		*req.Size <= core.MaxUploadSize || *req.Size > core.MaxMultipartSize {
+		*req.Size <= 0 || *req.Size > core.MaxMultipartSize {
 		return []cost{{ClassWrite, 1}}
 	}
 	return []cost{{ClassUploadBytes, *req.Size}}
