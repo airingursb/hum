@@ -65,6 +65,13 @@ type Client struct {
 	NewIdempotencyKey func() string
 	// Logf, if set, receives one line per attempt (hum -v).
 	Logf func(format string, args ...any)
+	// Progress, if set, is told how a multipart upload of UploadFile goes
+	// (after each part, and when it is being verified and done), from the
+	// goroutine that called UploadFile.
+	Progress func(UploadProgress)
+	// UploadConcurrency is how many parts of a multipart upload are sent
+	// at once; 0 means DefaultUploadConcurrency.
+	UploadConcurrency int
 }
 
 // New returns a client for server using key.

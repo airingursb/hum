@@ -66,25 +66,32 @@ type FileUpload struct {
 	// answered BLOB_MISSING, so WriteChangesAfterUpload sent the content
 	// after all (Skipped is then false).
 	Reuploaded bool
-	// Upload is the PUT's answer; nil when Skipped.
+	// Multipart is true when the content went up as a multipart upload
+	// (over MaxUploadSize).
+	Multipart bool
+	// Upload is the PUT's answer, or the verified multipart upload; nil
+	// when Skipped.
 	Upload *Upload
 }
 
 // UploadFile makes the size bytes of r available to the draft as the
 // content of path, so a Change can name it by NewBlob (7.3 steps 1 and 2):
-// it hashes r, asks uploads:check, and sends r with
-// PUT /drafts/{id}/uploads/{sha256} unless the draft already has it.
+// it hashes r, asks uploads:check, and unless the draft already has the
+// content sends it: up to MaxUploadSize with PUT /drafts/{id}/uploads/{sha256},
+// larger content up to MaxMultipartSize as a multipart upload (D46), which
+// returns once humd has verified it.
 //
-// r is read from offset 0 once to hash and once more for each PUT attempt;
-// the content is never held in memory, so a 100 MB file costs a copy
-// buffer. path only matters to uploads:check (write permission on it).
-// Content over MaxUploadSize is refused before anything is sent: larger
-// files need the multipart uploads of #85.
+// r is read from offset 0 once to hash and once more for each send; the
+// content is never held in memory, so a 2 GiB file costs a few copy
+// buffers. A multipart upload reads its parts with section readers, several
+// at once (Client.UploadConcurrency). path matters to uploads:check and
+// uploads:start (write permission on it). Content over MaxMultipartSize is
+// refused before anything is sent.
 func (c *Client) UploadFile(ctx context.Context, draftID, path string, r io.ReaderAt, size int64) (*FileUpload, error) {
 	if size < 0 {
 		return nil, &Error{Code: apierr.InvalidArgument, Local: true, Message: fmt.Sprintf("bad content size %d", size)}
 	}
-	if size > MaxUploadSize {
+	if size > MaxMultipartSize {
 		return nil, TooLargeForUpload(path, size)
 	}
 	blob, n, err := HashContent(io.NewSectionReader(r, 0, size))
@@ -110,14 +117,19 @@ func (c *Client) UploadFile(ctx context.Context, draftID, path string, r io.Read
 		out.Skipped = true
 		return out, nil
 	}
-	if err := c.sendFile(ctx, draftID, out, r); err != nil {
+	if err := c.sendFile(ctx, draftID, path, out, r); err != nil {
 		return nil, err
 	}
 	return out, nil
 }
 
-// sendFile PUTs the content up describes and records the answer in up.
-func (c *Client) sendFile(ctx context.Context, draftID string, up *FileUpload, r io.ReaderAt) error {
+// sendFile sends the content up describes, by PUT or as a multipart
+// upload, and records the answer in up.
+func (c *Client) sendFile(ctx context.Context, draftID, path string, up *FileUpload, r io.ReaderAt) error {
+	if up.Size > MaxUploadSize {
+		up.Multipart = true
+		return c.uploadMultipart(ctx, draftID, path, r, up)
+	}
 	res, err := c.putContent(ctx, draftID, up.SHA256, r, up.Size)
 	if err != nil {
 		return err
@@ -142,20 +154,46 @@ func (c *Client) sendFile(ctx context.Context, draftID string, up *FileUpload, r
 // are posted once more. The second post carries a key derived from the
 // first: the first key's BLOB_MISSING is a stored idempotent result (D21)
 // and would only be replayed, and deriving it keeps a rerun of the same
-// command with the same --idempotency-key idempotent.
+// command with the same --idempotency-key idempotent. When the
+// BLOB_MISSING says the content is in a multipart upload of the draft
+// being read back (state received, D46), the client waits for that upload
+// instead of sending the content again.
 func (c *Client) WriteChangesAfterUpload(ctx context.Context, draftID string, req ChangesRequest, idemKey string, up *FileUpload, r io.ReaderAt) (*RevisionResult, error) {
 	key := c.idemKey(idemKey)
 	res, err := c.WriteChanges(ctx, draftID, req, key)
 	if err == nil || up == nil || !up.Skipped || !blobMissingFor(err, up.SHA256) {
 		return res, err
 	}
+	if id, state := pendingUpload(err, up.SHA256); id != "" && state == "received" {
+		// A multipart upload of this content is joined and being read
+		// back (D46): wait for it instead of sending the content again.
+		c.logf("hum: changes: %s is still being verified in upload %s; waiting for it", up.SHA256, id)
+		m := &multipart{c: c, draftID: draftID, path: changePath(req, up.SHA256), r: r, up: up}
+		st, werr := m.waitVerified(ctx, &Upload{UploadID: id, SHA256: up.SHA256, Size: up.Size, State: state})
+		if werr == nil {
+			up.Upload = st
+			return c.WriteChanges(ctx, draftID, req, RetryKey(key))
+		}
+		c.logf("hum: upload %s: %v; uploading the content again", id, werr)
+	}
 	c.logf("hum: changes: BLOB_MISSING for %s although uploads:check said draft %s has it; uploading it", up.SHA256, draftID)
-	if err := c.sendFile(ctx, draftID, up, r); err != nil {
+	if err := c.sendFile(ctx, draftID, changePath(req, up.SHA256), up, r); err != nil {
 		return nil, err
 	}
 	up.Skipped, up.Reuploaded = false, true
 	res, err = c.WriteChanges(ctx, draftID, req, RetryKey(key))
 	return res, noteReuploaded(err, up.SHA256)
+}
+
+// changePath is the path of the change in req that names blob, which
+// uploads:start checks write permission on.
+func changePath(req ChangesRequest, blob string) string {
+	for _, ch := range req.Changes {
+		if ch.NewBlob == blob {
+			return ch.Path
+		}
+	}
+	return ""
 }
 
 // noteReuploaded marks a BLOB_MISSING that came back for blob even after
@@ -191,6 +229,31 @@ func blobMissingFor(err error, blob string) bool {
 	return false
 }
 
+// pendingUpload returns the unverified multipart upload a BLOB_MISSING
+// names for blob (MissingContent.upload_id and state), if any.
+func pendingUpload(err error, blob string) (id, state string) {
+	ce, ok := AsError(err)
+	if !ok || ce.Local || ce.Code != apierr.BlobMissing {
+		return "", ""
+	}
+	var det struct {
+		Missing []struct {
+			SHA256   string `json:"sha256"`
+			UploadID string `json:"upload_id"`
+			State    string `json:"state"`
+		} `json:"missing"`
+	}
+	if json.Unmarshal(ce.Details, &det) != nil {
+		return "", ""
+	}
+	for _, m := range det.Missing {
+		if m.SHA256 == blob && m.UploadID != "" {
+			return m.UploadID, m.State
+		}
+	}
+	return "", ""
+}
+
 // RetryKey derives the Idempotency-Key of a request sent again after the
 // first one under key got a stored answer that no longer holds (see
 // WriteChangesAfterUpload). The same key always gives the same result,
@@ -201,12 +264,11 @@ func RetryKey(key string) string {
 }
 
 // TooLargeForUpload is the local TOO_LARGE error for content of size bytes
-// at path, over what one upload may carry.
+// at path, over what one file may be (MaxMultipartSize).
 func TooLargeForUpload(path string, size int64) *Error {
-	details, _ := json.Marshal(map[string]int64{"limit": MaxUploadSize, "actual": size})
+	details, _ := json.Marshal(map[string]int64{"limit": MaxMultipartSize, "actual": size})
 	return &Error{Code: apierr.TooLarge, Local: true, Details: details,
-		Message: fmt.Sprintf("%s is %d bytes; one upload is at most 100 MB (%d bytes): larger files need multipart uploads, not built yet (#85)",
-			path, size, MaxUploadSize)}
+		Message: fmt.Sprintf("%s is %d bytes; one file is at most 2 GiB (%d bytes)", path, size, MaxMultipartSize)}
 }
 
 // putContent sends PUT /drafts/{id}/uploads/{sha256} with the body read

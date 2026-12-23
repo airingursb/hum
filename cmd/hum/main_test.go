@@ -345,7 +345,7 @@ func TestWriteTooLarge(t *testing.T) {
 	}
 	f.Close()
 	r := run(t, nil, env{"HUM_SERVER": "http://127.0.0.1:1", "HUM_DRAFT": "d_x"}, "", "write", "/hum/big.bin", "--from", big)
-	if r.code != apierr.ExitUsage || r.errCode(t) != "TOO_LARGE" || !strings.Contains(r.stdout, "#85") {
+	if r.code != apierr.ExitUsage || r.errCode(t) != "TOO_LARGE" || !strings.Contains(r.stdout, "2 GiB") {
 		t.Fatalf("exit %d: %s", r.code, r.stdout)
 	}
 }

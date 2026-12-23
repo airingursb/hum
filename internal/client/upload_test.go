@@ -152,11 +152,11 @@ func (noRead) ReadAt([]byte, int64) (int, error) { return 0, errors.New("must no
 
 func TestUploadFileTooLarge(t *testing.T) {
 	srv, c, id := uploadEnv(t)
-	_, err := c.UploadFile(context.Background(), id, "/hum/huge.bin", noRead{}, client.MaxUploadSize+1)
+	_, err := c.UploadFile(context.Background(), id, "/hum/huge.bin", noRead{}, client.MaxMultipartSize+1)
 	ce, ok := client.AsError(err)
-	if !ok || ce.Code != apierr.TooLarge || !ce.Local || !strings.Contains(ce.Message, "#85") ||
-		!strings.Contains(string(ce.Details), `"limit":104857600`) {
-		t.Fatalf("want local TOO_LARGE naming #85, got %v (%s)", err, ce.Details)
+	if !ok || ce.Code != apierr.TooLarge || !ce.Local || !strings.Contains(ce.Message, "2 GiB") ||
+		!strings.Contains(string(ce.Details), `"limit":2147483648`) {
+		t.Fatalf("want local TOO_LARGE naming 2 GiB, got %v (%s)", err, ce.Details)
 	}
 	if n := len(srv.Requests()); n != 1 {
 		t.Fatalf("sent %d requests after opening the draft", n-1)
