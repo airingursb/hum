@@ -25,7 +25,10 @@
 | 按行区间读 | 同上两个接口，每个路径可以带 `lines: "10-40"`（可以给多段，逗号隔开）（`hum cat 路径 --lines 10-40`） | 见下面"按行区间读" | 做 |
 | 列目录 | `GET /tree?ref=&path=&depth=&cursor=&limit=`（`hum ls`） | 文件查 `path_versions`、子目录查 `dir_versions`，两组合起来按名字的 UTF-8 字节序排（6.10 Q2、Q3）。返回名字、类型（`file` / `dir` / `symlink` / `gitlink` 外部子模块）、内容哈希、大小、权限位。`depth` 大于 1 时逐层往下展开（最多 8 层）；一页默认 100 项、最多 1000 项（初值，见 docs/DECISIONS.md 的 D26），超出给翻页游标，游标里固定了版本。单个目录的设计上限是 1 万项 | 做 |
 | 按版本读 | 上面每个接口都收 `ref` | 先把写法解析成（线, 版本号）；草稿解析成"草稿视图"（6.10 草稿那两行） | 做（main、main@N、legacy、draft、git:） |
-| 按绿线读 | `ref=main-green` | 查 `pointers` 一行，换成 main@N 再读 | 以后 |
+| 按绿线读 | `ref=main-green/<仓>`，或带路径时 `ref=main-green` | 取 `pointers` 中这个仓（只写 `main-green` 时取路径所在的仓）的 `main-green` 的 `seq`，按对应的 `main@N` 读取。尚无该行时返回 404 `NOT_FOUND`，不改读主线头。路径跨仓、或 `main-green/<仓>` 配了别的仓的路径，回 400 `INVALID_ARGUMENT` | v0.2（[D44](../DECISIONS.md#d44-绿线与验证证据v02)） |
+| 查绿线和推进依据 | `GET /pointers?repo=` | 每个仓一条 `main-green`，首次推进后才列出。可查目标版本和本次所用的证据编号。`repo` 只看一个仓（仓名）；钥匙读不到任何路径的仓不列，按名字查回 404 `NOT_FOUND`，和仓不存在一样 | v0.2 |
+| 查草稿证据 | `GET /drafts/{draft_id}/attestations` | 能读草稿就能查。默认只列当前修订，`rev` 指定修订，`all=true` 列全部修订并忽略 `rev`。按时间从新到旧排列，旧修订或已关闭草稿的记录标为 `current: false` | v0.2 |
+| 查主线证据 | `GET /attestations?version=main@N` | 可用 `check` 限定检查名。只列钥匙能读全 `watch` 中各项的记录，按时间从新到旧排列。`current` 始终为 `true`，能否推进绿线另按 7.10 判断 | v0.2 |
 | 一个文件或目录的历史 | `GET /history?path=&ref=&expand=&limit=&cursor=`（`hum log`） | 文件：`cf_path_hist` 索引倒序（6.10 Q4）；目录：先用 `paths` 的前缀索引找出目录下所有路径，再查 `changeset_files`，按版本号倒序合并。每条带来源：人、会话、模型、工单（变更集挂了会话号和工单号，会话记录和工单描述就是"为什么这么改"，不另造字段）。跨过导入快照那一版时自动接上旧历史线 `legacy/<仓>` | 做（单个文件、`main` 接 `legacy`） |
 | 一个变更集 | `GET /changesets/{seq}?ref=main`（`ref` 默认 `main`） | 主键查 `changesets` 和 `changeset_files`；钥匙读不了的文件不列出。线名里有斜杠（`legacy/hum`），所以放在查询参数里，不放进路径（见 docs/DECISIONS.md 的 D16） | 做 |
 | 两个版本之间的差异 | `GET /diff?from=&to=&prefix=&format=` | 取 (from, to] 之间、路径在前缀下的 `changeset_files`，每个路径只留"最早的改前内容"和"最后的改后内容"；只给哈希，内容按需再取；`format=unified` 时文本文件另给一段统一格式的逐行差异。草稿对它基线的差异用 `GET /drafts/{id}/diff`，直接读 `draft_files` | 做 |
@@ -111,12 +114,12 @@
 | 场景 | 返回什么 | 服务端怎么判 |
 |---|---|---|
 | 读一个文件的某个旧版本（`hum cat 路径 --ref main@N`） | 410 `VERSION_PRUNED`。`details` 带：路径、要的版本、被回收的那一段（`from` 到 `to`，`to` 不含）、这一段有过几次改动、这个路径最早还能读的版本 `oldest_kept`、用的是哪条策略 | 按 6.10 Q1 查区间表没查到行；再按（线, 路径）查 `pruned_ranges` 里 `from_seq <= N < to_seq` 的那一行，查到就是被回收，查不到才是 404 `NOT_FOUND`。两次都是主键点查 |
-| 批量读里有几个被回收 | 整个请求照样 200；那几个路径单独标 `"error": "VERSION_PRUNED"` 和上面的 `details`（放在 `pruned` 字段，`exists` 仍是 true），别的照常返回 | 同上，批量查 |
+| 批量读里有几个被回收 | 整个请求照样 200；那几个路径单独标 `"error": "VERSION_PRUNED"` 和上面的 `details`（放在 `pruned` 字段，`exists` 仍是 true），别的照常返回 | 同上，批量查；`details` 里的仓、策略集、`oldest_kept` 一次请求只各查一次，不按文件逐个查 |
 | 列某个旧版本的目录（`hum ls --ref main@N`） | 这类文件照样列出来（那时它确实在），标 `"pruned": true`，不给内容哈希和大小 | 6.10 Q3 之外，再按（线, 目录）查 `pruned_ranges` 的 `pr_dir` 索引，把 `from_seq <= N < to_seq` 的补进去 |
 | 看一个文件的历史（`hum log 路径`） | 默认把连续被回收的几次并成一条：`{"kind":"pruned","pruned":{"from":"main@a","to":"main@b","changes":K,"first_at":…,"last_at":…}}`；加 `--expand`（接口 `expand=true`）逐条列出这几次改动是谁、什么时候改的（变更记录都在），只是不给内容 | 历史照旧从 `changeset_files` 读（6.10 Q4），落在 `pruned_ranges` 里的那几条合并 |
 | 两个版本之间的差异（`GET /diff`） | 文件清单照常给（哈希都在）；要逐行 diff 而某一头的内容被回收了，这个文件标 `"pruned": true`、不给逐行差异，别的照常 | — |
-| 开着的草稿的视图 | 正常不会碰到：开着的草稿当前的基线版本上的那一版不回收（6.13 回收第 2 步）。和回收作业同时新开的显式旧基线草稿（`base=main@N`）可能碰到：读这个路径、往这个路径写，回 410 `VERSION_PRUNED`，`next` 是 `hum sync <草稿>`；copy 的源版本已回收也回 410，不回 404 | 区间表三态：有行 / 在 `pruned_ranges` 里 / 都没有 |
-| 已关闭草稿的旧修订（`draft/d_…@rN`）、草稿 diff | 修订里的内容被回收了（已合入的草稿、过了 30 天恢复窗口的草稿不再算引用，6.13 回收第 4 步）：单读回 410 `VERSION_PRUNED`，`details` 只有 `path`、`version`（没有对应的回收段，不给 `pruned`、`oldest_kept`），`next` 是 `hum draft show <草稿>`、`hum log <路径>`；草稿 diff 那一头标 `"pruned": true`，不给逐行差异（D42） | `blobs.reclaimed_at` 不为空，不去读对象 |
+| 开着的草稿的视图 | 正常不会碰到：开着的草稿当前的基线版本上的那一版不回收（6.13 回收第 2 步）。和回收作业同时新开的显式旧基线草稿（`base=main@N`）可能碰到：读这个路径、往这个路径写，回 410 `VERSION_PRUNED`，`next` 是 `hum sync <草稿>`；copy 的源版本已回收也回 410，不回 404；`hum sync <草稿> --to main@N` 而草稿改过的路径在 N 上已回收，回 400 `INVALID_ARGUMENT`（rebase 接口的错误码里没有 `VERSION_PRUNED`），换成 `main` 或更新的版本 | 区间表三态：有行 / 在 `pruned_ranges` 里 / 都没有 |
+| 已关闭草稿的旧修订（`draft/d_…@rN`）、草稿 diff | 修订里的内容被回收了（已合入的草稿、过了 30 天恢复窗口的草稿不再算引用，6.13 回收第 4 步）：单读回 410 `VERSION_PRUNED`，`details` 只有 `path`、`version`（没有对应的回收段，不给 `pruned`、`oldest_kept`），`next` 是 `hum draft show <草稿>`、`hum log <路径>`；草稿 diff 那一头标 `"pruned": true`，不给逐行差异（D42） | `blobs.reclaimed_at` 不为空，不去读对象。读元数据时还是空的、读对象时对象已经删了（回收作业在这之间提交）：重查这一行（`sha256`、`level`）的 `reclaimed_at`，已填就按这一行回 410；还没填（回收的事务还没提交）回可重试的 503，重试时就是 410 |
 | 按内容哈希核对的客户端缓存 | 本机缓存里已有的旧内容照样能用，hum 不追着删（这和彻底删除不同，见 13.11） | — |
 
 为什么用 410 而不是 404：404 的意思是"这里没有"，agent 会以为路径写错了、去别处找；410 的意思是"有过、但没了"，下一步命令直接告诉它去读最早还在的那一版：
@@ -142,4 +145,4 @@ HTTP/1.1 410 Gone
 
 和彻底删除的区别：彻底删除回 410 `PURGED`（预留码；管理员删的、带删除记录编号）；保留策略回收回 410 `VERSION_PRUNED`（规则自动回收的、带最早还在的版本）。同一份内容两样都碰上时报 `PURGED`。两种都不建议重试。
 
-想先知道一个路径会不会被回收、保留多久：`GET /retention?path=…&ref=…`（`hum retention show 路径`），返回它匹配的策略、最早还能读的版本、被回收过几段（第九节）。`oldest_kept` 在这里和 410 的 `details` 里是同一个值：这个路径在主线区间表里最早那一行的版本。没匹配任何策略时返回 `{"keep": "all"}`；钥匙读不了这个路径时回 404，不泄露这个路径存不存在。
+想先知道一个路径会不会被回收、保留多久：`GET /retention?path=…&ref=…`（`hum retention show 路径`），返回它匹配的策略、最早还能读的版本、被回收过几段（第九节）。`oldest_kept` 在这里和 410 的 `details` 里是同一个值：这个路径在主线区间表里最早那一行的版本。没匹配任何策略时返回 `{"keep": "all"}`；钥匙读不了这个路径时回 404，不泄露这个路径存不存在；路径在隐藏的档上时回得和没写过的路径一模一样，匹配的规则照样带上，不带 `oldest_kept`、回收计数（D48）。

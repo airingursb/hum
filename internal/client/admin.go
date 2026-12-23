@@ -44,6 +44,9 @@ type IssueKeyRequest struct {
 	AgentModel   string            `json:"agent_model,omitempty"`
 	Ticket       string            `json:"ticket,omitempty"`
 	Labels       map[string]string `json:"labels,omitempty"`
+	// MaxLevel is a level id (GET /levels; LevelList.Lookup turns a name
+	// into one). nil = the server default, min(caller's, key_default).
+	MaxLevel *int `json:"max_level,omitempty"`
 }
 
 // KeyIssued is the body of a 201 from POST /keys. Secret is shown only here.

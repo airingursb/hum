@@ -66,6 +66,7 @@ HUM_PG_DSN=<新空库> HUM_FS_DIR=... humbackup restore --migrate              #
 | `policy_sets`、`policy_rules`、`policy_head` | 由 `.hum/policy.yaml` 编译来的保密级别规则和它们的版本号（0004）；`policy_head` 和规则在同一个快照里，恢复后各实例按它重载规则 |
 | `levels_used` | 写过的级别编号（0004）；humd 启动时拿它核对级别配置 |
 | `reclassify_jobs` | 级别变更后的补存作业和游标（0004）；不导的话恢复后补存不会接着做，老版本一直停在旧级别 |
+| `pointers`、`attestations` | 绿线和验证证据（0005，16.3 点名要导）；绿线指的版本不回收，恢复后要还在；证据是「在什么内容上跑过什么检查」的记录，只追加，量小，整表导 |
 
 **不导**的：
 
