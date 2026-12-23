@@ -26,7 +26,20 @@ type Reader interface {
 	//   "draft/d_...@r3"    -> fixed draft revision
 	//   "git:<sha>"         -> via git_map (at least 7 hex chars, must be unique)
 	// "main-green", tags and release lines are rejected in v0.1 with
-	// INVALID_ARGUMENT (DECISIONS D3).
+	// INVALID_ARGUMENT (DECISIONS D3). From the green line (v0.2, D44),
+	// one per repo:
+	//   "main-green/<repo>" -> main@N of that repo's pointers row (moves);
+	//                          NOT_FOUND {kind: pointer, id: main-green/<repo>}
+	//                          before its first move, never a fallback to main
+	// Plain "main-green" names no repo, so here it is INVALID_ARGUMENT
+	// {field: version}. The calls that carry a path (ReadFiles, ListTree,
+	// History, Diff with a prefix, OpenDraft) accept it and resolve it as
+	// "main-green/<repo>" for the repo the path lies in; paths in more than
+	// one repo are INVALID_ARGUMENT. Those calls given "main-green/<repo>"
+	// with a path outside that repo are INVALID_ARGUMENT too: a repo's green
+	// line only vouches for, and only protects from retention, that repo's
+	// paths. Tags and release lines stay
+	// INVALID_ARGUMENT.
 	ResolveVersion(ctx context.Context, c Caller, spec string) (ResolvedVersion, error)
 
 	// Refs lists lines with their head (GET /refs). v0.1: main and legacy/*.

@@ -33,6 +33,14 @@ const (
 	// EventReclassifyDone is written when a backfill job after a level
 	// change finishes (13.4, v0.2).
 	EventReclassifyDone EventType = "reclassify.done"
+
+	// EventAttestationAdded is written with every new attestations row
+	// (14.6, v0.2, D44); data AttestationAddedData.
+	EventAttestationAdded EventType = "attestation.added"
+	// EventRefGreenAdvanced is written when the green-advance job moves
+	// main-green (7.10, 14.7, v0.2, D44); data RefGreenAdvancedData. 6.7 and
+	// 7.10 called it pointer.moved; the 15.2 name is used.
+	EventRefGreenAdvanced EventType = "ref.green_advanced"
 )
 
 // EventActor is the "actor" object of every event, taken from the key.

@@ -22,6 +22,18 @@ curl http://localhost:8080/readyz       # {"status":"ok",...,"pg":"ok","object_s
 
 `--wait` 会等三个容器的健康检查都通过才返回。humd 启动时自己建表、自己在对象存储里建桶。
 
+默认端口只绑定 `127.0.0.1`，humd 和 S3 分别映射为 `127.0.0.1:8080:8080`、`127.0.0.1:8333:8333`。本机的反向代理可以直接连这些端口。需要让其它机器直连时，在 `deploy/.env` 中设置：
+
+```dotenv
+HUM_BIND=0.0.0.0
+HUM_PUBLIC_URL=https://hum.example.com
+HUM_S3_PUBLIC_ENDPOINT=https://objects.example.com
+```
+
+`HUM_BIND=0.0.0.0` 会把两个端口都绑定到所有 IPv4 网卡；两个公开地址应指向客户端能访问的入口，对外使用时给 humd 和 S3 配 HTTPS 反向代理。
+
+humd 的 `stop_grace_period` 设为 `30s`，覆盖 `HUM_SHUTDOWN_TIMEOUT` 默认的 `20s`，避免 compose 默认等 `10s` 就发 SIGKILL。
+
 ## 第一把钥匙和第一个仓
 
 ```sh
@@ -46,6 +58,8 @@ hum cat /demo/hello.txt
 
 都在 `deploy/.env`（compose 自动读），没写的用开发默认值：
 
+`HUM_PG_PASSWORD`、`HUM_S3_SECRET_KEY` 各自运行一次 `openssl rand -hex 24` 生成。密码会直接插入 PostgreSQL DSN 和 SeaweedFS JSON 配置；hex 只含 `0-9`、`a-f`，无需额外转义或 URL 编码，也避免 base64 的 `/`、`+`、`=` 在 DSN 中造成解析问题。`HUM_MASTER_KEY` 需要 32 字节，仍用 `openssl rand -hex 32`。
+
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `HUM_PG_PASSWORD` | `hum-dev-password` | PostgreSQL 密码 |
@@ -55,6 +69,7 @@ hum cat /demo/hello.txt
 | `HUM_WEBHOOK_ALLOW_INTERNAL` | 空 | `true` 时 webhook 可以发到本机、内网、云上元数据这类内部地址；默认拒绝。和上一个分开配：本机试 http 不等于放开内网 |
 | `HUM_PUBLIC_URL` | `http://localhost:8080` | 外面怎么访问 humd |
 | `HUM_S3_PUBLIC_ENDPOINT` | `http://localhost:8333` | 大文件的下载链接指向这里，要让客户端能连到 |
+| `HUM_BIND` | `127.0.0.1` | 两个映射端口的宿主机绑定地址；设 `0.0.0.0` 对所有 IPv4 网卡开放 |
 | `HUM_PORT` / `HUM_S3_PORT` | `8080` / `8333` | 映射到本机的端口 |
 | `HUM_RECLASSIFY` | `on` | 改了 `.hum/policy.yaml` 以后，把目录下的历史和草稿内容拷到新级别的后台作业。`off` 时这台实例不跑；读取照样按新级别判 |
 | `HUM_RECLASSIFY_INTERVAL` | `30s` | 没有作业时多久查一次 |
@@ -71,6 +86,23 @@ humd 的全部配置见 `cmd/humd/config.go` 开头。
 
 GitHub Actions 的 `compose smoke` 每次改到相关代码都跑它。
 
+默认绑定 `127.0.0.1` 时，脚本通过 `localhost` 访问映射端口，CI 无需改地址。没有 Docker 的机器只能做静态检查，compose 实际跑通要看 compose-smoke CI。
+
+## 升级
+
+从只拒 https 带查询串、片段的旧版本升上来：旧版本会放过 `ssh://…?token=…`、`git@host:x.git?token=…`、`ssh://…#…` 这类地址（#155），已经存进 `repos.export_remote` 的不会自动清掉，`GET /repos` 照样回显。升级后查一遍，有就改掉（令牌已经外露的话顺手作废）：
+
+```sql
+SELECT repo_id, name, export_remote FROM repos WHERE export_remote ~ '[?#]';
+-- 去掉 ? 或 # 及之后的部分；或者直接置空，之后重新登记
+UPDATE repos SET export_remote = regexp_replace(export_remote, '[?#].*$', '')
+WHERE export_remote ~ '[?#]';
+```
+
 ## 备份
 
 只要备份两个卷：`pgdata` 和 `s3data`。humd 本身不存东西，删了重建就行。
+
+## 保留策略回收
+
+v0.2 的回收作业会删掉保留规则之外的旧版本，默认关。打开前、以及规则配错后怎么恢复，见 [retention.md](./retention.md)：对象存储旧版本的生命周期规则、恢复区间行的 SQL、打开前的检查清单。
