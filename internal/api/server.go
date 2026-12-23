@@ -178,8 +178,11 @@ type route struct {
 // writeOp is a parsed write: run calls core, wire maps its result to JSON.
 type writeOp struct {
 	status int
-	run    func(ctx context.Context, idem *core.Idempotency) (any, error)
-	wire   func(result any) (any, error)
+	// statusOf, when set, picks the success status from core's result
+	// instead of status (uploads:start answers 200 or 201).
+	statusOf func(result any) int
+	run      func(ctx context.Context, idem *core.Idempotency) (any, error)
+	wire     func(result any) (any, error)
 	// secret is set on creates whose reply carries a secret shown once
 	// (D40): the idempotency record keeps the reply without it.
 	secret *secretReply
@@ -245,13 +248,14 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/drafts/{draft_id}/conflicts", ops: R, read: (*reqCtx).draftConflicts},
 		{method: "POST", path: "/drafts/{draft_id}/uploads:check", ops: W, read: (*reqCtx).checkUploads, body: true},
 		{method: "PUT", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, read: (*reqCtx).uploadContent, cost: costUpload},
-		// Multipart uploads (#85 contract, D46): placeholders that answer 503
-		// until the access layer lands.
-		{method: "POST", path: "/drafts/{draft_id}/uploads:start", ops: W, write: (*reqCtx).multipartWriteOff},
-		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/sign", ops: W, read: (*reqCtx).multipartOff, body: true},
-		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/complete", ops: W, write: (*reqCtx).multipartWriteOff},
-		{method: "GET", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, read: (*reqCtx).multipartOff},
-		{method: "DELETE", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, write: (*reqCtx).multipartWriteOff},
+		// Multipart uploads (#85, D46; multipart.go). start charges the
+		// declared size, sign one write so a paused session cannot keep
+		// sending bytes; complete and DELETE are writes, GET a read.
+		{method: "POST", path: "/drafts/{draft_id}/uploads:start", ops: W, write: (*reqCtx).startUpload, cost: costStartUpload, costBody: true},
+		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/sign", ops: W, read: (*reqCtx).signUploadParts, body: true, cost: costWrite},
+		{method: "POST", path: "/drafts/{draft_id}/uploads/{upload}/complete", ops: W, write: (*reqCtx).completeUpload},
+		{method: "GET", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, read: (*reqCtx).getUpload},
+		{method: "DELETE", path: "/drafts/{draft_id}/uploads/{upload}", ops: W, write: (*reqCtx).abortUpload},
 		{method: "POST", path: "/drafts/{draft_id}/changes", ops: W, write: (*reqCtx).writeChanges},
 		{method: "POST", path: "/drafts/{draft_id}/scope", ops: W, write: (*reqCtx).changeDraftScope},
 		{method: "POST", path: "/drafts/{draft_id}/rebase", ops: W, write: (*reqCtx).rebaseDraft},

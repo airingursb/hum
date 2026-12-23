@@ -234,14 +234,23 @@ type wireRevMismatchDet struct {
 	Current  int    `json:"current"`
 }
 
+// wireUploadProbe is a BLOB_MISSING entry (openapi MissingContent).
+// UploadID and State are set when the draft has a multipart upload of the
+// content that is not verified yet (D46).
 type wireUploadProbe struct {
-	Path   string `json:"path"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
+	Path     string `json:"path"`
+	SHA256   string `json:"sha256"`
+	Size     int64  `json:"size"`
+	UploadID string `json:"upload_id,omitempty"`
+	State    string `json:"state,omitempty"`
 }
 
+// wireBlobMissingDet is BlobMissingDetails: missing content of a write, or
+// the parts a multipart complete lacks (upload_id, missing_parts).
 type wireBlobMissingDet struct {
-	Missing []wireUploadProbe `json:"missing"`
+	Missing      []wireUploadProbe `json:"missing"`
+	UploadID     string            `json:"upload_id,omitempty"`
+	MissingParts []int             `json:"missing_parts,omitempty"`
 }
 
 type wireHashMismatchDet struct {
@@ -421,11 +430,17 @@ func renderDetails(d any) any {
 	case *core.RevMismatchDetails:
 		return wireRevMismatchDet{DraftID: v.DraftID, Expected: v.Expected, Current: v.Current}
 	case *core.BlobMissingDetails:
-		w := wireBlobMissingDet{Missing: make([]wireUploadProbe, 0, len(v.Missing))}
+		w := wireBlobMissingDet{Missing: make([]wireUploadProbe, 0, len(v.Missing)), UploadID: v.UploadID, MissingParts: v.MissingParts}
 		for _, m := range v.Missing {
-			w.Missing = append(w.Missing, wireUploadProbe{Path: m.Path, SHA256: hashStr(m.SHA256), Size: m.Size})
+			p := wireUploadProbe{Path: m.Path, SHA256: hashStr(m.SHA256), Size: m.Size}
+			if st := missingState(m.State); st != "" && m.UploadID != "" {
+				p.UploadID, p.State = m.UploadID, st
+			}
+			w.Missing = append(w.Missing, p)
 		}
 		return w
+	case *core.UploadStateDetails:
+		return toUploadStateDet(*v)
 	case *core.HashMismatchDetails:
 		return wireHashMismatchDet{Expected: hashStr(v.Declared), Actual: hashStr(v.Actual), Size: v.Size}
 	case *core.ScopeDetails:

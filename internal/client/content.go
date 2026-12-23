@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,19 +13,33 @@ import (
 	"github.com/airingursb/hum/internal/apierr"
 )
 
-// Upload is the body of PUT /drafts/{id}/uploads/{sha256} (schema Upload).
+// Upload is one upload of a draft (schema Upload): the answer of
+// PUT /drafts/{id}/uploads/{sha256} and of the multipart calls.
 type Upload struct {
 	UploadID string `json:"upload_id"`
 	SHA256   string `json:"sha256"`
 	Size     int64  `json:"size"`
 	IsText   bool   `json:"is_text"`
-	State    string `json:"state"`
+	// State is receiving, received, verified, attached or void.
+	State string `json:"state"`
+
+	// Multipart uploads only (D46): the part plan, the deadline to
+	// complete, when humd verified the content, and why it is void.
+	PartSize   int64  `json:"part_size,omitempty"`
+	PartCount  int    `json:"part_count,omitempty"`
+	ExpiresAt  string `json:"expires_at,omitempty"`
+	VerifiedAt string `json:"verified_at,omitempty"`
+	VoidReason string `json:"void_reason,omitempty"`
+	// Error is the 9.7 error object (HASH_MISMATCH) of a read-back that
+	// found other content than declared.
+	Error json.RawMessage `json:"error,omitempty"`
 
 	Raw []byte `json:"-"`
 }
 
-// MaxUploadSize is the largest content one upload may carry in v0.1
-// (openapi uploadContent: Content-Length <= 100 MB, no multipart).
+// MaxUploadSize is the largest content one PUT may carry (openapi
+// uploadContent: Content-Length <= 100 MB). UploadFile sends larger
+// content, up to MaxMultipartSize, as a multipart upload.
 const MaxUploadSize = 100 << 20
 
 // BlobOf returns the content hash of data as the API writes it,

@@ -145,6 +145,16 @@ type Server struct {
 	// blobRule is which content counts as available to a draft.
 	blobRule BlobRule
 
+	// Multipart uploads (multipart.go).
+	mp        map[string]*mpUpload
+	mpOrder   []string
+	mpNext    int
+	mpOpts    MultipartOptions
+	mpLose    []int
+	mpCorrupt int
+	mpDir     string // staged parts, removed by Close
+	mpKey     []byte // signs part URLs
+
 	// MaxLevel is the caller key's max_level (v0.2); default 1 (internal).
 	// Paths above it are 403 PATH_FORBIDDEN with need_level, or on the
 	// concealed level 2 answered as missing (levels.go).
@@ -275,6 +285,11 @@ func diffViews(from, to map[string]string, prefix string) []map[string]any {
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.EscapedPath(), "/api/v1")
+	if strings.HasPrefix(path, "/_parts/") && !strings.HasPrefix(r.URL.EscapedPath(), "/api/v1") {
+		// A part sent to a signed URL: streamed to disk, no access key.
+		s.servePart(w, r, path)
+		return
+	}
 	body, _ := io.ReadAll(r.Body)
 
 	s.mu.Lock()
@@ -305,7 +320,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 
 	// Read-only POSTs take no Idempotency-Key (9.6).
 	write := (r.Method == http.MethodPost && path != "/files:batchGet" && path != "/audit:verify" &&
-		!strings.HasSuffix(path, "/uploads:check")) ||
+		!strings.HasSuffix(path, "/uploads:check") && !(strings.Contains(path, "/uploads/") && strings.HasSuffix(path, "/sign"))) ||
 		r.Method == http.MethodDelete
 	var idemID string
 	if write {
@@ -439,6 +454,10 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 			s.checkUploads(w, d, body)
 		case r.Method == "PUT" && strings.HasPrefix(action, "uploads/"):
 			s.upload(w, r, d, strings.TrimPrefix(action, "uploads/"), body)
+		case r.Method == "POST" && action == "uploads:start":
+			s.startUpload(w, d, body)
+		case strings.HasPrefix(action, "uploads/u_"):
+			s.uploadRoute(w, r, d, strings.TrimPrefix(action, "uploads/"), body)
 		case r.Method == "POST" && action == "changes":
 			s.changes(w, d, body)
 		case r.Method == "POST" && action == "merge":

@@ -344,19 +344,19 @@ func TestWhoamiAndAbandon(t *testing.T) {
 }
 
 func TestWriteTooLarge(t *testing.T) {
-	// A sparse file one byte over the upload limit: refused before it is
+	// A sparse file one byte over the 2 GiB limit: refused before it is
 	// read or anything is sent.
 	big := filepath.Join(t.TempDir(), "big.bin")
 	f, err := os.Create(big)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Truncate(client.MaxUploadSize + 1); err != nil {
+	if err := f.Truncate(client.MaxMultipartSize + 1); err != nil {
 		t.Fatal(err)
 	}
 	f.Close()
 	r := run(t, nil, env{"HUM_SERVER": "http://127.0.0.1:1", "HUM_DRAFT": "d_x"}, "", "write", "/hum/big.bin", "--from", big)
-	if r.code != apierr.ExitUsage || r.errCode(t) != "TOO_LARGE" || !strings.Contains(r.stdout, "#85") {
+	if r.code != apierr.ExitUsage || r.errCode(t) != "TOO_LARGE" || !strings.Contains(r.stdout, "2 GiB") {
 		t.Fatalf("exit %d: %s", r.code, r.stdout)
 	}
 }

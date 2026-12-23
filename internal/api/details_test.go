@@ -32,6 +32,14 @@ func TestRenderDetailsMatchesOpenAPI(t *testing.T) {
 		{"RevMismatchDetails", &core.RevMismatchDetails{DraftID: draftID, Expected: 2, Current: 3}, []string{"current", "draft_id", "expected"}},
 		{"BlobMissingDetails", &core.BlobMissingDetails{Missing: []core.UploadProbe{{Path: "/hum/a.bin", SHA256: a, Size: 12}}}, []string{"missing"}},
 		{"BlobMissingDetails", &core.BlobMissingDetails{}, []string{"missing"}},
+		{"BlobMissingDetails", &core.BlobMissingDetails{Missing: []core.UploadProbe{
+			{Path: "/hum/big.bin", SHA256: a, Size: 200 << 20, UploadID: "u_01JFR2K9Q8AB3CD4EF5GH6JK7M", State: core.UploadReceived}}}, []string{"missing"}},
+		{"BlobMissingDetails", &core.BlobMissingDetails{UploadID: "u_01JFR2K9Q8AB3CD4EF5GH6JK7M", MissingParts: []int{2, 7}},
+			[]string{"missing", "missing_parts", "upload_id"}},
+		{"UploadStateDetails", &core.UploadStateDetails{UploadID: "u_01JFR2K9Q8AB3CD4EF5GH6JK7M", State: core.UploadVoid,
+			VoidReason: core.VoidExpired, ExpiresAt: t0}, []string{"expires_at", "state", "upload_id", "void_reason"}},
+		{"UploadStateDetails", &core.UploadStateDetails{UploadID: "u_01JFR2K9Q8AB3CD4EF5GH6JK7M", State: core.UploadAttached},
+			[]string{"state", "upload_id"}},
 		{"ScopeDetails", &core.ScopeDetails{DraftID: draftID, Paths: []string{"/etc/x"}, Scope: []string{"/hum/"}}, []string{"draft_id", "paths", "scope"}},
 		{"ScopeDetails", &core.ScopeDetails{DraftID: draftID}, []string{"draft_id", "paths", "scope"}},
 		{"DraftClosedDetails", &core.DraftClosedDetails{DraftID: draftID, State: core.DraftMerged, MergedSeq: 1300, Unchanged: true},
@@ -88,6 +96,13 @@ func TestRenderDetailsMatchesOpenAPI(t *testing.T) {
 	}
 	if _, ok := c["hunks"]; ok {
 		t.Errorf("no hunks must leave hunks out: %v", c)
+	}
+	got = jsonOf(t, renderDetails(&core.BlobMissingDetails{Missing: []core.UploadProbe{
+		{Path: "/hum/a", SHA256: a, Size: 1, UploadID: "u_01JFR2K9Q8AB3CD4EF5GH6JK7M", State: core.UploadReceiving},
+		{Path: "/hum/b", SHA256: b, Size: 1, UploadID: "u_01JFR2K9Q8AB3CD4EF5GH6JK7N", State: core.UploadVerified}}})).(map[string]any)
+	if ms := got["missing"].([]any); ms[0].(map[string]any)["state"] != "receiving" || ms[0].(map[string]any)["upload_id"] == nil ||
+		ms[1].(map[string]any)["state"] != nil || ms[1].(map[string]any)["upload_id"] != nil {
+		t.Errorf("missing entries: %v", ms)
 	}
 	got = jsonOf(t, renderDetails(&core.DraftClosedDetails{DraftID: draftID, State: core.DraftAbandoned})).(map[string]any)
 	if got["merged_seq"] != nil || got["state"] != "abandoned" || got["unchanged"] != false || got["restore_until"] != nil {

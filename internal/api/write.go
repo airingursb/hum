@@ -171,6 +171,9 @@ func encoder(op writeOp, ec errorContext) func(any, error) (int, []byte, error) 
 			return 0, nil, merr
 		}
 		status := op.status
+		if op.statusOf != nil {
+			status = op.statusOf(result)
+		}
 		if status == 0 {
 			status = http.StatusOK
 		}
