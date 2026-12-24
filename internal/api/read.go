@@ -93,6 +93,10 @@ func (rc *reqCtx) readFile() (int, any, error) {
 		return 0, nil, &core.Error{Code: apierr.Internal, Message: "internal error"}
 	}
 	f := res.Files[0]
+	if f.Purged != nil {
+		// 13.9: GET /files of hard-deleted content is 410 PURGED.
+		return 0, nil, &core.Error{Code: apierr.Purged, Message: f.Path + " at " + f.Purged.Version + " was purged; its content is gone", Details: f.Purged}
+	}
 	if f.Pruned != nil {
 		// 8.6: GET /files turns a pruned item into 410 VERSION_PRUNED.
 		return 0, nil, &core.Error{Code: apierr.VersionPruned, Message: f.Path + " at " + f.Pruned.Version + " was pruned by retention", Details: f.Pruned}

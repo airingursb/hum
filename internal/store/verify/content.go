@@ -125,6 +125,92 @@ func checkContent(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectSt
 	if skipped > 0 {
 		c.res.Note = fmt.Sprintf("%d compressed (zstd) blob(s) not hash-checked: this build has no zstd decoder, only their stored length was checked", skipped)
 	}
+	return checkPurged(ctx, pool, objects, opts, c)
+}
+
+// checkPurged looks, for every purged content (13.9, purges rows; all of
+// them, not a sample: there are few), for an object hum would still name:
+// the blob under every level ever written (levels_used) and every level a
+// blobs row of it has, in both compressions, and its staging uploads. Any
+// such object is purged_object_present: a write that raced the purge left
+// it, or a purge stopped before its object step (purges.state 1). Running
+// the purge again deletes it.
+func checkPurged(ctx context.Context, pool *pgxpool.Pool, objects core.ObjectStore, opts Options, c *checker) error {
+	rows, err := pool.Query(ctx, `SELECT p.sha256, p.state,
+	    ARRAY(SELECT level FROM levels_used UNION SELECT level FROM blobs b WHERE b.sha256 = p.sha256 ORDER BY 1),
+	    ARRAY(SELECT staging_key FROM uploads u WHERE u.sha256 = p.sha256 ORDER BY 1)
+	  FROM purges p ORDER BY p.sha256`)
+	if err != nil {
+		return fmt.Errorf("read purges: %w", err)
+	}
+	type purged struct {
+		sum   []byte
+		state int16
+		keys  []string
+	}
+	var all []purged
+	for rows.Next() {
+		var p purged
+		var levels []int16
+		var staging []string
+		if err := rows.Scan(&p.sum, &p.state, &levels, &staging); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan purge: %w", err)
+		}
+		var sum core.Hash
+		copy(sum[:], p.sum)
+		for _, l := range levels {
+			p.keys = append(p.keys, store.BlobKey(l, sum, false), store.BlobKey(l, sum, true))
+		}
+		p.keys = append(p.keys, staging...)
+		all = append(all, p)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read purges: %w", err)
+	}
+	var mu sync.Mutex
+	var found []Problem
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(opts.Parallel)
+	for _, p := range all {
+		for _, k := range p.keys {
+			g.Go(func() error {
+				ok, err := objects.Exists(gctx, k)
+				if err != nil {
+					if gctx.Err() != nil {
+						return gctx.Err()
+					}
+					mu.Lock()
+					found = append(found, Problem{Kind: ProblemObjectRead, Blob: hashText(p.sum), Detail: k + ": " + err.Error()})
+					mu.Unlock()
+					return nil
+				}
+				if ok {
+					detail := k
+					if p.state == 1 {
+						detail += " (purge not finished)"
+					}
+					mu.Lock()
+					found = append(found, Problem{Kind: ProblemPurgedObject, Blob: hashText(p.sum), Detail: detail})
+					mu.Unlock()
+				}
+				return nil
+			})
+		}
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	sort.Slice(found, func(i, j int) bool {
+		if found[i].Blob != found[j].Blob {
+			return found[i].Blob < found[j].Blob
+		}
+		return found[i].Detail < found[j].Detail
+	})
+	for _, p := range found {
+		c.add(p)
+	}
 	return nil
 }
 

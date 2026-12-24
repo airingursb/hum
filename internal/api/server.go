@@ -135,6 +135,9 @@ type Server struct {
 	// retention is Core's retention admin surface; nil until core has it
 	// (retentionAdminOf).
 	retention core.RetentionAdmin
+	// purger is Core's purge surface (13.9); nil when core has none
+	// (purgerOf).
+	purger core.Purger
 
 	limits *rateLimit // nil: rate limiting off
 
@@ -169,6 +172,7 @@ func New(cfg Config) *Server {
 		hookHTTP: cfg.WebhookAllowHTTP,
 
 		retention:     retentionAdminOf(cfg.Core),
+		purger:        purgerOf(cfg.Core),
 		policyTTL:     policyCacheTTL,
 		policyTimeout: policyLookupTimeout,
 		maskKey:       slices.Clone(cfg.LogMaskKey),
@@ -330,6 +334,9 @@ func (s *Server) table() []route {
 		{method: "GET", path: "/admin/retention", ops: A, read: (*reqCtx).getRetentionStatus},
 		{method: "POST", path: "/admin/retention:hold", ops: A, write: (*reqCtx).holdRetention},
 		{method: "POST", path: "/admin/retention:release", ops: A, write: (*reqCtx).releaseRetention},
+
+		{method: "POST", path: "/admin/purge:preview", ops: A, read: (*reqCtx).previewPurge, body: true},
+		{method: "POST", path: "/admin/purge", ops: A, write: (*reqCtx).purge},
 
 		{method: "GET", path: "/audit", ops: A, read: (*reqCtx).listAudit},
 		{method: "POST", path: "/audit:verify", ops: A, read: (*reqCtx).verifyAudit, body: true},

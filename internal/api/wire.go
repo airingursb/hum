@@ -528,6 +528,7 @@ type wireFileResult struct {
 	Truncated   bool                  `json:"truncated,omitempty"`
 	Error       string                `json:"error,omitempty"`
 	Pruned      *wireVersionPrunedDet `json:"pruned,omitempty"`
+	Purged      *wirePurgedDet        `json:"purged,omitempty"`
 	// Level is set when Exists (also when pruned); a missing or concealed
 	// file has none, so the two stay indistinguishable.
 	Level *int `json:"level,omitempty"`
@@ -540,6 +541,12 @@ func toFileResult(f core.FileResult, withLines bool) wireFileResult {
 	}
 	level := int(f.Level)
 	w.Level = &level
+	if f.Purged != nil {
+		w.Error = "PURGED"
+		p := toPurgedDet(*f.Purged)
+		w.Purged = &p
+		return w
+	}
 	if f.Pruned != nil {
 		w.Error = "VERSION_PRUNED"
 		p := toVersionPruned(*f.Pruned)
@@ -681,6 +688,7 @@ type wireDiffEntry struct {
 	NewMode *string `json:"new_mode"`
 	Unified string  `json:"unified,omitempty"`
 	Pruned  bool    `json:"pruned,omitempty"`
+	Purged  bool    `json:"purged,omitempty"`
 }
 
 type wireDiff struct {
@@ -700,6 +708,7 @@ func toDiff(d core.DiffResult) wireDiff {
 			OldMode: modeOmit(e.OldMode),
 			NewMode: modeOmit(e.NewMode),
 			Pruned:  e.Pruned,
+			Purged:  e.Purged,
 		})
 	}
 	return out

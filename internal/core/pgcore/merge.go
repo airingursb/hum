@@ -658,6 +658,9 @@ func (s *Service) archiveOverlay(ctx context.Context, snap core.PolicySnapshot, 
 	if err == nil {
 		return items, nil
 	}
+	if isPurged(err) {
+		return nil, err // hard-deleted, not reclaimed: 410 PURGED with the record
+	}
 	if perr := s.reclaimedInOverlay(ctx, ov, d); perr != nil {
 		return nil, perr
 	}
@@ -1000,8 +1003,37 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 // so a rename that only changes case does not trip the live-name index. Used
 // by merges, imports onto legacy lines and the import snapshot (12.2).
 func (s *Service) writeLineFiles(ctx context.Context, tx q, refID int16, h, seq int64, entries map[string]pathEntry, out []decision) error {
+	// No line ever gets purged content (13.9): every content this commit
+	// brings onto the line is checked under the purge lock (lockPurges,
+	// then blobMetas reads purgedSQL), so a purge
+	// either sees this commit (and refuses while main holds it) or this
+	// commit sees the purge.
+	var brought []core.Hash
+	pathOf := map[core.Hash]string{}
+	for _, x := range out {
+		if x.out.exists && (!x.cur.exists || x.cur.blob != x.out.blob) {
+			brought = append(brought, x.out.blob)
+			if _, ok := pathOf[x.out.blob]; !ok {
+				pathOf[x.out.blob] = x.path
+			}
+		}
+	}
+	if err := lockPurges(ctx, tx, brought); err != nil {
+		return err
+	}
 	sizes, err := blobMetas(ctx, tx, outBlobs(out))
 	if err != nil {
+		return err
+	}
+	var hits []core.Hash
+	hit := map[core.Hash]bool{}
+	for _, h := range brought {
+		if sizes[h].purged && !hit[h] {
+			hit[h] = true
+			hits = append(hits, h)
+		}
+	}
+	if err := s.refusePurged(ctx, tx, hits, func(h core.Hash) string { return pathOf[h] }); err != nil {
 		return err
 	}
 	dirDelta := map[string]int{}

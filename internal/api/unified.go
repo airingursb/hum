@@ -36,7 +36,7 @@ func addUnified(ctx context.Context, rd core.Reader, c core.Caller, d core.DiffR
 	from, to := versionPinned(d.From), versionPinned(d.To)
 	var oldPaths, newPaths []string
 	for _, e := range d.Entries {
-		if e.Pruned || !contentChanged(e) {
+		if e.Pruned || e.Purged || !contentChanged(e) {
 			continue
 		}
 		if e.OldBlob != nil {
@@ -57,7 +57,7 @@ func addUnified(ctx context.Context, rd core.Reader, c core.Caller, d core.DiffR
 	out := map[string]string{}
 	total := 0
 	for _, e := range d.Entries {
-		if e.Pruned || !contentChanged(e) {
+		if e.Pruned || e.Purged || !contentChanged(e) {
 			continue
 		}
 		oldName, newName := "/dev/null", "/dev/null"
