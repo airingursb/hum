@@ -464,3 +464,12 @@
   7. **冷备 git bundle 直接删**，不重打：bundle 是整段 git 历史，没有这份内容打不出原来的提交号；13.9 写的「重打」做不到。git 导出遇到要用这份内容的提交回 410 `PURGED`，不导出「缺对象」的仓（设计写的「待定，倾向缺对象」先不做：那样推送会失败）。已经推到 git 远端、留在原托管平台上的那份 hum 删不掉，预览和结果里列出受影响的 git 提交，由人去改写。
   8. **变更集 kind 5（彻底删除留下的占位）不用**：删除不新增变更集，变更日志一行不改。
 - 影响：迁移 0006、`internal/core/purge.go`（新接口和类型）、`core.FileResult.Purged`、`core.DiffEntry.Purged`、`apierr.ContentInUse`、openapi、`docs/errors.md`、`hum admin purge`、`humverify`、`internal/store/backup`（`purges` 进备份）。设计稿 13.9、6.5、9.2 随这一条改了。
+
+### D52. 草稿基线被回收时，410 的 `version` 写主线版本（#161 审查，sosonawang 提，Airing 定）
+
+- 背景：草稿的基线版本上某个路径已被回收（显式旧基线的草稿和回收作业同时发生，或读已关闭草稿的旧修订），往这个路径写、拿它当 copy 的源、读草稿或它的修订时回 410 `VERSION_PRUNED`。原来 `details.version` 写草稿视图的版本 `draft/<草稿>@rN`，而 `pruned`、`oldest_kept` 说的是主线上的区间。sosonawang 在 [#161 的审查](https://github.com/airingursb/hum/pull/161#pullrequestreview-6439498546) 里提议改。编号：原来写的是 D50，硬删除（#256）先合进 `main` 用了 D50，D51 在 #197 上，这条改成 D52。
+- **决定：** 这种情况下 `version` 写草稿（或读的那个修订）所基于的主线版本 `main@<base_seq>`。
+  - copy 的源是另一个草稿的视图、回收的是那个草稿的基线时，同样写那个草稿所基于的主线版本。
+  - 已关闭草稿的修订里**草稿自己的内容**被回收（没有回收段，只有 `path`、`version`，D42 Q2）不变，仍写 `draft/<草稿>@rN`：那一版确实是草稿的。
+- 理由：`version`、`pruned`、`oldest_kept` 三个字段说的都是主线上同一件事；草稿 id 调用方本来就知道；客户端下一步是把草稿 rebase 到 `oldest_kept` 之后，看的也是主线版本号。
+- 影响：草稿写入的 `next` 不变，仍是 `hum sync <草稿>`（草稿 id 从 URL 取，不从 `version` 取）；读的 `next` 照旧按有没有 `oldest_kept` 选，有回收段而没有 `oldest_kept`（这个路径在主线上一行区间都不剩）时按主线的情况给 `hum log <路径>`，不再给 `hum draft show <草稿>`。错误的 `message` 跟着写主线版本。openapi 的 `VersionPrunedDetails.version`、`Gone`、`writeChanges` 说明，`docs/errors.md`，设计稿 8.6 随这一条改了。pgcore 的实现另开 PR。
