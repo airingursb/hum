@@ -58,8 +58,25 @@ func TestReposRetentionResolve(t *testing.T) {
 	if ce, _ := client.AsError(err); ce == nil || ce.Code != apierr.AlreadyExists {
 		t.Fatalf("second create: %v", err)
 	}
+	if r.ExportMaxLevel != nil {
+		t.Fatalf("create without export_max_level: %+v", r)
+	}
+	lvl := clienttest.LevelPublic
+	r, err = c.CreateRepo(ctx, client.CreateRepoRequest{Name: "pub", ExportMaxLevel: &lvl}, "")
+	if err != nil || r.ExportMaxLevel == nil || *r.ExportMaxLevel != clienttest.LevelPublic {
+		t.Fatalf("create with export_max_level: %v %+v", err, r)
+	}
+	if last := srv.Requests()[len(srv.Requests())-1]; last.Body != `{"name":"pub","export_max_level":0}` {
+		t.Fatalf("request: %+v", last)
+	}
+	bad := 9
+	_, err = c.CreateRepo(ctx, client.CreateRepoRequest{Name: "bad", ExportMaxLevel: &bad}, "")
+	if ce, _ := client.AsError(err); ce == nil || ce.Code != apierr.InvalidArgument {
+		t.Fatalf("unconfigured export_max_level: %v", err)
+	}
 	rl, err := c.ListRepos(ctx)
-	if err != nil || len(rl.Repos) != 2 || rl.Repos[1].Name != "kb" {
+	if err != nil || len(rl.Repos) != 3 || rl.Repos[1].Name != "kb" || rl.Repos[1].ExportMaxLevel != nil ||
+		rl.Repos[2].ExportMaxLevel == nil || *rl.Repos[2].ExportMaxLevel != 0 {
 		t.Fatalf("list: %v %+v", err, rl)
 	}
 

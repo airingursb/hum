@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -366,14 +367,22 @@ func bootstrap(ctx context.Context, cfg Config, log *slog.Logger, args []string,
 // Until the API has POST /repos this is the way to make the first repo.
 func repoCreate(ctx context.Context, cfg Config, log *slog.Logger, args []string, getenv func(string) string, stdout io.Writer) error {
 	if len(args) < 2 || args[0] != "create" {
-		return usageError{"want: humd repo create <name> [--export-remote <git remote>]"}
+		return usageError{"want: humd repo create <name> [--export-remote <git remote>] [--export-max-level <level id or name>]"}
 	}
 	req := core.CreateRepoRequest{Name: args[1]}
-	switch rest := args[2:]; {
-	case len(rest) == 2 && rest[0] == "--export-remote":
-		req.ExportRemote = rest[1]
-	case len(rest) != 0:
-		return usageError{"unexpected arguments: " + strings.Join(rest, " ")}
+	maxLevel := ""
+	for rest := args[2:]; len(rest) > 0; rest = rest[2:] {
+		if len(rest) < 2 {
+			return usageError{"unexpected arguments: " + strings.Join(rest, " ")}
+		}
+		switch rest[0] {
+		case "--export-remote":
+			req.ExportRemote = rest[1]
+		case "--export-max-level":
+			maxLevel = rest[1]
+		default:
+			return usageError{"unexpected arguments: " + strings.Join(rest, " ")}
+		}
 	}
 	secret, err := keyFromEnv(getenv)
 	if err != nil {
@@ -392,6 +401,14 @@ func repoCreate(ctx context.Context, cfg Config, log *slog.Logger, args []string
 	if err != nil {
 		return err
 	}
+	if maxLevel != "" {
+		// D43 Q10: a level id or a name of the level config core checks.
+		l, err := levelByIDOrName(svc.Levels(), maxLevel)
+		if err != nil {
+			return err
+		}
+		req.ExportMaxLevel = &l
+	}
 	caller, err := svc.Authenticate(ctx, secret)
 	if err != nil {
 		return err
@@ -402,6 +419,19 @@ func repoCreate(ctx context.Context, cfg Config, log *slog.Logger, args []string
 	}
 	fmt.Fprintf(stdout, "created repo %s\n", repo.Prefix)
 	return nil
+}
+
+// levelByIDOrName reads --export-max-level: a configured level's id or
+// name.
+func levelByIDOrName(lc core.LevelConfig, v string) (core.Level, error) {
+	names := make([]string, 0, len(lc.Levels))
+	for _, d := range lc.Levels {
+		if d.Name == v || strconv.Itoa(int(d.ID)) == v {
+			return d.ID, nil
+		}
+		names = append(names, fmt.Sprintf("%s (%d)", d.Name, d.ID))
+	}
+	return 0, usageError{"--export-max-level " + v + " is not a configured level; levels: " + strings.Join(names, ", ")}
 }
 
 func keyFromEnv(getenv func(string) string) (string, error) {

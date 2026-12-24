@@ -43,6 +43,88 @@ func TestRepoCreateList(t *testing.T) {
 	}
 }
 
+// --export-max-level takes a level id or a name from GET /levels and sends
+// the id as export_max_level in POST /repos, like key create --max-level
+// (#118, D43 Q10); repo list -H names it.
+func TestRepoCreateExportMaxLevel(t *testing.T) {
+	srv := clienttest.New(nil)
+	defer srv.Close()
+	last := func() clienttest.Request { return srv.Requests()[len(srv.Requests())-1] }
+
+	// A name: resolved through GET /levels, then sent as the id.
+	n := len(srv.Requests())
+	r := run(t, srv, nil, "", "repo", "create", "pub", "--export-max-level", "public")
+	if r.code != 0 || r.out(t)["export_max_level"] != float64(0) {
+		t.Fatalf("name: exit %d: %s", r.code, r.stdout)
+	}
+	reqs := srv.Requests()[n:]
+	if len(reqs) != 2 || reqs[0].Path != "/levels" || reqs[1].Path != "/repos" ||
+		reqs[1].Body != `{"name":"pub","export_max_level":0}` {
+		t.Fatalf("name: requests %+v", reqs)
+	}
+
+	// An id: sent as is, without GET /levels.
+	n = len(srv.Requests())
+	r = run(t, srv, nil, "", "repo", "create", "inner", "--export-max-level", "1")
+	if r.code != 0 || r.out(t)["export_max_level"] != float64(1) {
+		t.Fatalf("id: exit %d: %s", r.code, r.stdout)
+	}
+	if reqs := srv.Requests()[n:]; len(reqs) != 1 || reqs[0].Body != `{"name":"inner","export_max_level":1}` {
+		t.Fatalf("id: requests %+v", reqs)
+	}
+
+	// Without the flag it is left out: the deployment default applies.
+	r = run(t, srv, nil, "", "repo", "create", "plain")
+	if r.code != 0 || strings.Contains(last().Body, "export_max_level") || r.out(t)["export_max_level"] != nil {
+		t.Fatalf("default: exit %d, body %s: %s", r.code, last().Body, r.stdout)
+	}
+
+	// -H names the level.
+	r = run(t, srv, nil, "", "repo", "create", "-H", "sec", "--export-max-level", "restricted")
+	if r.code != 0 || !strings.Contains(r.stdout, "export_max_level: restricted (2)\n") {
+		t.Fatalf("-H: exit %d: %s", r.code, r.stdout)
+	}
+	r = run(t, srv, nil, "", "repo", "list", "-H")
+	if r.code != 0 || !strings.Contains(r.stdout, "EXPORT MAX LEVEL") || !strings.Contains(r.stdout, "public (0)") ||
+		!strings.Contains(r.stdout, "internal (1)") {
+		t.Fatalf("list -H: exit %d:\n%s", r.code, r.stdout)
+	}
+	for _, line := range strings.Split(r.stdout, "\n") {
+		if strings.HasPrefix(line, "plain ") && strings.Contains(line, "(") {
+			t.Fatalf("plain repo shows a level: %q", line)
+		}
+	}
+
+	// An unknown name is a usage error listing the names; no repo is made.
+	n = len(srv.Requests())
+	r = run(t, srv, nil, "", "repo", "create", "kb", "--export-max-level", "vault")
+	if r.code != apierr.ExitUsage || r.errCode(t) != "INVALID_ARGUMENT" ||
+		!strings.Contains(r.stdout, "public, internal, restricted") {
+		t.Fatalf("unknown name: exit %d: %s", r.code, r.stdout)
+	}
+	if reqs := srv.Requests()[n:]; len(reqs) != 1 || reqs[0].Path != "/levels" {
+		t.Fatalf("unknown name: requests %+v", reqs)
+	}
+
+	// Ids outside openapi Level never reach the server.
+	n = len(srv.Requests())
+	for _, v := range []string{"-1", "32768"} {
+		r = run(t, srv, nil, "", "repo", "create", "kb", "--export-max-level", v)
+		if r.code != apierr.ExitUsage || r.errCode(t) != "INVALID_ARGUMENT" || !strings.Contains(r.stdout, "--export-max-level") {
+			t.Fatalf("--export-max-level %s: exit %d: %s", v, r.code, r.stdout)
+		}
+	}
+	if len(srv.Requests()) != n {
+		t.Fatalf("out-of-range ids reached the server: %+v", srv.Requests()[n:])
+	}
+
+	// A level id the deployment has not configured: the server's 400.
+	r = run(t, srv, nil, "", "repo", "create", "kb", "--export-max-level", "7")
+	if r.code != apierr.ExitUsage || r.errCode(t) != "INVALID_ARGUMENT" {
+		t.Fatalf("unconfigured: exit %d: %s", r.code, r.stdout)
+	}
+}
+
 func TestRetentionShow(t *testing.T) {
 	srv := clienttest.New(nil)
 	defer srv.Close()

@@ -14,6 +14,10 @@ import (
 type CreateRepoRequest struct {
 	Name         string `json:"name"`
 	ExportRemote string `json:"export_remote,omitempty"`
+	// ExportMaxLevel is the highest level a git export of the repo may
+	// contain, a level id (GET /levels; LevelList.Lookup turns a name
+	// into one). nil: the deployment default (D43 Q10).
+	ExportMaxLevel *int `json:"export_max_level,omitempty"`
 }
 
 // Repo is one repo, a top-level prefix /<name>/ (schema Repo, D2).
@@ -28,7 +32,10 @@ type Repo struct {
 	CutoverSeq      *int64  `json:"cutover_seq,omitempty"`
 	LastExportedSeq *int64  `json:"last_exported_seq,omitempty"`
 	LastExportedSHA *string `json:"last_exported_sha,omitempty"`
-	CreatedAt       string  `json:"created_at"`
+	// ExportMaxLevel is the repo's export cap, a level id; nil: the
+	// deployment default (v0.2).
+	ExportMaxLevel *int   `json:"export_max_level,omitempty"`
+	CreatedAt      string `json:"created_at"`
 
 	Raw json.RawMessage `json:"-"`
 }
