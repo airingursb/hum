@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -1011,7 +1012,7 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 				return err
 			}
 		}
-		if err := s.checkNames(ctx, tx, v, entries, pend); err != nil {
+		if err := s.checkNames(ctx, tx, v.withDeletes(entries, pend, cur), entries, pend); err != nil {
 			return err
 		}
 		rev := d.rev + 1
@@ -1168,6 +1169,33 @@ func (r conflictRow) targetState() fileState {
 		m = core.ModeFile
 	}
 	return fileState{exists: true, blob: *r.target, mode: m}
+}
+
+// withDeletes is v with the batch's own deletes applied, so a name the same
+// batch removes does not block the one that takes its place (a file becoming
+// a directory, or the other way, or a rename that only changes case).
+func (v *view) withDeletes(entries map[string]pathEntry, pend []pendingFile, cur map[int64]fileState) *view {
+	c := *v
+	c.overlay, c.byPath = maps.Clone(v.overlay), maps.Clone(v.byPath)
+	if c.overlay == nil {
+		c.overlay = map[int64]overlayRow{}
+	}
+	if c.byPath == nil {
+		c.byPath = map[string]overlayRow{}
+	}
+	for _, f := range pend {
+		if f.newSt.exists {
+			continue
+		}
+		id := entries[pathKey(f.path, false)].id
+		o, ok := c.byPath[f.path]
+		if !ok {
+			o = overlayRow{pathID: id, path: f.path, baseBlob: cur[id].blobPtr()}
+		}
+		o.newBlob = nil
+		c.overlay[id], c.byPath[f.path] = o, o
+	}
+	return &c
 }
 
 // checkNames rejects writes that would put two names differing only by case

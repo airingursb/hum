@@ -94,11 +94,13 @@ var collisionCases = []struct {
 	{"gitlink keeps Docs live", []step{{gitlink: []string{"Docs/sub"}}, {write: []string{"docs/x.md"}}}, 1, "docs/"},
 	{"symlink added next to docs", []step{{write: []string{"docs/x.md"}}, {link: []string{"Docs/link"}}}, 1, "Docs/"},
 
-	// A directory emptied by the commit keeps its live row until core
-	// reaches it in path order: Docs comes first and meets docs, still
-	// live; docs comes after Docs is gone.
-	{"docs emptied, Docs added", []step{{write: []string{"docs/x.md"}}, {del: []string{"docs/x.md"}, write: []string{"Docs/y.md"}}}, 1, "Docs/"},
+	// Directories that lose children go first, so one emptied by the commit
+	// is gone before its other spelling comes in.
+	{"docs emptied, Docs added", []step{{write: []string{"docs/x.md"}}, {del: []string{"docs/x.md"}, write: []string{"Docs/y.md"}}}, -1, ""},
 	{"Docs emptied, docs added", []step{{write: []string{"Docs/x.md"}}, {del: []string{"Docs/x.md"}, write: []string{"docs/y.md"}}}, -1, ""},
+	// docs loses a file but stays, so Docs still meets it.
+	{"docs shrinks, Docs added", []step{{write: []string{"docs/x.md", "docs/z.md"}}, {del: []string{"docs/x.md"}, write: []string{"Docs/y.md"}}}, 1, "Docs/"},
+	{"Docs shrinks, docs added", []step{{write: []string{"Docs/x.md", "Docs/z.md"}}, {del: []string{"Docs/x.md"}, write: []string{"docs/y.md"}}}, 1, "docs/"},
 }
 
 func (r *srcRepo) apply(s step, msg string) string {

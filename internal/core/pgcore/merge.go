@@ -326,12 +326,13 @@ func (s *Service) nameConflicts(ctx context.Context, tx q, refID int16, seq int6
 		outBy[d.path] = d
 	}
 	var cs []core.Conflict
-	v := &view{rv: core.ResolvedVersion{RefID: refID, Seq: seq}, byPath: map[string]overlayRow{}}
+	v := &view{rv: core.ResolvedVersion{RefID: refID, Seq: seq}, overlay: map[int64]overlayRow{}, byPath: map[string]overlayRow{}}
 	for _, d := range ds {
 		if d.drop || d.conflict != nil {
 			continue
 		}
-		o := overlayRow{pathID: d.pathID, path: d.path, baseBlob: d.cur.blobPtr(), newBlob: d.out.blobPtr()}
+		o := overlayRow{pathID: d.pathID, path: d.path, baseBlob: d.cur.blobPtr(), newBlob: d.out.blobPtr(), newMode: d.out.mode}
+		v.overlay[d.pathID] = o // checkNames looks ancestors up by id
 		v.byPath[d.path] = o
 	}
 	for _, d := range ds {
@@ -1064,12 +1065,17 @@ func outBlobs(ds []decision) []core.Hash {
 }
 
 // applyDirDeltas updates dir_versions deepest-first: a directory's
-// live_children counts its live files and live subdirectories.
+// live_children counts its live files and live subdirectories. Within one
+// depth the ones that lose children go first: a directory renamed only by
+// case must be closed before the new name opens (dir_versions is unique on
+// the folded name).
 func (s *Service) applyDirDeltas(ctx context.Context, tx q, refID int16, entries map[string]pathEntry, delta map[string]int, h, seq int64) error {
 	for len(delta) > 0 {
 		deepest, dep := "", -1
 		for d := range delta {
-			if n := depthOf(d); n > dep || (n == dep && d < deepest) {
+			n := depthOf(d)
+			loses, best := delta[d] < 0, delta[deepest] < 0
+			if n > dep || (n == dep && (loses && !best || loses == best && d < deepest)) {
 				deepest, dep = d, n
 			}
 		}
