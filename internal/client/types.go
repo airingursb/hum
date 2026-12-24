@@ -174,6 +174,7 @@ type DraftFile struct {
 // Draft is the body of GET /drafts/{id} and POST /drafts/{id}/abandon.
 type Draft struct {
 	DraftID         string          `json:"draft_id"`
+	Kind            string          `json:"kind,omitempty"` // "draft" or "commit" (D45)
 	Ref             string          `json:"ref"`
 	State           string          `json:"state"`
 	Rev             int             `json:"rev"`
@@ -464,11 +465,13 @@ type Conflict struct {
 // ConflictDetails is the body of GET /drafts/{id}/conflicts and the
 // details of MERGE_CONFLICT.
 type ConflictDetails struct {
-	DraftID   string     `json:"draft_id"`
-	Rev       int        `json:"rev"`
-	BaseSeq   int64      `json:"base_seq,omitempty"`
-	Against   string     `json:"against"`
-	Conflicts []Conflict `json:"conflicts"`
+	DraftID string `json:"draft_id"`
+	Rev     int    `json:"rev"`
+	BaseSeq int64  `json:"base_seq,omitempty"`
+	Against string `json:"against"`
+	// DraftState is set only by POST /commit: conflicted or abandoned.
+	DraftState string     `json:"draft_state,omitempty"`
+	Conflicts  []Conflict `json:"conflicts"`
 
 	Raw json.RawMessage `json:"-"`
 }

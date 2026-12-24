@@ -103,6 +103,10 @@ type Service struct {
 	// afterMergePrecheck, when set (tests only), runs once a merge's
 	// precheck is done, before its CAS loop.
 	afterMergePrecheck func()
+	// commitHook, when set (tests only), is called at each crash point of
+	// POST /commit (commitPoint*); an error stops the commit there, as if
+	// humd had exited.
+	commitHook func(point string) error
 
 	// holder is this instance in the leases table (Config.LeaseHolder).
 	holder string

@@ -36,6 +36,10 @@ type errorContext struct {
 	// VERSION_PRUNED answer is "hum sync <draft>" (versionPrunedNext). Other
 	// routes under /drafts/{draft_id} carry draftID but not this.
 	draftWrite bool
+	// commit marks POST /commit, which has no draft in its URL: the draft
+	// route defaults of BASE_MISMATCH, BLOB_MISSING and REF_MOVED would name
+	// a <draft> nobody can use, so commitNext replaces them.
+	commit bool
 	// log receives 5xx responses (logServerError); nil logs nothing.
 	log *slog.Logger
 	// mask hides concealed paths in what log receives (logmask.go).
@@ -110,10 +114,19 @@ func fillNext(defaults []string, ce *core.Error, ec errorContext) []string {
 	if len(defaults) == 0 {
 		return nil
 	}
+	if ec.commit {
+		if n, ok := commitNext[ce.Code]; ok {
+			defaults = n
+		}
+	}
 	repl := []string{}
 	draft := ec.draftID
 	path := ""
 	switch d := ce.Details.(type) {
+	case *core.BaseMismatchDetails:
+		if len(d.Paths) > 0 {
+			path = d.Paths[0].Path
+		}
 	case *core.PathForbiddenDetails:
 		path = d.Path
 	case *core.InvalidPathDetails:
@@ -163,6 +176,16 @@ func fillNext(defaults []string, ce *core.Error, ec errorContext) []string {
 		out[i] = r.Replace(s)
 	}
 	return out
+}
+
+// commitNext is next for errors of POST /commit that the core leaves without
+// one (docs/errors.md, POST /commit). The temporary draft is abandoned on
+// BASE_MISMATCH and BLOB_MISSING and still in flight on REF_MOVED, so none
+// of them points at a draft.
+var commitNext = map[apierr.Code][]string{
+	apierr.BaseMismatch: {"hum cat <path>", "hum commit ...  # read again, then send with a new idempotency key"},
+	apierr.BlobMissing:  {"hum draft new ...  # POST /commit takes no uploads: open a draft, hum write, then hum submit"},
+	apierr.RefMoved:     {"hum commit ...  # same idempotency key"},
 }
 
 // VERSION_PRUNED next commands outside a read on main (D42, docs/errors.md),

@@ -641,3 +641,25 @@ func TestRateLimitLongPoll(t *testing.T) {
 		t.Fatalf("ListEvents ran %d times, want 5", n)
 	}
 }
+
+// TestRateLimitCommit: POST /commit costs one write and one merge (#92,
+// D45), like POST /drafts/{id}/merge.
+func TestRateLimitCommit(t *testing.T) {
+	cfg := DefaultRateLimit()
+	cfg.Session.MergePerMin = 1
+	h := rlHarness(t, cfg)
+	h.core.commit = func(core.Caller, core.CommitRequest) (core.CommitResult, error) {
+		return core.CommitResult{MergeResult: core.MergeResult{Ref: "main", Seq: 9, Attempts: 1}, DraftID: draftID}, nil
+	}
+	body := map[string]any{"message": "m", "changes": []map[string]any{{"path": "/hum/a.md", "op": "add", "content_b64": "YQo="}}}
+	r := h.do("POST", "/api/v1/commit", secretS1, "c1", body)
+	if r.status != 200 {
+		t.Fatalf("commit: %d %s", r.status, r.body)
+	}
+	checkRL(t, r, 1, 0, 60) // the merge bucket is the tightest
+	checkLimited(t, h.do("POST", "/api/v1/commit", secretS1, "c2", body), ClassMerge, SubjectSession, 1, time.Minute)
+	checkRL(t, postDraft(h, secretS1, "w"), 60, 58, 2)
+	if n := h.core.count("Commit"); n != 1 {
+		t.Fatalf("core called %d times", n)
+	}
+}

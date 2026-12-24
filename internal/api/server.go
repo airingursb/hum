@@ -29,6 +29,7 @@ type Core interface {
 	core.Reader
 	core.Drafts
 	core.Merger
+	core.Committer
 	core.Keys
 	core.Repos
 	core.Audit

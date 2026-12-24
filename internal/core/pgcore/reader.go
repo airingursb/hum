@@ -1144,6 +1144,9 @@ func (s *Service) changesetConcealed(ctx context.Context, ra readAuth, refID int
 
 // ActiveChanges returns live drafts other than excludeDraft that modified or
 // declared the given paths (files, or directory prefixes ending with "/").
+// A temporary draft of POST /commit is left out while its commit is in
+// flight (kind 2 with commit_request set, D45): it lasts one request and
+// was never announced. Once handed over (a kept conflict) it is shown.
 func (s *Service) ActiveChanges(ctx context.Context, c core.Caller, paths []string, excludeDraft string) ([]core.ActiveChange, error) {
 	if err := needRead(c); err != nil {
 		return nil, err
@@ -1231,6 +1234,7 @@ func (s *Service) activeChangesWith(ctx context.Context, tx q, ra *readAuth, pat
 	rows, err := tx.Query(ctx, `SELECT `+dcols+`, p.path, '' FROM draft_files f
 	  JOIN paths p ON p.path_id = f.path_id JOIN drafts d ON d.draft_id = f.draft_id
 	 WHERE d.state IN (1, 4) AND d.last_active_at > $1 AND d.draft_id <> $2
+	   AND NOT (d.kind = 2 AND d.commit_request IS NOT NULL)
 	   AND (p.path = ANY($3) OR p.path LIKE ANY($4))
 	 ORDER BY d.last_active_at DESC, p.path`, since, excludeDraft, files, likes)
 	if err != nil {
@@ -1247,6 +1251,7 @@ func (s *Service) activeChangesWith(ctx context.Context, tx q, ra *readAuth, pat
 	       OR (right(sc.prefix, 1) = '/' AND starts_with(q.p, sc.prefix))
 	       OR (right(q.p, 1) = '/' AND starts_with(sc.prefix, q.p)))
 	 WHERE d.state IN (1, 4) AND d.last_active_at > $1 AND d.draft_id <> $2
+	   AND NOT (d.kind = 2 AND d.commit_request IS NOT NULL)
 	 ORDER BY d.last_active_at DESC, q.p`, since, excludeDraft, append(slices.Clone(files), dirs...))
 	if err != nil {
 		return nil, internal(err, "read active changes")

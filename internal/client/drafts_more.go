@@ -17,6 +17,7 @@ type ListDraftsRequest struct {
 	Owner  string   // principal; "" = the caller's own drafts
 	States []string // DraftState values; empty = non-terminal states
 	Prefix string
+	Kind   string // "draft" or "commit" (D45); "" = drafts plus open temporary drafts
 	Cursor string
 	Limit  int // 0: server default (100)
 }
@@ -52,6 +53,7 @@ func (c *Client) ListDrafts(ctx context.Context, r ListDraftsRequest) (*DraftLis
 	setIf(q, "owner", r.Owner)
 	setIf(q, "state", strings.Join(r.States, ","))
 	setIf(q, "prefix", r.Prefix)
+	setIf(q, "kind", r.Kind)
 	setIf(q, "cursor", r.Cursor)
 	if r.Limit > 0 {
 		q.Set("limit", strconv.Itoa(r.Limit))
