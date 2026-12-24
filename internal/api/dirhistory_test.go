@@ -80,4 +80,18 @@ func TestTreeLastChangeWire(t *testing.T) {
 		t.Fatalf("empty changes missing: %s", r.body)
 	}
 	h.do("GET", "/api/v1/tree?path=/hum/&recursive=maybe", secretReadOnly, "", nil).errObj(t, 400, apierr.InvalidArgument)
+	// git_sha1: passed to core, rendered as 40 hex on the entries that have it
+	id := core.SHA1{0xab, 0x01}
+	h.core.listTree = func(_ core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
+		got = req
+		return core.TreePage{Version: core.ResolvedVersion{Kind: core.VersionRefHead, Ref: "main", Seq: 12}, Path: req.Path,
+			Entries: []core.TreeEntry{{Name: "a.md", Type: core.EntryFile, Mode: core.ModeFile, Blob: hashOf(4), Size: 3, GitSHA1: &id},
+				{Name: "d", Type: core.EntryDir}}}, nil
+	}
+	m = h.do("GET", "/api/v1/tree?path=/hum/&git_sha1=true", secretReadOnly, "", nil).json(t)
+	es := m["entries"].([]any)
+	if !got.GitSHA1 || es[0].(map[string]any)["git_sha1"] != "ab01000000000000000000000000000000000000" || es[1].(map[string]any)["git_sha1"] != nil {
+		t.Fatalf("git_sha1: %+v %v", got, m)
+	}
+	h.do("GET", "/api/v1/tree?path=/hum/&git_sha1=maybe", secretReadOnly, "", nil).errObj(t, 400, apierr.InvalidArgument)
 }

@@ -232,6 +232,11 @@ type ListTreeRequest struct {
 	// LastChange sets TreeEntry.LastChange on every file entry and fills
 	// TreePage.Changes. Line versions only (not drafts).
 	LastChange bool
+	// GitSHA1 sets TreeEntry.GitSHA1 on every file and symlink entry (not
+	// gitlinks, not pruned files): the git blob id of the content, read from
+	// blobs.git_sha1, so a client can build git trees without reading
+	// content. Any version.
+	GitSHA1 bool
 }
 
 type TreeEntry struct {
@@ -248,6 +253,9 @@ type TreeEntry struct {
 	// LastChange was set. Files only; nil for directories and for pruned
 	// files.
 	LastChange *LastChange
+	// GitSHA1 is the git blob id of the content when ListTreeRequest.GitSHA1
+	// was set; nil for directories, gitlinks and pruned files.
+	GitSHA1 *SHA1
 }
 
 // LastChange points a tree entry at the changeset that last changed it;

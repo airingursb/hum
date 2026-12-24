@@ -2,6 +2,9 @@ package pgcore
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"fmt"
 	"slices"
 	"strconv"
 	"testing"
@@ -340,5 +343,46 @@ func testDirHistoryLargeSnapshot(t *testing.T) {
 	}
 	if !slices.Equal(got, []string{"/kb/d8/f1008.md", "/kb/d8/f1048.md", "/kb/d8/f1088.md"}) {
 		t.Fatalf("d8 files %v", got)
+	}
+}
+
+func TestTreeGitSHA1(t *testing.T) {
+	e := dirFix(t)
+	gitID := func(content string) string {
+		sum := sha1.Sum([]byte(fmt.Sprintf("blob %d\x00%s", len(content), content)))
+		return hex.EncodeToString(sum[:])
+	}
+	idOf := func(x core.TreeEntry) string {
+		if x.GitSHA1 == nil {
+			return ""
+		}
+		return hex.EncodeToString(x.GitSHA1[:])
+	}
+	list := func(req core.ListTreeRequest) core.TreePage {
+		t.Helper()
+		p, err := e.svc.ListTree(e.ctx, e.admin, req)
+		must(t, err)
+		return p
+	}
+	want := map[string]string{"a/sub/w.md": gitID("w\n"), "a/x.md": gitID("x2\n"), "b/z.md": gitID("z2\n")}
+	for _, x := range list(core.ListTreeRequest{Path: "/kb/", Recursive: true, GitSHA1: true}).Entries {
+		if idOf(x) != want[x.Name] {
+			t.Fatalf("recursive %s: %q, want %q", x.Name, idOf(x), want[x.Name])
+		}
+	}
+	// an older version, a nested listing (directories get none) and not asked
+	for _, x := range list(core.ListTreeRequest{Path: "/kb/", Version: "main@1", Recursive: true, GitSHA1: true}).Entries {
+		if w := map[string]string{"a/x.md": gitID("x\n"), "a/y.md": gitID("y\n"), "b/z.md": gitID("z\n")}[x.Name]; idOf(x) != w {
+			t.Fatalf("main@1 %s: %q", x.Name, idOf(x))
+		}
+	}
+	p := list(core.ListTreeRequest{Path: "/kb/", Depth: 3, GitSHA1: true})
+	if a := p.Entries[0]; a.Name != "a" || a.GitSHA1 != nil || idOf(a.Children[0].Children[0]) != gitID("w\n") {
+		t.Fatalf("nested %+v", p.Entries)
+	}
+	for _, x := range list(core.ListTreeRequest{Path: "/kb/", Recursive: true}).Entries {
+		if x.GitSHA1 != nil {
+			t.Fatal("git sha1 without asking")
+		}
 	}
 }
