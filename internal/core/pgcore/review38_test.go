@@ -362,11 +362,11 @@ func TestExpireDraftsSkipsLocked(t *testing.T) {
 // [ are literal, and ** does not blow up.
 func TestMergeRulePatterns(t *testing.T) {
 	repos := []repoRow{{id: 1, name: "kb", prefix: "/kb/"}}
-	rules := map[int16][]core.MergeRule{1: {
-		{Pattern: "logs/**", Strategy: core.StrategyAppend},
-		{Pattern: "a/**/c", Strategy: core.StrategyNone},
-		{Pattern: "**/*.md", Strategy: core.StrategyNone},
-		{Pattern: "q?.txt", Strategy: core.StrategyAppend},
+	rules := map[int16][]ruleRow{1: {
+		{MergeRule: core.MergeRule{Pattern: "logs/**", Strategy: core.StrategyAppend}},
+		{MergeRule: core.MergeRule{Pattern: "a/**/c", Strategy: core.StrategyNone}},
+		{MergeRule: core.MergeRule{Pattern: "**/*.md", Strategy: core.StrategyNone}},
+		{MergeRule: core.MergeRule{Pattern: "q?.txt", Strategy: core.StrategyAppend}},
 	}}
 	cases := []struct {
 		p    string
@@ -387,7 +387,7 @@ func TestMergeRulePatterns(t *testing.T) {
 			t.Errorf("pathStrategy(%q) = %v, want %v", c.p, got, c.want)
 		}
 	}
-	deep := map[int16][]core.MergeRule{1: {{Pattern: strings.Repeat("**/", 8) + "nomatch", Strategy: core.StrategyNone}}}
+	deep := map[int16][]ruleRow{1: {{MergeRule: core.MergeRule{Pattern: strings.Repeat("**/", 8) + "nomatch", Strategy: core.StrategyNone}}}}
 	start := time.Now()
 	if got := pathStrategy(repos, deep, "/kb/"+strings.Repeat("d/", 24)+"file"); got != core.StrategyText {
 		t.Fatalf("matched: %v", got)

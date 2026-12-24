@@ -78,9 +78,10 @@ const (
 	// graceAfter is how long after the killing stops the workers keep
 	// retrying a merge whose outcome they do not know yet (lost, REF_MOVED,
 	// IDEM_IN_PROGRESS). Past it the merge is recorded as unknown and left
-	// to the final check. The lease of a killed request is 60 s
-	// (core.IdempotencyLease), so merges caught by the last kills stay
-	// unknown; that is fine, the final check reads their drafts.
+	// to the final check. The lease of a killed request is
+	// core.IdempotencyLease (10 s), so merges caught by the last kills
+	// mostly resolve inside it; any that stay unknown are fine, the final
+	// check reads their drafts.
 	graceAfter = 15 * time.Second
 	// killAim bounds how long the main loop waits for a merge in flight
 	// before it kills anyway (and counts a miss).
@@ -378,7 +379,7 @@ func mergeOnce(id, n int, c *client.Client, s *shared, send func(string, func(co
 
 // mergeLoop is mergeOnce from attempt a on. The worker runs it in the
 // foreground; when the key is busy after a lost attempt (IDEM_IN_PROGRESS,
-// up to the 60 s lease of a killed request) it hands the rest to a
+// up to the lease of a killed request, core.IdempotencyLease) it hands the rest to a
 // background goroutine, so the worker goes on merging and the next kill
 // still finds merges in flight.
 func (s *shared) mergeLoop(a int, wasLost, background bool, id, n int, c *client.Client,

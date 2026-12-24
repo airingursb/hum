@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/jackc/pgx/v5"
@@ -130,6 +131,16 @@ func (s *Service) reviveBlobs(ctx context.Context, tx pgx.Tx, rs []reuse) error 
 	if len(rs) == 0 {
 		return nil
 	}
+	// Purged content (13.9) is refused before any blobs row is locked: the
+	// shared purge lock of each hash comes before the row locks, and the
+	// read of the rows below is the check (lockPurges, purge.go).
+	hs := make([]core.Hash, len(rs))
+	for i, r := range rs {
+		hs[i] = r.at.h
+	}
+	if err := lockPurges(ctx, tx, hs); err != nil {
+		return err
+	}
 	var raw [][]byte
 	seenH := map[core.Hash]bool{}
 	for _, r := range rs {
@@ -138,12 +149,9 @@ func (s *Service) reviveBlobs(ctx context.Context, tx pgx.Tx, rs []reuse) error 
 			raw = append(raw, append([]byte(nil), r.at.h[:]...))
 		}
 	}
-	type rowState struct {
-		marked, reclaimed bool
-		comp              int16
-	}
-	// Purged rows (13.9, not written in v0.1) are left out everywhere: purge
-	// is final, nothing brings such content back.
+	type rowState = reuseRow
+	// Purged rows (13.9) are left out everywhere: purge is final, nothing
+	// brings such content back (readBefore refuses it).
 	read := func(sql string, args ...any) (map[blobAt]rowState, error) {
 		rows, err := tx.Query(ctx, sql, args...)
 		if err != nil {
@@ -162,20 +170,21 @@ func (s *Service) reviveBlobs(ctx context.Context, tx pgx.Tx, rs []reuse) error 
 		}
 		return out, internal(rows.Err(), "read blobs")
 	}
-	before, err := read(`SELECT sha256, level, reclaim_after IS NOT NULL, reclaimed_at IS NOT NULL, compression
-	  FROM blobs WHERE sha256 = ANY($1) AND purged_at IS NULL`, raw)
+	before, err := s.readBefore(ctx, tx, raw)
 	if err != nil {
 		return err
 	}
-	byHash := func(m map[blobAt]rowState, h core.Hash) []blobAt {
-		var ats []blobAt
+	// Indexed once: an import looks up every hash of a commit, and a scan of
+	// the whole map per hash is quadratic (a first commit of 200k files spent
+	// over 10 s between statements and lost its transaction).
+	byHash := func(m map[blobAt]rowState) map[core.Hash][]blobAt {
+		out := make(map[core.Hash][]blobAt, len(m))
 		for at := range m {
-			if at.h == h {
-				ats = append(ats, at)
-			}
+			out[at.h] = append(out[at.h], at)
 		}
-		return ats
+		return out
 	}
+	liveOf := byHash(before)
 	// What needs the lock: an exact row that is marked or reclaimed; for
 	// anyLevel, a hash none of whose live rows is unmarked.
 	lock := map[blobAt]bool{}
@@ -190,7 +199,7 @@ func (s *Service) reviveBlobs(ctx context.Context, tx pgx.Tx, rs []reuse) error 
 			continue
 		}
 		clean := false
-		live := byHash(before, r.at.h)
+		live := liveOf[r.at.h]
 		for _, at := range live {
 			if st := before[at]; !st.reclaimed && !st.marked {
 				clean = true
@@ -236,8 +245,9 @@ func (s *Service) reviveBlobs(ctx context.Context, tx pgx.Tx, rs []reuse) error 
 			check[r.at] = true
 		}
 	}
+	heldOf := byHash(held)
 	for _, r := range anyLv {
-		for _, at := range byHash(held, r.at.h) {
+		for _, at := range heldOf[r.at.h] {
 			if st := held[at]; !st.reclaimed && st.marked {
 				check[at] = true
 			}
@@ -287,7 +297,7 @@ func (s *Service) reviveBlobs(ctx context.Context, tx pgx.Tx, rs []reuse) error 
 		done[r.at] = true
 	}
 	for _, r := range anyLv {
-		ats := byHash(held, r.at.h)
+		ats := slices.Clone(heldOf[r.at.h])
 		// The copy a read of the reference uses (blobMetasAt): the level
 		// asked for, then the highest.
 		sort.Slice(ats, func(i, j int) bool {
@@ -435,4 +445,51 @@ func (s *Service) putObject(ctx context.Context, it archiveItem) error {
 		return &core.Error{Code: apierr.Unavailable, Message: "object storage write failed", Cause: err}
 	}
 	return nil
+}
+
+// reuseRow is the retention state of one blobs row, as reviveBlobs reads it.
+type reuseRow struct {
+	marked, reclaimed bool
+	comp              int16
+}
+
+// readBefore is reviveBlobs' first read: the retention columns of the live
+// blobs rows of raw, and the purge check after lockPurges. A purged hash
+// refuses the write (refusePurged); every row of it carries purgedSQL.
+func (s *Service) readBefore(ctx context.Context, tx pgx.Tx, raw [][]byte) (map[blobAt]reuseRow, error) {
+	rows, err := tx.Query(ctx, `SELECT b.sha256, b.level, b.reclaim_after IS NOT NULL, b.reclaimed_at IS NOT NULL, b.compression, `+purgedSQL+`
+	  FROM blobs b WHERE b.sha256 = ANY($1)`, raw)
+	if err != nil {
+		return nil, internal(err, "read blobs")
+	}
+	out := map[blobAt]reuseRow{}
+	var hits []core.Hash
+	seen := map[core.Hash]bool{}
+	for rows.Next() {
+		var hb []byte
+		var l int16
+		var st reuseRow
+		var purged bool
+		if err := rows.Scan(&hb, &l, &st.marked, &st.reclaimed, &st.comp, &purged); err != nil {
+			rows.Close()
+			return nil, internal(err, "scan blob")
+		}
+		h := mustHash(hb)
+		if purged {
+			if !seen[h] {
+				seen[h] = true
+				hits = append(hits, h)
+			}
+			continue
+		}
+		out[blobAt{h, core.Level(l)}] = st
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, internal(err, "read blobs")
+	}
+	if err := s.refusePurged(ctx, tx, hits, nil); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

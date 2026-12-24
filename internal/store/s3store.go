@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/airingursb/hum/internal/core"
@@ -59,7 +62,27 @@ type S3Config struct {
 	Client *http.Client
 	// Now is the signing clock (tests); nil means time.Now.
 	Now func() time.Time
+	// RetryFor bounds how long one call keeps retrying what the store may
+	// answer differently next time: 429, 5xx, SlowDown-style codes and
+	// broken connections (retryableS3). 0 means DefaultS3RetryFor; < 0
+	// sends each request once. Not-found and other 4xx are never retried,
+	// and a cancelled context stops the retries.
+	RetryFor time.Duration
 }
+
+// Retries of object-storage calls (S3Config.RetryFor). The store is often
+// shared and throttles, or drops a connection now and then; a read or write
+// that fails that way is sent again after a jittered, doubling wait.
+const (
+	DefaultS3RetryFor = 10 * time.Second
+	s3RetryAttempts   = 6
+	s3RetryFirstWait  = 100 * time.Millisecond
+	s3RetryMaxWait    = 2 * time.Second
+	// s3BufferedGet is the largest object Get reads whole inside its
+	// retries, so a connection that drops mid-body is retried too; larger
+	// objects are streamed and only the request itself is retried.
+	s3BufferedGet = 8 << 20
+)
 
 // S3Store is a core.ObjectStore on any S3-compatible service (MinIO, AWS S3,
 // other vendors' S3 APIs), written on net/http with Signature V4 instead of
@@ -71,6 +94,10 @@ type S3Store struct {
 	creds  sigCreds
 	client *http.Client
 	now    func() time.Time
+	// retryFor is cfg.RetryFor resolved; sleep waits between retries
+	// (tests replace it).
+	retryFor time.Duration
+	sleep    func(ctx context.Context, d time.Duration) error
 }
 
 // NewS3Store checks cfg and returns a store. It does not contact the server;
@@ -118,9 +145,80 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 			sessionToken: cfg.SessionToken,
 			region:       cfg.Region,
 		},
-		client: client,
-		now:    now,
+		client:   client,
+		now:      now,
+		retryFor: retryFor(cfg.RetryFor),
+		sleep:    sleepCtx,
 	}, nil
+}
+
+func retryFor(d time.Duration) time.Duration {
+	switch {
+	case d == 0:
+		return DefaultS3RetryFor
+	case d < 0:
+		return 0
+	}
+	return d
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// retry runs f until it succeeds, fails in a way retrying cannot change,
+// s3RetryAttempts are used or the next wait would end past s.retryFor.
+func (s *S3Store) retry(ctx context.Context, f func() error) error {
+	start := time.Now()
+	wait := s3RetryFirstWait
+	for attempt := 1; ; attempt++ {
+		err := f()
+		if err == nil || attempt >= s3RetryAttempts || !retryableS3(ctx, err) {
+			return err
+		}
+		// Full jitter in [wait/2, wait): instances throttled together do
+		// not come back together.
+		d := wait/2 + time.Duration(rand.Int64N(int64(wait/2)+1))
+		if time.Since(start)+d > s.retryFor {
+			return err
+		}
+		if s.sleep(ctx, d) != nil {
+			return err
+		}
+		wait = min(2*wait, s3RetryMaxWait)
+	}
+}
+
+// retryableS3 reports whether a failed call may succeed when sent again:
+// throttling and server errors (429, 5xx, or the codes S3-compatible stores
+// use for them) and transport failures (refused or reset connections, a
+// body cut short). Not when ctx is done, and never not-found, a size
+// mismatch or another 4xx.
+func retryableS3(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, ErrNotFound) || errors.Is(err, ErrSizeMismatch) {
+		return false
+	}
+	var se *S3Error
+	if errors.As(err, &se) {
+		switch se.Code {
+		case "SlowDown", "RequestTimeout", "InternalError", "ServiceUnavailable", "Throttling", "ThrottlingException",
+			"RequestLimitExceeded", "TooManyRequests", "RequestTimeTooSkewed":
+			return true
+		}
+		return se.StatusCode == http.StatusTooManyRequests || se.StatusCode >= 500
+	}
+	var ue *url.Error
+	var ne net.Error
+	return errors.As(err, &ue) || errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }
 
 // newS3HTTPClient is the client of an S3Config without Client: its own
@@ -185,7 +283,9 @@ func (s *S3Store) do(ctx context.Context, method, key string, hdr http.Header, b
 	return resp, nil
 }
 
-// Put uploads body (exactly size bytes) under key.
+// Put uploads body (exactly size bytes) under key. A failure worth
+// retrying (retryableS3) is retried when body is an io.Seeker (bytes and
+// files are), from the offset body was at.
 func (s *S3Store) Put(ctx context.Context, key string, size int64, body io.Reader) error {
 	if err := checkKey(key); err != nil {
 		return err
@@ -196,12 +296,39 @@ func (s *S3Store) Put(ctx context.Context, key string, size int64, body io.Reade
 	if body == nil {
 		body = bytes.NewReader(nil)
 	}
+	seeker, _ := body.(io.Seeker)
+	var from int64
+	if seeker != nil {
+		var err error
+		if from, err = seeker.Seek(0, io.SeekCurrent); err != nil {
+			seeker = nil
+		}
+	}
+	if seeker == nil {
+		return s.putOnce(ctx, key, size, body)
+	}
+	first := true
+	return s.retry(ctx, func() error {
+		if !first {
+			if _, err := seeker.Seek(from, io.SeekStart); err != nil {
+				return fmt.Errorf("store: s3 put %s: rewind body: %w", key, err)
+			}
+		}
+		first = false
+		return s.putOnce(ctx, key, size, body)
+	})
+}
+
+func (s *S3Store) putOnce(ctx context.Context, key string, size int64, body io.Reader) error {
 	cr := &countReader{r: io.LimitReader(body, size)}
 	hdr := http.Header{"Content-Type": {"application/octet-stream"}}
 	s.setSSE(hdr)
 	resp, err := s.do(ctx, http.MethodPut, key, hdr, cr, size)
 	if err != nil {
-		if cr.n != size && !errors.Is(err, context.Canceled) {
+		// The body ended before size: the caller's mistake, not the
+		// network's. A connection that broke mid-upload stops reading
+		// without the body having ended, and is worth another try.
+		if cr.eof && cr.n != size && !errors.Is(err, context.Canceled) {
 			return fmt.Errorf("%w: %s: read %d of %d bytes: %v", ErrSizeMismatch, key, cr.n, size, err)
 		}
 		return err
@@ -220,19 +347,51 @@ func (s *S3Store) Put(ctx context.Context, key string, size int64, body io.Reade
 	return nil
 }
 
-// Get downloads the object; ErrNotFound when there is none.
+// Get downloads the object; ErrNotFound when there is none. Objects up to
+// s3BufferedGet are read whole before Get returns, so a connection lost
+// mid-body is retried like a failed request.
 func (s *S3Store) Get(ctx context.Context, key string) (io.ReadCloser, error) {
-	resp, err := s.get(ctx, key)
-	if err != nil {
-		return nil, err
+	rc, _, err := s.getRetried(ctx, key)
+	return rc, err
+}
+
+// getRetried is Get and GetSized: the request is retried (retryableS3) and,
+// for an object of known length up to s3BufferedGet, so is reading its body.
+func (s *S3Store) getRetried(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	if err := checkKey(key); err != nil {
+		return nil, 0, err
 	}
-	return resp.Body, nil
+	var (
+		body io.ReadCloser
+		size int64
+	)
+	err := s.retry(ctx, func() error {
+		resp, err := s.get(ctx, key)
+		if err != nil {
+			return err
+		}
+		if resp.ContentLength < 0 || resp.ContentLength > s3BufferedGet {
+			body, size = resp.Body, resp.ContentLength
+			return nil
+		}
+		b, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err == nil && int64(len(b)) != resp.ContentLength {
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return fmt.Errorf("store: s3 GET %s: read body: %w", key, err)
+		}
+		body, size = io.NopCloser(bytes.NewReader(b)), int64(len(b))
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return body, size, nil
 }
 
 func (s *S3Store) get(ctx context.Context, key string) (*http.Response, error) {
-	if err := checkKey(key); err != nil {
-		return nil, err
-	}
 	resp, err := s.do(ctx, http.MethodGet, key, nil, nil, 0)
 	if err != nil {
 		return nil, err
@@ -247,15 +406,15 @@ func (s *S3Store) get(ctx context.Context, key string) (*http.Response, error) {
 // GetSized is Get plus the object's length from Content-Length, for
 // LevelRouter's cross-backend Copy.
 func (s *S3Store) GetSized(ctx context.Context, key string) (io.ReadCloser, int64, error) {
-	resp, err := s.get(ctx, key)
+	rc, size, err := s.getRetried(ctx, key)
 	if err != nil {
 		return nil, 0, err
 	}
-	if resp.ContentLength < 0 {
-		resp.Body.Close()
+	if size < 0 {
+		rc.Close()
 		return nil, 0, fmt.Errorf("store: s3 get %s: no Content-Length", key)
 	}
-	return resp.Body, resp.ContentLength, nil
+	return rc, size, nil
 }
 
 // GetRange reads [offset, offset+length), cut at the end of the object; an
@@ -279,29 +438,36 @@ func (s *S3Store) GetRange(ctx context.Context, key string, offset, length int64
 		return emptyBody{}, nil
 	}
 	hdr := http.Header{"Range": {"bytes=" + strconv.FormatInt(offset, 10) + "-" + strconv.FormatInt(offset+length-1, 10)}}
-	resp, err := s.do(ctx, http.MethodGet, key, hdr, nil, 0)
-	if err != nil {
-		return nil, err
-	}
-	switch resp.StatusCode {
-	case http.StatusPartialContent:
-		return resp.Body, nil
-	case http.StatusOK:
-		// Server ignored Range: skip and cut ourselves.
-		if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil && !errors.Is(err, io.EOF) {
-			resp.Body.Close()
-			return nil, err
+	var out io.ReadCloser
+	err := s.retry(ctx, func() error {
+		resp, err := s.do(ctx, http.MethodGet, key, hdr, nil, 0)
+		if err != nil {
+			return err
 		}
-		return struct {
-			io.Reader
-			io.Closer
-		}{io.LimitReader(resp.Body, length), resp.Body}, nil
-	case http.StatusRequestedRangeNotSatisfiable:
-		drain(resp)
-		return emptyBody{}, nil
-	}
-	defer drain(resp)
-	return nil, s3Error(resp, http.MethodGet, key)
+		switch resp.StatusCode {
+		case http.StatusPartialContent:
+			out = resp.Body
+			return nil
+		case http.StatusOK:
+			// Server ignored Range: skip and cut ourselves.
+			if _, err := io.CopyN(io.Discard, resp.Body, offset); err != nil && !errors.Is(err, io.EOF) {
+				resp.Body.Close()
+				return err
+			}
+			out = struct {
+				io.Reader
+				io.Closer
+			}{io.LimitReader(resp.Body, length), resp.Body}
+			return nil
+		case http.StatusRequestedRangeNotSatisfiable:
+			drain(resp)
+			out = emptyBody{}
+			return nil
+		}
+		defer drain(resp)
+		return s3Error(resp, http.MethodGet, key)
+	})
+	return out, err
 }
 
 // Copy is a server-side copy (CopyObject); objects up to 5 GB, which covers
@@ -322,23 +488,25 @@ func (s *S3Store) copyFrom(ctx context.Context, srcBucket, srcKey, dstKey string
 	}
 	hdr := http.Header{"X-Amz-Copy-Source": {escapeKey("/" + srcBucket + "/" + srcKey)}}
 	s.setSSE(hdr)
-	resp, err := s.do(ctx, http.MethodPut, dstKey, hdr, nil, 0)
-	if err != nil {
-		return err
-	}
-	defer drain(resp)
-	if resp.StatusCode != http.StatusOK {
-		return s3Error(resp, "COPY", srcKey)
-	}
-	// CopyObject can answer 200 and report the failure in the body.
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		return fmt.Errorf("store: s3 copy %s: %w", srcKey, err)
-	}
-	if bytes.Contains(b, []byte("<Error>")) {
-		return parseS3Error(b, resp.StatusCode, "COPY", srcKey)
-	}
-	return nil
+	return s.retry(ctx, func() error {
+		resp, err := s.do(ctx, http.MethodPut, dstKey, hdr, nil, 0)
+		if err != nil {
+			return err
+		}
+		defer drain(resp)
+		if resp.StatusCode != http.StatusOK {
+			return s3Error(resp, "COPY", srcKey)
+		}
+		// CopyObject can answer 200 and report the failure in the body.
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if err != nil {
+			return fmt.Errorf("store: s3 copy %s: %w", srcKey, err)
+		}
+		if bytes.Contains(b, []byte("<Error>")) {
+			return parseS3Error(b, resp.StatusCode, "COPY", srcKey)
+		}
+		return nil
+	})
 }
 
 // setSSE adds the server-side encryption headers of cfg.SSE to a write.
@@ -367,16 +535,18 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 	if err := checkKey(key); err != nil {
 		return err
 	}
-	resp, err := s.do(ctx, http.MethodDelete, key, nil, nil, 0)
-	if err != nil {
-		return err
-	}
-	defer drain(resp)
-	switch resp.StatusCode {
-	case http.StatusNoContent, http.StatusOK, http.StatusNotFound:
-		return nil
-	}
-	return s3Error(resp, http.MethodDelete, key)
+	return s.retry(ctx, func() error {
+		resp, err := s.do(ctx, http.MethodDelete, key, nil, nil, 0)
+		if err != nil {
+			return err
+		}
+		defer drain(resp)
+		switch resp.StatusCode {
+		case http.StatusNoContent, http.StatusOK, http.StatusNotFound:
+			return nil
+		}
+		return s3Error(resp, http.MethodDelete, key)
+	})
 }
 
 // Exists is a HEAD request.
@@ -384,18 +554,24 @@ func (s *S3Store) Exists(ctx context.Context, key string) (bool, error) {
 	if err := checkKey(key); err != nil {
 		return false, err
 	}
-	resp, err := s.do(ctx, http.MethodHead, key, nil, nil, 0)
-	if err != nil {
-		return false, err
-	}
-	defer drain(resp)
-	switch resp.StatusCode {
-	case http.StatusOK:
-		return true, nil
-	case http.StatusNotFound:
-		return false, nil
-	}
-	return false, s3Error(resp, http.MethodHead, key)
+	var found bool
+	err := s.retry(ctx, func() error {
+		resp, err := s.do(ctx, http.MethodHead, key, nil, nil, 0)
+		if err != nil {
+			return err
+		}
+		defer drain(resp)
+		switch resp.StatusCode {
+		case http.StatusOK:
+			found = true
+			return nil
+		case http.StatusNotFound:
+			found = false
+			return nil
+		}
+		return s3Error(resp, http.MethodHead, key)
+	})
+	return found, err
 }
 
 // SignGet returns a presigned GET URL on PublicEndpoint (or Endpoint) valid
@@ -497,12 +673,16 @@ func drain(resp *http.Response) {
 }
 
 type countReader struct {
-	r io.Reader
-	n int64
+	r   io.Reader
+	n   int64
+	eof bool // the reader said io.EOF
 }
 
 func (c *countReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
+	if errors.Is(err, io.EOF) {
+		c.eof = true
+	}
 	return n, err
 }

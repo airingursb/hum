@@ -223,7 +223,7 @@ func (s *Service) followStack(ctx context.Context, c core.Caller, id string, ide
 			if cr, ok := conf[o.path]; ok && cr.targetState().same(now) {
 				continue
 			}
-			x, err := s.decide(ctx, pathStrategy(repos, rules, o.path), decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: now, mine: o.state(),
+			x, err := s.decide(ctx, ruleOf(repos, rules, o.path), decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: now, mine: o.state(),
 				versions: [3]string{draftVersion(d.stackedOn, d.stackedRev), against, draftVersion(d.id, d.rev)}})
 			if err != nil {
 				return err
@@ -449,7 +449,7 @@ func (s *Service) unstackGone(ctx context.Context, tx pgx.Tx, st *txState, c cor
 	var cs []core.Conflict
 	cids, modes := map[string]int64{}, map[string]core.Mode{}
 	var repos []repoRow
-	var rules map[int16][]core.MergeRule
+	var rules map[int16][]ruleRow
 	for _, o := range own {
 		b, ok := bv.byPath[o.path]
 		if !ok || b.state().same(b.baseState()) {

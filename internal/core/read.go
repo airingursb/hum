@@ -72,6 +72,14 @@ type Reader interface {
 	// import snapshot. Consecutive pruned versions are folded into one entry
 	// of Kind HistoryPruned unless Expand is set (8.6); provenance of every
 	// change is still there, only content is gone.
+	//
+	// A Path ending with "/" asks for the history of a directory: every
+	// changeset on the line that touched a file below it, newest first, one
+	// entry per changeset (8.1, "一个文件或目录的历史"). Files the caller
+	// cannot read are left out and not counted; a changeset with none left
+	// is left out. Pruned changes are not folded there (each entry is a
+	// whole changeset; reads of a reclaimed version still answer
+	// VERSION_PRUNED). Since and After bound the walk from below.
 	History(ctx context.Context, c Caller, req HistoryRequest) (HistoryPage, error)
 
 	// Changeset returns one changeset; files the caller cannot read are
@@ -194,6 +202,11 @@ type FileResult struct {
 	// Pruned is set when the requested version of this file was reclaimed by
 	// retention (v0.2+). Exists stays true; Content, Ranges and Blob are empty.
 	Pruned *VersionPrunedDetails
+	// Purged is set when the content of this file at the requested version
+	// was hard-deleted (13.9). Exists stays true; Content, Ranges, Blob and
+	// DownloadURL are empty. GET /files answers 410 PURGED. It wins over
+	// Pruned when both apply (13.11).
+	Purged *PurgedDetails
 }
 
 type LineSlice struct {
@@ -216,6 +229,19 @@ type ListTreeRequest struct {
 	Path    string // directory, ends with "/"
 	Depth   int    // default 1, max MaxTreeDepth
 	Page    Page
+	// Recursive lists every file at any depth below Path as one flat list,
+	// sorted by the UTF-8 bytes of the full path, with names relative to
+	// Path ("a/b.md"); no directory entries, Depth is ignored. Line
+	// versions only (not drafts).
+	Recursive bool
+	// LastChange sets TreeEntry.LastChange on every file entry and fills
+	// TreePage.Changes. Line versions only (not drafts).
+	LastChange bool
+	// GitSHA1 sets TreeEntry.GitSHA1 on every file and symlink entry (not
+	// gitlinks, not pruned files): the git blob id of the content, read from
+	// blobs.git_sha1, so a client can build git trees without reading
+	// content. Any version.
+	GitSHA1 bool
 }
 
 type TreeEntry struct {
@@ -227,6 +253,31 @@ type TreeEntry struct {
 	Children []TreeEntry // when Depth > 1
 	Pruned   bool        // file existed at this version but its content was reclaimed (v0.2+)
 	Level    Level       // current level of the file or directory (13.4)
+	// LastChange is the newest changeset at or before the listed version
+	// that changed this file (content or mode), when ListTreeRequest.
+	// LastChange was set. Files only; nil for directories and for pruned
+	// files.
+	LastChange *LastChange
+	// GitSHA1 is the git blob id of the content when ListTreeRequest.GitSHA1
+	// was set; nil for directories, gitlinks and pruned files.
+	GitSHA1 *SHA1
+}
+
+// LastChange points a tree entry at the changeset that last changed it;
+// the changeset itself is in TreePage.Changes.
+type LastChange struct {
+	Seq       int64
+	CreatedAt time.Time
+}
+
+// ChangeInfo is one changeset named by a LastChange: who, when, why.
+type ChangeInfo struct {
+	Seq       int64
+	Message   string
+	DraftID   string
+	DraftRev  int
+	By        Provenance
+	CreatedAt time.Time
 }
 
 type TreePage struct {
@@ -234,13 +285,21 @@ type TreePage struct {
 	Path       string
 	Entries    []TreeEntry
 	NextCursor string // pins the version, so page 2 reads the same version
+	// Changes lists, once each and newest first, the changesets the
+	// entries' LastChange point at (only with ListTreeRequest.LastChange).
+	Changes []ChangeInfo
 }
 
 type HistoryRequest struct {
 	Version string // default "main"
-	Path    string
-	Expand  bool // list pruned changes one by one instead of folding them (8.6)
+	Path    string // a file, or a directory ending with "/" (see Reader.History)
+	Expand  bool   // list pruned changes one by one instead of folding them (8.6)
 	Page    Page
+	// Directory history only:
+	Since      time.Time // zero = no bound; else only changesets created at or after it
+	After      string    // "" = no bound; else a version on the same line: only changesets after it
+	Files      bool      // list the changed files below the directory on each entry
+	FilesLimit int       // at most this many files per entry (default 100, max MaxPageLimit)
 }
 
 // HistoryKind tells a normal change from a folded run of pruned versions.
@@ -279,6 +338,12 @@ type HistoryEntry struct {
 	DraftRev  int
 	By        Provenance
 	CreatedAt time.Time
+	// Directory history only: how many readable files below the directory
+	// the changeset touched, and (with HistoryRequest.Files) those files
+	// sorted by path, at most FilesLimit of them.
+	FileCount      int
+	Files          []ChangesetFile
+	FilesTruncated bool
 }
 
 type HistoryPage struct {
@@ -363,6 +428,7 @@ type DiffEntry struct {
 	OldMode Mode
 	NewMode Mode
 	Pruned  bool // one side's content was reclaimed; no line diff (v0.2+)
+	Purged  bool // one side's content was hard-deleted (13.9); no line diff
 }
 
 type DiffResult struct {

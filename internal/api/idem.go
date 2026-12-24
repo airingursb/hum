@@ -75,6 +75,14 @@ type IdemStore interface {
 	// (REF_MOVED, IDEM_IN_PROGRESS, RATE_LIMITED, 5xx), so a retry with the
 	// same key runs again (7.7 step 4).
 	Release(ctx context.Context, scopeHash []byte, lockedUntil time.Time) error
+
+	// Renew extends a placeholder this holder still owns (in progress, same
+	// lockedUntil) to now + lease and returns the new lockedUntil, which is
+	// the lease token from then on. ok = false when the row is done, gone
+	// or someone else's. The HTTP layer renews while a write runs, so the
+	// lease can be short: a request whose process died is taken over soon,
+	// one that is merely slow is not.
+	Renew(ctx context.Context, scopeHash []byte, lockedUntil time.Time, lease time.Duration) (renewed time.Time, ok bool, err error)
 }
 
 // ScopeHash computes idempotency_keys.scope_hash (D21, 7.7): principal,
@@ -224,6 +232,18 @@ func (m *MemIdemStore) Release(_ context.Context, scopeHash []byte, lockedUntil 
 		delete(m.rows, string(scopeHash))
 	}
 	return nil
+}
+
+func (m *MemIdemStore) Renew(_ context.Context, scopeHash []byte, lockedUntil time.Time, lease time.Duration) (time.Time, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.rows[string(scopeHash)]
+	if !ok || cur.State != IdemInProgress || !cur.LockedUntil.Equal(lockedUntil) {
+		return time.Time{}, false, nil
+	}
+	cur.LockedUntil = m.now().Add(lease)
+	m.rows[string(scopeHash)] = cur
+	return cur.LockedUntil, true, nil
 }
 
 // Get returns a row, for tests.

@@ -299,3 +299,32 @@ func TestRunnerRenewsAtAThirdOfTheLease(t *testing.T) {
 		t.Fatalf("renewEvery %v holder %q", r.renewEvery, r.Holder())
 	}
 }
+
+// A Runner stopped mid-job (its context cancelled, as on SIGTERM) neither
+// fails nor keeps the job: it hands the lease back, and another instance
+// claims the job at once instead of after the lease.
+func TestRunnerYieldsJobOnShutdown(t *testing.T) {
+	src := buildSourceRepo(t)
+	fc := newFakeCore()
+	fc.addRepo("hum")
+	store := NewMemJobStore()
+	r := newRunner(t, fc, store)
+	j, err := r.StartImport(context.Background(), admin, "hum", ImportParams{RemoteURL: src.dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ran, err := r.RunOnce(ctx)
+	if !ran || !errors.Is(err, context.Canceled) {
+		t.Fatalf("RunOnce %v %v, want context.Canceled", ran, err)
+	}
+	got, _ := store.GetJob(context.Background(), j.ID)
+	if got.State != JobRunning || got.FinishedAt != nil {
+		t.Fatalf("job after shutdown %+v", got)
+	}
+	again, ok, err := store.ClaimJob(context.Background(), r.now(), "runner:other")
+	if err != nil || !ok || again.ID != j.ID {
+		t.Fatalf("other instance claim: %+v %v %v", again, ok, err)
+	}
+}

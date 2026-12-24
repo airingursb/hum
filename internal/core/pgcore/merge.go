@@ -3,6 +3,9 @@ package pgcore
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
 	"slices"
 	"sort"
 	"strconv"
@@ -42,30 +45,67 @@ type decision struct {
 	mergedLv core.Level
 }
 
+// ruleRow is one merge_rules row: the compiled rule plus what its options
+// column says that core.MergeRule has no field for.
+type ruleRow struct {
+	core.MergeRule
+	arrayKeys map[string]string // json: array field -> key field (options.array_keys)
+}
+
 // rulesFor returns the compiled merge rules of every repo (merge_rules).
-func (s *Service) rulesFor(ctx context.Context, tx q) (map[int16][]core.MergeRule, error) {
-	rows, err := tx.Query(ctx, `SELECT repo_id, pattern, strategy, allow_auto_merge FROM merge_rules ORDER BY repo_id, ord`)
+//
+// options is NULL on rows written before merge_rules.options was filled in
+// (and on rules without options): such rules run json without array_keys.
+// array_keys only take effect after that repo's .hum/merge.yaml is merged
+// again or an import snapshot recompiles it (recompileConfigs).
+//
+// options that do not decode (not the shape OptionsJSON writes) are ignored
+// with a warning, as if the rule had no array_keys: one bad row must not stop
+// every merge on the server.
+func (s *Service) rulesFor(ctx context.Context, tx q) (map[int16][]ruleRow, error) {
+	rows, err := tx.Query(ctx, `SELECT repo_id, pattern, strategy, allow_auto_merge, options FROM merge_rules ORDER BY repo_id, ord`)
 	if err != nil {
 		return nil, internal(err, "read merge rules")
 	}
 	defer rows.Close()
-	out := map[int16][]core.MergeRule{}
+	out := map[int16][]ruleRow{}
 	for rows.Next() {
 		var id, st int16
-		var r core.MergeRule
-		if err := rows.Scan(&id, &r.Pattern, &st, &r.AllowAutoMerge); err != nil {
+		var r ruleRow
+		var opts []byte
+		if err := rows.Scan(&id, &r.Pattern, &st, &r.AllowAutoMerge, &opts); err != nil {
 			return nil, internal(err, "scan merge rule")
 		}
 		r.Strategy = core.Strategy(st)
+		if len(opts) > 0 {
+			var o struct {
+				ArrayKeys map[string]string `json:"array_keys"`
+			}
+			if err := json.Unmarshal(opts, &o); err != nil {
+				slog.Warn("pgcore: ignoring undecodable merge_rules.options; rule runs without array_keys",
+					"repo_id", id, "pattern", r.Pattern, "options", string(opts), "err", err)
+			} else {
+				r.arrayKeys = o.ArrayKeys
+			}
+		}
 		out[id] = append(out[id], r)
 	}
 	return out, internal(rows.Err(), "read merge rules")
 }
 
-func pathStrategy(repos []repoRow, rules map[int16][]core.MergeRule, p string) core.Strategy {
+// pathRule is what the three-way step needs to know about the rule that
+// governs one path.
+type pathRule struct {
+	strategy  core.Strategy
+	arrayKeys map[string]string
+}
+
+// ruleOf returns the first matching rule of p's repo; unmatched paths use
+// text (binary content conflicts inside the merger, 7.5).
+func ruleOf(repos []repoRow, rules map[int16][]ruleRow, p string) pathRule {
 	r := repoOf(repos, p)
 	if r == nil {
-		return core.StrategyText
+		return pathRule{strategy: core.StrategyText}
 	}
 	// .hum/policy.yaml is never auto-merged, whatever merge.yaml says: a
 	// merge compiles the policy tables from the draft's copy (preparePolicy),
@@ -74,16 +114,61 @@ func pathStrategy(repos []repoRow, rules map[int16][]core.MergeRule, p string) c
 	// .hum/merge.yaml likewise: prepareConfigs compiles merge_rules and the
 	// retention rule set from the draft's copy, so it must be what lands.
 	if p == r.prefix+core.HumPolicyFile || p == r.prefix+core.HumConfigFile {
-		return core.StrategyNone
+		return pathRule{strategy: core.StrategyNone}
 	}
-	return merge.StrategyFor(rules[r.id], strings.TrimPrefix(p, r.prefix))
+	rel := strings.TrimPrefix(p, r.prefix)
+	for _, x := range rules[r.id] {
+		if merge.MatchPath(x.Pattern, rel) {
+			return pathRule{strategy: x.Strategy, arrayKeys: x.arrayKeys}
+		}
+	}
+	return pathRule{strategy: core.StrategyText}
+}
+
+func pathStrategy(repos []repoRow, rules map[int16][]ruleRow, p string) core.Strategy {
+	return ruleOf(repos, rules, p).strategy
+}
+
+// keyedMerger is the optional form of core.FileMerger that takes the json
+// array keys of the rule (internal/merge.Merger implements it). The map keeps
+// this package free of internal/merge; core.FileMerger is left as it is.
+type keyedMerger interface {
+	Merge3ArrayKeys(strategy core.Strategy, arrayKeys map[string]string, base, target, draft []byte) (merged []byte, ok bool, hunks []core.Hunk, err error)
+}
+
+// optionsParser is the optional form of core.HumConfigParser that also
+// returns each compiled rule's merge_rules.options (JSON, nil for none),
+// index-aligned with HumConfig.MergeRules (internal/merge.ConfigParser
+// implements it).
+type optionsParser interface {
+	OptionsJSON(repo string, data []byte) ([][]byte, error)
+}
+
+// parseConfig parses a .hum/merge.yaml and, when the parser can, the options
+// of its rules.
+func (s *Service) parseConfig(prefix string, b []byte) (*core.HumConfig, [][]byte, error) {
+	cfg, err := s.parser.Parse(prefix, b)
+	if err != nil {
+		return nil, nil, err
+	}
+	var opts [][]byte
+	if op, ok := s.parser.(optionsParser); ok {
+		if opts, err = op.OptionsJSON(prefix, b); err != nil {
+			return nil, nil, err
+		}
+		if len(opts) != len(cfg.MergeRules) {
+			return nil, nil, internal(fmt.Errorf("parser gave %d rule options for %d rules", len(opts), len(cfg.MergeRules)), "parse "+prefix+core.HumConfigFile)
+		}
+	}
+	return &cfg, opts, nil
 }
 
 func allTakes() []core.Take { return []core.Take{core.TakeDraft, core.TakeTarget, core.TakeContent} }
 
 // decide runs the three-way step for one path. Merged content is archived
 // (outside any transaction; content addressed).
-func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision) (decision, error) {
+func (s *Service) decide(ctx context.Context, rule pathRule, d decision) (decision, error) {
+	strategy := rule.strategy
 	d.strategy = strategy
 	base, cur, mine := d.base, d.cur, d.mine
 	if mine.same(cur) {
@@ -114,10 +199,10 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 		return conflict(core.ConflictModifyDelete, nil, []core.Take{core.TakeDraft, core.TakeTarget})
 	default:
 		switch strategy {
-		case core.StrategyText, core.StrategyAppend:
+		case core.StrategyText, core.StrategyAppend, core.StrategyJSON:
 		case core.StrategyRegenerate:
 			return conflict(core.ConflictRegenerate, nil, allTakes())
-		default: // none, and the reserved json / ast strategies
+		default: // none, and the reserved ast strategy
 			return conflict(core.ConflictBothModified, nil, allTakes())
 		}
 		bb, bm, err := s.contentOf(ctx, s.pool, base.blob)
@@ -138,7 +223,14 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 		if s.merger == nil {
 			return d, notImplemented("three-way merge (no FileMerger configured)")
 		}
-		merged, ok, hunks, err := s.merger.Merge3(strategy, bb, cb, mb)
+		var merged []byte
+		var ok bool
+		var hunks []core.Hunk
+		if km, isKeyed := s.merger.(keyedMerger); isKeyed {
+			merged, ok, hunks, err = km.Merge3ArrayKeys(strategy, rule.arrayKeys, bb, cb, mb)
+		} else {
+			merged, ok, hunks, err = s.merger.Merge3(strategy, bb, cb, mb)
+		}
 		if err != nil {
 			return d, internal(err, "merge "+d.path)
 		}
@@ -166,7 +258,7 @@ func (s *Service) decide(ctx context.Context, strategy core.Strategy, d decision
 		}
 		out = fileState{exists: true, blob: h}
 		d.merged, d.mergedLv = merged, lv
-		d.kind = core.MergeDiff3
+		d.kind = core.MergeDiff3 // json too: there is no merge kind of its own for it
 		if strategy == core.StrategyAppend && bytes.HasPrefix(merged, bb) {
 			d.kind = core.MergeAppend
 		}
@@ -234,34 +326,33 @@ func (s *Service) nameConflicts(ctx context.Context, tx q, refID int16, seq int6
 		outBy[d.path] = d
 	}
 	var cs []core.Conflict
-	v := &view{rv: core.ResolvedVersion{RefID: refID, Seq: seq}, byPath: map[string]overlayRow{}}
+	v := &view{rv: core.ResolvedVersion{RefID: refID, Seq: seq}, overlay: map[int64]overlayRow{}, byPath: map[string]overlayRow{}}
 	for _, d := range ds {
 		if d.drop || d.conflict != nil {
 			continue
 		}
-		o := overlayRow{pathID: d.pathID, path: d.path, baseBlob: d.cur.blobPtr(), newBlob: d.out.blobPtr()}
+		o := overlayRow{pathID: d.pathID, path: d.path, baseBlob: d.cur.blobPtr(), newBlob: d.out.blobPtr(), newMode: d.out.mode}
+		v.overlay[d.pathID] = o // checkNames looks ancestors up by id
 		v.byPath[d.path] = o
 	}
+	names := indexOverlay(v)
+	var added []decision
+	var pend []pendingFile
 	for _, d := range ds {
 		if d.drop || d.conflict != nil || !d.out.exists || d.cur.exists {
 			continue
 		}
-		e := entries[pathKey(d.path, false)]
-		pend := []pendingFile{{path: d.path, newSt: d.out}}
-		for _, o := range ds {
-			if o.path != d.path && !o.drop && o.conflict == nil && o.out.exists {
-				pend = append(pend, pendingFile{path: o.path, newSt: o.out})
-			}
-		}
-		err := s.checkNames(ctx, tx, v, entries, pend[:1])
-		if err == nil {
-			for _, g := range pend[1:] {
-				if parentDir(g.path) == parentDir(d.path) && nameFold(baseName(g.path)) == e.fold && g.path < d.path {
-					err = withDetails(cerr(apierr.CaseCollision, ""), &core.CollisionDetails{Path: d.path, OtherPath: g.path})
-				}
-			}
-		}
-		if err != nil {
+		added = append(added, d)
+		pend = append(pend, pendingFile{path: d.path, newSt: d.out})
+	}
+	// v holds every decision, so this also finds two new names that
+	// collide with each other.
+	bad, err := s.checkEachName(ctx, tx, v, names, entries, pend)
+	if err != nil {
+		return nil, err
+	}
+	for i, d := range added {
+		if err := bad[i]; err != nil {
 			ce, ok := err.(*core.Error)
 			if !ok {
 				return nil, err
@@ -300,8 +391,9 @@ type mergeInput struct {
 	overlay  []overlayRow
 	entries  map[string]pathEntry
 	repos    []repoRow
-	rules    map[int16][]core.MergeRule
+	rules    map[int16][]ruleRow
 	configs  map[int16]*core.HumConfig // repos whose .hum/merge.yaml the draft changes (nil = deleted)
+	options  map[int16][][]byte        // merge_rules.options of configs[repo].MergeRules, index-aligned; nil when the parser gives none
 	policy   *mergePolicy              // policy before and after the merge (mergepolicy.go)
 	archived []archiveItem             // archiveOverlay's items, for the reuse check at commit
 	message  string
@@ -470,7 +562,7 @@ func (s *Service) merge(ctx context.Context, c core.Caller, req core.MergeReques
 				if !slices.Contains(redo, o.pathID) {
 					continue
 				}
-				x, err := s.decide(ctx, pathStrategy(in.repos, in.rules, o.path),
+				x, err := s.decide(ctx, ruleOf(in.repos, in.rules, o.path),
 					decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: cur[o.pathID], mine: o.state(), snap: in.policy.after,
 						versions: decisionVersions(in.d, h)})
 				if err != nil {
@@ -566,6 +658,9 @@ func (s *Service) archiveOverlay(ctx context.Context, snap core.PolicySnapshot, 
 	if err == nil {
 		return items, nil
 	}
+	if isPurged(err) {
+		return nil, err // hard-deleted, not reclaimed: 410 PURGED with the record
+	}
 	if perr := s.reclaimedInOverlay(ctx, ov, d); perr != nil {
 		return nil, perr
 	}
@@ -643,6 +738,7 @@ func touchedSince(ctx context.Context, tx q, ids []int64, after, upTo int64) ([]
 // applies D30: a changed retention: section needs admin.
 func (s *Service) prepareConfigs(ctx context.Context, c core.Caller, in *mergeInput, h int64) error {
 	in.configs = map[int16]*core.HumConfig{}
+	in.options = map[int16][][]byte{}
 	for _, o := range in.overlay {
 		r := repoOf(in.repos, o.path)
 		if r == nil || o.path != r.prefix+core.HumConfigFile {
@@ -660,11 +756,9 @@ func (s *Service) prepareConfigs(ctx context.Context, c core.Caller, in *mergeIn
 			if err != nil {
 				return reclaimedAt(err, o.path, draftVersion(in.d.id, in.d.rev), draftNext(in.d.id, o.path)...)
 			}
-			parsed, err := s.parser.Parse(r.prefix, b)
-			if err != nil {
+			if cfg, in.options[r.id], err = s.parseConfig(r.prefix, b); err != nil {
 				return err
 			}
-			cfg = &parsed
 		}
 		in.configs[r.id] = cfg
 		cur, err := s.ruleSetAt(ctx, s.pool, *r, h)
@@ -909,32 +1003,47 @@ func (s *Service) commitMerge(ctx context.Context, c core.Caller, req core.Merge
 // so a rename that only changes case does not trip the live-name index. Used
 // by merges, imports onto legacy lines and the import snapshot (12.2).
 func (s *Service) writeLineFiles(ctx context.Context, tx q, refID int16, h, seq int64, entries map[string]pathEntry, out []decision) error {
+	// No line ever gets purged content (13.9): every content this commit
+	// brings onto the line is checked under the purge lock (lockPurges,
+	// then blobMetas reads purgedSQL), so a purge
+	// either sees this commit (and refuses while main holds it) or this
+	// commit sees the purge.
+	var brought []core.Hash
+	pathOf := map[core.Hash]string{}
+	for _, x := range out {
+		if x.out.exists && (!x.cur.exists || x.cur.blob != x.out.blob) {
+			brought = append(brought, x.out.blob)
+			if _, ok := pathOf[x.out.blob]; !ok {
+				pathOf[x.out.blob] = x.path
+			}
+		}
+	}
+	if err := lockPurges(ctx, tx, brought); err != nil {
+		return err
+	}
 	sizes, err := blobMetas(ctx, tx, outBlobs(out))
 	if err != nil {
 		return err
 	}
+	var hits []core.Hash
+	hit := map[core.Hash]bool{}
+	for _, h := range brought {
+		if sizes[h].purged && !hit[h] {
+			hit[h] = true
+			hits = append(hits, h)
+		}
+	}
+	if err := s.refusePurged(ctx, tx, hits, func(h core.Hash) string { return pathOf[h] }); err != nil {
+		return err
+	}
 	dirDelta := map[string]int{}
+	var closed, opened []decision
 	for _, x := range out {
-		e := entries[pathKey(x.path, false)]
-		var om, nm *int16
 		if x.cur.exists {
-			m := int16(x.cur.mode)
-			om = &m
+			closed = append(closed, x)
 		}
 		if x.out.exists {
-			m := int16(x.out.mode)
-			nm = &m
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO changeset_files (ref_id, seq, path_id, op, old_blob, new_blob, old_mode, new_mode, merge_kind)
-		  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, refID, seq, e.id, int16(opOf(x.cur, x.out)), hashBytes(x.cur.blobPtr()),
-			hashBytes(x.out.blobPtr()), om, nm, int16(x.kind)); err != nil {
-			return internal(err, "insert changeset file")
-		}
-		if x.cur.exists {
-			if _, err := tx.Exec(ctx, `UPDATE path_versions SET to_seq = $4 WHERE ref_id = $1 AND path_id = $2 AND to_seq IS NULL AND from_seq <= $3`,
-				refID, e.id, h, seq); err != nil {
-				return internal(err, "close file interval")
-			}
+			opened = append(opened, x)
 		}
 		switch {
 		case !x.cur.exists && x.out.exists:
@@ -943,18 +1052,42 @@ func (s *Service) writeLineFiles(ctx context.Context, tx q, refID int16, h, seq 
 			dirDelta[parentDir(x.path)]--
 		}
 	}
-	for _, x := range out {
-		if !x.out.exists {
-			continue
+	modeOf := func(st fileState) *int16 {
+		if !st.exists {
+			return nil
 		}
+		m := int16(st.mode)
+		return &m
+	}
+	err = execMany(ctx, tx, len(out), func(b *pgx.Batch, i int) {
+		x := out[i]
+		b.Queue(`INSERT INTO changeset_files (ref_id, seq, path_id, op, old_blob, new_blob, old_mode, new_mode, merge_kind)
+		  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, refID, seq, entries[pathKey(x.path, false)].id, int16(opOf(x.cur, x.out)), hashBytes(x.cur.blobPtr()),
+			hashBytes(x.out.blobPtr()), modeOf(x.cur), modeOf(x.out), int16(x.kind))
+	}, func(_ int, err error) error { return internal(err, "insert changeset file") })
+	if err != nil {
+		return err
+	}
+	err = execMany(ctx, tx, len(closed), func(b *pgx.Batch, i int) {
+		b.Queue(`UPDATE path_versions SET to_seq = $4 WHERE ref_id = $1 AND path_id = $2 AND to_seq IS NULL AND from_seq <= $3`,
+			refID, entries[pathKey(closed[i].path, false)].id, h, seq)
+	}, func(_ int, err error) error { return internal(err, "close file interval") })
+	if err != nil {
+		return err
+	}
+	err = execMany(ctx, tx, len(opened), func(b *pgx.Batch, i int) {
+		x := opened[i]
 		e := entries[pathKey(x.path, false)]
-		if _, err := tx.Exec(ctx, `INSERT INTO path_versions (ref_id, path_id, from_seq, to_seq, parent_id, name_fold, blob, mode, size)
-		  VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8)`, refID, e.id, seq, e.parentID, e.fold, x.out.blob[:], int16(x.out.mode), sizes[x.out.blob].size); err != nil {
-			if isUniqueViolation(err) {
-				return withDetails(cerrf(apierr.CaseCollision, "%s collides with another name in its directory", x.path), &core.CollisionDetails{Path: x.path})
-			}
-			return internal(err, "open file interval")
+		b.Queue(`INSERT INTO path_versions (ref_id, path_id, from_seq, to_seq, parent_id, name_fold, blob, mode, size)
+		  VALUES ($1, $2, $3, NULL, $4, $5, $6, $7, $8)`, refID, e.id, seq, e.parentID, e.fold, x.out.blob[:], int16(x.out.mode), sizes[x.out.blob].size)
+	}, func(i int, err error) error {
+		if isUniqueViolation(err) {
+			return withDetails(cerrf(apierr.CaseCollision, "%s collides with another name in its directory", opened[i].path), &core.CollisionDetails{Path: opened[i].path})
 		}
+		return internal(err, "open file interval")
+	})
+	if err != nil {
+		return err
 	}
 	return s.applyDirDeltas(ctx, tx, refID, entries, dirDelta, h, seq)
 }
@@ -972,67 +1105,131 @@ func outBlobs(ds []decision) []core.Hash {
 }
 
 // applyDirDeltas updates dir_versions deepest-first: a directory's
-// live_children counts its live files and live subdirectories.
+// live_children counts its live files and live subdirectories. Within one
+// depth the ones that lose children go first: a directory renamed only by
+// case must be closed before the new name opens (dir_versions is unique on
+// the folded name).
 func (s *Service) applyDirDeltas(ctx context.Context, tx q, refID int16, entries map[string]pathEntry, delta map[string]int, h, seq int64) error {
 	for len(delta) > 0 {
-		deepest, dep := "", -1
+		// Working on a directory only changes its parent, one level up, so
+		// the directories of one depth are independent of each other.
+		dep := -1
 		for d := range delta {
-			if n := depthOf(d); n > dep || (n == dep && d < deepest) {
-				deepest, dep = d, n
+			dep = max(dep, depthOf(d))
+		}
+		var level []string
+		for d, n := range delta {
+			if depthOf(d) != dep {
+				continue
+			}
+			if d == "/" || n == 0 {
+				delete(delta, d)
+				continue
+			}
+			level = append(level, d)
+		}
+		slices.SortFunc(level, func(a, b string) int {
+			if la, lb := delta[a] < 0, delta[b] < 0; la != lb {
+				if la {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a, b)
+		})
+		es := make([]pathEntry, len(level))
+		ids := make([]int64, len(level))
+		for i, dir := range level {
+			e, ok := entries[pathKey(dir, true)]
+			if !ok {
+				id, err := s.dirIDOf(ctx, tx, dir)
+				if err != nil {
+					return err
+				}
+				var pid int64
+				var fold string
+				if err := tx.QueryRow(ctx, `SELECT parent_id, name_fold FROM paths WHERE path_id = $1`, id).Scan(&pid, &fold); err != nil {
+					return internal(err, "read directory")
+				}
+				e = pathEntry{id: id, parentID: pid, fold: fold, dir: true}
+			}
+			es[i], ids[i] = e, e.id
+		}
+		olds, err := liveChildren(ctx, tx, refID, ids)
+		if err != nil {
+			return err
+		}
+		// close or open one interval of level[at]
+		type step struct {
+			at   int
+			open int // live children of the interval to open, 0 = close
+		}
+		var steps []step
+		for i, dir := range level {
+			old, had := olds[ids[i]]
+			n := max(old+delta[dir], 0)
+			delete(delta, dir)
+			if had {
+				steps = append(steps, step{at: i})
+			}
+			if n > 0 {
+				steps = append(steps, step{at: i, open: n})
+			}
+			wasLive, isLive := had && old > 0, n > 0
+			if wasLive != isLive {
+				if isLive {
+					delta[parentDir(dir)]++
+				} else {
+					delta[parentDir(dir)]--
+				}
 			}
 		}
-		dlt := delta[deepest]
-		delete(delta, deepest)
-		if deepest == "/" || dlt == 0 {
-			continue
-		}
-		e, ok := entries[pathKey(deepest, true)]
-		if !ok {
-			id, err := s.dirIDOf(ctx, tx, deepest)
-			if err != nil {
-				return err
+		err = execMany(ctx, tx, len(steps), func(b *pgx.Batch, i int) {
+			e, n := es[steps[i].at], steps[i].open
+			if n == 0 {
+				b.Queue(`UPDATE dir_versions SET to_seq = $3 WHERE ref_id = $1 AND dir_id = $2 AND to_seq IS NULL`, refID, e.id, seq)
+				return
 			}
-			var pid int64
-			var fold string
-			if err := tx.QueryRow(ctx, `SELECT parent_id, name_fold FROM paths WHERE path_id = $1`, id).Scan(&pid, &fold); err != nil {
-				return internal(err, "read directory")
-			}
-			e = pathEntry{id: id, parentID: pid, fold: fold, dir: true}
-		}
-		var old int
-		err := tx.QueryRow(ctx, `SELECT live_children FROM dir_versions WHERE ref_id = $1 AND dir_id = $2 AND to_seq IS NULL`, refID, e.id).Scan(&old)
-		had := err == nil
-		if err != nil && !isNoRows(err) {
-			return internal(err, "read directory interval")
-		}
-		n := old + dlt
-		if n < 0 {
-			n = 0
-		}
-		if had {
-			if _, err := tx.Exec(ctx, `UPDATE dir_versions SET to_seq = $3 WHERE ref_id = $1 AND dir_id = $2 AND to_seq IS NULL`, refID, e.id, seq); err != nil {
+			b.Queue(`INSERT INTO dir_versions (ref_id, dir_id, from_seq, to_seq, parent_id, name_fold, live_children)
+			  VALUES ($1, $2, $3, NULL, $4, $5, $6)`, refID, e.id, seq, e.parentID, e.fold, n)
+		}, func(i int, err error) error {
+			if steps[i].open == 0 {
 				return internal(err, "close directory interval")
 			}
-		}
-		if n > 0 {
-			if _, err := tx.Exec(ctx, `INSERT INTO dir_versions (ref_id, dir_id, from_seq, to_seq, parent_id, name_fold, live_children)
-			  VALUES ($1, $2, $3, NULL, $4, $5, $6)`, refID, e.id, seq, e.parentID, e.fold, n); err != nil {
-				if isUniqueViolation(err) {
-					return withDetails(cerrf(apierr.CaseCollision, "directory %s collides with another name", deepest), &core.CollisionDetails{Path: deepest + "/"})
-				}
-				return internal(err, "open directory interval")
+			if isUniqueViolation(err) {
+				dir := level[steps[i].at]
+				return withDetails(cerrf(apierr.CaseCollision, "directory %s collides with another name", dir), &core.CollisionDetails{Path: dir + "/"})
 			}
-		}
-		wasLive, isLive := had && old > 0, n > 0
-		if wasLive != isLive {
-			if isLive {
-				delta[parentDir(deepest)]++
-			} else {
-				delta[parentDir(deepest)]--
-			}
+			return internal(err, "open directory interval")
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// liveChildren reads the open interval of each directory; one without an
+// open interval is absent.
+func liveChildren(ctx context.Context, tx q, refID int16, ids []int64) (map[int64]int, error) {
+	out := make(map[int64]int, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT dir_id, live_children FROM dir_versions WHERE ref_id = $1 AND dir_id = ANY($2) AND to_seq IS NULL`, refID, ids)
+	if err != nil {
+		return nil, internal(err, "read directory interval")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, internal(err, "read directory interval")
+		}
+		out[id] = n
+	}
+	return out, internal(rows.Err(), "read directory interval")
 }
 
 // recompileConfigs rewrites merge_rules and retention rule sets of repos
@@ -1045,8 +1242,13 @@ func (s *Service) recompileConfigs(ctx context.Context, tx q, in mergeInput, seq
 		var ret []core.RetentionRule
 		if cfg != nil {
 			for i, r := range cfg.MergeRules {
-				if _, err := tx.Exec(ctx, `INSERT INTO merge_rules (repo_id, ord, pattern, strategy, allow_auto_merge, source_seq) VALUES ($1, $2, $3, $4, $5, $6)`,
-					repoID, i+1, r.Pattern, int16(r.Strategy), r.AllowAutoMerge, seq); err != nil {
+				var opts *string
+				if o := in.options[repoID]; i < len(o) && o[i] != nil {
+					v := string(o[i])
+					opts = &v
+				}
+				if _, err := tx.Exec(ctx, `INSERT INTO merge_rules (repo_id, ord, pattern, strategy, allow_auto_merge, source_seq, options) VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+					repoID, i+1, r.Pattern, int16(r.Strategy), r.AllowAutoMerge, seq, opts); err != nil {
 					return internal(err, "write merge rule")
 				}
 			}
@@ -1180,7 +1382,7 @@ func (s *Service) Rebase(ctx context.Context, c core.Caller, req core.RebaseRequ
 	}
 	var ds []decision
 	for _, o := range ov {
-		x, err := s.decide(ctx, pathStrategy(repos, rules, o.path), decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: cur[o.pathID], mine: o.state(),
+		x, err := s.decide(ctx, ruleOf(repos, rules, o.path), decision{path: o.path, pathID: o.pathID, base: o.baseState(), cur: cur[o.pathID], mine: o.state(),
 			versions: decisionVersions(d, to)})
 		if err != nil {
 			return res, err

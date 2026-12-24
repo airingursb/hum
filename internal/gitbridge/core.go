@@ -109,6 +109,13 @@ func (r readerContent) Open(ctx context.Context, c core.Caller, version, path st
 		return nil, fmt.Errorf("gitbridge: %s missing at %s", path, version)
 	}
 	f := res.Files[0]
+	if f.Purged != nil {
+		// 13.9: the content was hard-deleted; the commit that needs it
+		// cannot be built. Its git sha1 is still known, but writing a
+		// commit whose blob is missing would break the push.
+		return nil, &core.Error{Code: apierr.Purged, Details: f.Purged,
+			Message: fmt.Sprintf("%s at %s was purged (record %d); a git commit holding it cannot be exported", path, version, f.Purged.Record)}
+	}
 	if f.Blob != blob {
 		return nil, fmt.Errorf("gitbridge: %s at %s has another blob than the changeset says", path, version)
 	}
