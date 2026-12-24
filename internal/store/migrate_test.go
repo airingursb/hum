@@ -3,13 +3,16 @@ package store_test
 import (
 	"bytes"
 	"context"
+	"strconv"
 	"testing"
 
+	"github.com/airingursb/hum/internal/api"
+	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/store"
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-const wantVersion = 5
+const wantVersion = 6
 
 func TestMigrateUpDown(t *testing.T) {
 	ctx := context.Background()
@@ -33,7 +36,7 @@ func TestMigrateUpDown(t *testing.T) {
 		t.Fatalf("second Migrate = %d, %v", v, err)
 	}
 
-	if n := countTables(t, db); n != 31+1+5+2+1 { // 0001's tables + 0003's retention_queue + 0004's five + 0005's two + goose_db_version
+	if n := countTables(t, db); n != 31+1+5+2+1+1 { // 0001's tables + 0003's retention_queue + 0004's five + 0005's two + 0006's purges + goose_db_version
 		t.Fatalf("tables after up = %d", n)
 	}
 	var head int64
@@ -114,5 +117,44 @@ func TestOpenThenMigrate(t *testing.T) {
 	}
 	if err := store.Ready(ctx, pool); err != nil {
 		t.Fatalf("Ready after Migrate: %v", err)
+	}
+}
+
+// TestOlderBinaryOnNewerSchema is a rolling upgrade: the new version has
+// run its migration (here: a nullable column on two tables and goose
+// version wantVersion+1) while instances of the old version still serve and
+// restart. The old binary's start-up Migrate must accept the newer schema
+// (goose only refuses missing versions lower than the database's), its
+// readiness check must pass and its statements must not trip over the new
+// columns. For this to hold a migration only adds; what it makes unused is
+// removed in a later release.
+func TestOlderBinaryOnNewerSchema(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	for _, q := range []string{
+		`ALTER TABLE drafts ADD COLUMN later_col text`,
+		`ALTER TABLE idempotency_keys ADD COLUMN later_col integer`,
+		`INSERT INTO goose_db_version (version_id, is_applied) VALUES (` + strconv.Itoa(wantVersion+1) + `, true)`,
+	} {
+		if _, err := db.Pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	v, err := store.Migrate(ctx, db.Pool, nil)
+	if err != nil || v != wantVersion+1 {
+		t.Fatalf("old binary's Migrate on a newer schema = %d, %v", v, err)
+	}
+	if err := store.Ready(ctx, db.Pool); err != nil {
+		t.Fatalf("Ready: %v", err)
+	}
+	idem := store.NewIdemStore(db.Pool)
+	rec := api.IdemRecord{ScopeHash: api.ScopeHash("user:a", "POST", "/api/v1/drafts", "k"), Principal: "user:a",
+		Method: "POST", Route: "/api/v1/drafts", Key: "k", RequestSHA256: make([]byte, 32)}
+	got, ok, err := idem.Reserve(ctx, rec, core.IdempotencyLease)
+	if err != nil || !ok {
+		t.Fatalf("Reserve on the newer schema: %v %v", ok, err)
+	}
+	if err := idem.Complete(ctx, rec.ScopeHash, got.LockedUntil, 200, []byte(`{}`)); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -112,6 +112,13 @@ type Service struct {
 	// afterReclassifyLock, when set (tests only), runs inside a reclassify
 	// batch transaction once it holds its source rows, before it inserts.
 	afterReclassifyLock func()
+
+	// purgeHook, when set (tests only), is called at the purge's crash
+	// points (purge.go); an error stops the purge there.
+	purgeHook purgeHookFn
+	// healWG tracks background deletes of purged content a refused write
+	// may have stored (healLater).
+	healWG sync.WaitGroup
 }
 
 var _ core.Service = (*Service)(nil)
@@ -241,6 +248,43 @@ type q interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 	SendBatch(ctx context.Context, b *pgx.Batch) pgx.BatchResults
+}
+
+// batchSize is how many statements go to the server in one round trip.
+const batchSize = 500
+
+// execMany runs n statements, queue adding the i-th to b, a batch at a time:
+// one statement per file is one round trip per file otherwise, which for a
+// commit of 200,000 files is an hour once the database is a few
+// milliseconds away. They run in order; the first that fails stops the rest
+// and is reported to fail with its index.
+func execMany(ctx context.Context, tx q, n int, queue func(b *pgx.Batch, i int), fail func(i int, err error) error) error {
+	return sendMany(ctx, tx, n, queue, func(br pgx.BatchResults, _ int) error {
+		_, err := br.Exec()
+		return err
+	}, fail)
+}
+
+// sendMany is execMany for statements with results: read takes the i-th.
+func sendMany(ctx context.Context, tx q, n int, queue func(b *pgx.Batch, i int), read func(br pgx.BatchResults, i int) error, fail func(i int, err error) error) error {
+	for lo := 0; lo < n; lo += batchSize {
+		hi := min(n, lo+batchSize)
+		b := &pgx.Batch{}
+		for i := lo; i < hi; i++ {
+			queue(b, i)
+		}
+		br := tx.SendBatch(ctx, b)
+		for i := lo; i < hi; i++ {
+			if err := read(br, i); err != nil {
+				br.Close()
+				return fail(i, err)
+			}
+		}
+		if err := br.Close(); err != nil {
+			return fail(hi-1, err)
+		}
+	}
+	return nil
 }
 
 // txState collects what to do after a successful commit.

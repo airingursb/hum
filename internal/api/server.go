@@ -14,6 +14,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
@@ -48,6 +51,15 @@ type Config struct {
 	// MemoryIdem allows a nil Idem and uses an in-memory store instead. It is
 	// only correct for a single process (tests, local runs).
 	MemoryIdem bool
+	// IdemWait is how long a write whose Idempotency-Key is held by another
+	// request still in progress waits for that request (polling the row)
+	// before it answers 409 IDEM_IN_PROGRESS: when the other request
+	// finishes, this one replays its result; when its process died and the
+	// lease runs out, this one takes over and runs. A retry sent to another
+	// instance right after a crash or a cancelled request then succeeds
+	// without the client handling 409. 0 does not wait (tests);
+	// DefaultIdemWait covers a whole lease.
+	IdemWait time.Duration
 	// Version is sent as Hum-Server-Version and in /healthz.
 	Version string
 	// Ready backs /readyz: each probe returns nil when its dependency is
@@ -75,8 +87,14 @@ type Config struct {
 	Now       func() time.Time
 	Rand      io.Reader
 	// Logger receives every 5xx with its request_id and internal cause, and
-	// panics. nil means slog.Default().
+	// panics. Paths on concealed levels are written as hashes (logmask.go).
+	// nil means slog.Default().
 	Logger *slog.Logger
+	// LogMaskKey keys the hashes of concealed paths in the log
+	// (HMAC-SHA256, logmask.go MaskPath). humd should derive it from
+	// HUM_MASTER_KEY. Empty: a random key per process, so tokens are
+	// stable within the process only.
+	LogMaskKey []byte
 }
 
 // DefaultMaxBodyBytes allows a large write of inline content (each item is
@@ -85,16 +103,30 @@ const DefaultMaxBodyBytes = 32 << 20
 
 // Server is the HTTP layer. Create it with New and serve Handler().
 type Server struct {
-	core    Core
-	idem    IdemStore
-	version string
-	pingDB  func(ctx context.Context) error
-	pingObj func(ctx context.Context) error
-	maxBody int64
-	now     func() time.Time
-	rand    io.Reader
-	log     *slog.Logger
-	handler http.Handler
+	core     Core
+	idem     IdemStore
+	idemWait time.Duration
+	// idemRenewEvery is how often a running write renews its placeholder:
+	// a third of core.IdempotencyLease (tests shorten it).
+	idemRenewEvery time.Duration
+	version        string
+	pingDB         func(ctx context.Context) error
+	pingObj        func(ctx context.Context) error
+	maxBody        int64
+	now            func() time.Time
+	rand           io.Reader
+	log            *slog.Logger
+	handler        http.Handler
+	// lastPolicy is the last policy read for masking a log line, reused for
+	// policyTTL and when the next read fails (logmask.go).
+	lastPolicy    atomic.Pointer[cachedPolicy]
+	policyTTL     time.Duration
+	policyTimeout time.Duration
+	// maskKey keys masked paths; maskKeyRandom says it was drawn by New
+	// (no Config.LogMaskKey), which is warned about once.
+	maskKey       []byte
+	maskKeyRandom bool
+	maskKeyWarn   sync.Once
 
 	events   Events
 	webhooks Webhooks
@@ -103,8 +135,16 @@ type Server struct {
 	// retention is Core's retention admin surface; nil until core has it
 	// (retentionAdminOf).
 	retention core.RetentionAdmin
+	// purger is Core's purge surface (13.9); nil when core has none
+	// (purgerOf).
+	purger core.Purger
 
 	limits *rateLimit // nil: rate limiting off
+
+	// drain is cancelled by Drain: /readyz answers 503 from then on and
+	// waiting GET /events calls return at once (rolling restarts).
+	drain     context.Context
+	stopDrain context.CancelFunc
 }
 
 // New builds a Server. It panics when cfg.Idem is nil and cfg.MemoryIdem is
@@ -115,22 +155,30 @@ func New(cfg Config) *Server {
 		panic("api.New: Config.Idem is nil; pass a store shared by all instances (store.NewIdemStore), or set MemoryIdem for a single-process server")
 	}
 	s := &Server{
-		core:    cfg.Core,
-		idem:    cfg.Idem,
-		version: cfg.Version,
-		pingDB:  cfg.PingDB,
-		pingObj: cfg.PingObjectStore,
-		maxBody: cfg.MaxBodyBytes,
-		now:     cfg.Now,
-		rand:    cfg.Rand,
-		log:     cfg.Logger,
+		core:     cfg.Core,
+		idem:     cfg.Idem,
+		idemWait: cfg.IdemWait,
+		version:  cfg.Version,
+		pingDB:   cfg.PingDB,
+		pingObj:  cfg.PingObjectStore,
+		maxBody:  cfg.MaxBodyBytes,
+		now:      cfg.Now,
+		rand:     cfg.Rand,
+		log:      cfg.Logger,
 
 		events:   cfg.Events,
 		webhooks: cfg.Webhooks,
 		jobs:     cfg.Jobs,
 		hookHTTP: cfg.WebhookAllowHTTP,
 
-		retention: retentionAdminOf(cfg.Core),
+		retention:     retentionAdminOf(cfg.Core),
+		purger:        purgerOf(cfg.Core),
+		policyTTL:     policyCacheTTL,
+		policyTimeout: policyLookupTimeout,
+		maskKey:       slices.Clone(cfg.LogMaskKey),
+	}
+	if len(s.maskKey) == 0 {
+		s.maskKey, s.maskKeyRandom = newLogMaskKey(), true
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -138,6 +186,7 @@ func New(cfg Config) *Server {
 	if s.idem == nil {
 		s.idem = NewMemIdemStore(s.now)
 	}
+	s.idemRenewEvery = core.IdempotencyLease / 3
 	if s.maxBody <= 0 {
 		s.maxBody = DefaultMaxBodyBytes
 	}
@@ -151,12 +200,26 @@ func New(cfg Config) *Server {
 		s.version = "dev"
 	}
 	s.limits = newRateLimit(cfg.RateLimit, s.now, s.log)
+	s.drain, s.stopDrain = context.WithCancel(context.Background())
 	s.handler = s.base(s.routes())
 	return s
 }
 
 // Handler returns the root handler: /healthz, /readyz and /api/v1/*.
 func (s *Server) Handler() http.Handler { return s.handler }
+
+// Drain tells the server it is about to stop (SIGTERM during a rolling
+// restart). From then on /readyz answers 503, so a load balancer that
+// checks it stops sending new requests here, and GET /events?wait= calls
+// that are waiting return what they have at once (an empty page whose
+// next_after is the cursor they came with) instead of holding the process
+// for up to MaxEventWait. Other requests are still served normally: the
+// caller keeps the listener open for a while after Drain, then shuts the
+// HTTP server down. Drain is idempotent.
+func (s *Server) Drain() { s.stopDrain() }
+
+// Draining reports whether Drain was called.
+func (s *Server) Draining() bool { return s.drain.Err() != nil }
 
 // route is one endpoint of api/openapi.yaml.
 type route struct {
@@ -272,6 +335,9 @@ func (s *Server) table() []route {
 		{method: "POST", path: "/admin/retention:hold", ops: A, write: (*reqCtx).holdRetention},
 		{method: "POST", path: "/admin/retention:release", ops: A, write: (*reqCtx).releaseRetention},
 
+		{method: "POST", path: "/admin/purge:preview", ops: A, read: (*reqCtx).previewPurge, body: true},
+		{method: "POST", path: "/admin/purge", ops: A, write: (*reqCtx).purge},
+
 		{method: "GET", path: "/audit", ops: A, read: (*reqCtx).listAudit},
 		{method: "POST", path: "/audit:verify", ops: A, read: (*reqCtx).verifyAudit, body: true},
 		{method: "GET", path: "/admin/reclassifications", ops: A, read: (*reqCtx).listReclassifications},
@@ -296,7 +362,8 @@ func (s *Server) table() []route {
 // can be sent again with the same key.
 func (s *Server) endpoint(rt route) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rc := &reqCtx{s: s, w: w, r: r, ec: errorContext{requestID: requestID(r.Context()), draftID: r.PathValue("draft_id"), log: s.log}}
+		lm := s.newLogMask(r)
+		rc := &reqCtx{s: s, w: w, r: r, ec: errorContext{requestID: requestID(r.Context()), draftID: r.PathValue("draft_id"), log: s.log, mask: lm}}
 		c, err := s.authenticate(r)
 		if err != nil {
 			writeError(w, err, rc.ec)
@@ -327,6 +394,7 @@ func (s *Server) endpoint(rt route) http.Handler {
 				return
 			}
 			rc.body = b
+			lm.body = b
 		}
 		if rt.costBody && !admit() {
 			return
@@ -404,7 +472,13 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
-	ec := errorContext{requestID: requestID(r.Context()), log: s.log}
+	ec := errorContext{requestID: requestID(r.Context()), log: s.log, mask: s.newLogMask(r)}
+	if s.Draining() {
+		// Not logged as a server error: this is the expected answer while
+		// the process drains.
+		writeError(w, &core.Error{Code: apierr.Unavailable, Message: "not ready: shutting down"}, errorContext{requestID: ec.requestID})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	h := wireHealth{Status: "ok", Version: s.version, PG: "ok", ObjectStore: "ok"}

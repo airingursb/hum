@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
@@ -134,6 +135,27 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 	if err := pl.prefetchOldest(ctx, v.rv.RefID, v.rv.Ref, prunedIDs); err != nil {
 		return res, err
 	}
+	// The contents the loop below will read come from object storage at
+	// once (readMany); the loop still goes item by item, so the answer and
+	// the first error it reports are what a one-by-one read gives.
+	var want []readWant
+	for i, spec := range req.Files {
+		id, ok := ids[paths[i]]
+		st := states[id]
+		if hidden[i] || !ok || st.pruned != nil || !st.exists {
+			continue
+		}
+		at := blobAt{st.blob, ra.fileLevel(paths[i])}
+		m, ok := metas[at]
+		// Larger contents are only read for line ranges; they stay one at
+		// a time so a batch holds at most MaxBatchGetFiles x 1 MB at once.
+		if !ok || m.reclaimed || m.purged || m.size > core.InlineContentLimit || (len(spec.Lines) > 0 && !m.isText) {
+			continue
+		}
+		want = append(want, readWant{at, m})
+	}
+	fetched := s.readMany(ctx, want)
+	pg := &purgedLookup{s: s}
 	for i, spec := range req.Files {
 		p := paths[i]
 		fr := core.FileResult{Path: p}
@@ -159,6 +181,16 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		}
 		fr.Level = ra.fileLevel(p)
 		m := metas[blobAt{st.blob, fr.Level}]
+		if m.purged {
+			// Hard-deleted (13.9): the file is there, its content is gone.
+			// GET /files answers 410 PURGED, batchGet marks it.
+			if fr.Purged, err = pg.details(ctx, st.blob, p, versionName(v.rv)); err != nil {
+				return res, err
+			}
+			fr.Exists = true
+			res.Files = append(res.Files, fr)
+			continue
+		}
 		if m.reclaimed {
 			// Content a closed draft's revision still names, deleted by
 			// retention (Q2, G9): no range explains it.
@@ -179,7 +211,18 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		if len(spec.Lines) > 0 && !m.isText {
 			return res, cerrf(apierr.NotText, "%s is not a text file; read it whole", p)
 		}
-		content, err := s.readBlob(ctx, st.blob, m)
+		content, err := fetched.get(ctx, s, blobAt{st.blob, fr.Level}, m)
+		if isPurged(err) {
+			// Purged after metas was read: marked like the case above.
+			m.purged = true
+			metas[blobAt{st.blob, fr.Level}] = m
+			det, derr := pg.details(ctx, st.blob, p, versionName(v.rv))
+			if derr != nil {
+				return res, derr
+			}
+			res.Files = append(res.Files, core.FileResult{Path: p, Exists: true, Level: fr.Level, Purged: det})
+			continue
+		}
 		if isReclaimed(err) {
 			// Reclaimed after metas was read: marked like the case above,
 			// and so are later items naming the same content.
@@ -241,6 +284,72 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 	return res, nil
 }
 
+// readConcurrency caps the object-storage reads one ReadFiles call has in
+// flight (readMany).
+const readConcurrency = 16
+
+type readWant struct {
+	at blobAt
+	m  blobMeta
+}
+
+type readGot struct {
+	b   []byte
+	err error
+}
+
+// readResults are readMany's contents by blobAt.
+type readResults map[blobAt]readGot
+
+// readMany reads the distinct contents of want from object storage,
+// readConcurrency at a time, and keeps each one's bytes or error. Each
+// content is read once however many items name it.
+func (s *Service) readMany(ctx context.Context, want []readWant) readResults {
+	out := readResults{}
+	todo := make([]readWant, 0, len(want))
+	for _, w := range want {
+		if _, ok := out[w.at]; !ok {
+			out[w.at] = readGot{}
+			todo = append(todo, w)
+		}
+	}
+	if len(todo) < 2 {
+		// One read needs no goroutine; get reads it in order.
+		for _, w := range todo {
+			delete(out, w.at)
+		}
+		return out
+	}
+	got := make([]readGot, len(todo))
+	sem := make(chan struct{}, readConcurrency)
+	var wg sync.WaitGroup
+	for i, w := range todo {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			b, err := s.readBlob(ctx, w.at.h, w.m)
+			got[i] = readGot{b, err}
+		}()
+	}
+	wg.Wait()
+	for i, w := range todo {
+		out[w.at] = got[i]
+	}
+	return out
+}
+
+// get is the content at at: what readMany read, or a read now for what it
+// did not (larger contents, a single read). Content already marked
+// reclaimed is not read again.
+func (r readResults) get(ctx context.Context, s *Service, at blobAt, m blobMeta) ([]byte, error) {
+	if g, ok := r[at]; ok && !m.reclaimed && !m.purged {
+		return g.b, g.err
+	}
+	return s.readBlob(ctx, at.h, m)
+}
+
 // ---------- tree ----------
 
 type treeCursor struct {
@@ -260,6 +369,14 @@ func entryType(m core.Mode) core.EntryType {
 
 // ListTree lists a directory at a version (8.1, 9.3).
 func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
+	page, err := s.listTree(ctx, c, req)
+	if err != nil || !req.GitSHA1 {
+		return page, err
+	}
+	return page, s.withGitSHA1(ctx, &page)
+}
+
+func (s *Service) listTree(ctx context.Context, c core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
 	var page core.TreePage
 	if err := needRead(c); err != nil {
 		return page, err
@@ -309,11 +426,32 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 		return page, err
 	}
 	page.Version, page.Path = v.rv, dir
+	if (req.Recursive || req.LastChange) && v.overlay != nil {
+		return page, cerr(apierr.InvalidArgument, "recursive and last_change list a line version (main, main@N), not a draft")
+	}
+	if req.LastChange {
+		page.Changes = []core.ChangeInfo{}
+	}
 	if !d.OK {
 		page.Entries = []core.TreeEntry{}
 		return page, nil
 	}
 	limit := clampLimit(req.Page.Limit)
+	if req.Recursive {
+		entries, more, err := s.pageRecursive(ctx, ra, v, dir, after, limit)
+		if err != nil {
+			return page, err
+		}
+		if more {
+			b, _ := json.Marshal(treeCursor{V: versionName(v.rv), After: entries[len(entries)-1].Name})
+			page.NextCursor = base64.RawURLEncoding.EncodeToString(b)
+		}
+		page.Entries = entries
+		if page.Entries == nil {
+			page.Entries = []core.TreeEntry{}
+		}
+		return page, s.withLastChange(ctx, req, v, dir, &page)
+	}
 	if v.overlay == nil && depth == 1 {
 		entries, more, err := s.pageLineDir(ctx, ra, v, dir, after, limit)
 		if err != nil {
@@ -327,7 +465,7 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 		if page.Entries == nil {
 			page.Entries = []core.TreeEntry{}
 		}
-		return page, nil
+		return page, s.withLastChange(ctx, req, v, dir, &page)
 	}
 	entries, err := s.listDir(ctx, ra, v, dir, depth)
 	if err != nil {
@@ -347,7 +485,7 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 	if page.Entries == nil {
 		page.Entries = []core.TreeEntry{}
 	}
-	return page, nil
+	return page, s.withLastChange(ctx, req, v, dir, &page)
 }
 
 // listDir returns the visible direct children of dir (and deeper levels up
@@ -508,6 +646,9 @@ func (s *Service) listDir(ctx context.Context, ra readAuth, v *view, dir string,
 
 // History lists a file's changes, newest first (Q4).
 func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRequest) (core.HistoryPage, error) {
+	if isDirPath(req.Path) {
+		return s.dirHistory(ctx, c, req)
+	}
 	var page core.HistoryPage
 	p, err := normPath(req.Path, false)
 	if err != nil {
@@ -881,6 +1022,9 @@ func (s *Service) diffViews(ctx context.Context, ra readAuth, from, to *view, pr
 		for _, bp := range []*core.Hash{out[i].OldBlob, out[i].NewBlob} {
 			if bp != nil && metas[*bp].reclaimed {
 				out[i].Pruned = true
+			}
+			if bp != nil && metas[*bp].purged {
+				out[i].Purged = true
 			}
 		}
 	}

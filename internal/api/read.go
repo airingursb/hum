@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -34,7 +35,20 @@ func (rc *reqCtx) listTree() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	res, err := rc.s.core.ListTree(rc.r.Context(), rc.caller, core.ListTreeRequest{Version: refParam(q, "ref"), Path: path, Depth: depth, Page: page})
+	recursive, err := boolParam(q, "recursive", false)
+	if err != nil {
+		return 0, nil, err
+	}
+	lastChange, err := boolParam(q, "last_change", false)
+	if err != nil {
+		return 0, nil, err
+	}
+	gitSHA1, err := boolParam(q, "git_sha1", false)
+	if err != nil {
+		return 0, nil, err
+	}
+	res, err := rc.s.core.ListTree(rc.r.Context(), rc.caller, core.ListTreeRequest{Version: refParam(q, "ref"), Path: path, Depth: depth, Page: page,
+		Recursive: recursive, LastChange: lastChange, GitSHA1: gitSHA1})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -49,6 +63,7 @@ func (rc *reqCtx) listTree() (int, any, error) {
 		Path:       path,
 		Entries:    toTreeEntries(res.Entries),
 		NextCursor: cursor(res.NextCursor),
+		Changes:    toChangeInfos(res.Changes, lastChange),
 	}, nil
 }
 
@@ -78,6 +93,10 @@ func (rc *reqCtx) readFile() (int, any, error) {
 		return 0, nil, &core.Error{Code: apierr.Internal, Message: "internal error"}
 	}
 	f := res.Files[0]
+	if f.Purged != nil {
+		// 13.9: GET /files of hard-deleted content is 410 PURGED.
+		return 0, nil, &core.Error{Code: apierr.Purged, Message: f.Path + " at " + f.Purged.Version + " was purged; its content is gone", Details: f.Purged}
+	}
 	if f.Pruned != nil {
 		// 8.6: GET /files turns a pruned item into 410 VERSION_PRUNED.
 		return 0, nil, &core.Error{Code: apierr.VersionPruned, Message: f.Path + " at " + f.Pruned.Version + " was pruned by retention", Details: f.Pruned}
@@ -173,7 +192,30 @@ func (rc *reqCtx) fileHistory() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	res, err := rc.s.core.History(rc.r.Context(), rc.caller, core.HistoryRequest{Version: refParam(q, "ref"), Path: path, Expand: expand, Page: page})
+	req := core.HistoryRequest{Version: refParam(q, "ref"), Path: path, Expand: expand, Page: page}
+	// Directory history only (path ends with "/"); a file history rejects
+	// them rather than ignoring them.
+	dir := strings.HasSuffix(path, "/")
+	for _, name := range []string{"since", "after", "files", "files_limit"} {
+		if !dir && q.Get(name) != "" {
+			return 0, nil, badArg("query parameter " + name + " needs a directory path (ending with /)")
+		}
+	}
+	if v := q.Get("since"); v != "" {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			return 0, nil, badArg("query parameter since must be an RFC 3339 time")
+		}
+		req.Since = t
+	}
+	req.After = q.Get("after")
+	if req.Files, err = boolParam(q, "files", false); err != nil {
+		return 0, nil, err
+	}
+	if req.FilesLimit, err = intParam(q, "files_limit", core.DefaultPageLimit, 1, core.MaxPageLimit); err != nil {
+		return 0, nil, err
+	}
+	res, err := rc.s.core.History(rc.r.Context(), rc.caller, req)
 	if err != nil {
 		return 0, nil, err
 	}

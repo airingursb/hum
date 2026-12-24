@@ -102,11 +102,23 @@
 
 | 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
 |---|---|---|---|---|---|---|
-| `VERSION_PRUNED` | 410 | 5 | 读一个配了保留策略的路径的旧版本，而这一版已经被回收作业回收了（第 8.6 节）。批量读、列目录、看历史、比差异时不让整个请求失败，只在那几个文件上标出来。另外两种情况也回它：读已关闭草稿某个修订（`draft/<草稿>@rN`）时内容已被回收；草稿写入时基线视图里这个路径已被回收（显式旧基线的草稿和回收作业同时发生时），或 copy 的源版本已被回收 | 主线上，以及草稿或它的修订的基线上被回收（D50）：有 `oldest_kept` 时 `hum cat <路径> --ref <oldest_kept>`、`hum log <路径>`；没有 `oldest_kept` 时只给 `hum log <路径>`。已关闭草稿的修订自己的内容被回收（`version` 是 `draft/<草稿>@rN`）：`hum draft show <草稿>`；`hum log <路径>`。草稿写入：`hum sync <草稿>` | `VersionPrunedDetails`：一定有 `path`、`version`；主线上还有 `pruned`（被回收的那一段 `from`、`to`、`changes`）、`oldest_kept`（这个路径在主线上最早还能读的版本，和 `GET /retention` 一致）、`rule`（哪条策略）。草稿修订的内容没有对应的回收段，只有 `path`、`version`（这时 `version` 是 `draft/<草稿>@rN`）。草稿的基线上这个路径已被回收（草稿写入、copy、读草稿或它的修订）时，回收段在主线上，`version` 是草稿所基于的主线版本 `main@<base_seq>`，和 `pruned`、`oldest_kept` 是同一条线（D50） | 否（v0.2 发） |
+| `VERSION_PRUNED` | 410 | 5 | 读一个配了保留策略的路径的旧版本，而这一版已经被回收作业回收了（第 8.6 节）。批量读、列目录、看历史、比差异时不让整个请求失败，只在那几个文件上标出来。另外两种情况也回它：读已关闭草稿某个修订（`draft/<草稿>@rN`）时内容已被回收；草稿写入时基线视图里这个路径已被回收（显式旧基线的草稿和回收作业同时发生时），或 copy 的源版本已被回收 | 主线上，以及草稿或它的修订的基线上被回收（D52）：有 `oldest_kept` 时 `hum cat <路径> --ref <oldest_kept>`、`hum log <路径>`；没有 `oldest_kept` 时只给 `hum log <路径>`。已关闭草稿的修订自己的内容被回收（`version` 是 `draft/<草稿>@rN`）：`hum draft show <草稿>`；`hum log <路径>`。草稿写入：`hum sync <草稿>` | `VersionPrunedDetails`：一定有 `path`、`version`；主线上还有 `pruned`（被回收的那一段 `from`、`to`、`changes`）、`oldest_kept`（这个路径在主线上最早还能读的版本，和 `GET /retention` 一致）、`rule`（哪条策略）。草稿修订的内容没有对应的回收段，只有 `path`、`version`（这时 `version` 是 `draft/<草稿>@rN`）。草稿的基线上这个路径已被回收（草稿写入、copy、读草稿或它的修订）时，回收段在主线上，`version` 是草稿所基于的主线版本 `main@<base_seq>`，和 `pruned`、`oldest_kept` 是同一条线（D52） | 否（v0.2 发） |
 
 为什么是 410 不是 404：404 的意思是「这里没有」，agent 会以为路径写错了去别处找；410 的意思是「有过、但没了」，下一步命令直接让它去读最早还在的那一版。
 
-和预留的 `PURGED`（也是 410）的区别：`PURGED` 是管理员手动彻底删除，带删除记录编号；`VERSION_PRUNED` 是规则自动回收，带最早还在的版本。同一份内容两样都碰上时报 `PURGED`。两种都不该重试。
+和 `PURGED`（也是 410，见下一节）的区别：`PURGED` 是管理员手动彻底删除，带删除记录编号；`VERSION_PRUNED` 是规则自动回收，带最早还在的版本。同一份内容两样都碰上时报 `PURGED`。两种都不该重试。
+
+## 四之二、彻底删除（v0.3 开始返回）
+
+「彻底删除」指管理员用 `POST /admin/purge`（命令行 `hum admin purge`）把误提交的密钥、个人信息这类内容从所有路径、所有版本、所有草稿、所有级别里抹掉（方案第 13.9 节）。变更日志和哈希链不动，只留一条删除记录。
+
+| 码 | HTTP | 退出码 | 什么时候出 | 下一步命令（`next`） | details | v0.1 |
+|---|---|---|---|---|---|---|
+| `PURGED` | 410 | 5 | 读到的内容已被彻底删除（单个读整个请求 410；批量读、比差异只在那一项上标出来）；也用在写入、合入、上传、导入、git 导出想再存或再用这份内容的时候：被抹掉的内容不再收进来 | `hum log <路径>`；`hum audit list --action blob.purge` | `PurgedDetails`：`blob`、`purged_at`、`record`（删除那条操作记录的编号）；请求里指了路径时另带 `path`、`version`。不带删除原因 | 否（v0.3 发） |
+| `CONTENT_IN_USE` | 409 | 4 | 彻底删除的内容还在主线最新版里：先在主线上把那些文件改掉或删掉，再删，免得主线读出一个洞 | `hum rm <路径>`，或 `hum write <路径>` 写新内容，再删一次 | `ContentInUseDetails`：`blob`、`paths`（主线最新版里还用着它的路径，最多 1000 个）、`truncated` | 否（v0.3 发） |
+
+- 被抹掉的内容以后又有人提交（写入、合入、上传、git 导入），一律回 410 `PURGED` 拒收。设计没写这一种，这里选「拒绝并说明」，见 DECISIONS D50。
+- 预览（`POST /admin/purge:preview`）不改任何东西，不要幂等键。
 
 ## 五、预留的码（v0.1 不会返回）
 
@@ -117,7 +129,6 @@
 | `REVIEW_REQUIRED` | 409 | 7 | 合入规则要求评审，还没评 | 第 14 节（第 7 节写作 `NEEDS_REVIEW`） |
 | `CHECKS_REQUIRED` | 409 | 7 | 合入规则要求检查结果，还没有 | 第 7.10、14.8 节 |
 | `SECRET_BLOCKED` | 409 | 4 | 写入内容里扫出密钥 | 第 13.8 节 |
-| `PURGED` | 410 | 5 | 内容已被彻底删除 | 第 13.9 节 |
 | `MOUNT_READ_ONLY` | 423 | 7 | 仓还在影子运行期，只读 | 第 12.3 节 |
 | `SESSION_PAUSED` | 429 | 7 | agent 会话被暂停 | 第 9.8 节 |
 | `CHILD_DRAFTS_OPEN` | 409 | 7 | 草稿还有没收回的子草稿 | 第 7.6 节 |

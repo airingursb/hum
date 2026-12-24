@@ -124,7 +124,7 @@ type RefMovedDetails struct {
 // OldestKept and Rule are then zero and are left out of the JSON. With a pruned range, Version is the line version
 // the range covers: for a draft or one of its revisions whose base has the
 // path pruned, the main version it is based on, main@<base_seq>, not
-// draft/<id>@rN (D50).
+// draft/<id>@rN (D52).
 type VersionPrunedDetails struct {
 	Path       string
 	Version    string      // resolved: "main@1200"; "draft/d_...@r3" only for reclaimed revision content

@@ -11,13 +11,15 @@ import (
 // call recorder.
 type fakeFeatures struct {
 	*fakeCore
-	listEvents  func(core.Caller, EventQuery) (EventPage, error)
-	createHook  func(core.Caller, CreateWebhookRequest) (CreatedWebhook, error)
-	listHooks   func(core.Caller) ([]Webhook, error)
-	deleteHook  func(core.Caller, string) error
-	startImport func(core.Caller, ImportRequest) (Job, error)
-	startExport func(core.Caller, ExportRequest) (Job, error)
-	job         func(core.Caller, string) (Job, error)
+	listEvents func(core.Caller, EventQuery) (EventPage, error)
+	// listEventsCtx, when set, replaces listEvents and sees the context.
+	listEventsCtx func(context.Context, core.Caller, EventQuery) (EventPage, error)
+	createHook    func(core.Caller, CreateWebhookRequest) (CreatedWebhook, error)
+	listHooks     func(core.Caller) ([]Webhook, error)
+	deleteHook    func(core.Caller, string) error
+	startImport   func(core.Caller, ImportRequest) (Job, error)
+	startExport   func(core.Caller, ExportRequest) (Job, error)
+	job           func(core.Caller, string) (Job, error)
 }
 
 // newFeatureHarness is newHarness with Events, Webhooks and Jobs wired.
@@ -29,8 +31,11 @@ func newFeatureHarness(t *testing.T) (*harness, *fakeFeatures) {
 	return h, ff
 }
 
-func (f *fakeFeatures) ListEvents(_ context.Context, c core.Caller, q EventQuery) (EventPage, error) {
+func (f *fakeFeatures) ListEvents(ctx context.Context, c core.Caller, q EventQuery) (EventPage, error) {
 	f.record("ListEvents", nil)
+	if f.listEventsCtx != nil {
+		return f.listEventsCtx(ctx, c, q)
+	}
 	return f.listEvents(c, q)
 }
 

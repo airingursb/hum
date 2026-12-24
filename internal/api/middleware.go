@@ -84,7 +84,8 @@ func (s *Server) base(next http.Handler) http.Handler {
 			if err, ok := v.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 				panic(v)
 			}
-			s.log.Error("panic serving request", "request_id", id, "method", r.Method, "path", r.URL.Path, "panic", v)
+			mask := s.newLogMask(r).masker()
+			s.log.Error("panic serving request", "request_id", id, "method", r.Method, "path", mask(r.URL.Path), "panic", maskValue(mask, v))
 			if !tw.wrote {
 				writeError(tw, &core.Error{Code: apierr.Internal, Message: "internal error"}, errorContext{requestID: id})
 			}

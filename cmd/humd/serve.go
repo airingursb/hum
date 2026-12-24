@@ -83,7 +83,7 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	defer pool.Close()
+	defer closePool(pool, closeGrace)
 	objects, objHandler, err := openObjects(cfg, log)
 	if err != nil {
 		return fmt.Errorf("object storage: %w", err)
@@ -109,7 +109,7 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	feat.addRetention(cfg, pool, svc, log)
 
 	apiCfg := api.Config{
-		Core: svc, Idem: store.NewIdemStore(pool), Version: version, Logger: log,
+		Core: svc, Idem: store.NewIdemStore(pool), IdemWait: api.DefaultIdemWait, Version: version, Logger: log,
 		PingDB: func(ctx context.Context) error { return store.Ready(ctx, pool) },
 		PingObjectStore: func(ctx context.Context) error {
 			_, err := objects.Exists(ctx, "readyz/probe")
@@ -118,12 +118,43 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 		Events:           feat.eventsAPI,
 		Jobs:             feat.jobsAPI,
 		WebhookAllowHTTP: cfg.WebhookAllowHTTP,
+		LogMaskKey:       logMaskKey(cfg),
 	}
 	if feat.webhooks {
 		apiCfg.Webhooks = feat.eventsAPI
 	}
 	srv := api.New(apiCfg)
-	return runServer(ctx, cfg, log, srv.Handler(), objHandler, svc, pool, feat)
+	// The background loops log core's errors, which can name concealed
+	// paths (the reclassify job works on exactly the restricted
+	// directories): they go through the API server's mask (I-7).
+	if feat.retention != nil {
+		feat.retention.mask = srv.MaskError
+	}
+	return runServer(ctx, cfg, log, srv, objHandler, svc, pool, feat, srv.MaskError)
+}
+
+// logMaskKey keys the hashes of concealed paths in the log (I-7, 13.4):
+// derived from HUM_MASTER_KEY, so a path hashes the same after a restart
+// and on every instance. Nil without a master key: the API server then
+// picks a random key per process (still safe, but tokens do not match
+// across processes).
+func logMaskKey(cfg Config) []byte {
+	if cfg.MasterKey == nil {
+		return nil
+	}
+	return subKey(cfg.MasterKey, "log-mask")
+}
+
+// errText renders a background error for the log. mask is the API
+// server's MaskError, which hashes concealed paths; nil logs the error as
+// it is.
+type errText func(error) string
+
+func (m errText) of(err error) string {
+	if m == nil {
+		return err.Error()
+	}
+	return m(err)
 }
 
 // newService is the core service serve runs.
@@ -146,15 +177,45 @@ func retentionConfig(r RetentionEnv) *pgcore.RetentionConfig {
 	}
 }
 
+// apiServer is what runServer needs of the API: its handler, and Drain to
+// start a rolling restart's hand-over (api.Server).
+type apiServer interface {
+	Handler() http.Handler
+	Drain()
+}
+
+// Shutdown budget beyond cfg.DrainDelay and cfg.ShutdownTimeout: how long
+// requests still running at the shutdown timeout get to return once their
+// contexts are cancelled, and how long background jobs and the pool get to
+// stop. The defaults (5s + 20s + 2s + 2s) stay under the 30s most
+// orchestrators wait between SIGTERM and SIGKILL.
+const (
+	cancelGrace = 2 * time.Second
+	closeGrace  = 2 * time.Second
+)
+
 // backgroundCore is what humd's own background loops call on core.
 type backgroundCore interface {
 	core.Drafts
 	core.Reclassifier
 }
 
-// runServer serves HTTP and runs the background jobs until ctx ends, then drains.
-func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, objHandler http.Handler,
-	svc backgroundCore, pool *pgxpool.Pool, feat *features) error {
+// runServer serves HTTP and runs the background jobs until ctx ends, then
+// hands over to the other instances (rolling restart):
+//
+//  1. Drain: /readyz answers 503, waiting GET /events return, keep-alive
+//     is off so each connection closes after its next response; background
+//     jobs stop (each one gives up its lease, or the lease runs out, and
+//     another instance carries on).
+//  2. For cfg.DrainDelay new requests are still served, so the load
+//     balancer has time to see /readyz and take this instance out.
+//  3. The listener closes and requests in flight get cfg.ShutdownTimeout
+//     to finish. Requests still running then have their contexts
+//     cancelled: their transactions roll back and their idempotency
+//     placeholders are released, so a retry elsewhere runs at once.
+func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiSrv apiServer, objHandler http.Handler,
+	svc backgroundCore, pool *pgxpool.Pool, feat *features, mask errText) error {
+	apiHandler := apiSrv.Handler()
 	mux := http.NewServeMux()
 	// The API owns /api/, the health checks and its own 404s there; every
 	// other path is the browser UI (internal/webui).
@@ -165,11 +226,19 @@ func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, ob
 	if objHandler != nil {
 		mux.Handle(objectsPath, http.StripPrefix(objectsPath[:len(objectsPath)-1], objHandler))
 	}
+	reqBase, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRequests()
+	var inflight sync.WaitGroup
 	hs := &http.Server{
-		Handler:           mux,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			inflight.Add(1)
+			defer inflight.Done()
+			mux.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelWarn),
+		BaseContext:       func(net.Listener) context.Context { return reqBase },
 	}
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -184,38 +253,87 @@ func runServer(ctx context.Context, cfg Config, log *slog.Logger, apiHandler, ob
 		go func() {
 			defer wg.Done()
 			if err := f(bg); err != nil && !errors.Is(err, context.Canceled) {
-				log.Error("background job stopped", "job", name, "err", err)
+				log.Error("background job stopped", "job", name, "err", mask.of(err))
 			}
 		}()
 	}
 	feat.run(pool, log, goJob)
-	goJob("expire drafts", func(ctx context.Context) error { return expireLoop(ctx, svc, log) })
-	if job := reclassifyJob(cfg, svc, log); job != nil {
+	goJob("expire drafts", func(ctx context.Context) error { return expireLoop(ctx, svc, log, mask) })
+	if job := reclassifyJob(cfg, svc, log, mask); job != nil {
 		goJob("reclassify", job)
 	}
+	bgDone := make(chan struct{})
+	go func() { wg.Wait(); close(bgDone) }()
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- hs.Serve(ln) }()
 	select {
 	case err := <-serveErr:
 		stopBG()
-		wg.Wait()
+		<-bgDone
 		return err
 	case <-ctx.Done():
+	}
+	log.Info("draining", "drain_delay", cfg.DrainDelay.String(), "shutdown_timeout", cfg.ShutdownTimeout.String())
+	apiSrv.Drain()
+	hs.SetKeepAlivesEnabled(false)
+	stopBG()
+	if cfg.DrainDelay > 0 {
+		t := time.NewTimer(cfg.DrainDelay)
+		select {
+		case <-t.C:
+		case err := <-serveErr:
+			t.Stop()
+			waitDone(bgDone, closeGrace)
+			return err
+		}
 	}
 	log.Info("shutting down", "timeout", cfg.ShutdownTimeout.String())
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.ShutdownTimeout)
 	defer cancel()
 	err = hs.Shutdown(sctx)
-	stopBG()
-	wg.Wait()
+	if err != nil {
+		log.Warn("requests still running at the shutdown timeout; cancelling them", "err", err)
+		cancelRequests()
+		done := make(chan struct{})
+		go func() { inflight.Wait(); close(done) }()
+		if !waitDone(done, cancelGrace) {
+			log.Warn("requests did not return after cancel; exiting anyway")
+		}
+	}
+	if !waitDone(bgDone, closeGrace) {
+		log.Warn("background jobs did not stop in time; exiting anyway")
+	}
 	if err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return nil
 }
 
-func expireLoop(ctx context.Context, svc core.Drafts, log *slog.Logger) error {
+// waitDone waits until done is closed or d has passed; it reports whether
+// done closed.
+func waitDone(done <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+// closePool closes the pool, waiting at most d: pgxpool.Close blocks until
+// every acquired connection is back, and a request that ignored its
+// cancelled context must not keep the process alive past the orchestrator's
+// grace period.
+func closePool(pool *pgxpool.Pool, d time.Duration) {
+	done := make(chan struct{})
+	go func() { pool.Close(); close(done) }()
+	waitDone(done, d)
+}
+
+func expireLoop(ctx context.Context, svc core.Drafts, log *slog.Logger, mask errText) error {
 	t := time.NewTicker(expireEvery)
 	defer t.Stop()
 	for {
@@ -226,7 +344,7 @@ func expireLoop(ctx context.Context, svc core.Drafts, log *slog.Logger) error {
 			n, err := svc.ExpireDrafts(ctx, now)
 			switch {
 			case err != nil && ctx.Err() == nil:
-				log.Warn("expire drafts failed", "err", err)
+				log.Warn("expire drafts failed", "err", mask.of(err))
 			case n > 0:
 				log.Info("drafts expired", "count", n)
 			}
@@ -239,19 +357,19 @@ func expireLoop(ctx context.Context, svc core.Drafts, log *slog.Logger) error {
 const reclassifyBudget = pgcore.ReclassifyBatch
 
 // reclassifyJob is the reclassify loop, or nil when HUM_RECLASSIFY=off.
-func reclassifyJob(cfg Config, r core.Reclassifier, log *slog.Logger) func(context.Context) error {
+func reclassifyJob(cfg Config, r core.Reclassifier, log *slog.Logger, mask errText) func(context.Context) error {
 	if !cfg.Reclassify {
 		log.Info("reclassify job off on this instance (HUM_RECLASSIFY=off)")
 		return nil
 	}
-	return func(ctx context.Context) error { return reclassifyLoop(ctx, r, cfg.ReclassifyEvery, log) }
+	return func(ctx context.Context) error { return reclassifyLoop(ctx, r, cfg.ReclassifyEvery, log, mask) }
 }
 
 // reclassifyLoop runs reclassify steps back to back while there is work
 // (ReclassifyStep not done), then waits every before it looks again. A
 // failed step is logged and retried after the wait; the job resumes from
 // its cursor.
-func reclassifyLoop(ctx context.Context, r core.Reclassifier, every time.Duration, log *slog.Logger) error {
+func reclassifyLoop(ctx context.Context, r core.Reclassifier, every time.Duration, log *slog.Logger, mask errText) error {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
@@ -259,7 +377,7 @@ func reclassifyLoop(ctx context.Context, r core.Reclassifier, every time.Duratio
 			done, err := r.ReclassifyStep(ctx, time.Now(), reclassifyBudget)
 			if err != nil {
 				if ctx.Err() == nil {
-					log.Warn("reclassify step failed", "err", err)
+					log.Warn("reclassify step failed", "err", mask.of(err))
 				}
 				break
 			}
