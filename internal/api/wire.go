@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/airingursb/hum/internal/core"
 )
@@ -557,11 +558,14 @@ func toFileResult(f core.FileResult, withLines bool) wireFileResult {
 		}
 	case f.DownloadURL != "":
 		w.DownloadURL = f.DownloadURL
-	case f.IsText:
+	case f.IsText && utf8.Valid(f.Content):
 		c := string(f.Content)
 		w.Content = &c
 	default:
-		// Binary content is base64 (encoding/json encodes []byte as std base64).
+		// Binary content is base64 (encoding/json encodes []byte as std
+		// base64). So is text that is not valid UTF-8 (is_text only means no
+		// NUL near the start): a JSON string would replace its bad bytes, and
+		// the reader would get content that does not match blob.
 		w.ContentB64 = f.Content
 		if w.ContentB64 == nil {
 			w.ContentB64 = []byte{}
