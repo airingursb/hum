@@ -202,6 +202,11 @@ type FileResult struct {
 	// Pruned is set when the requested version of this file was reclaimed by
 	// retention (v0.2+). Exists stays true; Content, Ranges and Blob are empty.
 	Pruned *VersionPrunedDetails
+	// Purged is set when the content of this file at the requested version
+	// was hard-deleted (13.9). Exists stays true; Content, Ranges, Blob and
+	// DownloadURL are empty. GET /files answers 410 PURGED. It wins over
+	// Pruned when both apply (13.11).
+	Purged *PurgedDetails
 }
 
 type LineSlice struct {
@@ -423,6 +428,7 @@ type DiffEntry struct {
 	OldMode Mode
 	NewMode Mode
 	Pruned  bool // one side's content was reclaimed; no line diff (v0.2+)
+	Purged  bool // one side's content was hard-deleted (13.9); no line diff
 }
 
 type DiffResult struct {
