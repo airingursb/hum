@@ -7,6 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 
@@ -305,12 +306,19 @@ func (s *Service) ensurePaths(ctx context.Context, files []string) (map[string]p
 		return nil, err
 	}
 	ids := map[string]int64{pathKey("/", true): rootID}
-	for _, w := range ws {
-		parent := ids[pathKey(parentDir(w.path), true)]
-		name := baseName(w.path)
-		fold := nameFold(name)
-		var id int64
-		err := s.pool.QueryRow(ctx, `WITH ins AS (
+	// One depth at a time: a row needs the id of its parent.
+	for lo := 0; lo < len(ws); {
+		hi := lo
+		for hi < len(ws) && ws[hi].depth == ws[lo].depth {
+			hi++
+		}
+		level := ws[lo:hi]
+		lo = hi
+		got := make([]int64, len(level)) // 0 = no row came back
+		err := sendMany(ctx, s.pool, len(level), func(b *pgx.Batch, i int) {
+			w := level[i]
+			name := baseName(w.path)
+			b.Queue(`WITH ins AS (
 		    INSERT INTO paths (path, is_dir, parent_id, name, name_fold, depth)
 		    VALUES ($1, $2, $3, $4, $5, $6)
 		    ON CONFLICT (path, is_dir) DO NOTHING
@@ -318,18 +326,28 @@ func (s *Service) ensurePaths(ctx context.Context, files []string) (map[string]p
 		  SELECT path_id FROM ins
 		  UNION ALL
 		  SELECT path_id FROM paths WHERE path = $1 AND is_dir = $2
-		  LIMIT 1`, w.path, w.dir, parent, name, fold, int16(w.depth)).Scan(&id)
-		if isNoRows(err) {
-			// A concurrent insert committed after this statement's snapshot.
-			err = s.pool.QueryRow(ctx, `SELECT path_id FROM paths WHERE path = $1 AND is_dir = $2`, w.path, w.dir).Scan(&id)
-		}
+		  LIMIT 1`, w.path, w.dir, ids[pathKey(parentDir(w.path), true)], name, nameFold(name), int16(w.depth))
+		}, func(br pgx.BatchResults, i int) error {
+			if err := br.QueryRow().Scan(&got[i]); err != nil && !isNoRows(err) {
+				return err
+			}
+			return nil
+		}, func(_ int, err error) error { return internal(err, "register path") })
 		if err != nil {
-			return nil, internal(err, "register path")
+			return nil, err
 		}
-		k := pathKey(w.path, w.dir)
-		ids[k] = id
-		s.pathIDs.Store(k, id)
-		out[k] = pathEntry{id: id, parentID: parent, fold: fold, dir: w.dir}
+		for i, w := range level {
+			if got[i] == 0 {
+				// A concurrent insert committed after this statement's snapshot.
+				if err := s.pool.QueryRow(ctx, `SELECT path_id FROM paths WHERE path = $1 AND is_dir = $2`, w.path, w.dir).Scan(&got[i]); err != nil {
+					return nil, internal(err, "register path")
+				}
+			}
+			k := pathKey(w.path, w.dir)
+			ids[k] = got[i]
+			s.pathIDs.Store(k, got[i])
+			out[k] = pathEntry{id: got[i], parentID: ids[pathKey(parentDir(w.path), true)], fold: nameFold(baseName(w.path)), dir: w.dir}
+		}
 	}
 	return out, nil
 }

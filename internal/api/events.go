@@ -117,7 +117,8 @@ func featureOff(name string) error {
 // eventTypes are the EventType values of api/openapi.yaml.
 var eventTypes = []core.EventType{core.EventChangesetMerged, core.EventDraftConflict, core.EventDraftCreated,
 	core.EventDraftRevised, core.EventDraftStateChanged, core.EventRetentionPruned,
-	core.EventPolicyChanged, core.EventReclassifyDone, core.EventAttestationAdded, core.EventRefGreenAdvanced}
+	core.EventPolicyChanged, core.EventReclassifyDone, core.EventAttestationAdded, core.EventRefGreenAdvanced,
+	core.EventBlobPurged}
 
 // attestationsOff, attestationsWriteOff and greenLineOff answer the
 // verification evidence and pointer routes until their handlers land (D44).
@@ -170,8 +171,20 @@ func (rc *reqCtx) listEvents() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	page, err := rc.s.events.ListEvents(rc.r.Context(), rc.caller, EventQuery{After: after, Types: types, Prefix: prefix,
+	// A wait ends early when the server drains (Drain): the client polls
+	// again, by then on another instance, from the same cursor.
+	ctx, cancel := context.WithCancel(rc.r.Context())
+	defer cancel()
+	stop := context.AfterFunc(rc.s.drain, cancel)
+	defer stop()
+	if rc.s.Draining() {
+		wait = 0
+	}
+	page, err := rc.s.events.ListEvents(ctx, rc.caller, EventQuery{After: after, Types: types, Prefix: prefix,
 		Wait: time.Duration(wait) * time.Second, Limit: limit})
+	if err != nil && rc.s.Draining() && rc.r.Context().Err() == nil && ctx.Err() != nil {
+		page, err = EventPage{NextAfter: after}, nil
+	}
 	if err != nil {
 		return 0, nil, err
 	}

@@ -81,7 +81,7 @@ func (s *Server) PushEvent(typ string, data map[string]any) int64 {
 // eventTypes is the EventType enum of api/openapi.yaml.
 var eventTypes = map[string]bool{"changeset.merged": true, "draft.conflict": true, "draft.created": true,
 	"draft.revised": true, "draft.state_changed": true, "policy.changed": true, "reclassify.done": true,
-	"retention.pruned": true}
+	"retention.pruned": true, "blob.purged": true}
 
 // levelOf is the level of a path or directory: the longest prefix set
 // with SetLevel that contains it, else internal.

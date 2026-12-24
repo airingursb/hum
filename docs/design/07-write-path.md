@@ -575,9 +575,9 @@ agent 超时重试很常见：多 agent 写的仓里，常能看到说明一字�
 
 处理流程：
 
-1. 收到写请求，`INSERT … (state = 处理中, locked_until = now() + 60 秒) ON CONFLICT DO NOTHING`。
+1. 收到写请求，`INSERT … (state = 处理中, locked_until = now() + 10 秒) ON CONFLICT DO NOTHING`；请求还在跑就每 1/3 租约把 `locked_until` 往后续，所以慢请求不会被抢，进程死了 10 秒内就能被接手。
 2. 插进去了 → 正常处理。**业务写入和"已完成 + 结果"在同一个事务里提交**，所以"写成功了但幂等记录没记上"不会发生（见 docs/DECISIONS.md 的 D21）。
-3. 没插进去（已有记录）→ 请求体哈希不一样，回 422 `IDEM_KEY_REUSED`；已完成，回放结果；处理中且没过 `locked_until`，立刻回 409 `IDEM_IN_PROGRESS` 带 `Retry-After`（不挂住连接等）；处理中但过了期（上一次处理的进程死了），用 `UPDATE … WHERE locked_until < now()` 抢过来重新处理。
+3. 没插进去（已有记录）→ 请求体哈希不一样，回 422 `IDEM_KEY_REUSED`；已完成，回放结果；处理中且没过 `locked_until`：先在服务端等一会儿（每 200 毫秒看一次，最多一个租约再多 2 秒；进程在关停时不等），等到对方做完就回放结果、等到租约过期就接手，还没结果才回 409 `IDEM_IN_PROGRESS` 带 `Retry-After`（12-23 起；之前是立刻回 409）。这样实例被杀后客户端换个实例重发，不处理 409 也能拿到结果；处理中但过了期（上一次处理的进程死了），用 `UPDATE … WHERE locked_until < now()` 抢过来重新处理。
 4. 哪些结果存下来当"最终结果"：2xx（包括"内容没变"的合入，7.14），和重放也会得到同样结果的 4xx（权限不够、基线对不上、冲突）。**不存**：409 `REF_MOVED`、409 `IDEM_IN_PROGRESS`、429 `RATE_LIMITED`、5xx。这些情况删掉占位行，客户端带同一个键重试时会重新处理。
 
 ## 7.8 后台程序直接提交

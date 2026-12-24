@@ -37,7 +37,7 @@ v0.1 做到哪：待发事件表、webhook 推送和重试、按游标拉事件�
 | `policy.changed` | 改了 `.hum/policy.yaml` 编译结果的合入 | 仓、新规则来自哪个版本（`source_seq`）、级别或 agent 条件变了的前缀（`changed_prefixes`，按订阅钥匙能读的过滤） | 各 humd 实例提前刷新权限；正确性靠每个请求查 `policy_head`，不靠这条（13.3、D43） | v0.2 |
 | `reclassify.done` | 级别变更后的补存作业做完 | 作业号、前缀、新级别 | 运维、校验作业 | v0.2 |
 | `blob.secret_suspected` | 密钥扫描命中 | 草稿、路径、命中的规则名（**不带**命中的内容） | 通知提交人和会话 | 以后 |
-| `blob.purged` | 彻底删除了一份内容 | 内容哈希、删除记录编号 | 各实例和客户端作废缓存 | 以后 |
+| `blob.purged` | 彻底删除了一份内容（13.9） | 内容哈希 `blob`、删除记录编号 `record`、`purged_at`、用过它的路径 `paths`（最多 200 个，按订阅钥匙能读的过滤，一个都读不到就不发）和 `paths_truncated` | 各实例和客户端作废缓存 | v0.3 已实现 |
 | `retention.pruned` | 回收作业回收了一批旧版本（6.13 回收第 3 步，一批一条） | 仓、用的规则集 `rule_set_seq`、整批的 `path_count`、`version_count`、`bytes`、版本范围 `from_seq`、`to_seq`、路径清单 `files`（最多 200 个）和必填的 `files_truncated`。按钥匙过滤时只删 `files` 里看不到的路径，数量和范围还是整批的（D38、D42） | 各实例和客户端丢掉这些路径旧版本的缓存 | v0.2 |
 | `key.revoked` | 钥匙被撤 | 钥匙编号、主体、原因 | 对接件同步状态 | 以后 |
 | `audit.anchor` | 每天一次：各线头哈希和操作记录链头（13.10） | 各线名、版本、哈希；操作记录最新编号、哈希 | 库外留一份锚点 | 以后 |

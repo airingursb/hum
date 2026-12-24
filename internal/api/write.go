@@ -7,6 +7,8 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
@@ -17,10 +19,12 @@ import (
 //  1. Idempotency-Key present (else 400 IDEM_KEY_REQUIRED) and at most 200
 //     chars (else 400 INVALID_ARGUMENT);
 //  2. parse and validate the request (400s here consume no key);
-//  3. reserve the placeholder (60 s lease). An existing row answers by
-//     itself: different request hash -> 422 IDEM_KEY_REUSED, done -> the
-//     stored (status, body) with Idempotent-Replayed: true, in progress ->
-//     409 IDEM_IN_PROGRESS with Retry-After;
+//  3. reserve the placeholder (core.IdempotencyLease, renewed while the
+//     write runs). An existing row answers by itself: different request
+//     hash -> 422 IDEM_KEY_REUSED, done -> the stored (status, body) with
+//     Idempotent-Replayed: true, in progress -> wait up to Config.IdemWait
+//     for it to finish (replay) or for its lease to run out (take over),
+//     then 409 IDEM_IN_PROGRESS with Retry-After;
 //  4. call core with core.Idempotency{Key, ScopeHash, Encode}; Encode is the
 //     same function that renders this response, so what core stores is
 //     byte-for-byte what is sent now;
@@ -52,14 +56,14 @@ func (s *Server) serveWrite(rc *reqCtx, rt route) {
 	scope := ScopeHash(rc.caller.Principal, r.Method, routeTmpl, key)
 	reqHash := RequestHash(r.URL.EscapedPath(), r.URL.Query(), rc.body)
 	ctx := r.Context()
-	got, reserved, err := s.idem.Reserve(ctx, IdemRecord{
+	got, reserved, err := s.reserve(ctx, IdemRecord{
 		ScopeHash:     scope,
 		Principal:     rc.caller.Principal,
 		Method:        r.Method,
 		Route:         routeTmpl,
 		Key:           key,
 		RequestSHA256: reqHash,
-	}, core.IdempotencyLease)
+	})
 	if err != nil {
 		writeError(w, &core.Error{Code: apierr.Unavailable, Message: "idempotency store unavailable", Cause: err}, rc.ec)
 		return
@@ -87,15 +91,15 @@ func (s *Server) serveWrite(rc *reqCtx, rt route) {
 		return
 	}
 
-	lease := got.LockedUntil
 	// Cleanup must happen even if the client went away.
 	bg := context.WithoutCancel(ctx)
+	hb := s.keepIdemLease(bg, scope, got.LockedUntil)
 	settled := false
 	defer func() {
 		if !settled {
 			// core panicked: free the key so a retry runs again; the base
 			// handler turns the panic into 500 INTERNAL.
-			_ = s.idem.Release(bg, scope, lease)
+			_ = s.idem.Release(bg, scope, hb.stop())
 		}
 	}()
 
@@ -118,17 +122,18 @@ func (s *Server) serveWrite(rc *reqCtx, rt route) {
 				sStatus, sBody = status, body
 			}
 		}
+		lease := hb.stop()
 		if finalOutcome(sStatus, callErr) {
 			err = s.idem.Complete(bg, scope, lease, sStatus, sBody)
 		} else {
 			err = s.idem.Release(bg, scope, lease)
 		}
 	} else {
-		err = s.idem.Release(bg, scope, lease)
+		err = s.idem.Release(bg, scope, hb.stop())
 	}
 	settled = true
 	if err != nil {
-		s.log.Error("idempotency settle failed", "request_id", rc.ec.requestID, "err", err)
+		s.log.Error("idempotency settle failed", "request_id", rc.ec.requestID, "err", rc.ec.mask.masker()(err.Error()))
 	}
 	if callErr != nil {
 		logServerError(rc.ec, status, callErr)
@@ -176,4 +181,89 @@ func encoder(op writeOp, ec errorContext) func(any, error) (int, []byte, error) 
 		}
 		return status, b, nil
 	}
+}
+
+// idemPoll is how often a write waiting for another request with its key
+// (Config.IdemWait) looks at the row again.
+const idemPoll = 200 * time.Millisecond
+
+// DefaultIdemWait is the Config.IdemWait humd uses: a whole lease and a
+// little, so a retry after a crash gets taken over instead of a 409.
+const DefaultIdemWait = core.IdempotencyLease + 2*time.Second
+
+// reserve is IdemStore.Reserve, waiting up to s.idemWait while the row is
+// another request's of the same body still in progress (see Config.IdemWait).
+// It stops waiting when the server drains, so the wait never holds a
+// shutdown.
+func (s *Server) reserve(ctx context.Context, rec IdemRecord) (IdemRecord, bool, error) {
+	deadline := time.Now().Add(s.idemWait)
+	for {
+		got, reserved, err := s.idem.Reserve(ctx, rec, core.IdempotencyLease)
+		if err != nil || reserved || got.State != IdemInProgress || !bytes.Equal(got.RequestSHA256, rec.RequestSHA256) ||
+			s.Draining() || !time.Now().Add(idemPoll).Before(deadline) {
+			return got, reserved, err
+		}
+		t := time.NewTimer(idemPoll)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return got, false, nil
+		case <-s.drain.Done():
+			t.Stop()
+		case <-t.C:
+		}
+	}
+}
+
+// idemHeartbeat renews a reserved placeholder every third of the lease
+// while the write runs; stop ends it and returns the lease token (the row's
+// locked_until) that Complete and Release must use.
+type idemHeartbeat struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	mu     sync.Mutex
+	token  time.Time
+}
+
+func (s *Server) keepIdemLease(ctx context.Context, scope []byte, token time.Time) *idemHeartbeat {
+	ctx, cancel := context.WithCancel(ctx)
+	hb := &idemHeartbeat{cancel: cancel, done: make(chan struct{}), token: token}
+	go func() {
+		defer close(hb.done)
+		t := time.NewTicker(s.idemRenewEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+			hb.mu.Lock()
+			cur := hb.token
+			hb.mu.Unlock()
+			next, ok, err := s.idem.Renew(ctx, scope, cur, core.IdempotencyLease)
+			switch {
+			case err != nil:
+				if ctx.Err() == nil {
+					s.log.Warn("idempotency lease renew failed", "err", err)
+				}
+			case !ok:
+				// Done (core stored the result) or taken over: nothing to keep.
+				return
+			default:
+				hb.mu.Lock()
+				hb.token = next
+				hb.mu.Unlock()
+			}
+		}
+	}()
+	return hb
+}
+
+func (h *idemHeartbeat) stop() time.Time {
+	h.cancel()
+	<-h.done
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.token
 }

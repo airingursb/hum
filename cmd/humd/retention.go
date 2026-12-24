@@ -54,6 +54,9 @@ type retentionLoop struct {
 	leases retentionLeases
 	holder string // instance id in the leases row
 	log    *slog.Logger
+	// mask renders an error for the log (the API server's MaskError, set
+	// by serve): a retention error can name a concealed path.
+	mask errText
 
 	now    func() time.Time
 	tick   time.Duration
@@ -105,7 +108,7 @@ func (l *retentionLoop) release(ctx context.Context) {
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err := l.leases.Release(rctx, pgcore.RetentionLeaseName, l.holder); err != nil {
-		l.log.Warn("retention: release lease failed", "holder", l.holder, "err", err)
+		l.log.Warn("retention: release lease failed", "holder", l.holder, "err", l.mask.of(err))
 	}
 }
 
@@ -122,7 +125,7 @@ func (l *retentionLoop) stop(ctx context.Context, what string, err error) bool {
 	case errors.Is(err, core.ErrRetentionLeaseLost):
 		l.log.Info("retention: lease lost, round stopped", "step", what, "holder", l.holder)
 	default:
-		l.log.Warn("retention: step failed", "step", what, "err", err)
+		l.log.Warn("retention: step failed", "step", what, "err", l.mask.of(err))
 	}
 	return true
 }
@@ -148,7 +151,7 @@ func (l *retentionLoop) round(ctx context.Context) {
 	ok, err := l.leases.Acquire(ctx, pgcore.RetentionLeaseName, l.holder, l.ttl)
 	if err != nil {
 		if ctx.Err() == nil {
-			l.log.Warn("retention: acquire lease failed", "err", err)
+			l.log.Warn("retention: acquire lease failed", "err", l.mask.of(err))
 		}
 		return
 	}

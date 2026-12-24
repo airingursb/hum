@@ -142,7 +142,7 @@ const (
 	DraftRestoreWindow  = 30 * 24 * time.Hour // 7.1: abandoned/expired drafts restorable
 	ActiveHintTTL       = 2 * time.Hour       // 7.9
 	IdempotencyTTL      = 14 * 24 * time.Hour // DECISIONS D1
-	IdempotencyLease    = 60 * time.Second    // 6.7 locked_until
+	IdempotencyLease    = 10 * time.Second    // 6.7 locked_until; renewed while the write runs
 	MaxStackDepth       = 4                   // 7.6
 	MergeCASAttempts    = 5                   // 7.4 step 10
 	InlineContentLimit  = 1 << 20             // 1 MB: content_b64 and inline read bodies

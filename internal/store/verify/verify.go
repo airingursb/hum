@@ -122,6 +122,7 @@ const (
 	ProblemHashMismatch   = "sha256_mismatch"     // sha256 of the object != blobs.sha256
 	ProblemGitSHA1        = "git_sha1_mismatch"   // git blob sha1 != blobs.git_sha1
 	ProblemUnknownCompr   = "unknown_compression" // blobs.compression has no decoder here
+	ProblemPurgedObject   = "purged_object"       // an object of hard-deleted content (purges row) is still stored; purge it again
 	ProblemFileMissing    = "file_missing"        // the change log has the file, path_versions does not
 	ProblemFileExtra      = "file_extra"          // path_versions has the file, the change log does not
 	ProblemBlobMismatch   = "blob_mismatch"       // both have it with different content

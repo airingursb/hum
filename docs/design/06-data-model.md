@@ -120,7 +120,7 @@ hum 自带建表：部署的人给一个空的 PG 库（或库里一个空 schem
 | ref_id, seq | smallint, bigint | 联合主键 | 哪条线的第几版 |
 | hash | bytea | 非空，唯一 | 链式哈希 = sha256(上一个的 hash ‖ 本次的规范编码)，编码见下 |
 | parent_hash | bytea | 非空 | 上一个变更集的 hash（第一个是 32 个零字节） |
-| kind | smallint | 非空 | 1 普通，2 回滚，3 导入，4 拣选（从别的线拿一个改动过来），5 彻底删除留下的占位。v0.1 只用 1 和 3 |
+| kind | smallint | 非空 | 1 普通，2 回滚，3 导入，4 拣选（从别的线拿一个改动过来），5 彻底删除留下的占位（预留不用：彻底删除不新增变更集，D50）。v0.1 只用 1 和 3 |
 | message | text | 非空 | 说明。合入时统一成 UTF-8、`\n` 换行、去掉行尾空格和首尾空行，导出 git 时直接拼（12.4） |
 | author | text | 非空 | 主体名：人是 `user:<名字>`，后台程序是 `app:<名字>`；从钥匙上取，不信请求头。导入的旧提交用映射好的身份，映射不到写 `import:<邮箱>` |
 | author_name | text | 非空 | 显示名快照，导出 git 时用（12.4）。合入时从钥匙上抄，导入时从 git 提交里取。迁移文件比早一版的 6.9 多出的列，见 D8 |
@@ -253,7 +253,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | is_text | boolean | 非空 | 能不能按文本三方合并、按行读（不能的按行读回 `NOT_TEXT`） |
 | line_count | int | 可空 | 文本行数（按行读时返回总行数用；第一次按行读时算好回填） |
 | scan_state | smallint | 非空，默认 0 | 0 不扫（v0.1），1 未扫，2 干净，3 疑似密钥，4 管理员已放行 |
-| purged_at | timestamptz | 可空 | 彻底删除后只留这一行做记录（以后做，13.9） |
+| purged_at | timestamptz | 可空 | 彻底删除的时间（13.9，已实现）：这份内容每一档的行都打上，行本身留着（大小、git sha1 还在，导出照样算得出原来的提交号），对象删掉。谁删的、为什么、记录编号在 `purges` 表（迁移 0006，D50） |
 | reclaim_after | timestamptz | 可空 | 保留策略回收作业删掉引用它的区间行时填：过了这个时间再核一次「还有没有别的引用」，没有就删对象（6.13）。v0.2 用 |
 | reclaimed_at | timestamptz | 可空 | 内容因为保留策略被回收的时间；和 `purged_at`（管理员彻底删除）分开记，两者读到时的错误码也不同（`VERSION_PRUNED` 和 `PURGED`，都是 410）。v0.2 用 |
 | created_at | timestamptz | 非空 |  |
@@ -304,8 +304,8 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | agent_session, agent_runtime, agent_model | text | 可空 | 从钥匙取；冲突事件按这个推回原会话 |
 | ticket | text | 可空 |  |
 | kind | smallint | 非空，默认 1 | 1 普通，2 后台直接提交建的临时草稿（7.8，v0.2，D45） |
-| commit_scope | bytea | 可空，只有 kind = 2 能填 | 正在这个临时草稿上进行的那次 `POST /commit` 的幂等记录 `scope_hash`；`kind = 2` 里唯一。重试时按它找回上次的临时草稿，进程在写入和合入之间退出也只会有一个。草稿离开这次提交（合入、内容没变、合不上、放弃、过期、手动恢复）的那个事务里清掉（迁移 0006，D45） |
-| commit_request | bytea | 可空，只有 kind = 2 能填，和 `commit_scope` 同时有值或同时为空 | 那次 `POST /commit` 请求的 sha256。同一个键、哈希不同的请求不接着用这个草稿，而是放弃它、另开一个；有值就表示提交还在进行中：只有那次提交能写（别人写回 `FROZEN`），不进活跃改动提示，过期不发事件。没有幂等记录的提交（直接调核心；接口一定带键）两列都不填，草稿从来不算进行中。和 `commit_scope` 一起清（迁移 0006，D45） |
+| commit_scope | bytea | 可空，只有 kind = 2 能填 | 正在这个临时草稿上进行的那次 `POST /commit` 的幂等记录 `scope_hash`；`kind = 2` 里唯一。重试时按它找回上次的临时草稿，进程在写入和合入之间退出也只会有一个。草稿离开这次提交（合入、内容没变、合不上、放弃、过期、手动恢复）的那个事务里清掉（迁移 0007，D45） |
+| commit_request | bytea | 可空，只有 kind = 2 能填，和 `commit_scope` 同时有值或同时为空 | 那次 `POST /commit` 请求的 sha256。同一个键、哈希不同的请求不接着用这个草稿，而是放弃它、另开一个；有值就表示提交还在进行中：只有那次提交能写（别人写回 `FROZEN`），不进活跃改动提示，过期不发事件。没有幂等记录的提交（直接调核心；接口一定带键）两列都不填，草稿从来不算进行中。和 `commit_scope` 一起清（迁移 0007，D45） |
 | last_active_at | timestamptz | 非空 | 最近一次交改动、同步、读草稿的时间；活跃改动提示按它判过期 |
 | expires_at | timestamptz | 非空 | 默认最后一次改动后 14 天 |
 | merged_seq | bigint | 可空 | 合成了哪个版本 |
@@ -456,7 +456,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | principal, method, route, idem_key | text | 非空 | 明文存一份，排查用 |
 | request_sha256 | bytea | 非空 | 请求体规范化后的 sha256 |
 | state | smallint | 非空 | 1 处理中（占位），2 已完成 |
-| locked_until | timestamptz | 可空 | 处理中的占位最多占到什么时候（建议 60 秒）；过了就当上一次处理已经死掉，可以接手 |
+| locked_until | timestamptz | 可空 | 处理中的占位最多占到什么时候（10 秒，请求还在跑就每三分之一续一次）；过了就当上一次处理已经死掉，可以接手 |
 | status_code | smallint | 可空 | 当时返回的 HTTP 状态 |
 | response | bytea | 可空 | 当时返回的响应体，按接口层发出的原样字节存，重放时逐字节相同（0001 写的是 jsonb，会重排键、去空白，0002 改成 bytea，见 D37）。只存成功和确定性的 4xx；`REF_MOVED`、`IDEM_IN_PROGRESS`、`RATE_LIMITED`、5xx 不存 |
 | created_at | timestamptz | 非空 | 所有写入一律保留 14 天（和草稿过期时间一样长），之后由每天的清理作业删（见 D1） |
