@@ -73,6 +73,8 @@ type fakeCore struct {
 	levels       func() core.LevelConfig
 	issueKey     func(core.Caller, core.IssueKeyRequest) (core.IssuedKey, error)
 	listReclass  func(core.Caller, core.ListReclassifyRequest) (core.ReclassifyPage, error)
+	history      func(core.Caller, core.HistoryRequest) (core.HistoryPage, error)
+	listTree     func(core.Caller, core.ListTreeRequest) (core.TreePage, error)
 }
 
 func (f *fakeCore) ListReclassify(_ context.Context, c core.Caller, req core.ListReclassifyRequest) (core.ReclassifyPage, error) {
@@ -155,15 +157,21 @@ func (f *fakeCore) Refs(context.Context, core.Caller) ([]core.RefInfo, error) {
 		{Name: "legacy/hum", Kind: core.RefLegacy, HeadSeq: 88, Frozen: true, Reason: "import"}}, nil
 }
 
-func (f *fakeCore) ListTree(_ context.Context, _ core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
+func (f *fakeCore) ListTree(_ context.Context, c core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
 	f.record("ListTree", nil)
+	if f.listTree != nil {
+		return f.listTree(c, req)
+	}
 	return core.TreePage{Version: core.ResolvedVersion{Kind: core.VersionRefSeq, Ref: "main", Seq: 1236}, Path: req.Path,
 		Entries:    []core.TreeEntry{{Name: "api", Type: core.EntryDir}, {Name: "doc.go", Type: core.EntryFile, Mode: core.ModeFile, Blob: hashOf(4), Size: 312, Level: 1}},
 		NextCursor: ""}, nil
 }
 
-func (f *fakeCore) History(_ context.Context, _ core.Caller, req core.HistoryRequest) (core.HistoryPage, error) {
+func (f *fakeCore) History(_ context.Context, c core.Caller, req core.HistoryRequest) (core.HistoryPage, error) {
 	f.record("History", nil)
+	if f.history != nil {
+		return f.history(c, req)
+	}
 	nb := hashOf(5)
 	return core.HistoryPage{Entries: []core.HistoryEntry{{Kind: core.HistoryChange, Ref: "main", Seq: 1237, Op: core.OpModify, NewBlob: &nb,
 		Message: "m", DraftID: "d_x", DraftRev: 1, By: core.Provenance{Author: "user:alice", Ticket: "hum#42"}, CreatedAt: t0}}, NextCursor: "c2"}, nil

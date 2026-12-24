@@ -436,7 +436,39 @@ type wireTreeEntry struct {
 	Children []wireTreeEntry `json:"children,omitempty"`
 	Pruned   bool            `json:"pruned,omitempty"`
 	// Level is sent for every entry: 0 is a real level (public).
-	Level int `json:"level"`
+	Level      int             `json:"level"`
+	LastChange *wireLastChange `json:"last_change,omitempty"`
+}
+
+type wireLastChange struct {
+	Seq       int64  `json:"seq"`
+	CreatedAt string `json:"created_at"`
+}
+
+// wireChangeInfo is openapi TreeChange: a changeset a tree entry's
+// last_change points at.
+type wireChangeInfo struct {
+	Seq       int64          `json:"seq"`
+	Message   string         `json:"message"`
+	DraftID   *string        `json:"draft_id"`
+	DraftRev  *int           `json:"draft_rev"`
+	By        wireProvenance `json:"by"`
+	CreatedAt string         `json:"created_at"`
+}
+
+// toChangeInfos renders TreePage.Changes; nil (field left out) unless the
+// request asked for last_change, so a client can tell an older server that
+// ignored the parameter from a page with no files.
+func toChangeInfos(in []core.ChangeInfo, asked bool) *[]wireChangeInfo {
+	if !asked {
+		return nil
+	}
+	out := make([]wireChangeInfo, 0, len(in))
+	for _, c := range in {
+		out = append(out, wireChangeInfo{Seq: c.Seq, Message: c.Message, DraftID: strPtr(c.DraftID), DraftRev: intPtr(c.DraftRev),
+			By: toProvenance(c.By), CreatedAt: timeStr(c.CreatedAt)})
+	}
+	return &out
 }
 
 func toTreeEntries(in []core.TreeEntry) []wireTreeEntry {
@@ -454,6 +486,9 @@ func toTreeEntries(in []core.TreeEntry) []wireTreeEntry {
 		if len(e.Children) > 0 {
 			w.Children = toTreeEntries(e.Children)
 		}
+		if e.LastChange != nil {
+			w.LastChange = &wireLastChange{Seq: e.LastChange.Seq, CreatedAt: timeStr(e.LastChange.CreatedAt)}
+		}
 		out = append(out, w)
 	}
 	return out
@@ -466,6 +501,9 @@ type wireTree struct {
 	Path       string          `json:"path"`
 	Entries    []wireTreeEntry `json:"entries"`
 	NextCursor *string         `json:"next_cursor"`
+	// Changes is a pointer so that an asked-for empty list is sent as []
+	// and an unasked one is left out.
+	Changes *[]wireChangeInfo `json:"changes,omitempty"`
 }
 
 type wireFileResult struct {
@@ -570,6 +608,10 @@ type wireHistoryEntry struct {
 	DraftRev  *int             `json:"draft_rev,omitempty"`
 	By        *wireProvenance  `json:"by,omitempty"`
 	CreatedAt *string          `json:"created_at,omitempty"`
+	// Directory history only.
+	FileCount      *int                `json:"file_count,omitempty"`
+	Files          []wireChangesetFile `json:"files,omitempty"`
+	FilesTruncated bool                `json:"files_truncated,omitempty"`
 }
 
 type wireHistory struct {
@@ -579,6 +621,7 @@ type wireHistory struct {
 }
 
 func toHistory(path string, p core.HistoryPage) wireHistory {
+	dir := strings.HasSuffix(path, "/")
 	out := wireHistory{Path: path, Entries: make([]wireHistoryEntry, 0, len(p.Entries)), NextCursor: cursor(p.NextCursor)}
 	for _, e := range p.Entries {
 		kind := string(e.Kind)
@@ -606,6 +649,14 @@ func toHistory(path string, p core.HistoryPage) wireHistory {
 		by := toProvenance(e.By)
 		w.By = &by
 		w.CreatedAt = timeOmit(e.CreatedAt)
+		if dir {
+			n := e.FileCount
+			w.FileCount = &n
+			if e.Files != nil {
+				w.Files = toChangesetFiles(e.Files)
+			}
+			w.FilesTruncated = e.FilesTruncated
+		}
 		out.Entries = append(out.Entries, w)
 	}
 	return out
