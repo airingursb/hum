@@ -70,7 +70,7 @@
 ### D5. 错误码写法和名字
 
 - 分歧：第 7.12 节和第 9.7 节的名字有七处不一样（`PATH_INVALID` / `INVALID_PATH` 等），HTTP 状态也有几处不同。
-- **建议：全大写下划线（UPPER_SNAKE）；名字按第 9 节；第 7 节独有的 `CONFLICT_UNRESOLVED` 保留；`IDEM_IN_PROGRESS` 用第 7 节的做法（立刻回 409 带 `Retry-After`），不用第 9 节的「挂 30 秒再回 503」。** 全表和对照表见 `docs/errors.md`。
+- **建议：全大写下划线（UPPER_SNAKE）；名字按第 9 节；第 7 节独有的 `CONFLICT_UNRESOLVED` 保留；`IDEM_IN_PROGRESS` 用第 7 节的做法（立刻回 409 带 `Retry-After`；12-23 起先在服务端等最多一个租约再多 2 秒，见 7.7），不用第 9 节的「挂 30 秒再回 503」。** 全表和对照表见 `docs/errors.md`。
 - 理由：第 9 节是对外接口那一节，名字以它为准，改动面最小；挂住连接 30 秒没有好处，占连接还让客户端分不清是不是真的服务不可用。
 - 另加了一个码 `ALREADY_EXISTS`（409），建仓重名、重复导入时用，两节都没写到。
 - 错误体：`{"error":{"code","message","next","details"}}` 四个必有；另加 `request_id`、`retryable` 两个可选字段。第 9 节示例里的 `http` 字段去掉了（和 HTTP 状态重复）。
