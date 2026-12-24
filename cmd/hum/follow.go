@@ -43,6 +43,9 @@ import (
 //     against their blob hash, made read-only (0444, or 0555 for exec) and
 //     renamed into place. A local change to a file hum wrote is reported and
 //     replaced by main's; a file hum did not write stops the run.
+//   - The paths of a batch are saved (Pending) before its first write. A
+//     run that stops halfway leaves them; the next run keeps them as hum's
+//     until a run finishes, also when it stops too (carryPending).
 //   - Links are placed only when they resolve inside dir through the links
 //     of main (4.3); paths that are one name on a case- or
 //     normalization-insensitive file system stop the run (5).
@@ -537,7 +540,8 @@ func (f *follower) update(ctx context.Context) error {
 		return err
 	}
 	f.recordFiles(final)
-	f.st.Applied, f.st.TreeHash, f.st.Pending = head, followTreeHash(final), nil
+	f.st.Applied, f.st.TreeHash = head, followTreeHash(final)
+	f.donePending()
 	if err := f.save(); err != nil {
 		return err
 	}
@@ -682,7 +686,8 @@ func (f *follower) settle(ctx context.Context, target int64) error {
 		if lh == followTreeHash(mm) {
 			f.fixPerms(local)
 			f.recordFiles(m)
-			f.st.Applied, f.st.TreeHash, f.st.Pending = target, remote, nil
+			f.st.Applied, f.st.TreeHash = target, remote
+			f.donePending()
 			f.lastVerify = f.a.now()
 			return nil
 		}
