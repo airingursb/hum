@@ -20,6 +20,7 @@
 package backup
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -482,7 +483,10 @@ func exportTable(ctx context.Context, tx pgx.Tx, objects core.ObjectStore, prefi
 		os.Remove(f.Name())
 	}()
 	sum := sha256.New()
-	w := io.MultiWriter(f, sum)
+	// Buffered: one write per row straight to the file is a syscall per
+	// row, which dominated a 200k-file export.
+	bw := bufio.NewWriterSize(f, 1<<20)
+	w := io.MultiWriter(bw, sum)
 	hdr, _ := json.Marshal(Header{Format: Format, Table: t.name, Mode: mode, SchemaVersion: ver, ExportedAt: now, Columns: cols})
 	if _, err := w.Write(append(hdr, '\n')); err != nil {
 		return tf, fmt.Errorf("backup: write %s: %w", t.name, err)
@@ -513,6 +517,9 @@ func exportTable(ctx context.Context, tx pgx.Tx, objects core.ObjectStore, prefi
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return tf, fmt.Errorf("backup: read %s: %w", t.name, err)
+	}
+	if err := bw.Flush(); err != nil {
+		return tf, fmt.Errorf("backup: write %s: %w", t.name, err)
 	}
 	size, err := f.Seek(0, io.SeekCurrent)
 	if err != nil {
