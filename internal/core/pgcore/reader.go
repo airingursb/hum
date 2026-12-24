@@ -347,6 +347,14 @@ func entryType(m core.Mode) core.EntryType {
 
 // ListTree lists a directory at a version (8.1, 9.3).
 func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
+	page, err := s.listTree(ctx, c, req)
+	if err != nil || !req.GitSHA1 {
+		return page, err
+	}
+	return page, s.withGitSHA1(ctx, &page)
+}
+
+func (s *Service) listTree(ctx context.Context, c core.Caller, req core.ListTreeRequest) (core.TreePage, error) {
 	var page core.TreePage
 	if err := needRead(c); err != nil {
 		return page, err

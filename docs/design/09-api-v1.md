@@ -26,7 +26,7 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 类 | 方法和路径 | 做什么 | 要什么权限 | v0.1 |
 |---|---|---|---|---|
 | 读 | `GET /refs` | 列出各条线（主线、发布线、旧历史线）和它们的头版本、头哈希、冻结没有 | read | 有（只有 `main` 和 `legacy/<仓>` 线） |
-| 读 | `GET /tree` | 列目录。参数 `ref`、`path`（以 `/` 结尾；`/` 列出各仓）、`depth`（默认 1，上限 8）、`cursor`、`limit`。返回名字、类型、内容哈希、大小、权限位。没权限的子目录直接不出现。`recursive=true` 平铺目录下各层的文件；`last_change=true` 每个文件带最后一次改动的版本号和时间，版本的说明、作者放 `changes`（8.1） | read | 有 |
+| 读 | `GET /tree` | 列目录。参数 `ref`、`path`（以 `/` 结尾；`/` 列出各仓）、`depth`（默认 1，上限 8）、`cursor`、`limit`。返回名字、类型、内容哈希、大小、权限位。没权限的子目录直接不出现。`recursive=true` 平铺目录下各层的文件；`last_change=true` 每个文件带最后一次改动的版本号和时间，版本的说明、作者放 `changes`（8.1）；`git_sha1=true` 每个文件、软链带内容的 git blob 号 | read | 有 |
 | 读 | `GET /files` | 读单个文件。参数 `ref`、`path`、`lines`（可选，按行区间读，可以多段，比如 `10-40,80-`，见 D17）、`hints`（默认带活跃改动提示）。文本文件内容放 `content`，二进制放 `content_b64`，超过 1 MB 的给 5 分钟有效的下载地址 `download_url` | read | 有 |
 | 读 | `POST /files:batchGet` | 批量读：`{ref, files: [{path, lines?}], hints?}`，一次最多 100 个文件（初值）。只读的 POST，不用幂等键。不存在的文件回 `exists: false`；有一个路径在钥匙范围外，整个请求回 `PATH_FORBIDDEN`。v0.2 起隐藏级别读不到的路径也回 `exists: false`（8.3） | read | 有 |
 | 读 | `GET /diff` | 两个版本之间某个前缀下每个路径的净改动。参数 `from`（不含）、`to`（含）、`prefix`、`format`（`files` 只列文件 / `unified` 带逐行 diff） | read | 有 |

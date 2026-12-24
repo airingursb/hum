@@ -439,6 +439,8 @@ type wireTreeEntry struct {
 	// Level is sent for every entry: 0 is a real level (public).
 	Level      int             `json:"level"`
 	LastChange *wireLastChange `json:"last_change,omitempty"`
+	// GitSHA1 is sent with git_sha1=true, files and symlinks only.
+	GitSHA1 *string `json:"git_sha1,omitempty"`
 }
 
 type wireLastChange struct {
@@ -489,6 +491,10 @@ func toTreeEntries(in []core.TreeEntry) []wireTreeEntry {
 		}
 		if e.LastChange != nil {
 			w.LastChange = &wireLastChange{Seq: e.LastChange.Seq, CreatedAt: timeStr(e.LastChange.CreatedAt)}
+		}
+		if e.GitSHA1 != nil {
+			id := hex.EncodeToString(e.GitSHA1[:])
+			w.GitSHA1 = &id
 		}
 		out = append(out, w)
 	}

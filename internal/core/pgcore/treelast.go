@@ -163,3 +163,50 @@ func (s *Service) withLastChange(ctx context.Context, req core.ListTreeRequest, 
 	}
 	return nil
 }
+
+// withGitSHA1 fills GitSHA1 on the page's file and symlink entries (and those
+// of nested children) from blobs.git_sha1: one query per page, no content
+// read. Gitlinks keep nil (their git id is the content, not a blob id);
+// pruned entries have no blob.
+func (s *Service) withGitSHA1(ctx context.Context, page *core.TreePage) error {
+	var refs []*core.TreeEntry
+	var walk func(es []core.TreeEntry)
+	walk = func(es []core.TreeEntry) {
+		for i := range es {
+			e := &es[i]
+			switch {
+			case e.Type == core.EntryDir:
+				walk(e.Children)
+			case e.Type == core.EntryGitlink, e.Pruned:
+			default:
+				refs = append(refs, e)
+			}
+		}
+	}
+	walk(page.Entries)
+	if len(refs) == 0 {
+		return nil
+	}
+	hashes := make([]core.Hash, 0, len(refs))
+	seen := map[core.Hash]bool{}
+	for _, e := range refs {
+		if !seen[e.Blob] {
+			seen[e.Blob] = true
+			hashes = append(hashes, e.Blob)
+		}
+	}
+	metas, err := blobMetas(ctx, s.pool, hashes)
+	if err != nil {
+		return err
+	}
+	for _, e := range refs {
+		m, ok := metas[e.Blob]
+		if !ok || len(m.gitSHA1) != len(core.SHA1{}) {
+			continue
+		}
+		var id core.SHA1
+		copy(id[:], m.gitSHA1)
+		e.GitSHA1 = &id
+	}
+	return nil
+}

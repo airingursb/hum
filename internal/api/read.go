@@ -43,8 +43,12 @@ func (rc *reqCtx) listTree() (int, any, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	gitSHA1, err := boolParam(q, "git_sha1", false)
+	if err != nil {
+		return 0, nil, err
+	}
 	res, err := rc.s.core.ListTree(rc.r.Context(), rc.caller, core.ListTreeRequest{Version: refParam(q, "ref"), Path: path, Depth: depth, Page: page,
-		Recursive: recursive, LastChange: lastChange})
+		Recursive: recursive, LastChange: lastChange, GitSHA1: gitSHA1})
 	if err != nil {
 		return 0, nil, err
 	}

@@ -219,6 +219,13 @@ paths:
         line version (`main`, `main@N`); on a draft they answer 400
         INVALID_ARGUMENT. A server without them ignores the parameters, so
         a client that needs them checks that `changes` is present.
+
+        `git_sha1=true` adds `git_sha1` to file and symlink entries: the git
+        blob id of the content (`sha1("blob " || size || "\0" || content)`),
+        so a client can rebuild git tree ids without reading content.
+        Gitlinks and pruned files get none. Works on any version. A server
+        without it ignores the parameter, so a client that needs it checks
+        that file entries carry `git_sha1`.
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -238,6 +245,10 @@ paths:
         - name: last_change
           in: query
           description: Add `last_change` to file entries and the changesets they point at in `changes`.
+          schema: { type: boolean, default: false }
+        - name: git_sha1
+          in: query
+          description: Add `git_sha1` (git blob id of the content) to file and symlink entries.
           schema: { type: boolean, default: false }
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
@@ -2753,6 +2764,10 @@ components:
         last_change:
           description: With `last_change=true`, files only.
           allOf: [{ $ref: '#/components/schemas/LastChange' }]
+        git_sha1:
+          type: string
+          pattern: '^[0-9a-f]{40}$'
+          description: With `git_sha1=true`, files and symlinks only. The git blob id of the content.
     LastChange:
       type: object
       description: The changeset that last changed a file (content or mode) at or before the listed version.
