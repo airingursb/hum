@@ -299,28 +299,7 @@ func (l *ledger) recorded(id, n int) bool {
 // it.
 func retWorker(id int, c *client.Client, s *shared, runID string, files []*retFile, revert bool) {
 	l := &s.l
-	send := func(what string, f func(ctx context.Context) error) error {
-		start := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), callWait)
-		err := f(ctx)
-		cancel()
-		if err != nil && lost(err) {
-			l.addLost(fmt.Sprintf("r%d %s", id, what), start, err)
-		}
-		return err
-	}
-	retry := func(what string, f func(ctx context.Context) error) (wasLost bool, err error) {
-		for a := 1; ; a++ {
-			if err = send(what, f); err == nil || !lost(err) {
-				return wasLost, err
-			}
-			wasLost = true
-			if s.pastGrace() {
-				return wasLost, err
-			}
-			backoff(a)
-		}
-	}
+	send, retry := s.calls(fmt.Sprintf("r%d", id))
 	pending := map[*retFile]int{} // file -> write n still in the background
 	n := 0
 	for i := 0; !s.stop.Load(); i++ {
@@ -381,7 +360,7 @@ func retWorker(id int, c *client.Client, s *shared, runID string, files []*retFi
 			continue
 		}
 		f.written = append(f.written, content)
-		s.mergeLoop(1, false, false, id, n, c, send, client.NewULID(), d.DraftID, w.Rev, f.path, content)
+		s.mergeLoop(1, false, id, n, c, send, client.NewULID(), d.DraftID, w.Rev, f.path, content)
 		if !l.recorded(id, n) {
 			pending[f] = n
 		}
