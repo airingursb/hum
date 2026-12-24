@@ -26,12 +26,12 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 类 | 方法和路径 | 做什么 | 要什么权限 | v0.1 |
 |---|---|---|---|---|
 | 读 | `GET /refs` | 列出各条线（主线、发布线、旧历史线）和它们的头版本、头哈希、冻结没有 | read | 有（只有 `main` 和 `legacy/<仓>` 线） |
-| 读 | `GET /tree` | 列目录。参数 `ref`、`path`（以 `/` 结尾；`/` 列出各仓）、`depth`（默认 1，上限 8）、`cursor`、`limit`。返回名字、类型、内容哈希、大小、权限位。没权限的子目录直接不出现 | read | 有 |
+| 读 | `GET /tree` | 列目录。参数 `ref`、`path`（以 `/` 结尾；`/` 列出各仓）、`depth`（默认 1，上限 8）、`cursor`、`limit`。返回名字、类型、内容哈希、大小、权限位。没权限的子目录直接不出现。`recursive=true` 平铺目录下各层的文件；`last_change=true` 每个文件带最后一次改动的版本号和时间，版本的说明、作者放 `changes`（8.1） | read | 有 |
 | 读 | `GET /files` | 读单个文件。参数 `ref`、`path`、`lines`（可选，按行区间读，可以多段，比如 `10-40,80-`，见 D17）、`hints`（默认带活跃改动提示）。文本文件内容放 `content`，二进制放 `content_b64`，超过 1 MB 的给 5 分钟有效的下载地址 `download_url` | read | 有 |
 | 读 | `POST /files:batchGet` | 批量读：`{ref, files: [{path, lines?}], hints?}`，一次最多 100 个文件（初值）。只读的 POST，不用幂等键。不存在的文件回 `exists: false`；有一个路径在钥匙范围外，整个请求回 `PATH_FORBIDDEN`。v0.2 起隐藏级别读不到的路径也回 `exists: false`（8.3） | read | 有 |
 | 读 | `GET /diff` | 两个版本之间某个前缀下每个路径的净改动。参数 `from`（不含）、`to`（含）、`prefix`、`format`（`files` 只列文件 / `unified` 带逐行 diff） | read | 有 |
 | 读 | `GET /changesets/{seq}` | 一个变更集的元数据（说明、来源、评审快照）、改了哪些文件、对应的 git 提交号。参数 `ref` 默认 `main`：线名里有斜杠（`legacy/hum`），放进路径要转义，所以放查询参数（见 D16） | read（只列有权限的文件；一个都看不到时 v0.2 起回占位 `{hidden: true, ref, seq, created_at}`，13.4） | 有 |
-| 读 | `GET /history` | 某个文件的改动历史，新的在前。参数 `path`、`ref`、`expand`、`cursor`、`limit`。跨过导入快照自动接上旧历史线（第十二节）；每条带会话号和工单号。v0.1 只做主线上的单个文件 | read | 有 |
+| 读 | `GET /history` | 某个文件或目录的改动历史，新的在前。参数 `path`、`ref`、`expand`、`cursor`、`limit`。跨过导入快照自动接上旧历史线（第十二节）；每条带会话号和工单号。`path` 以 `/` 结尾是目录：一条一个变更集，带 `file_count`，再加 `since`、`after`、`files`、`files_limit`（8.1）。v0.1 只做主线上的单个文件，目录 2026-12 加 | read | 有 |
 | 读 | `GET /blame` | 逐行来源：每行最后是哪个变更集、哪个会话、哪张单改的 | read | 后面 |
 | 读 | `GET /resolve` | 旧 git 提交号换变更集。参数 `repo`（仓名）、`git`（提交号，至少 7 位，在仓里要唯一） | read | 有 |
 | 读 | `GET /active-changes` | 活跃改动提示：给一组路径或前缀（`paths`，逗号分隔，最多 100 个），返回哪些进行中的草稿也在改它们；`exclude_draft` 排除自己的草稿（9.5） | read | 有 |
