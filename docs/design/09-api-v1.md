@@ -60,7 +60,7 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 主线 | `POST /attestations` | 提交 `version`、`check`、`status`、`watch`，`watch` 全部在同一个仓里。`version` 只接受 `main@N`，传 `main` 返回 400 `INVALID_ARGUMENT`，N 超过主线头返回 404 `NOT_FOUND` | attest，覆盖全部 `watch` | v0.2 |
 | 主线 | `GET /attestations?version=main@N` | 查指定版本的证据，可按 `check` 过滤。两种证据查询都按时间从新到旧返回 | read，只列能读全 `watch` 的记录 | v0.2 |
 | 读 | `GET /pointers` | 每个仓一条：`main-green` 指向的版本、推进者、推进时间和所用的证据编号。仓的绿线首次推进前不列出。可用 `repo` 只查一个仓 | read | v0.2 |
-| 直接写 | `POST /commit` | 后台程序一次请求完成写入：建临时草稿 → 写入 → 按规则自动放行 → 合入 | write + merge，且规则允许免评审 | 后面 |
+| 直接写 | `POST /commit` | 后台程序一次请求完成写入：建临时草稿 → 写入 → 按规则自动放行 → 合入（只收内联内容和 `copy_from`，D45） | write + merge；v0.5 起还要规则允许免评审 | v0.2 |
 | 直接写 | `POST /revert` | 给指定变更集生成回滚草稿 | write | 后面 |
 | 评审 | `POST /drafts/{id}/approvals` | 批准或要求修改，绑定修订号和当时那些文件的内容哈希 | review | 后面 |
 | 评审 | `GET /drafts/{id}/review-status` | 还差谁批、哪些文件规则自动放行、缺哪些验证证据 | read | 后面 |
@@ -424,7 +424,7 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | 422 | `HASH_MISMATCH` | 上传的内容算出来的 sha256 和地址里的对不上（多半是传输被截断）。`details` 是 `expected`、`actual` | 重新上传：`hum write <路径> --draft <草稿>` | 6 | 有 |
 | 422 | `NOT_TEXT` | 对二进制文件按行读、或要逐行 diff | `hum cat <路径>`（去掉 `--lines`，整份读） | 2 | 有 |
 | 422 | `OUT_OF_DRAFT_SCOPE` | 写的路径不在开草稿时声明的范围里。`details` 是 `paths`、`scope` | `hum draft scope <草稿> --add <路径>` | 3 | 有 |
-| 423 | `FROZEN` | 这条线被冻结（v0.1 只有导入期间会冻结 `legacy/<仓>`；以后还有切换窗口、事故处理）。`details` 是 `ref`、`reason` | 等解冻；`hum refs` 看状态 | 7 | 有 |
+| 423 | `FROZEN` | 这条线被冻结（v0.1 只有导入期间会冻结 `legacy/<仓>`；以后还有切换窗口、事故处理）。`details` 是 `ref`、`reason`。v0.2 起草稿是 `POST /commit` 还在进行中的临时草稿时，草稿接口的写入也回它，`ref` 是 `draft/<草稿>`（7.8，D45） | 等解冻；`hum refs` 看状态；临时草稿等那次提交结束，`hum draft show <草稿>` | 7 | 有 |
 | 429 | `RATE_LIMITED` | 超过限流（9.8）。响应头带 `Retry-After` 和 `RateLimit-*` | 按 `Retry-After` 秒数等，再带同一个幂等键重试 | 6 | 有 |
 | 500 | `INTERNAL` | 服务端 bug | 带 `request_id` 报 bug；写操作可以带同一个幂等键重试一次 | 1 | 有 |
 | 503 | `UNAVAILABLE` | 暂时不可用（PG 切主、对象存储出错） | 带同一个幂等键重试，指数退避 | 6 | 有 |

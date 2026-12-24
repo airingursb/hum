@@ -38,7 +38,7 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 		}
 	}
 	if err := store.MigrateUpTo(ctx, db.Pool, 5); err != nil {
-		t.Fatal(err)
+		t.Fatalf("up to 5: %v", err)
 	}
 	up := schemaShape(t, db)
 	for _, want := range []string{
@@ -141,7 +141,7 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 	sameShape(t, "after down", before, schemaShape(t, db))
 
 	if err := store.MigrateUpTo(ctx, db.Pool, 5); err != nil {
-		t.Fatal(err)
+		t.Fatalf("up again to 5: %v", err)
 	}
 
 	sameShape(t, "after up again", up, schemaShape(t, db))

@@ -23,6 +23,25 @@ func parseDraftState(s string) (core.DraftState, error) {
 	return 0, fmt.Errorf("state %q is not a draft state", s)
 }
 
+// draftKindStr is openapi DraftKind; 0 (a draft core did not label) is
+// "draft".
+func draftKindStr(k core.DraftKind) string {
+	if k == core.DraftCommit {
+		return "commit"
+	}
+	return "draft"
+}
+
+func parseDraftKind(s string) (core.DraftKind, error) {
+	switch s {
+	case "draft":
+		return core.DraftNormal, nil
+	case "commit":
+		return core.DraftCommit, nil
+	}
+	return 0, fmt.Errorf("kind %q is not a draft kind (draft, commit)", s)
+}
+
 // prefixParam checks an optional PathOrPrefix query parameter.
 func prefixParam(name, v string) error {
 	if v != "" && !strings.HasPrefix(v, "/") {
@@ -47,11 +66,19 @@ func (rc *reqCtx) listDrafts() (int, any, error) {
 	if err := prefixParam("prefix", prefix); err != nil {
 		return 0, nil, err
 	}
+	var kind core.DraftKind
+	if raw := q.Get("kind"); raw != "" {
+		k, err := parseDraftKind(raw)
+		if err != nil {
+			return 0, nil, badArg(err.Error())
+		}
+		kind = k
+	}
 	page, err := pageParams(q)
 	if err != nil {
 		return 0, nil, err
 	}
-	res, err := rc.s.core.ListDrafts(rc.r.Context(), rc.caller, core.ListDraftsRequest{Owner: q.Get("owner"), States: states, Prefix: prefix, Page: page})
+	res, err := rc.s.core.ListDrafts(rc.r.Context(), rc.caller, core.ListDraftsRequest{Owner: q.Get("owner"), States: states, Prefix: prefix, Kind: kind, Page: page})
 	if err != nil {
 		return 0, nil, err
 	}

@@ -790,6 +790,7 @@ func toDraftFiles(in []core.DraftFile) []wireDraftFile {
 
 type wireDraft struct {
 	DraftID         string           `json:"draft_id"`
+	Kind            string           `json:"kind"`
 	Ref             string           `json:"ref"`
 	State           string           `json:"state"`
 	Rev             int              `json:"rev"`
@@ -814,6 +815,7 @@ type wireDraft struct {
 func toDraft(d core.Draft, withFiles bool) wireDraft {
 	w := wireDraft{
 		DraftID:         d.ID,
+		Kind:            draftKindStr(d.Kind),
 		Ref:             d.Ref,
 		State:           draftStateStr(d.State),
 		Rev:             d.Rev,
