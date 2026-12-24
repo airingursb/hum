@@ -37,7 +37,24 @@ func seqsOf(p core.HistoryPage) []int64 {
 	return out
 }
 
-func TestDirHistory(t *testing.T) {
+// bothWalks runs a test once with directories counted as small (the
+// changesets found from the paths, wide changesets read from the paths) and
+// once as large (everything read from the changesets), so both ways give
+// the same answers on the same data.
+func bothWalks(t *testing.T, test func(t *testing.T)) {
+	for _, small := range []int{20000, 0} {
+		t.Run("small="+strconv.Itoa(small), func(t *testing.T) {
+			old := smallDirPaths
+			smallDirPaths = small
+			defer func() { smallDirPaths = old }()
+			test(t)
+		})
+	}
+}
+
+func TestDirHistory(t *testing.T) { bothWalks(t, testDirHistory) }
+
+func testDirHistory(t *testing.T) {
 	e := dirFix(t)
 	hist := func(req core.HistoryRequest) core.HistoryPage {
 		t.Helper()
@@ -119,7 +136,9 @@ func TestDirHistory(t *testing.T) {
 	wantCode(t, err, apierr.InvalidPath)
 }
 
-func TestDirHistoryByLevel(t *testing.T) {
+func TestDirHistoryByLevel(t *testing.T) { bothWalks(t, testDirHistoryByLevel) }
+
+func testDirHistoryByLevel(t *testing.T) {
 	f := newMaskFix(t)
 	hist := func(c core.Caller, path string) []int64 {
 		t.Helper()
@@ -285,7 +304,9 @@ func TestTreeRecursiveByLevel(t *testing.T) {
 
 // A page of the root history, or of a large directory, stays bounded by the
 // page even when one changeset touched every file (an import snapshot).
-func TestDirHistoryLargeSnapshot(t *testing.T) {
+func TestDirHistoryLargeSnapshot(t *testing.T) { bothWalks(t, testDirHistoryLargeSnapshot) }
+
+func testDirHistoryLargeSnapshot(t *testing.T) {
 	e := newEnv(t)
 	e.repo("kb")
 	var ch []core.Change
@@ -307,9 +328,17 @@ func TestDirHistoryLargeSnapshot(t *testing.T) {
 	if len(p.Entries) != 5 || p.Entries[0].Seq != 31 || p.NextCursor != "27" {
 		t.Fatalf("d7 %v %q", seqsOf(p), p.NextCursor)
 	}
-	p, err = e.svc.History(e.ctx, e.admin, core.HistoryRequest{Path: "/kb/d8/"})
+	p, err = e.svc.History(e.ctx, e.admin, core.HistoryRequest{Path: "/kb/d8/", Files: true, FilesLimit: 3})
 	must(t, err)
-	if !slices.Equal(seqsOf(p), []int64{1}) || p.Entries[0].FileCount != 50 {
+	if !slices.Equal(seqsOf(p), []int64{1}) || p.Entries[0].FileCount != 50 || !p.Entries[0].FilesTruncated {
 		t.Fatalf("d8 %v", seqsOf(p))
+	}
+	// First files by path bytes: f1008 < f1048 < f1088.
+	var got []string
+	for _, f := range p.Entries[0].Files {
+		got = append(got, f.Path)
+	}
+	if !slices.Equal(got, []string{"/kb/d8/f1008.md", "/kb/d8/f1048.md", "/kb/d8/f1088.md"}) {
+		t.Fatalf("d8 files %v", got)
 	}
 }

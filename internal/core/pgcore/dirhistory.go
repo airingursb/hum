@@ -17,11 +17,11 @@ import (
 //
 // Each page is two steps on existing indexes, no extra table:
 //
-//  1. the newest changeset numbers that touched the prefix (dirSeqsSQL):
-//     changeset_files joined to paths, filtered by the prefix. For a small
-//     directory the planner walks paths_prefix and then cf_path_hist; for a
-//     large one it walks changeset_files backwards by its primary key and
-//     stops at the first page. Both are bounded by the page.
+//  1. the newest changeset numbers that touched the prefix: for a directory
+//     with few paths (smallDirPaths), from each path's newest changes by
+//     cf_path_hist (dirSeqsByPathSQL), bounded by paths x page; for a large
+//     one by walking changeset_files backwards by its primary key
+//     (dirSeqsSQL), which stops at the first page when the directory is busy.
 //  2. those changesets' files below the prefix, and the changesets
 //     themselves.
 //
@@ -33,9 +33,29 @@ import (
 const dirSeqsSQL = `SELECT DISTINCT f.seq FROM changeset_files f JOIN paths p ON p.path_id = f.path_id
  WHERE f.ref_id = $1 AND f.seq > $2 AND f.seq <= $3 AND p.path LIKE $4 ORDER BY f.seq DESC LIMIT $5`
 
-// dirSeqsAllSQL is dirSeqsSQL for the root prefix "/": every file matches.
-const dirSeqsAllSQL = `SELECT DISTINCT f.seq FROM changeset_files f
- WHERE f.ref_id = $1 AND f.seq > $2 AND f.seq <= $3 ORDER BY f.seq DESC LIMIT $4`
+// dirSeqsByPathSQL is dirSeqsSQL driven from the paths below the prefix:
+// for each path its newest $5 changes in range by cf_path_hist, then the
+// newest $5 of those. Used when the prefix has few paths (smallDirPaths):
+// there the planner, told LIMIT, would otherwise walk changeset_files
+// backwards from the head hoping for an early hit, and for a directory that
+// has not changed since an import read every change of the line.
+const dirSeqsByPathSQL = `SELECT DISTINCT x.seq FROM paths p CROSS JOIN LATERAL (
+   SELECT f.seq FROM changeset_files f WHERE f.path_id = p.path_id AND f.ref_id = $1 AND f.seq > $2 AND f.seq <= $3
+   ORDER BY f.seq DESC LIMIT $5) x
+ WHERE p.path LIKE $4 AND NOT p.is_dir ORDER BY x.seq DESC LIMIT $5`
+
+// smallDirPaths: up to this many registered paths below a prefix, walk the
+// paths (dirSeqsByPathSQL); above it, walk the line backwards (dirSeqsSQL),
+// where a busy directory has its newest changes near the head. Counting stops
+// at the threshold, so deciding costs at most this many index entries. A
+// variable so tests can run both walks on the same data.
+var smallDirPaths = 20000
+
+// dirSeqsAllSQL is dirSeqsSQL for the root prefix "/": every changeset
+// with a file matches (file_count is its number of changeset_files rows),
+// so an import snapshot costs one row, not one per file.
+const dirSeqsAllSQL = `SELECT seq FROM changesets
+ WHERE ref_id = $1 AND seq > $2 AND seq <= $3 AND file_count > 0 ORDER BY seq DESC LIMIT $4`
 
 // dirCountsSQL counts the files below the prefix each changeset touched.
 const dirCountsSQL = `SELECT u.seq, (SELECT count(*) FROM changeset_files f JOIN paths p ON p.path_id = f.path_id
@@ -54,6 +74,28 @@ const dirFilesSQL = `SELECT x.seq, x.path, x.op, x.old_blob, x.new_blob, x.old_m
 const dirAllFilesSQL = `SELECT f.seq, p.path, f.op, f.old_blob, f.new_blob, f.old_mode, f.new_mode, f.merge_kind
  FROM changeset_files f JOIN paths p ON p.path_id = f.path_id
  WHERE f.ref_id = $1 AND f.seq = ANY($2) AND p.path LIKE $3 ORDER BY f.seq DESC, p.path USING ~<~`
+
+// The ByPath variants below answer the same questions from the paths below
+// the prefix, one primary-key probe per path: used for a changeset that
+// touched more files than the directory has paths (an import snapshot seen
+// from a small directory), where the queries above would read every file of
+// the changeset. The LIMIT 1 keeps each probe a probe (the planner cannot
+// turn a limited subquery into a hash join over the whole changeset).
+const dirCountsByPathSQL = `SELECT u.seq, (SELECT count(*) FROM paths p CROSS JOIN LATERAL (
+     SELECT 1 FROM changeset_files f WHERE f.ref_id = $1 AND f.seq = u.seq AND f.path_id = p.path_id LIMIT 1) x
+   WHERE p.path LIKE $3) FROM unnest($2::bigint[]) AS u(seq)`
+
+const dirFilesByPathSQL = `SELECT x.seq, x.path, x.op, x.old_blob, x.new_blob, x.old_mode, x.new_mode, x.merge_kind
+ FROM unnest($2::bigint[]) AS u(seq) CROSS JOIN LATERAL (
+   SELECT f.seq, p.path, f.op, f.old_blob, f.new_blob, f.old_mode, f.new_mode, f.merge_kind
+   FROM paths p CROSS JOIN LATERAL (
+     SELECT * FROM changeset_files f WHERE f.ref_id = $1 AND f.seq = u.seq AND f.path_id = p.path_id LIMIT 1) f
+   WHERE p.path LIKE $3 ORDER BY p.path USING ~<~ LIMIT $4) x`
+
+const dirAllFilesByPathSQL = `SELECT f.seq, p.path, f.op, f.old_blob, f.new_blob, f.old_mode, f.new_mode, f.merge_kind
+ FROM unnest($2::bigint[]) AS u(seq) CROSS JOIN paths p CROSS JOIN LATERAL (
+   SELECT * FROM changeset_files f WHERE f.ref_id = $1 AND f.seq = u.seq AND f.path_id = p.path_id LIMIT 1) f
+ WHERE p.path LIKE $3 ORDER BY f.seq DESC, p.path USING ~<~`
 
 // subtreeReadable reports whether c may read every path at or below dir, so
 // a listing below it needs no per-path check: the key's paths cover dir, no
@@ -147,16 +189,29 @@ func (s *Service) dirHistory(ctx context.Context, c core.Caller, req core.Histor
 	filesLimit = min(filesLimit, core.MaxPageLimit)
 	full := ra.subtreeReadable(prefix)
 	like := likePrefix(prefix)
+	// nPaths: how many paths are registered below the prefix, or -1 when
+	// that is more than smallDirPaths (or the prefix is the root).
+	nPaths := -1
+	if prefix != "/" {
+		var n int
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM paths WHERE path LIKE $1 LIMIT $2) x`, like, smallDirPaths+1).Scan(&n); err != nil {
+			return page, internal(err, "count directory paths")
+		}
+		if n <= smallDirPaths {
+			nPaths = n
+		}
+	}
+	small := nPaths >= 0
 	for upTo > lo && len(page.Entries) <= limit {
 		want := limit + 1 - len(page.Entries)
-		seqs, err := s.dirSeqs(ctx, rv.RefID, prefix, like, lo, upTo, want)
+		seqs, err := s.dirSeqs(ctx, rv.RefID, prefix, like, small, lo, upTo, want)
 		if err != nil {
 			return page, err
 		}
 		if len(seqs) == 0 {
 			break
 		}
-		entries, err := s.dirEntries(ctx, ra, rv, like, seqs, full, req.Files, filesLimit)
+		entries, err := s.dirEntries(ctx, ra, rv, prefix, like, nPaths, seqs, full, req.Files, filesLimit)
 		if err != nil {
 			return page, err
 		}
@@ -180,12 +235,15 @@ func (s *Service) dirHistory(ctx context.Context, c core.Caller, req core.Histor
 
 // dirSeqs returns up to want changeset numbers in (lo, upTo] that touched a
 // file below prefix, newest first.
-func (s *Service) dirSeqs(ctx context.Context, refID int16, prefix, like string, lo, upTo int64, want int) ([]int64, error) {
+func (s *Service) dirSeqs(ctx context.Context, refID int16, prefix, like string, small bool, lo, upTo int64, want int) ([]int64, error) {
 	var args []any
 	sql := dirSeqsSQL
-	if prefix == "/" {
+	switch {
+	case prefix == "/":
 		sql, args = dirSeqsAllSQL, []any{refID, lo, upTo, want}
-	} else {
+	case small:
+		sql, args = dirSeqsByPathSQL, []any{refID, lo, upTo, like, want}
+	default:
 		args = []any{refID, lo, upTo, like, want}
 	}
 	rows, err := s.pool.Query(ctx, sql, args...)
@@ -206,65 +264,69 @@ func (s *Service) dirSeqs(ctx context.Context, refID int16, prefix, like string,
 
 // dirEntries builds the entries of these changesets (newest first), with
 // the counts and files below the prefix the caller may read. Changesets
-// with no readable file below the prefix are dropped.
-func (s *Service) dirEntries(ctx context.Context, ra readAuth, rv core.ResolvedVersion, like string, seqs []int64, full, withFiles bool, filesLimit int) ([]core.HistoryEntry, error) {
+// with no readable file below the prefix are dropped. nPaths is the number
+// of paths below the prefix when small, else -1 (see dirHistory).
+func (s *Service) dirEntries(ctx context.Context, ra readAuth, rv core.ResolvedVersion, prefix, like string, nPaths int, seqs []int64, full, withFiles bool, filesLimit int) ([]core.HistoryEntry, error) {
+	byseq, err := s.changesetsBySeq(ctx, rv.RefID, rv.Ref, seqs)
+	if err != nil {
+		return nil, err
+	}
+	// Wide changesets touched more files than the directory has paths: ask
+	// from the paths. The rest: ask from the changeset's files.
+	var narrow, wide []int64
+	for _, n := range seqs {
+		if cs, ok := byseq[n]; ok && nPaths >= 0 && cs.FileCount > nPaths {
+			wide = append(wide, n)
+		} else {
+			narrow = append(narrow, n)
+		}
+	}
 	counts := map[int64]int{}
 	files := map[int64][]core.ChangesetFile{}
-	if full {
-		rows, err := s.pool.Query(ctx, dirCountsSQL, rv.RefID, seqs, like)
-		if err != nil {
-			return nil, internal(err, "count directory history files")
+	for _, g := range []struct {
+		seqs                       []int64
+		countSQL, filesSQL, allSQL string
+	}{
+		{narrow, dirCountsSQL, dirFilesSQL, dirAllFilesSQL},
+		{wide, dirCountsByPathSQL, dirFilesByPathSQL, dirAllFilesByPathSQL},
+	} {
+		if len(g.seqs) == 0 {
+			continue
 		}
-		for rows.Next() {
-			var seq int64
-			var n int
-			if err := rows.Scan(&seq, &n); err != nil {
-				rows.Close()
-				return nil, internal(err, "scan directory history count")
+		if !full {
+			if err := s.scanDirFiles(ctx, g.allSQL, []any{rv.RefID, g.seqs, like}, func(seq int64, f core.ChangesetFile) {
+				if !ra.file(f.Path).OK {
+					return
+				}
+				counts[seq]++
+				if withFiles && len(files[seq]) < filesLimit {
+					files[seq] = append(files[seq], f)
+				}
+			}); err != nil {
+				return nil, err
 			}
-			counts[seq] = n
+			continue
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, internal(err, "count directory history files")
+		if prefix == "/" {
+			// Every file of the changeset is below the root.
+			for _, n := range g.seqs {
+				counts[n] = byseq[n].FileCount
+			}
+		} else if err := s.dirCounts(ctx, g.countSQL, rv.RefID, g.seqs, like, counts); err != nil {
+			return nil, err
 		}
 		if withFiles {
-			if err := s.scanDirFiles(ctx, dirFilesSQL, []any{rv.RefID, seqs, like, filesLimit}, func(seq int64, f core.ChangesetFile) {
+			if err := s.scanDirFiles(ctx, g.filesSQL, []any{rv.RefID, g.seqs, like, filesLimit}, func(seq int64, f core.ChangesetFile) {
 				files[seq] = append(files[seq], f)
 			}); err != nil {
 				return nil, err
 			}
 		}
-	} else {
-		if err := s.scanDirFiles(ctx, dirAllFilesSQL, []any{rv.RefID, seqs, like}, func(seq int64, f core.ChangesetFile) {
-			if !ra.file(f.Path).OK {
-				return
-			}
-			counts[seq]++
-			if withFiles && len(files[seq]) < filesLimit {
-				files[seq] = append(files[seq], f)
-			}
-		}); err != nil {
-			return nil, err
-		}
 	}
-	var keep []int64
+	out := make([]core.HistoryEntry, 0, len(seqs))
 	for _, n := range seqs {
-		if counts[n] > 0 {
-			keep = append(keep, n)
-		}
-	}
-	if len(keep) == 0 {
-		return nil, nil
-	}
-	byseq, err := s.changesetsBySeq(ctx, rv.RefID, rv.Ref, keep)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]core.HistoryEntry, 0, len(keep))
-	for _, n := range keep {
 		cs, ok := byseq[n]
-		if !ok {
+		if !ok || counts[n] == 0 {
 			continue
 		}
 		e := core.HistoryEntry{Kind: core.HistoryChange, Ref: rv.Ref, Seq: cs.Seq, Message: cs.Message,
@@ -279,6 +341,23 @@ func (s *Service) dirEntries(ctx context.Context, ra readAuth, rv core.ResolvedV
 		out = append(out, e)
 	}
 	return out, nil
+}
+
+func (s *Service) dirCounts(ctx context.Context, sql string, refID int16, seqs []int64, like string, into map[int64]int) error {
+	rows, err := s.pool.Query(ctx, sql, refID, seqs, like)
+	if err != nil {
+		return internal(err, "count directory history files")
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var seq int64
+		var n int
+		if err := rows.Scan(&seq, &n); err != nil {
+			return internal(err, "scan directory history count")
+		}
+		into[seq] = n
+	}
+	return internal(rows.Err(), "count directory history files")
 }
 
 func (s *Service) scanDirFiles(ctx context.Context, sql string, args []any, each func(seq int64, f core.ChangesetFile)) error {
