@@ -25,13 +25,23 @@ import (
 //  2. those changesets' files below the prefix, and the changesets
 //     themselves.
 //
+// The queries that start from a changeset spell that order out (a fenced
+// subquery, then one paths probe per file). Written as a plain join, the
+// planner, told ORDER BY path LIMIT, may walk every path below the prefix in
+// path order and probe the changeset for each: 200,000 probes per changeset,
+// minutes per page, on a repo where most changesets touch a few files.
+//
 // Files the caller may not read are left out and not counted; a changeset
 // left with none is skipped, so a page is short only at the end. When the
 // whole subtree is readable (the common case for service keys) counting and
 // listing are done in SQL, so a changeset touching every file of a large
 // directory (an import snapshot) costs one count, not one row per file.
-const dirSeqsSQL = `SELECT DISTINCT f.seq FROM changeset_files f JOIN paths p ON p.path_id = f.path_id
- WHERE f.ref_id = $1 AND f.seq > $2 AND f.seq <= $3 AND p.path LIKE $4 ORDER BY f.seq DESC LIMIT $5`
+const dirSeqsSQL = `SELECT c.seq FROM changesets c
+ WHERE c.ref_id = $1 AND c.seq > $2 AND c.seq <= $3 AND c.file_count > 0
+   AND EXISTS (SELECT 1 FROM (SELECT f.path_id FROM changeset_files f WHERE f.ref_id = c.ref_id AND f.seq = c.seq OFFSET 0) f
+     CROSS JOIN LATERAL (SELECT path FROM paths WHERE path_id = f.path_id OFFSET 0) p
+     WHERE p.path LIKE $4)
+ ORDER BY c.seq DESC LIMIT $5`
 
 // dirSeqsByPathSQL is dirSeqsSQL driven from the paths below the prefix:
 // for each path its newest $5 changes in range by cf_path_hist, then the
@@ -58,16 +68,18 @@ const dirSeqsAllSQL = `SELECT seq FROM changesets
  WHERE ref_id = $1 AND seq > $2 AND seq <= $3 AND file_count > 0 ORDER BY seq DESC LIMIT $4`
 
 // dirCountsSQL counts the files below the prefix each changeset touched.
-const dirCountsSQL = `SELECT u.seq, (SELECT count(*) FROM changeset_files f JOIN paths p ON p.path_id = f.path_id
-   WHERE f.ref_id = $1 AND f.seq = u.seq AND p.path LIKE $3) FROM unnest($2::bigint[]) AS u(seq)`
+const dirCountsSQL = `SELECT u.seq, (SELECT count(*) FROM (SELECT f.path_id FROM changeset_files f WHERE f.ref_id = $1 AND f.seq = u.seq OFFSET 0) f
+     CROSS JOIN LATERAL (SELECT path FROM paths WHERE path_id = f.path_id OFFSET 0) p
+   WHERE p.path LIKE $3) FROM unnest($2::bigint[]) AS u(seq)`
 
 // dirFilesSQL lists, per changeset, the first $4 files below the prefix by
 // path bytes.
 const dirFilesSQL = `SELECT x.seq, x.path, x.op, x.old_blob, x.new_blob, x.old_mode, x.new_mode, x.merge_kind
  FROM unnest($2::bigint[]) AS u(seq) CROSS JOIN LATERAL (
    SELECT f.seq, p.path, f.op, f.old_blob, f.new_blob, f.old_mode, f.new_mode, f.merge_kind
-   FROM changeset_files f JOIN paths p ON p.path_id = f.path_id
-   WHERE f.ref_id = $1 AND f.seq = u.seq AND p.path LIKE $3 ORDER BY p.path USING ~<~ LIMIT $4) x`
+   FROM (SELECT * FROM changeset_files f WHERE f.ref_id = $1 AND f.seq = u.seq OFFSET 0) f
+     CROSS JOIN LATERAL (SELECT path FROM paths WHERE path_id = f.path_id OFFSET 0) p
+   WHERE p.path LIKE $3 ORDER BY p.path USING ~<~ LIMIT $4) x`
 
 // dirAllFilesSQL lists every file below the prefix of these changesets, for
 // a caller that may not read the whole subtree (filtered in Go).
