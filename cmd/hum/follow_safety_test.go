@@ -383,6 +383,7 @@ func TestFollowPlaceLimit(t *testing.T) {
 func TestFollowPeriodicVerify(t *testing.T) {
 	fx := newFollowFixture(t, kbFiles())
 	fx.mustOnce(t)
+	n0 := len(fx.srv.Requests())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var wg sync.WaitGroup
@@ -392,17 +393,24 @@ func TestFollowPeriodicVerify(t *testing.T) {
 		defer wg.Done()
 		res = runCtx(t, ctx, fx.srv, fx.e, "", "follow", kb, fx.dir, "--state", fx.state, "--wait", "1", "--verify-every", "20ms")
 	}()
-	// past the start's own full check: the follower is polling events
+	// Past the start's own full check, and between two checks: a full
+	// check lists (GET /tree) and then reads dir, so an edit made after
+	// its listing but before its read is repaired by that check, with no
+	// listing after n. The follower makes one request at a time and only
+	// waits on GET /events once a check is over, so when the last request
+	// is such a wait no check is between its listing and its read, and the
+	// repair below must come from a check that lists after n.
+	var n int
 	waitFor(t, func() bool {
-		ev := 0
-		for _, r := range fx.srv.Requests() {
-			if r.Path == "/events" {
-				ev++
-			}
+		rs := fx.srv.Requests()
+		listed := false
+		for _, r := range rs[n0:] {
+			listed = listed || r.Path == "/tree"
 		}
-		return ev >= 3
+		last := rs[len(rs)-1]
+		n = len(rs)
+		return listed && last.Path == "/events" && strings.Contains(last.Query, "wait=")
 	})
-	n := len(fx.srv.Requests())
 	c := filepath.Join(fx.dir, "sub", "deep", "c.md")
 	_ = os.Chmod(c, 0o644)
 	if err := os.WriteFile(c, []byte("tampered\n"), 0o644); err != nil {

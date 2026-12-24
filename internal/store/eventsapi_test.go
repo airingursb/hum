@@ -291,3 +291,34 @@ func TestEventsAPIDeleteWebhookCrashWindow(t *testing.T) {
 	}
 	cw2.pending()
 }
+
+// The placeholder is gone by the time the write commits: the write rolls
+// back with IDEM_IN_PROGRESS instead of landing without its stored reply,
+// which a retry with the same key would then run a second time (#60).
+func TestEventsAPIWebhookIdemLost(t *testing.T) {
+	ctx := context.Background()
+	a, es, db := newEventsAPI(t, false)
+	idems := store.NewIdemStore(db.Pool)
+
+	cw, idem := newCrashWindow(t, idems, "wh-lost", 201)
+	cw.lose()
+	if _, err := a.CreateWebhook(ctx, adminCaller, api.CreateWebhookRequest{URL: "https://example.com/h", Idem: idem}); !isCode(err, apierr.IdemInProgress) {
+		t.Fatalf("create with a lost placeholder: %v, want IDEM_IN_PROGRESS", err)
+	}
+	if hooks, err := es.Webhooks(ctx); err != nil || len(hooks) != 0 {
+		t.Fatalf("webhooks = %d (%v), want 0", len(hooks), err)
+	}
+
+	created, err := a.CreateWebhook(ctx, adminCaller, api.CreateWebhookRequest{URL: "https://example.com/h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cw2, idem2 := newCrashWindow(t, idems, "del-lost", 204)
+	cw2.lose()
+	if err := a.DeleteWebhook(ctx, adminCaller, created.Webhook.HookID, idem2); !isCode(err, apierr.IdemInProgress) {
+		t.Fatalf("delete with a lost placeholder: %v, want IDEM_IN_PROGRESS", err)
+	}
+	if hooks, err := es.Webhooks(ctx); err != nil || len(hooks) != 1 {
+		t.Fatalf("webhooks = %d (%v), want 1", len(hooks), err)
+	}
+}

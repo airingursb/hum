@@ -253,3 +253,29 @@ func TestJobStoreYield(t *testing.T) {
 		t.Fatalf("B after yield: %+v %v %v", j, ok, err)
 	}
 }
+
+// The placeholder is gone by the time the job row commits: nothing is
+// queued and the caller gets IDEM_IN_PROGRESS, so a retry with the same key
+// cannot queue a second job (#60).
+func TestJobStoreCreateJobIdemLost(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	if _, err := db.Pool.Exec(ctx, `INSERT INTO repos (repo_id, prefix, name, mode, created_at) VALUES (1, '/alpha/', 'alpha', 1, now())`); err != nil {
+		t.Fatal(err)
+	}
+	s := store.NewJobStore(db.Pool, time.Minute)
+	idems := store.NewIdemStore(db.Pool)
+	t0 := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	job := gitbridge.Job{ID: "j_1", Kind: gitbridge.JobImport, Repo: "alpha", State: gitbridge.JobQueued,
+		Params: json.RawMessage(`{"remote_url":"/src"}`), CreatedBy: "user:a", KeyID: "k_a", CreatedAt: t0, UpdatedAt: t0}
+
+	cw, idem := newCrashWindow(t, idems, "imp-lost", 202)
+	cw.lose()
+	if err := s.CreateJobIdem(ctx, job, idem, map[string]string{"job_id": "j_1"}); !isCode(err, apierr.IdemInProgress) {
+		t.Fatalf("create with a lost placeholder: %v, want IDEM_IN_PROGRESS", err)
+	}
+	var n int
+	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM bridge_jobs`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("bridge_jobs rows = %d (%v), want 0", n, err)
+	}
+}

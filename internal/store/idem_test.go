@@ -7,6 +7,7 @@ import (
 
 	"github.com/airingursb/hum/internal/api"
 	"github.com/airingursb/hum/internal/api/idemtest"
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 	"github.com/airingursb/hum/internal/store"
 	"github.com/airingursb/hum/internal/store/pgtest"
@@ -95,5 +96,42 @@ func TestPurgeIdempotency(t *testing.T) {
 	n, err := s.PurgeIdempotency(ctx)
 	if err != nil || n != 2 {
 		t.Fatalf("purged %d, %v", n, err)
+	}
+}
+
+// A placeholder that is no longer this request's to finish: deleted (the
+// HTTP layer released it, or the purge took it) or already done by another
+// attempt with the same key. FinishIdempotency must fail so the business
+// transaction rolls back; committing it would leave a write whose reply was
+// never stored, and the retry would run it again (#60).
+func TestFinishIdempotencyLostPlaceholder(t *testing.T) {
+	ctx := context.Background()
+	db := pgtest.New(t)
+	s := store.NewIdemStore(db.Pool)
+
+	gone := api.IdemRecord{ScopeHash: []byte("gone"), Principal: "user:a", Method: "POST", Route: "/r", Key: "gone", RequestSHA256: []byte("h")}
+	got, _, err := s.Reserve(ctx, gone, core.IdempotencyLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Release(ctx, gone.ScopeHash, got.LockedUntil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishIdempotency(ctx, db.Pool, gone.ScopeHash, 200, []byte(`{"x":1}`)); !isCode(err, apierr.IdemInProgress) {
+		t.Fatalf("finish on a deleted placeholder: %v, want IDEM_IN_PROGRESS", err)
+	}
+
+	done := api.IdemRecord{ScopeHash: []byte("done"), Principal: "user:a", Method: "POST", Route: "/r", Key: "done", RequestSHA256: []byte("h")}
+	if _, _, err := s.Reserve(ctx, done, core.IdempotencyLease); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishIdempotency(ctx, db.Pool, done.ScopeHash, 201, []byte(`{"first":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishIdempotency(ctx, db.Pool, done.ScopeHash, 201, []byte(`{"second":true}`)); !isCode(err, apierr.IdemInProgress) {
+		t.Fatalf("finish on a done placeholder: %v, want IDEM_IN_PROGRESS", err)
+	}
+	if r, _, _ := s.Reserve(ctx, done, core.IdempotencyLease); r.State != api.IdemDone || string(r.Response) != `{"first":true}` {
+		t.Fatalf("first reply overwritten: %+v", r)
 	}
 }
