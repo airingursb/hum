@@ -136,6 +136,10 @@ var tables = []tableSpec{
 	// restore; evidence rows are the record of what was checked.
 	{"pointers", ModeSnapshot, "repo_id, name"},
 	{"attestations", ModeSnapshot, "attestation_id"},
+	// Purge records (0006): with blobs.purged_at they keep purged content
+	// refused and reading 410 PURGED after a restore. A backup taken before
+	// a purge does not have them; see README.md.
+	{"purges", ModeSnapshot, "sha256"},
 }
 
 // seedTables hold rows the migrations insert (0001: main, the root path,
