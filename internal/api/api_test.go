@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -426,11 +427,11 @@ func TestIdemInProgress(t *testing.T) {
 	done := make(chan resp)
 	go func() { done <- h.do("POST", "/api/v1/drafts", secretAdmin, "slow", body) }()
 	<-entered
-	h.advance(15 * time.Second)
+	h.advance(4 * time.Second)
 	r := h.do("POST", "/api/v1/drafts", secretAdmin, "slow", body)
 	r.errObj(t, 409, apierr.IdemInProgress)
-	if ra := r.header.Get("Retry-After"); ra != "45" {
-		t.Fatalf("Retry-After %q, want 45 (60 s lease - 15 s)", ra)
+	if ra := r.header.Get("Retry-After"); ra != "6" {
+		t.Fatalf("Retry-After %q, want 6 (10 s lease - 4 s)", ra)
 	}
 	close(release)
 	if first := <-done; first.status != 201 {
@@ -452,7 +453,7 @@ func TestIdemLeaseTakeover(t *testing.T) {
 		t.Fatal("reserve")
 	}
 	h.do("POST", "/api/v1/drafts", secretAdmin, "dead", body).errObj(t, 409, apierr.IdemInProgress)
-	h.advance(61 * time.Second)
+	h.advance(core.IdempotencyLease + time.Second)
 	if r := h.do("POST", "/api/v1/drafts", secretAdmin, "dead", body); r.status != 201 || r.header.Get("Idempotent-Replayed") != "" {
 		t.Fatalf("takeover: %d %v %s", r.status, r.header, r.body)
 	}
@@ -736,6 +737,30 @@ func TestReadFile(t *testing.T) {
 	callers["hum_"+strings.Repeat("F", 42)+"A"] = nokey
 	defer delete(callers, "hum_"+strings.Repeat("F", 42)+"A")
 	h.do("GET", "/api/v1/files?path=/hum/docs/a.md", "hum_"+strings.Repeat("F", 42)+"A", "", nil).errObj(t, 403, apierr.OpForbidden)
+}
+
+// Text that is not valid UTF-8 (is_text only means no NUL near the start)
+// must reach the reader byte for byte: a JSON string would replace its bad
+// bytes, and the content would no longer match blob.
+func TestReadFileNotUTF8(t *testing.T) {
+	h := newHarness(t)
+	raw := []byte("ok \xe8\n\xc2\x85 tail\n")
+	h.core.readFiles = func(c core.Caller, req core.ReadFilesRequest) (core.ReadFilesResult, error) {
+		res := core.ReadFilesResult{Version: core.ResolvedVersion{Kind: core.VersionRefHead, Ref: "main", Seq: 7}}
+		for _, f := range req.Files {
+			res.Files = append(res.Files, core.FileResult{Path: f.Path, Exists: true, Blob: hashOf(1), Mode: core.ModeFile, Size: int64(len(raw)), IsText: true, TotalLines: 2, Content: raw})
+		}
+		return res, nil
+	}
+	want := base64.StdEncoding.EncodeToString(raw)
+	one := h.do("GET", "/api/v1/files?path=/hum/a.txt", secretAdmin, "", nil).json(t)
+	if one["content_b64"] != want || one["content"] != nil || one["is_text"] != true {
+		t.Fatalf("GET /files: %v", one)
+	}
+	many := h.do("POST", "/api/v1/files:batchGet", secretAdmin, "", map[string]any{"files": []map[string]any{{"path": "/hum/a.txt"}}}).json(t)
+	if f := many["files"].([]any)[0].(map[string]any); f["content_b64"] != want || f["content"] != nil {
+		t.Fatalf("batchGet: %v", f)
+	}
 }
 
 func TestReadFilePruned(t *testing.T) {

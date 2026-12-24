@@ -26,7 +26,7 @@ func TestLoadConfigDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Listen != ":8080" || c.PublicURL != "http://127.0.0.1:8080" || !c.Migrate ||
-		c.LogLevel != slog.LevelInfo || c.ShutdownTimeout != 20*time.Second || c.MasterKey != nil || c.S3 != nil ||
+		c.LogLevel != slog.LevelInfo || c.ShutdownTimeout != 20*time.Second || c.DrainDelay != 5*time.Second || c.MasterKey != nil || c.S3 != nil ||
 		c.MergeMaxTextBytes != 0 {
 		t.Fatalf("defaults: %+v", c)
 	}
@@ -43,12 +43,12 @@ func TestLoadConfigDefaults(t *testing.T) {
 func TestLoadConfigReportsEveryProblem(t *testing.T) {
 	_, err := LoadConfig(env(map[string]string{
 		"HUM_PG_MAX_CONNS": "-1", "HUM_MIGRATE": "maybe", "HUM_MASTER_KEY": "short",
-		"HUM_LOG_LEVEL": "loud", "HUM_SHUTDOWN_TIMEOUT": "soon", "HUM_MERGE_MAX_TEXT_BYTES": "0",
+		"HUM_LOG_LEVEL": "loud", "HUM_SHUTDOWN_TIMEOUT": "soon", "HUM_DRAIN_DELAY": "-1s", "HUM_MERGE_MAX_TEXT_BYTES": "0",
 	}))
 	if err == nil {
 		t.Fatal("want errors")
 	}
-	for _, name := range []string{"HUM_PG_DSN", "HUM_PG_MAX_CONNS", "HUM_MIGRATE", "HUM_S3_ENDPOINT", "HUM_MASTER_KEY", "HUM_LOG_LEVEL", "HUM_SHUTDOWN_TIMEOUT", "HUM_MERGE_MAX_TEXT_BYTES"} {
+	for _, name := range []string{"HUM_PG_DSN", "HUM_PG_MAX_CONNS", "HUM_MIGRATE", "HUM_S3_ENDPOINT", "HUM_MASTER_KEY", "HUM_LOG_LEVEL", "HUM_SHUTDOWN_TIMEOUT", "HUM_DRAIN_DELAY", "HUM_MERGE_MAX_TEXT_BYTES"} {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("error does not mention %s:\n%v", name, err)
 		}
