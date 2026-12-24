@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/auth"
@@ -134,6 +135,26 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 	if err := pl.prefetchOldest(ctx, v.rv.RefID, v.rv.Ref, prunedIDs); err != nil {
 		return res, err
 	}
+	// The contents the loop below will read come from object storage at
+	// once (readMany); the loop still goes item by item, so the answer and
+	// the first error it reports are what a one-by-one read gives.
+	var want []readWant
+	for i, spec := range req.Files {
+		id, ok := ids[paths[i]]
+		st := states[id]
+		if hidden[i] || !ok || st.pruned != nil || !st.exists {
+			continue
+		}
+		at := blobAt{st.blob, ra.fileLevel(paths[i])}
+		m, ok := metas[at]
+		// Larger contents are only read for line ranges; they stay one at
+		// a time so a batch holds at most MaxBatchGetFiles x 1 MB at once.
+		if !ok || m.reclaimed || m.size > core.InlineContentLimit || (len(spec.Lines) > 0 && !m.isText) {
+			continue
+		}
+		want = append(want, readWant{at, m})
+	}
+	fetched := s.readMany(ctx, want)
 	for i, spec := range req.Files {
 		p := paths[i]
 		fr := core.FileResult{Path: p}
@@ -179,7 +200,7 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		if len(spec.Lines) > 0 && !m.isText {
 			return res, cerrf(apierr.NotText, "%s is not a text file; read it whole", p)
 		}
-		content, err := s.readBlob(ctx, st.blob, m)
+		content, err := fetched.get(ctx, s, blobAt{st.blob, fr.Level}, m)
 		if isReclaimed(err) {
 			// Reclaimed after metas was read: marked like the case above,
 			// and so are later items naming the same content.
@@ -239,6 +260,72 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		}
 	}
 	return res, nil
+}
+
+// readConcurrency caps the object-storage reads one ReadFiles call has in
+// flight (readMany).
+const readConcurrency = 16
+
+type readWant struct {
+	at blobAt
+	m  blobMeta
+}
+
+type readGot struct {
+	b   []byte
+	err error
+}
+
+// readResults are readMany's contents by blobAt.
+type readResults map[blobAt]readGot
+
+// readMany reads the distinct contents of want from object storage,
+// readConcurrency at a time, and keeps each one's bytes or error. Each
+// content is read once however many items name it.
+func (s *Service) readMany(ctx context.Context, want []readWant) readResults {
+	out := readResults{}
+	todo := make([]readWant, 0, len(want))
+	for _, w := range want {
+		if _, ok := out[w.at]; !ok {
+			out[w.at] = readGot{}
+			todo = append(todo, w)
+		}
+	}
+	if len(todo) < 2 {
+		// One read needs no goroutine; get reads it in order.
+		for _, w := range todo {
+			delete(out, w.at)
+		}
+		return out
+	}
+	got := make([]readGot, len(todo))
+	sem := make(chan struct{}, readConcurrency)
+	var wg sync.WaitGroup
+	for i, w := range todo {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			b, err := s.readBlob(ctx, w.at.h, w.m)
+			got[i] = readGot{b, err}
+		}()
+	}
+	wg.Wait()
+	for i, w := range todo {
+		out[w.at] = got[i]
+	}
+	return out
+}
+
+// get is the content at at: what readMany read, or a read now for what it
+// did not (larger contents, a single read). Content already marked
+// reclaimed is not read again.
+func (r readResults) get(ctx context.Context, s *Service, at blobAt, m blobMeta) ([]byte, error) {
+	if g, ok := r[at]; ok && !m.reclaimed {
+		return g.b, g.err
+	}
+	return s.readBlob(ctx, at.h, m)
 }
 
 // ---------- tree ----------
