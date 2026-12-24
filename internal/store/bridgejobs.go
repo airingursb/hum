@@ -57,6 +57,7 @@ func NewJobStore(pool *pgxpool.Pool, staleAfter time.Duration) *JobStore {
 var (
 	_ gitbridge.IdemJobStore = (*JobStore)(nil)
 	_ gitbridge.LeaseTTLer   = (*JobStore)(nil)
+	_ gitbridge.JobYielder   = (*JobStore)(nil)
 )
 
 // LeaseTTL: see gitbridge.LeaseTTLer.
@@ -181,6 +182,20 @@ func (s *JobStore) ClaimJob(ctx context.Context, now time.Time, holder string) (
 		return gitbridge.Job{}, false, fmt.Errorf("store: claim job: %w", err)
 	}
 	return out, found, nil
+}
+
+// YieldJob: see gitbridge.JobYielder. The lease row stays, ending now, so
+// ClaimJob sees a running job whose lease ran out and resumes it.
+func (s *JobStore) YieldJob(ctx context.Context, id, holder string, now time.Time) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE leases SET until = $3, version = version + 1 WHERE name = $1 AND holder = $2`,
+		gitbridge.JobLeaseName(id), holder, now.UTC())
+	if err != nil {
+		return fmt.Errorf("store: yield job: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return gitbridge.ErrLeaseLost
+	}
+	return nil
 }
 
 // RenewJob: see gitbridge.JobStore.

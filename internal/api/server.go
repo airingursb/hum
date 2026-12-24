@@ -124,6 +124,11 @@ type Server struct {
 	retention core.RetentionAdmin
 
 	limits *rateLimit // nil: rate limiting off
+
+	// drain is cancelled by Drain: /readyz answers 503 from then on and
+	// waiting GET /events calls return at once (rolling restarts).
+	drain     context.Context
+	stopDrain context.CancelFunc
 }
 
 // New builds a Server. It panics when cfg.Idem is nil and cfg.MemoryIdem is
@@ -176,12 +181,26 @@ func New(cfg Config) *Server {
 		s.version = "dev"
 	}
 	s.limits = newRateLimit(cfg.RateLimit, s.now, s.log)
+	s.drain, s.stopDrain = context.WithCancel(context.Background())
 	s.handler = s.base(s.routes())
 	return s
 }
 
 // Handler returns the root handler: /healthz, /readyz and /api/v1/*.
 func (s *Server) Handler() http.Handler { return s.handler }
+
+// Drain tells the server it is about to stop (SIGTERM during a rolling
+// restart). From then on /readyz answers 503, so a load balancer that
+// checks it stops sending new requests here, and GET /events?wait= calls
+// that are waiting return what they have at once (an empty page whose
+// next_after is the cursor they came with) instead of holding the process
+// for up to MaxEventWait. Other requests are still served normally: the
+// caller keeps the listener open for a while after Drain, then shuts the
+// HTTP server down. Drain is idempotent.
+func (s *Server) Drain() { s.stopDrain() }
+
+// Draining reports whether Drain was called.
+func (s *Server) Draining() bool { return s.drain.Err() != nil }
 
 // route is one endpoint of api/openapi.yaml.
 type route struct {
@@ -432,6 +451,12 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) readyz(w http.ResponseWriter, r *http.Request) {
 	ec := errorContext{requestID: requestID(r.Context()), log: s.log, mask: s.newLogMask(r)}
+	if s.Draining() {
+		// Not logged as a server error: this is the expected answer while
+		// the process drains.
+		writeError(w, &core.Error{Code: apierr.Unavailable, Message: "not ready: shutting down"}, errorContext{requestID: ec.requestID})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	h := wireHealth{Status: "ok", Version: s.version, PG: "ok", ObjectStore: "ok"}
