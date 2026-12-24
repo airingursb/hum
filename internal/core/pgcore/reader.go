@@ -396,11 +396,32 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 		return page, err
 	}
 	page.Version, page.Path = v.rv, dir
+	if (req.Recursive || req.LastChange) && v.overlay != nil {
+		return page, cerr(apierr.InvalidArgument, "recursive and last_change list a line version (main, main@N), not a draft")
+	}
+	if req.LastChange {
+		page.Changes = []core.ChangeInfo{}
+	}
 	if !d.OK {
 		page.Entries = []core.TreeEntry{}
 		return page, nil
 	}
 	limit := clampLimit(req.Page.Limit)
+	if req.Recursive {
+		entries, more, err := s.pageRecursive(ctx, ra, v, dir, after, limit)
+		if err != nil {
+			return page, err
+		}
+		if more {
+			b, _ := json.Marshal(treeCursor{V: versionName(v.rv), After: entries[len(entries)-1].Name})
+			page.NextCursor = base64.RawURLEncoding.EncodeToString(b)
+		}
+		page.Entries = entries
+		if page.Entries == nil {
+			page.Entries = []core.TreeEntry{}
+		}
+		return page, s.withLastChange(ctx, req, v, dir, &page)
+	}
 	if v.overlay == nil && depth == 1 {
 		entries, more, err := s.pageLineDir(ctx, ra, v, dir, after, limit)
 		if err != nil {
@@ -414,7 +435,7 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 		if page.Entries == nil {
 			page.Entries = []core.TreeEntry{}
 		}
-		return page, nil
+		return page, s.withLastChange(ctx, req, v, dir, &page)
 	}
 	entries, err := s.listDir(ctx, ra, v, dir, depth)
 	if err != nil {
@@ -434,7 +455,7 @@ func (s *Service) ListTree(ctx context.Context, c core.Caller, req core.ListTree
 	if page.Entries == nil {
 		page.Entries = []core.TreeEntry{}
 	}
-	return page, nil
+	return page, s.withLastChange(ctx, req, v, dir, &page)
 }
 
 // listDir returns the visible direct children of dir (and deeper levels up
@@ -595,6 +616,9 @@ func (s *Service) listDir(ctx context.Context, ra readAuth, v *view, dir string,
 
 // History lists a file's changes, newest first (Q4).
 func (s *Service) History(ctx context.Context, c core.Caller, req core.HistoryRequest) (core.HistoryPage, error) {
+	if isDirPath(req.Path) {
+		return s.dirHistory(ctx, c, req)
+	}
 	var page core.HistoryPage
 	p, err := normPath(req.Path, false)
 	if err != nil {
