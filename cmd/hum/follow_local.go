@@ -531,6 +531,82 @@ func (f *follower) skip(rels []string, target int64, reason string) {
 	}
 }
 
+// carryPending returns the paths to remember before the first write of a
+// batch: plan, and the paths of an unfinished earlier batch (Pending) that
+// hum may have written and has no record of. Replacing Pending with plan
+// alone would forget them: a resumed run finds the files it wrote already
+// right and leaves them out of plan, and if it stops too, they would count
+// as the user's from then on. Of those paths, one that holds its file of
+// want is recorded in Files (hum's, like any file it wrote); one that is
+// not on disk is dropped (nothing of hum's is there); the rest stay pending.
+func (f *follower) carryPending(plan []string, want map[string]followFile, local map[string]localEntry) ([]string, error) {
+	paths := append([]string(nil), plan...)
+	if f.st.Pending == nil {
+		return paths, nil
+	}
+	inPlan := make(map[string]bool, len(plan))
+	for _, rel := range plan {
+		inPlan[rel] = true
+	}
+	var carried []string
+	for _, rel := range f.st.Pending.Paths {
+		if _, rec := f.st.Files[rel]; rec || inPlan[rel] {
+			continue
+		}
+		le, ok := local[rel]
+		if !ok {
+			var pl *errParentLink
+			var err error
+			le, ok, err = statLocal(f.dir, rel)
+			switch {
+			case errors.As(err, &pl):
+				carried = append(carried, rel) // cannot tell; keep it
+				continue
+			case err != nil:
+				return nil, err
+			}
+		}
+		if !ok {
+			continue
+		}
+		if w, wanted := want[rel]; wanted && le.file() == w {
+			f.st.Files[rel] = w
+			continue
+		}
+		carried = append(carried, rel)
+	}
+	sort.Strings(carried)
+	return append(paths, carried...), nil
+}
+
+// donePending ends the batch once its target is applied and Files
+// recorded. A path skipped in this update that hum may have written in an
+// unfinished earlier batch, and of which Files has no record, stays
+// pending, so that the next full check still counts it as hum's.
+func (f *follower) donePending() {
+	if f.st.Pending == nil {
+		return
+	}
+	var keep []string
+	for _, rel := range f.st.Pending.Paths {
+		if _, skipped := f.skipped[rel]; !skipped {
+			continue
+		}
+		if _, rec := f.st.Files[rel]; rec {
+			continue
+		}
+		var pl *errParentLink
+		if _, ok, err := statLocal(f.dir, rel); ok || errors.As(err, &pl) {
+			keep = append(keep, rel)
+		}
+	}
+	if len(keep) == 0 {
+		f.st.Pending = nil
+		return
+	}
+	f.st.Pending = &followPending{Target: f.st.Pending.Target, Paths: keep}
+}
+
 // apply makes each path of want hold its file and removes the paths of
 // drop; final is the whole tree after it (for checks across paths). local
 // is what is on disk now for those paths. Nothing is changed when a path
@@ -646,7 +722,11 @@ func (f *follower) apply(ctx context.Context, target int64, final, want map[stri
 	// Remember the batch (and the token of temporary names) before the
 	// first write, and only then: a batch refused above wrote nothing, and
 	// its paths must not count as hum's at the next start.
-	f.st.Pending = &followPending{Target: target, Paths: plan}
+	paths, err := f.carryPending(plan, want, local)
+	if err != nil {
+		return err
+	}
+	f.st.Pending = &followPending{Target: target, Paths: paths}
 	f.recordToken()
 	if err := f.save(); err != nil {
 		return err
