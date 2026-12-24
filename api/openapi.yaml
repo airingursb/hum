@@ -262,7 +262,8 @@ paths:
       operationId: readFile
       summary: Read one file, optionally by line ranges
       description: |
-        Whole file: text in `content`, binary in `content_b64`, files over
+        Whole file: text in `content`, binary (and text that is not valid
+        UTF-8) in `content_b64`, files over
         1 MB as `download_url` (5 minutes). With `lines`, returns `ranges`
         (text files only). `blob` is always the whole-file hash, usable as
         `base_blob` for a later write. Active-change hints are included by default.
@@ -2795,8 +2796,8 @@ components:
         size: { type: integer, format: int64 }
         is_text: { type: boolean }
         total_lines: { type: [integer, 'null'], description: 'Text files only.' }
-        content: { type: string, description: 'Whole text file when no `lines` and size <= 1 MB.' }
-        content_b64: { type: string, contentEncoding: base64, description: 'Whole binary file when size <= 1 MB.' }
+        content: { type: string, description: 'Whole text file when no `lines`, size <= 1 MB and valid UTF-8.' }
+        content_b64: { type: string, contentEncoding: base64, description: 'Whole file when size <= 1 MB and it is binary, or text that is not valid UTF-8 (`is_text` is then still true).' }
         ranges:
           type: array
           description: Present when `lines` was requested.
