@@ -46,6 +46,9 @@ type FileResult struct {
 	Truncated   bool            `json:"truncated,omitempty"`
 	Error       string          `json:"error,omitempty"`
 	Pruned      json.RawMessage `json:"pruned,omitempty"`
+	// Purged is set (with Error "PURGED") when the content was
+	// hard-deleted (13.9): record number and time, no content.
+	Purged json.RawMessage `json:"purged,omitempty"`
 	// Level is the path's current level when Exists (v0.2); nil from older
 	// servers. Names come from GET /levels.
 	Level *int `json:"level,omitempty"`
@@ -357,6 +360,7 @@ type DiffEntry struct {
 	NewMode *string `json:"new_mode,omitempty"`
 	Unified string  `json:"unified,omitempty"`
 	Pruned  bool    `json:"pruned,omitempty"`
+	Purged  bool    `json:"purged,omitempty"`
 }
 
 // DiffResponse is the body of GET /diff and GET /drafts/{id}/diff.

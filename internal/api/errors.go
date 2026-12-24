@@ -141,6 +141,12 @@ func fillNext(defaults []string, ce *core.Error, ec errorContext) []string {
 		}
 	case *core.CollisionDetails:
 		path = d.Path
+	case *core.PurgedDetails:
+		path = d.Path
+	case *core.ContentInUseDetails:
+		if len(d.Paths) > 0 {
+			path = d.Paths[0]
+		}
 	}
 	if draft != "" {
 		repl = append(repl, "<draft>", draft)
@@ -442,6 +448,10 @@ func renderDetails(d any) any {
 		return wireRefMovedDet{Ref: v.Ref, Attempts: v.Attempts, HeadSeq: v.HeadSeq}
 	case *core.VersionPrunedDetails:
 		return toVersionPruned(*v)
+	case *core.PurgedDetails:
+		return toPurgedDet(*v)
+	case *core.ContentInUseDetails:
+		return wireContentInUseDet{Blob: hashStr(v.Blob), Paths: nonNil(v.Paths), Truncated: v.Truncated}
 	case *core.ConfigInvalidDetails:
 		return wireConfigInvalidDet{File: v.File, Line: v.Line, Field: v.Field, Reason: v.Reason}
 	case *core.ConflictDetails:

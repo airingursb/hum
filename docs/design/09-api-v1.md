@@ -77,7 +77,7 @@ hum 的接口挂在 `/api/v1` 下。接入方想把它挂到自己网关的别�
 | 管理 | `POST /refs/{name}:freeze`、`:unfreeze` | 冻结、解冻一条线（切换窗口、事故） | admin | 后面 |
 | 管理 | `GET /audit` | 按编号往后翻操作记录（参数 `after`、`principal`、`action`、`limit`） | admin | 有 |
 | 管理 | `POST /audit:verify` | 从头重算操作记录的哈希链和各条线的变更集链，报出第一条对不上的。只读的 POST，不用幂等键 | admin | 有 |
-| 管理 | `POST /admin/purge` | 彻底删除某份内容（第十三节） | admin | 后面 |
+| 管理 | `POST /admin/purge:preview`、`POST /admin/purge` | 彻底删除某份内容（13.9）：按内容哈希或「路径 + 版本」指定。预览只读、不要幂等键，列出主线最新版还在用的路径（有就不能删）、各条线的版本区间、草稿、受影响的 git 提交和找到的冷备 bundle；删除要幂等键和原因，返回记录编号。钥匙的 paths 要盖住 `/`。命令行 `hum admin purge`（D50） | admin | v0.3 已实现 |
 | 管理 | `GET /admin/retention` | 一个仓的回收作业状态（参数 `repo`）：部署打开了没有（`enabled`）、暂停到什么时候、有没有因为某个仓暂停而整体停删内容（`reclaim_held`）、队列里多少路径、回收了多少段和多少次改动、等宽限期的待删量（待删量是所有仓合计，按仓分不出来）。钥匙的 paths 要盖住整个仓前缀 `/<仓>/`，否则 403 `PATH_FORBIDDEN`。命令行 `hum retention status <仓>`（6.13，D42） | admin | v0.2 |
 | 管理 | `POST /admin/retention:hold`、`:release` | 暂停、恢复一个仓的回收（`{repo, until, reason}`、`{repo}`，要幂等键）。`until` 必须晚于现在，否则 400 `INVALID_ARGUMENT`。hold 返回时这个仓没有在途批次，之后这个仓不再回收；只要有一个仓在暂停，整个部署都不删对象（只推迟，不丢数据）。钥匙的 paths 要盖住整个仓前缀 `/<仓>/`，否则 403 `PATH_FORBIDDEN`。命令行 `hum retention hold <仓> --until … --reason …`、`hum retention release <仓>` | admin | v0.2 |
 | 读 | `GET /levels` | 这个部署的保密级别：每档的编号、名字、是否隐藏，以及路径和新钥匙的默认级别。其它接口里级别都是整数，名字从这里查（13.4） | read | v0.2 |
@@ -434,7 +434,8 @@ GET /api/v1/active-changes?paths=/hum/internal/merge/,/hum/docs/merge.md
 | 409 | `SECRET_BLOCKED` | 草稿里有疑似密钥的内容（能存进草稿，合不进任何线）；自动合并出的新内容也会重扫 | 去掉密钥后 `hum write`；确认是误报找管理员放行 | 4 | 预留 |
 | 409 | `CHILD_DRAFTS_OPEN` | 草稿还有没收回的子草稿（7.6） | 列出子草稿，先收回 | 7 | 预留 |
 | 409 | `USE_FOLD` | 子草稿要收回父草稿，不能直接合入主线（7.6） | 改用收回子草稿的命令 | 2 | 预留 |
-| 410 | `PURGED` | 这份内容已被彻底删除，只剩记录（第十三节） | 不重试 | 5 | 预留 |
+| 410 | `PURGED` | 这份内容已被彻底删除，只剩记录（13.9）；批量读、比差异只标那一项。写入、合入、上传、导入同一份内容也回它：抹掉的不再收（D50） | 不重试；`hum log <路径>` | 5 | v0.3 |
+| 409 | `CONTENT_IN_USE` | 要彻底删除的内容还在主线最新版里（13.9），`details` 列出路径 | 先在主线上改掉或删掉那些文件，再删 | 4 | v0.3 |
 | 423 | `MOUNT_READ_ONLY` | 这个前缀还在影子运行，源头是别的 git 平台，hum 里只能读（第十二节） | 照旧在原平台改；切换后再用 hum | 7 | 预留 |
 | 429 | `SESSION_PAUSED` | 同一个会话一小时内超限 10 次，这个会话的写入被暂停，已通知钥匙主人 | 等主人处理：`hum key resume <钥匙>` | 7 | 预留 |
 

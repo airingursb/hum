@@ -149,12 +149,13 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		m, ok := metas[at]
 		// Larger contents are only read for line ranges; they stay one at
 		// a time so a batch holds at most MaxBatchGetFiles x 1 MB at once.
-		if !ok || m.reclaimed || m.size > core.InlineContentLimit || (len(spec.Lines) > 0 && !m.isText) {
+		if !ok || m.reclaimed || m.purged || m.size > core.InlineContentLimit || (len(spec.Lines) > 0 && !m.isText) {
 			continue
 		}
 		want = append(want, readWant{at, m})
 	}
 	fetched := s.readMany(ctx, want)
+	pg := &purgedLookup{s: s}
 	for i, spec := range req.Files {
 		p := paths[i]
 		fr := core.FileResult{Path: p}
@@ -180,6 +181,16 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 		}
 		fr.Level = ra.fileLevel(p)
 		m := metas[blobAt{st.blob, fr.Level}]
+		if m.purged {
+			// Hard-deleted (13.9): the file is there, its content is gone.
+			// GET /files answers 410 PURGED, batchGet marks it.
+			if fr.Purged, err = pg.details(ctx, st.blob, p, versionName(v.rv)); err != nil {
+				return res, err
+			}
+			fr.Exists = true
+			res.Files = append(res.Files, fr)
+			continue
+		}
 		if m.reclaimed {
 			// Content a closed draft's revision still names, deleted by
 			// retention (Q2, G9): no range explains it.
@@ -201,6 +212,17 @@ func (s *Service) ReadFiles(ctx context.Context, c core.Caller, req core.ReadFil
 			return res, cerrf(apierr.NotText, "%s is not a text file; read it whole", p)
 		}
 		content, err := fetched.get(ctx, s, blobAt{st.blob, fr.Level}, m)
+		if isPurged(err) {
+			// Purged after metas was read: marked like the case above.
+			m.purged = true
+			metas[blobAt{st.blob, fr.Level}] = m
+			det, derr := pg.details(ctx, st.blob, p, versionName(v.rv))
+			if derr != nil {
+				return res, derr
+			}
+			res.Files = append(res.Files, core.FileResult{Path: p, Exists: true, Level: fr.Level, Purged: det})
+			continue
+		}
 		if isReclaimed(err) {
 			// Reclaimed after metas was read: marked like the case above,
 			// and so are later items naming the same content.
@@ -322,7 +344,7 @@ func (s *Service) readMany(ctx context.Context, want []readWant) readResults {
 // did not (larger contents, a single read). Content already marked
 // reclaimed is not read again.
 func (r readResults) get(ctx context.Context, s *Service, at blobAt, m blobMeta) ([]byte, error) {
-	if g, ok := r[at]; ok && !m.reclaimed {
+	if g, ok := r[at]; ok && !m.reclaimed && !m.purged {
 		return g.b, g.err
 	}
 	return s.readBlob(ctx, at.h, m)
@@ -1000,6 +1022,9 @@ func (s *Service) diffViews(ctx context.Context, ra readAuth, from, to *view, pr
 		for _, bp := range []*core.Hash{out[i].OldBlob, out[i].NewBlob} {
 			if bp != nil && metas[*bp].reclaimed {
 				out[i].Pruned = true
+			}
+			if bp != nil && metas[*bp].purged {
+				out[i].Purged = true
 			}
 		}
 	}

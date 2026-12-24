@@ -112,6 +112,13 @@ type Service struct {
 	// afterReclassifyLock, when set (tests only), runs inside a reclassify
 	// batch transaction once it holds its source rows, before it inserts.
 	afterReclassifyLock func()
+
+	// purgeHook, when set (tests only), is called at the purge's crash
+	// points (purge.go); an error stops the purge there.
+	purgeHook purgeHookFn
+	// healWG tracks background deletes of purged content a refused write
+	// may have stored (healLater).
+	healWG sync.WaitGroup
 }
 
 var _ core.Service = (*Service)(nil)

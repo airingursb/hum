@@ -77,6 +77,9 @@ Usage:
   hum webhook rm <hook>                        (also: delete)
   hum audit list [--after ID] [--principal P] [--action A] [--limit N] [--jsonl]
   hum audit verify [--audit-only] [--from-id ID]   (exit 1 when a chain is broken)
+  hum admin purge <path> [--ref R] --reason R [--dry-run] [--yes]
+  hum admin purge --blob sha256:... --reason R [--dry-run] [--yes]
+                                               (admin: hard-delete a content everywhere; prints the record number)
   hum help [paths]
   hum mcp [--fake]                             (MCP server on stdin/stdout)
 
@@ -175,6 +178,7 @@ type command struct {
 var groups = map[string]string{
 	"draft":     "new, list, show, scope, abandon or restore",
 	"audit":     "list or verify",
+	"admin":     "purge",
 	"key":       "create, list, show or revoke",
 	"auth":      "set or status",
 	"repo":      "create or list",
@@ -205,6 +209,7 @@ var commands = map[string]command{
 	"diff":          {"diff", (*app).diff},
 	"audit list":    {"audit list", (*app).auditList},
 	"audit verify":  {"audit verify", (*app).auditVerify},
+	"admin purge":   {"admin purge", (*app).adminPurge},
 
 	"draft list":        {"draft list", (*app).draftList},
 	"draft scope":       {"draft scope", (*app).draftScope},
@@ -241,7 +246,7 @@ var writeCommands = map[string]bool{
 	"sync": true, "resolve": true, "rm": true, "key create": true, "key revoke": true,
 	"draft scope": true, "draft restore": true, "mv": true, "repo create": true,
 	"import-git": true, "export-git": true, "webhook add": true, "webhook rm": true,
-	"retention hold": true, "retention release": true,
+	"retention hold": true, "retention release": true, "admin purge": true,
 }
 
 func (a *app) run(ctx context.Context, args []string) int {

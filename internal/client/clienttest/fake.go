@@ -143,14 +143,17 @@ type Server struct {
 	modeVers map[int64]map[string]string
 	// InlineLimit, when > 0, makes batch reads of larger files return a
 	// download_url (served under /_objects/) instead of the content.
-	InlineLimit int
-	objects     map[string]string        // object name -> content
-	failObjects int                      // next downloads that answer 403
-	eventFloor  int64                    // events up to this id are cleaned up
-	fileErrors  map[string]apierr.Code   // path -> per-file error of batch reads (FailFile)
-	retentionOn bool                     // GET /admin/retention "enabled"
-	holds       map[string]retentionHold // repo name -> hold
-	pruned      map[string][]prunedRange // path -> pruned ranges (PruneHistory)
+	InlineLimit  int
+	objects      map[string]string         // object name -> content
+	failObjects  int                       // next downloads that answer 403
+	eventFloor   int64                     // events up to this id are cleaned up
+	fileErrors   map[string]apierr.Code    // path -> per-file error of batch reads (FailFile)
+	retentionOn  bool                      // GET /admin/retention "enabled"
+	purged       map[string]map[string]any // blob -> purge record (POST /admin/purge)
+	purges       int
+	purgeBlocked []string
+	holds        map[string]retentionHold // repo name -> hold
+	pruned       map[string][]prunedRange // path -> pruned ranges (PruneHistory)
 	// staged is each draft's upload area: draft id -> blob -> content.
 	staged map[string]map[string]string
 	// blobRule is which content counts as available to a draft.
@@ -323,7 +326,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Read-only POSTs take no Idempotency-Key (9.6).
-	write := (r.Method == http.MethodPost && path != "/files:batchGet" && path != "/audit:verify" &&
+	write := (r.Method == http.MethodPost && path != "/files:batchGet" && path != "/audit:verify" && path != "/admin/purge:preview" &&
 		!strings.HasSuffix(path, "/uploads:check")) ||
 		r.Method == http.MethodDelete
 	var idemID string
@@ -422,6 +425,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request, path string, body
 	case (r.Method == "GET" && path == "/admin/retention") ||
 		(r.Method == "POST" && (path == "/admin/retention:hold" || path == "/admin/retention:release")):
 		s.retentionAdmin(w, r, path, body)
+	case r.Method == "POST" && (path == "/admin/purge" || path == "/admin/purge:preview"):
+		s.purgeRoute(w, path, body)
 	case r.Method == "POST" && (path == "/imports" || path == "/exports"):
 		s.startJob(w, strings.TrimSuffix(strings.TrimPrefix(path, "/"), "s"), body)
 	case r.Method == "GET" && (strings.HasPrefix(path, "/imports/") || strings.HasPrefix(path, "/exports/")):

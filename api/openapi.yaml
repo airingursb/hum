@@ -50,6 +50,13 @@ info:
       VERSION_PRUNED and the `pruned` marks on reads, the event
       `retention.pruned`, and GET /admin/retention, POST
       /admin/retention:hold and :release (D42).
+    - Hard delete (13.9, v0.3): POST /admin/purge:preview and POST
+      /admin/purge remove one content (by sha256, or by path at a version)
+      from every path, version, draft and level; reads of it answer 410
+      PURGED (batch reads and diffs mark the item), and writes, merges,
+      uploads and imports of it are refused with the same code. Content at
+      the head of main is refused with 409 CONTENT_IN_USE until it is
+      changed or deleted there.
     - Confidentiality levels (13.2-13.5, v0.2, D43): levels are integers
       (`GET /levels` maps them to names); `/<repo>/.hum/policy.yaml` gives
       directories a level and an agent condition, and a key reads or writes
@@ -83,7 +90,7 @@ info:
     POST /drafts/{id}/fork, POST /drafts/{id}/children, POST /drafts/{id}/fold,
     POST /commit, POST /revert,
     POST /drafts/{id}/approvals, GET /drafts/{id}/review-status, GET /mounts,
-    POST /refs/{name}:freeze and :unfreeze, POST /admin/purge, OIDC login,
+    POST /refs/{name}:freeze and :unfreeze, OIDC login,
     server-side MCP (/mcp), POST /admin/retention:restore (v0.3, D42), and
     moving a pointer by hand, the version names `tag/*`, `release/*`.
   license:
@@ -105,7 +112,7 @@ tags:
   - name: drafts
     description: Drafts, uploads, revisions, conflicts and merge (section 7).
   - name: admin
-    description: Repos, keys, git import/export, audit, retention job (sections 6.8, 6.13, 12, 13).
+    description: Repos, keys, git import/export, audit, retention job, purge (sections 6.8, 6.13, 12, 13).
   - name: events
     description: Event pull and webhooks (section 15).
 
@@ -288,7 +295,7 @@ paths:
         key's level (not the agent condition) was the reason. The level is
         the path's current level, also when reading an old version.
       x-hum-ops: [read]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, VERSION_PRUNED, NOT_TEXT, RATE_LIMITED, INTERNAL]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, VERSION_PRUNED, PURGED, NOT_TEXT, RATE_LIMITED, INTERNAL]
       parameters:
         - $ref: '#/components/parameters/Ref'
         - name: path
@@ -828,7 +835,7 @@ paths:
         HASH_MISMATCH and nothing is kept. Content-addressed, so no
         Idempotency-Key; re-uploading the same content returns 200.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, HASH_MISMATCH, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, TOO_LARGE, HASH_MISMATCH, PURGED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - name: sha256
@@ -863,6 +870,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '410': { $ref: '#/components/responses/Gone' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
@@ -885,7 +893,7 @@ paths:
         job ran), or when a `copy_from` source version was reclaimed; `next`
         then suggests `hum sync <draft>`.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, VERSION_PRUNED, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, BASE_MISMATCH, MERGE_CONFLICT, CONFLICT_UNRESOLVED, CASE_COLLISION, FILE_DIR_CONFLICT, DRAFT_CLOSED, IDEM_IN_PROGRESS, VERSION_PRUNED, PURGED, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, OUT_OF_DRAFT_SCOPE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -963,7 +971,7 @@ paths:
         committed, the draft becomes `conflicted`, and the response is 409
         MERGE_CONFLICT with structured conflicts.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, MERGE_CONFLICT, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, MERGE_CONFLICT, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, PURGED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -984,6 +992,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/MergeConflict' }
         '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '410': { $ref: '#/components/responses/Gone' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
@@ -1002,7 +1011,7 @@ paths:
         change on that path), `content` uses the supplied content. One new
         revision; when no conflicts remain the draft returns to `open`.
       x-hum-ops: [write]
-      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, DRAFT_CLOSED, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, BLOB_MISSING, PURGED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1023,6 +1032,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '410': { $ref: '#/components/responses/Gone' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '429': { $ref: '#/components/responses/TooManyRequests' }
@@ -1063,7 +1073,7 @@ paths:
         policy after this merge's precheck, the merge answers 409 REF_MOVED;
         retry with the same Idempotency-Key.
       x-hum-ops: [merge]
-      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED, NOT_FOUND, BASE_TOO_OLD, MERGE_CONFLICT, CONFLICT_UNRESOLVED, REF_MOVED, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      x-hum-errors: [INVALID_ARGUMENT, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, MERGE_NOT_ALLOWED, NOT_FOUND, BASE_TOO_OLD, MERGE_CONFLICT, CONFLICT_UNRESOLVED, REF_MOVED, DRAFT_CLOSED, STACK_NOT_READY, IDEM_IN_PROGRESS, REV_MISMATCH, TOO_LARGE, IDEM_KEY_REUSED, FROZEN, PURGED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
       parameters:
         - $ref: '#/components/parameters/DraftIdPath'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -1086,6 +1096,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/MergeConflict' }
         '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '410': { $ref: '#/components/responses/Gone' }
         '413': { $ref: '#/components/responses/PayloadTooLarge' }
         '422': { $ref: '#/components/responses/Unprocessable' }
         '423': { $ref: '#/components/responses/Locked' }
@@ -1882,6 +1893,106 @@ paths:
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
+  /api/v1/admin/purge:preview:
+    post:
+      tags: [admin]
+      operationId: previewPurge
+      summary: List what a purge would remove, change nothing (hum admin purge --dry-run)
+      description: |
+        Names the content by `blob`, or by `path` at `ref` (default `main`;
+        any version, also an old or pruned one), and lists every place that
+        names it: the paths at the head of main (`blocked`: a purge is
+        refused while any is left), every interval of every line
+        (`versions`), drafts (current file, base, earlier revisions, open
+        conflicts, uploads), the git commits whose tree holds it
+        (`git_commits`: what to rewrite in git remotes hum cannot reach), and
+        the cold backup bundles found in object storage (`bundles`: the
+        purge deletes them). `purged` is the existing record when it was
+        purged before. Read-only, no Idempotency-Key.
+
+        Needs admin and a key whose paths cover `/`: content belongs to no
+        repo. The key's `max_level` must reach every level the content is
+        stored at (403 PATH_FORBIDDEN; 404 on a concealed level).
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, TOO_LARGE, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PurgeTarget' }
+      responses:
+        '200':
+          description: What a purge would touch.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurgePlan' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
+  /api/v1/admin/purge:
+    post:
+      tags: [admin]
+      operationId: purge
+      summary: Hard-delete one content everywhere (hum admin purge)
+      description: |
+        For content that must not exist (a secret, personal data; 13.9).
+        Same target and access as POST /admin/purge:preview, plus a
+        required `reason` (at most 500 characters).
+
+        What it does: sets `purged_at` on every blobs row of the hash (size
+        and git sha1 stay, so export keeps its commit ids), voids its
+        unattached uploads, writes one `blob.purge` audit entry (the
+        `record` number) and one `blob.purged` event, then deletes the
+        objects: the content at every level in both compressions, older
+        versions in versioned buckets, staging uploads, and the cold backup
+        bundles found. The change log and both hash chains are not changed.
+        From the first step on, every read of the content answers 410
+        PURGED, and every write, merge, upload or import of it is refused
+        with 410 PURGED.
+
+        Refused with 409 CONTENT_IN_USE while the head of main holds the
+        content (details list the paths): change or delete those files on
+        main first, so main never reads a hole. Other lines and drafts do
+        not block; they read PURGED afterwards.
+
+        If humd stops between the steps, the record stays `done: false`;
+        sending the request again (same Idempotency-Key or a new one)
+        finishes it. Purging purged content returns its record with
+        `already: true`.
+      x-hum-ops: [admin]
+      x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, IDEM_KEY_REQUIRED, UNAUTHENTICATED, KEY_EXPIRED, OP_FORBIDDEN, PATH_FORBIDDEN, NOT_FOUND, CONTENT_IN_USE, IDEM_IN_PROGRESS, TOO_LARGE, IDEM_KEY_REUSED, RATE_LIMITED, INTERNAL, UNAVAILABLE]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PurgeRequest' }
+      responses:
+        '200':
+          description: Purged (or already purged).
+          headers:
+            Idempotent-Replayed: { $ref: '#/components/headers/IdempotentReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurgeResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
+
   /api/v1/events:
     get:
       tags: [events]
@@ -2232,6 +2343,10 @@ components:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     Gone:
       description: |
+        PURGED: the content was hard-deleted by an admin (13.9); details:
+        PurgedDetails (when and under which record). Writes of purged
+        content get it too: it is never stored again. Not retried.
+
         VERSION_PRUNED: the version was reclaimed by retention (8.6).
         details: VersionPrunedDetails. Content of a closed draft's revision
         has no pruned range: details then carry only `path` and `version`,
@@ -2418,8 +2533,8 @@ components:
       enum: [main, release, legacy]
     EventType:
       type: string
-      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned, attestation.added, ref.green_advanced]
-      description: '`retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43), `attestation.added` and `ref.green_advanced` (D44) are sent from v0.2.'
+      enum: [changeset.merged, draft.conflict, draft.created, draft.revised, draft.state_changed, policy.changed, reclassify.done, retention.pruned, attestation.added, ref.green_advanced, blob.purged]
+      description: '`retention.pruned` (D42), `policy.changed` and `reclassify.done` (D43), `attestation.added` and `ref.green_advanced` (D44) are sent from v0.2; `blob.purged` (13.9) from v0.3.'
     ReclassifyState:
       type: string
       enum: [pending, running, done, superseded, failed]
@@ -2465,7 +2580,8 @@ components:
             REV_MISMATCH -> RevMismatchDetails; BLOB_MISSING -> BlobMissingDetails;
             OUT_OF_DRAFT_SCOPE -> ScopeDetails; DRAFT_CLOSED -> DraftClosedDetails;
             REF_MOVED -> RefMovedDetails; MERGE_CONFLICT -> ConflictDetails;
-            VERSION_PRUNED -> VersionPrunedDetails; INVALID_ARGUMENT on a
+            VERSION_PRUNED -> VersionPrunedDetails; PURGED -> PurgedDetails;
+            CONTENT_IN_USE -> ContentInUseDetails; INVALID_ARGUMENT on a
             broken .hum/merge.yaml or .hum/policy.yaml -> ConfigInvalidDetails; HASH_MISMATCH ->
             HashMismatchDetails; CASE_COLLISION / FILE_DIR_CONFLICT while
             writing into a draft -> CollisionDetails (at merge time they come
@@ -2482,6 +2598,8 @@ components:
             - $ref: '#/components/schemas/RefMovedDetails'
             - $ref: '#/components/schemas/ConflictDetails'
             - $ref: '#/components/schemas/VersionPrunedDetails'
+            - $ref: '#/components/schemas/PurgedDetails'
+            - $ref: '#/components/schemas/ContentInUseDetails'
             - $ref: '#/components/schemas/ConfigInvalidDetails'
             - $ref: '#/components/schemas/HashMismatchDetails'
             - $ref: '#/components/schemas/CollisionDetails'
@@ -2627,6 +2745,28 @@ components:
         pruned: { $ref: '#/components/schemas/PrunedRange' }
         oldest_kept: { type: string, description: 'Oldest version still readable for this path on main; the same value as GET /retention `oldest_kept`.' }
         rule: { $ref: '#/components/schemas/RetentionRuleRef' }
+    PurgedDetails:
+      type: object
+      description: |
+        Content hard-deleted by POST /admin/purge (13.9). `path` and
+        `version` say what was read or written when the request named a
+        path; `record` is the audit entry of the purge (GET /audit). The
+        reason is not shown here.
+      required: [blob, purged_at, record]
+      properties:
+        path: { $ref: '#/components/schemas/Path' }
+        version: { type: string }
+        blob: { $ref: '#/components/schemas/Sha256' }
+        purged_at: { oneOf: [{ $ref: '#/components/schemas/Timestamp' }, { type: 'null' }] }
+        record: { type: [integer, 'null'], format: int64 }
+    ContentInUseDetails:
+      type: object
+      description: The paths at the head of main that still hold the content (at most 1000).
+      required: [blob, paths, truncated]
+      properties:
+        blob: { $ref: '#/components/schemas/Sha256' }
+        paths: { type: array, items: { $ref: '#/components/schemas/Path' } }
+        truncated: { type: boolean }
     SecretNotReplayableDetails:
       type: object
       description: |
@@ -2822,8 +2962,9 @@ components:
         truncated: { type: boolean, description: 'A requested range ran past the end of the file.' }
         error:
           type: string
-          description: 'Batch reads only: `VERSION_PRUNED` when this version was reclaimed. `exists` stays true.'
+          description: 'Batch reads only: `VERSION_PRUNED` when this version was reclaimed, `PURGED` when its content was hard-deleted (13.9). `exists` stays true.'
         pruned: { $ref: '#/components/schemas/VersionPrunedDetails' }
+        purged: { $ref: '#/components/schemas/PurgedDetails' }
         level:
           allOf: [{ $ref: '#/components/schemas/Level' }]
           description: Current level of the path, when `exists` (v0.2).
@@ -2886,6 +3027,7 @@ components:
             `format=unified` reads both sides from the object store, so it
             can answer UNAVAILABLE when `format=files` would not.
         pruned: { type: boolean, description: 'One side''s content was reclaimed; no line diff (from v0.2).' }
+        purged: { type: boolean, description: 'One side''s content was hard-deleted (13.9); no line diff.' }
     DiffResponse:
       type: object
       required: [from, to, entries]
@@ -3690,6 +3832,112 @@ components:
         to_seq: { type: integer, format: int64, description: 'Largest end seq of the pruned versions (exclusive).' }
         files: { type: array, items: { $ref: '#/components/schemas/Path' }, description: 'Pruned paths, sorted; at most 200.' }
         files_truncated: { type: boolean, description: 'The batch pruned more than 200 paths; `files` holds the first 200.' }
+    PurgeTarget:
+      type: object
+      description: 'The content to purge: `blob`, or `path` with an optional `ref` (default `main`). Exactly one of `blob` and `path`.'
+      properties:
+        blob: { $ref: '#/components/schemas/Sha256' }
+        path: { $ref: '#/components/schemas/Path' }
+        ref: { $ref: '#/components/schemas/Version' }
+    PurgeRequest:
+      allOf:
+        - $ref: '#/components/schemas/PurgeTarget'
+        - type: object
+          required: [reason]
+          properties:
+            reason: { type: string, minLength: 1, maxLength: 500, description: 'Why; kept in the record and the audit entry, not shown to readers.' }
+    PurgeRecord:
+      type: object
+      required: [record, blob, size, git_sha1, purged_at, principal, key_id, reason, done, done_at]
+      properties:
+        record: { type: integer, format: int64, description: 'audit_log id of the blob.purge entry.' }
+        blob: { $ref: '#/components/schemas/Sha256' }
+        size: { type: integer, format: int64 }
+        git_sha1: { $ref: '#/components/schemas/GitSha' }
+        purged_at: { $ref: '#/components/schemas/Timestamp' }
+        principal: { type: string }
+        key_id: { oneOf: [{ $ref: '#/components/schemas/KeyId' }, { type: 'null' }] }
+        reason: { type: string }
+        done: { type: boolean, description: 'Every object hum can name for the content was deleted. false only between the steps of a purge.' }
+        done_at: { oneOf: [{ $ref: '#/components/schemas/Timestamp' }, { type: 'null' }] }
+    PurgePlan:
+      type: object
+      description: Where the content is named. Each list holds at most 1000 entries; `truncated` says one was cut.
+      required: [blob, size, git_sha1, is_text, levels, purged, blocked, versions, drafts, git_commits, uploads, bundles, truncated]
+      properties:
+        blob: { $ref: '#/components/schemas/Sha256' }
+        size: { type: integer, format: int64 }
+        git_sha1: { $ref: '#/components/schemas/GitSha' }
+        is_text: { type: boolean }
+        levels: { type: array, items: { $ref: '#/components/schemas/Level' }, description: 'Levels it is stored at.' }
+        purged: { oneOf: [{ $ref: '#/components/schemas/PurgeRecord' }, { type: 'null' }] }
+        blocked: { type: array, items: { $ref: '#/components/schemas/Path' }, description: 'Paths at the head of main that hold it; a purge is refused while any is left.' }
+        versions:
+          type: array
+          description: Intervals of every line in which a path holds it (versions removed by retention are not listed).
+          items:
+            type: object
+            required: [ref, path, from_seq, to_seq]
+            properties:
+              ref: { type: string }
+              path: { $ref: '#/components/schemas/Path' }
+              from_seq: { type: integer, format: int64 }
+              to_seq: { type: [integer, 'null'], format: int64, description: 'Exclusive; null = still the head.' }
+        drafts:
+          type: array
+          items:
+            type: object
+            required: [draft_id, state, path, rev, where]
+            properties:
+              draft_id: { $ref: '#/components/schemas/DraftId' }
+              state: { type: string }
+              path: { oneOf: [{ $ref: '#/components/schemas/Path' }, { type: 'null' }] }
+              rev: { type: integer }
+              where: { type: string, enum: [current, base, revision, conflict, upload] }
+        git_commits:
+          type: array
+          description: git commits (imported or exported) whose tree holds it; hum cannot take it out of git remotes.
+          items:
+            type: object
+            required: [repo, git_sha, ref, seq, relation]
+            properties:
+              repo: { $ref: '#/components/schemas/RepoName' }
+              git_sha: { $ref: '#/components/schemas/GitSha' }
+              ref: { type: string }
+              seq: { type: integer, format: int64 }
+              relation: { type: string, enum: [one_to_one, side_merge, exported] }
+        uploads: { type: integer, description: 'Uploads of it, any draft, any state.' }
+        bundles: { type: array, items: { type: string }, description: 'Cold backup bundle keys found that may hold it; a purge deletes them.' }
+        truncated: { type: boolean }
+    PurgeResult:
+      allOf:
+        - $ref: '#/components/schemas/PurgeRecord'
+        - type: object
+          required: [already, plan, deleted]
+          properties:
+            already: { type: boolean, description: 'It was purged before this request.' }
+            plan: { $ref: '#/components/schemas/PurgePlan' }
+            deleted:
+              type: object
+              required: [objects, versions, bundles]
+              properties:
+                objects: { type: integer, description: 'Object keys that existed and were deleted in this call (content and staging uploads).' }
+                versions: { type: integer, description: 'Older object versions removed from versioned buckets.' }
+                bundles: { type: array, items: { type: string }, description: 'Bundle keys deleted in this call.' }
+    BlobPurgedData:
+      type: object
+      description: |
+        v0.3 (13.9). One content was hard-deleted; caches drop it. No
+        contents. `paths` are the paths that named it (every line and
+        draft), filtered by the key like every event (D38); the event is
+        sent only to keys that can read one of them.
+      required: [blob, record, purged_at, paths, paths_truncated]
+      properties:
+        blob: { $ref: '#/components/schemas/Sha256' }
+        record: { type: integer, format: int64, description: 'audit_log id of the blob.purge entry.' }
+        purged_at: { $ref: '#/components/schemas/Timestamp' }
+        paths: { type: array, items: { $ref: '#/components/schemas/Path' } }
+        paths_truncated: { type: boolean }
     PolicyChangedData:
       type: object
       description: |
@@ -3760,6 +4008,7 @@ components:
             - $ref: '#/components/schemas/ReclassifyDoneData'
             - $ref: '#/components/schemas/AttestationAddedData'
             - $ref: '#/components/schemas/RefGreenAdvancedData'
+            - $ref: '#/components/schemas/BlobPurgedData'
     EventList:
       type: object
       required: [events, next_after]

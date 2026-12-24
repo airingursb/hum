@@ -647,6 +647,10 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	if !live(d.state) {
 		return res, closedErr(d)
 	}
+	// Purged content is not taken again (13.9), not even into staging.
+	if err := s.checkPurged(ctx, s.pool, []core.Hash{sum}); err != nil {
+		return res, err
+	}
 	buf, err := io.ReadAll(io.LimitReader(body, size+1))
 	if err != nil {
 		return res, cerr(apierr.InvalidArgument, "could not read upload body")
@@ -688,6 +692,14 @@ func (s *Service) Upload(ctx context.Context, c core.Caller, draftID string, sum
 	    compression, stored_size, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, 3, $6, $7, $8, 0, $5, $9, $10)`,
 		id, d.id, c.KeyID, sum[:], size, key, gitBlobSHA1(buf), text, now, now.Add(7*24*time.Hour)); err != nil {
 		return res, internal(err, "record upload")
+	}
+	// A purge that committed while this upload was being stored may have
+	// listed the staging keys before this row was there (purge.go): look
+	// again now that the row is committed, and take the upload back.
+	if err := s.checkPurged(ctx, s.pool, []core.Hash{sum}); err != nil {
+		_, _ = s.pool.Exec(context.WithoutCancel(ctx), `UPDATE uploads SET state = 5 WHERE upload_id = $1`, id)
+		_ = s.objects.Delete(context.WithoutCancel(ctx), key)
+		return res, err
 	}
 	return core.UploadResult{UploadID: id, SHA256: sum, Size: size, IsText: text, State: 3}, nil
 }
@@ -1117,6 +1129,16 @@ func (s *Service) copySource(ctx context.Context, tx q, c core.Caller, src core.
 	m, err := blobMetas(ctx, tx, []core.Hash{sts[id].blob})
 	if err != nil {
 		return fileState{}, reuse{}, err
+	}
+	if m[sts[id].blob].purged {
+		r, err := purgeRecord(ctx, tx, sts[id].blob, false)
+		if err != nil {
+			return fileState{}, reuse{}, err
+		}
+		if r == nil {
+			r = &core.PurgeRecord{Blob: sts[id].blob}
+		}
+		return fileState{}, reuse{}, purgedError(purgedDetails(r, p, versionName(v.rv)))
 	}
 	if m[sts[id].blob].reclaimed {
 		return fileState{}, reuse{}, prunedError(reclaimedDetails(p, v.rv), reclaimedNext(v.rv, p)...)

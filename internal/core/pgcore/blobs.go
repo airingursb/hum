@@ -99,6 +99,7 @@ type blobMeta struct {
 	compression int16
 	gitSHA1     []byte
 	reclaimed   bool  // reclaimed_at is set: retention deleted the object (G9)
+	purged      bool  // the content was hard-deleted (13.9): purged_at or a purges row
 	storedSize  int64 // set by blobMetasAt only; 0 means size (uncompressed)
 }
 
@@ -116,8 +117,9 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 	for i := range hs {
 		raw[i] = append([]byte(nil), hs[i][:]...)
 	}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (sha256) sha256, size, is_text, line_count, level, compression, git_sha1, reclaimed_at IS NOT NULL
-	  FROM blobs WHERE sha256 = ANY($1) ORDER BY sha256, (reclaimed_at IS NULL AND purged_at IS NULL) DESC, level`, raw)
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (b.sha256) b.sha256, b.size, b.is_text, b.line_count, b.level, b.compression, b.git_sha1, b.reclaimed_at IS NOT NULL,
+	    `+purgedSQL+`
+	  FROM blobs b WHERE b.sha256 = ANY($1) ORDER BY b.sha256, (b.reclaimed_at IS NULL AND b.purged_at IS NULL) DESC, b.level`, raw)
 	if err != nil {
 		return nil, internal(err, "read blobs")
 	}
@@ -125,7 +127,7 @@ func blobMetas(ctx context.Context, tx q, hs []core.Hash) (map[core.Hash]blobMet
 	for rows.Next() {
 		var h []byte
 		var m blobMeta
-		if err := rows.Scan(&h, &m.size, &m.isText, &m.lineCount, &m.level, &m.compression, &m.gitSHA1, &m.reclaimed); err != nil {
+		if err := rows.Scan(&h, &m.size, &m.isText, &m.lineCount, &m.level, &m.compression, &m.gitSHA1, &m.reclaimed, &m.purged); err != nil {
 			return nil, internal(err, "scan blob")
 		}
 		out[mustHash(h)] = m
@@ -161,10 +163,10 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 			raw = append(raw, append([]byte(nil), p.h[:]...))
 		}
 	}
-	rows, err := tx.Query(ctx, `SELECT sha256, size, stored_size, is_text, line_count, level, compression, git_sha1,
-	    reclaimed_at IS NULL AND purged_at IS NULL, reclaimed_at IS NOT NULL
-	  FROM blobs WHERE sha256 = ANY($1)
-	  ORDER BY sha256, (reclaimed_at IS NULL AND purged_at IS NULL) DESC, level DESC`, raw)
+	rows, err := tx.Query(ctx, `SELECT b.sha256, b.size, b.stored_size, b.is_text, b.line_count, b.level, b.compression, b.git_sha1,
+	    b.reclaimed_at IS NULL AND b.purged_at IS NULL, b.reclaimed_at IS NOT NULL, `+purgedSQL+`
+	  FROM blobs b WHERE b.sha256 = ANY($1)
+	  ORDER BY b.sha256, (b.reclaimed_at IS NULL AND b.purged_at IS NULL) DESC, b.level DESC`, raw)
 	if err != nil {
 		return nil, internal(err, "read blobs")
 	}
@@ -177,7 +179,7 @@ func blobMetasAt(ctx context.Context, tx q, ps []blobAt) (map[blobAt]blobMeta, e
 	for rows.Next() {
 		var h []byte
 		var r row
-		if err := rows.Scan(&h, &r.m.size, &r.m.storedSize, &r.m.isText, &r.m.lineCount, &r.m.level, &r.m.compression, &r.m.gitSHA1, &r.live, &r.m.reclaimed); err != nil {
+		if err := rows.Scan(&h, &r.m.size, &r.m.storedSize, &r.m.isText, &r.m.lineCount, &r.m.level, &r.m.compression, &r.m.gitSHA1, &r.live, &r.m.reclaimed, &r.m.purged); err != nil {
 			return nil, internal(err, "scan blob")
 		}
 		byHash[mustHash(h)] = append(byHash[mustHash(h)], r)
@@ -356,6 +358,29 @@ func (s *Service) storeObjects(ctx context.Context, tx q, items []archiveItem) (
 	if err != nil {
 		return nil, nil, err
 	}
+	// Purged content is never stored again (13.9): refused before any
+	// object is written. Every row of a purged hash carries the mark
+	// (purgedSQL), and blobMetasAt answers a hash from any of its rows. The
+	// write's locked check (lockPurges) decides; this one only keeps the
+	// object from being written at all.
+	var hits []core.Hash
+	hit := map[core.Hash]bool{}
+	for _, it := range items {
+		if m, ok := metas[it.at]; ok && m.purged && !hit[it.at.h] {
+			hit[it.at.h] = true
+			hits = append(hits, it.at.h)
+		}
+	}
+	if len(hits) > 0 {
+		r, err := purgeRecord(ctx, tx, hits[0], false)
+		if err != nil {
+			return nil, nil, err
+		}
+		if r == nil {
+			r = &core.PurgeRecord{Blob: hits[0]}
+		}
+		return nil, nil, purgedError(purgedDetails(r, "", ""))
+	}
 	live, err := liveBlobsAt(ctx, tx, ats)
 	if err != nil {
 		return nil, nil, err
@@ -509,6 +534,17 @@ func (s *Service) archiveRefs(ctx context.Context, tx q, ats []blobAt) ([]archiv
 		return nil, internal(err, "read blobs")
 	}
 	rows.Close()
+	// Content purged since the draft wrote it (13.9) has no live row by
+	// design: that is 410 PURGED, not the broken reference below.
+	var gone []core.Hash
+	for _, at := range ats {
+		if len(live[at.h]) == 0 {
+			gone = append(gone, at.h)
+		}
+	}
+	if err := s.checkPurged(ctx, tx, gone); err != nil {
+		return nil, err
+	}
 	items := make([]archiveItem, 0, len(ats))
 	for _, at := range ats {
 		ms := live[at.h]
@@ -561,6 +597,9 @@ func (s *Service) noteLevels(ctx context.Context, tx q, lvs []core.Level) error 
 // readBlob returns the whole content of an archived blob. An object deleted
 // by retention is not read: 410 VERSION_PRUNED, not a retryable 503 (G9).
 func (s *Service) readBlob(ctx context.Context, h core.Hash, m blobMeta) ([]byte, error) {
+	if m.purged {
+		return nil, s.errPurged(ctx, h)
+	}
 	if m.reclaimed {
 		return nil, errReclaimed(h)
 	}
@@ -589,8 +628,12 @@ func (s *Service) readBlob(ctx context.Context, h core.Hash, m blobMeta) ([]byte
 // would retry for ever. Otherwise, including while the job's transaction
 // is still open, it is the retryable 503; the retry then sees the 410.
 func (s *Service) objectReadFailed(ctx context.Context, h core.Hash, m blobMeta, cause error) error {
-	var reclaimed bool
-	err := s.pool.QueryRow(ctx, `SELECT reclaimed_at IS NOT NULL FROM blobs WHERE sha256 = $1 AND level = $2`, h[:], m.level).Scan(&reclaimed)
+	var reclaimed, purged bool
+	err := s.pool.QueryRow(ctx, `SELECT b.reclaimed_at IS NOT NULL, `+purgedSQL+` FROM blobs b WHERE b.sha256 = $1 AND b.level = $2`, h[:], m.level).Scan(&reclaimed, &purged)
+	if err == nil && purged {
+		// Purged while this read was on its way (13.9): 410, not a retry.
+		return s.errPurged(ctx, h)
+	}
 	if err == nil && reclaimed {
 		return errReclaimed(h)
 	}
