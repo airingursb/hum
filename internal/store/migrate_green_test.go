@@ -143,5 +143,6 @@ func TestMigrate0005UpDownUp(t *testing.T) {
 	if err := store.MigrateUpTo(ctx, db.Pool, 5); err != nil {
 		t.Fatalf("up again to 5: %v", err)
 	}
+
 	sameShape(t, "after up again", up, schemaShape(t, db))
 }

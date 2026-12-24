@@ -83,8 +83,8 @@ func TestImportCaseCollisions(t *testing.T) {
 		{"x/q is sent before x.md", []caseStep{{write: []string{"m.md"}}, {write: []string{"X.md", "x.md", "x/Q", "x/q"}}}, 1, "x/q", "x/Q"},
 		{"deeper directory first", []caseStep{{write: []string{"m.md"}}, {write: []string{"Docs/1", "docs/2", "x/y/Q/1", "x/y/q/2"}}}, 1, "x/y/q/", "x/y/Q/"},
 		{"one name left alone, two added", []caseStep{{write: []string{"s.md"}}, {write: []string{"S.md", "ſ.md"}}}, 1, "S.md", "s.md"},
-		// an emptied directory keeps its live row until core reaches it
-		{"docs emptied, Docs added", []caseStep{{write: []string{"docs/x.md"}}, {del: []string{"docs/x.md"}, write: []string{"Docs/y.md"}}}, 1, "Docs/", "docs/"},
+		// an emptied directory is closed before the new name opens
+		{"docs emptied, Docs added", []caseStep{{write: []string{"docs/x.md"}}, {del: []string{"docs/x.md"}, write: []string{"Docs/y.md"}}}, -1, "", ""},
 		{"Docs emptied, docs added", []caseStep{{write: []string{"Docs/x.md"}}, {del: []string{"Docs/x.md"}, write: []string{"docs/y.md"}}}, -1, "", ""},
 	}
 	for _, c := range cases {

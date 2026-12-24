@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/airingursb/hum/internal/api"
+	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/core"
 )
 
@@ -163,17 +164,43 @@ func (s *IdemStore) Release(ctx context.Context, scopeHash []byte, lockedUntil t
 	return nil
 }
 
+// Renew moves the lease of a placeholder this holder still owns.
+func (s *IdemStore) Renew(ctx context.Context, scopeHash []byte, lockedUntil time.Time, lease time.Duration) (time.Time, bool, error) {
+	var until time.Time
+	err := s.pool.QueryRow(ctx, `
+		UPDATE idempotency_keys SET locked_until = coalesce($3::timestamptz, now()) + $4::bigint * interval '1 microsecond'
+		WHERE scope_hash = $1 AND state = 1 AND locked_until = $2
+		RETURNING locked_until`,
+		scopeHash, lockedUntil, s.o.at(), lease.Microseconds()).Scan(&until)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("store: idem renew: %w", err)
+	}
+	return until, true, nil
+}
+
 // FinishIdempotency is what core calls inside its business transaction
 // (D21): it stores the final (status, body) of the placeholder the HTTP layer
 // reserved. idem.Encode's bytes go in unchanged. The HTTP layer's Complete
 // afterwards is then a no-op.
+//
+// Like core's own write, the update must hit the one in-progress row: zero
+// rows means another request with the same key finished first (it took
+// over this one's lease), so this transaction must not commit its change a
+// second time. It then fails with IDEM_IN_PROGRESS and the client's retry
+// gets the stored result.
 func FinishIdempotency(ctx context.Context, q Querier, scopeHash []byte, status int, body []byte) error {
-	_, err := q.Exec(ctx, `
+	tag, err := q.Exec(ctx, `
 		UPDATE idempotency_keys SET state = 2, locked_until = NULL, status_code = $2, response = $3
 		WHERE scope_hash = $1 AND state = 1`,
 		scopeHash, int16(status), body)
 	if err != nil {
 		return fmt.Errorf("store: idem finish: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return &core.Error{Code: apierr.IdemInProgress, Message: "another request with this idempotency key already finished; retry to get its result"}
 	}
 	return nil
 }

@@ -10,11 +10,11 @@ import (
 	"github.com/airingursb/hum/internal/store/pgtest"
 )
 
-// TestMigrate0006UpDownUp: 0006 adds drafts.commit_scope, unique among
+// TestMigrate0007UpDownUp: 0007 adds drafts.commit_scope, unique among
 // temporary drafts (kind = 2), and drafts.commit_request, both refused on
-// normal ones and set only together; its Down puts the schema back exactly as 0005 left it and
+// normal ones and set only together; its Down puts the schema back exactly as 0006 left it and
 // keeps the drafts.
-func TestMigrate0006UpDownUp(t *testing.T) {
+func TestMigrate0007UpDownUp(t *testing.T) {
 	ctx := context.Background()
 	db := pgtest.NewEmpty(t)
 	exec := func(sql string, args ...any) error {
@@ -32,11 +32,11 @@ func TestMigrate0006UpDownUp(t *testing.T) {
 		  VALUES ($1, 1, 0, 1, 1, 'app:bot', 'k_x', $2, $3, $4, now(), now(), now(), now())`, id, kind, scope, r)
 	}
 
-	if err := store.MigrateUpTo(ctx, db.Pool, 5); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 6); err != nil {
 		t.Fatal(err)
 	}
 	before := schemaShape(t, db)
-	if err := store.MigrateUpTo(ctx, db.Pool, 6); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 7); err != nil {
 		t.Fatal(err)
 	}
 
@@ -65,17 +65,17 @@ func TestMigrate0006UpDownUp(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := store.MigrateDown(ctx, db.Pool, 5); err != nil {
+	if err := store.MigrateDown(ctx, db.Pool, 6); err != nil {
 		t.Fatal(err)
 	}
 	if after := schemaShape(t, db); !slices.Equal(after, before) {
-		t.Fatalf("schema after down differs from 0005:\n%s\nvs\n%s", strings.Join(after, "\n"), strings.Join(before, "\n"))
+		t.Fatalf("schema after down differs from 0006:\n%s\nvs\n%s", strings.Join(after, "\n"), strings.Join(before, "\n"))
 	}
 	var n int
 	if err := db.Pool.QueryRow(ctx, `SELECT count(*) FROM drafts WHERE kind = 2`).Scan(&n); err != nil || n != 2 {
 		t.Fatalf("temporary drafts after down = %d, %v", n, err)
 	}
-	if err := store.MigrateUpTo(ctx, db.Pool, 6); err != nil {
+	if err := store.MigrateUpTo(ctx, db.Pool, 7); err != nil {
 		t.Fatal(err)
 	}
 }

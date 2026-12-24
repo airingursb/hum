@@ -47,11 +47,15 @@ var (
 // leave about 20% room; raise them on purpose, in the same PR as the change
 // that needs it. merge 35 -> 36: the retention reuse check (R4,
 // reviveBlobs) reads the blobs rows a merge reuses once, in its
-// transaction (write went 36 -> 37, still inside its bound).
+// transaction (write went 36 -> 37, still inside its bound). merge 36 ->
+// 38: the purge check (13.9) takes the shared purge lock before the line
+// gets new content (writeLineFiles) and before the reuse check
+// (reviveBlobs), one statement each; the check itself rides on the blobs
+// reads both already make (write went 37 -> 38, at its bound).
 var limits = map[string]counts{
 	"open":     {PG: 20, Obj: 0},
 	"write":    {PG: 38, Obj: 1},
-	"merge":    {PG: 36, Obj: 0},
+	"merge":    {PG: 38, Obj: 0},
 	"read":     {PG: 5, Obj: 1},
 	"listDocs": {PG: 4, Obj: 0},
 	"listBig":  {PG: 4, Obj: 0},

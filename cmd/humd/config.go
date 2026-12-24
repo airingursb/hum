@@ -105,7 +105,15 @@ import (
 // Other:
 //
 //	HUM_LOG_LEVEL       debug | info (default) | warn | error
-//	HUM_SHUTDOWN_TIMEOUT how long to drain on SIGTERM, default 20s
+//	HUM_DRAIN_DELAY     on SIGTERM, how long /readyz answers 503 while
+//	                     requests are still served, so the load balancer
+//	                     takes this instance out before the listener closes;
+//	                     default 5s, 0 skips the wait
+//	HUM_SHUTDOWN_TIMEOUT after that, how long requests in flight may take to
+//	                     finish, default 20s. With the 3s background jobs
+//	                     get to stop, the whole exit stays under 30s by
+//	                     default; give the orchestrator a grace period of at
+//	                     least drain delay + shutdown timeout + 5s.
 type Config struct {
 	PGDSN      string
 	PGMaxConns int32
@@ -128,6 +136,7 @@ type Config struct {
 	ReclassifyEvery time.Duration // HUM_RECLASSIFY_INTERVAL
 
 	LogLevel        slog.Level
+	DrainDelay      time.Duration
 	ShutdownTimeout time.Duration
 }
 
@@ -176,6 +185,7 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		Migrate:         true,
 		FS:              getenv("HUM_FS_DIR"),
 		LogLevel:        slog.LevelInfo,
+		DrainDelay:      5 * time.Second,
 		ShutdownTimeout: 20 * time.Second,
 		Reclassify:      true,
 		ReclassifyEvery: 30 * time.Second,
@@ -316,6 +326,13 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		if err := c.LogLevel.UnmarshalText([]byte(v)); err != nil {
 			bad("HUM_LOG_LEVEL", "must be debug, info, warn or error")
 		}
+	}
+	if v := getenv("HUM_DRAIN_DELAY"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			bad("HUM_DRAIN_DELAY", "must be a duration >= 0 like 5s")
+		}
+		c.DrainDelay = d
 	}
 	if v := getenv("HUM_SHUTDOWN_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)

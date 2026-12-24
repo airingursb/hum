@@ -326,6 +326,8 @@ const emptyBlob = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca49599
 func noLineDiff(e client.DiffEntry, from, to string) string {
 	old, cur := orEmpty(e.OldBlob), orEmpty(e.NewBlob)
 	switch {
+	case e.Purged:
+		return "no line diff: one side's content was purged by an admin"
 	case e.Pruned:
 		return "no line diff: one side's content was reclaimed by the retention policy"
 	case old != "" && old == cur:

@@ -77,6 +77,15 @@ func (a *app) cat(ctx context.Context, cmd string, args []string) error {
 			fmt.Fprintln(a.stdout, "(does not exist)")
 			continue
 		}
+		if f.Error != "" {
+			// PURGED, VERSION_PRUNED: the file is there, its content is not.
+			detail := f.Purged
+			if detail == nil {
+				detail = f.Pruned
+			}
+			fmt.Fprintf(a.stdout, "(%s: %s)\n", f.Error, strings.TrimSpace(string(detail)))
+			continue
+		}
 		if err := a.printFile(ctx, f); err != nil {
 			return err
 		}

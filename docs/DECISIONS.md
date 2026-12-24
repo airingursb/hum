@@ -172,7 +172,7 @@
 
 ### D21. 幂等记录谁来写
 
-- **建议：接口层收到请求先占一行（状态「处理中」，租约 60 秒）；核心层在业务的同一个数据库事务里写最终结果。** 写法：接口层把一个 `Idempotency` 结构传给核心层的写方法，里面带一个把结果编码成响应的函数，核心层在提交事务前调用它。
+- **建议：接口层收到请求先占一行（状态「处理中」，租约 10 秒、请求还在跑就续租；12-23 前是 60 秒不续）；核心层在业务的同一个数据库事务里写最终结果。** 写法：接口层把一个 `Idempotency` 结构传给核心层的写方法，里面带一个把结果编码成响应的函数，核心层在提交事务前调用它。
 - 理由：结果和业务数据同一事务落库，进程在两者之间崩掉也不会出现「改了但没记」或「记了但没改」。
 - 幂等范围 = sha256(钥匙主体 + 方法 + 路由 + 键)，不同的人用同一个键互不影响。
 - 不经过核心层的写（12-18 补）：`POST /imports`、`POST /exports` 插 `bridge_jobs`，`POST /webhooks`、`DELETE /webhooks/{hook_id}` 改 `webhooks`，由 `internal/store` 在同一个事务里调 `Idempotency.Encode` 写结果（`gitbridge.IdemJobStore`、`store.EventsAPI`），和核心层一样；接口层事后的 `Complete` 就成了空操作。
@@ -211,7 +211,7 @@
 | 放弃 / 过期后多久内能恢复 | 30 天 | `core.DraftRestoreWindow` |
 | 活跃改动提示有效期 | 2 小时 | `core.ActiveHintTTL` |
 | 幂等记录保留 | 14 天 | `core.IdempotencyTTL` |
-| 幂等「处理中」租约 | 60 秒 | `core.IdempotencyLease` |
+| 幂等「处理中」租约 | 10 秒，请求还在跑就每 1/3 租约续一次（12-23 从 60 秒改，进程被杀后另一个实例 10 秒内接上） | `core.IdempotencyLease` |
 | 草稿最多叠几层 | 4 | `core.MaxStackDepth` |
 | 合入时服务端抢主线头的次数 | 5 | `core.MergeCASAttempts` |
 | 命令行自动重试次数 | 3 | 命令行 |
@@ -450,12 +450,12 @@
   - **不加错误码**；`ConflictDetails` 加可选的 `draft_state`，只有 `/commit` 填。别人写进行中的临时草稿复用 `FROZEN`（见下）。`on_behalf_of` v0.2 不收。
   - **`commit_request` 和什么时候清**（#84 评审补，做法参考 sosonawang 在 #210 里的实现）：`drafts` 再加 `commit_request bytea`（请求的 sha256），和 `commit_scope` 只在提交进行中有值，草稿离开这次提交的那个事务里一起清掉：合入、内容没变、合不上（留下或放弃）、出错放弃、过期、手动放弃或恢复。原来写的"同一个键再用时顺手清掉"不够：可重试的错误让接入层释放了幂等记录后，同一个键换了请求体会接着用老草稿、合进老内容；留下的冲突草稿被人解决后，键过期再用会把人的草稿合进去。现在同一个键、哈希不同就放弃老的进行中草稿（不发事件），另开一个；这次放弃记一条 `draft.abandon` 操作记录（Airing 定）：和放弃同一个事务，记在这次请求的调用方名下、带幂等键，`detail` 带 `draft`、`from`、`to`、`reason: request_changed`。动作名用手动放弃已有的 `draft.abandon`，不用 `commit`：一次请求一条 `commit` 的说法不变。
   - **进行中的临时草稿**（`commit_request` 有值）不进活跃改动提示，过期不发 `draft.state_changed`。`GET /drafts` 的默认列表不变，照上面一条列出来（Airing 定）。
-  - **没有幂等记录就不算进行中**（#204 评审，sosonawang 提，Airing 同意）：`commit_request` 只和 `commit_scope` 一起填（迁移 0006 的检查约束要求两列同时有值或同时为空）。直接调核心、不带幂等记录的提交没有键可以续做，要是也算进行中，中途失败的草稿会一直被拦着写，直到 14 天后过期；现在它就是主人的普通草稿。接口的写请求一定带键，不受影响。
+  - **没有幂等记录就不算进行中**（#204 评审，sosonawang 提，Airing 同意）：`commit_request` 只和 `commit_scope` 一起填（迁移 0007 的检查约束要求两列同时有值或同时为空）。直接调核心、不带幂等记录的提交没有键可以续做，要是也算进行中，中途失败的草稿会一直被拦着写，直到 14 天后过期；现在它就是主人的普通草稿。接口的写请求一定带键，不受影响。
   - **幂等记录没了以后同样的请求再发**（#204 评审，sosonawang 提）：查不到上次的结果，就当新请求再跑一遍、另开临时草稿。上次已经合入时，`base` 写读时版本的回 `unchanged: true`，`base` 用当前头的回 `BASE_MISMATCH`，主线都只动一次。不改：一个键只在记录还在的 14 天里保证只生效一次，过期后重放要先重新读、换新键。
   - **进行中的临时草稿别人不能写**（Airing 定）：`commit_scope` 或 `commit_request` 还有值时，只有这次 `POST /commit`（同键同请求体的重试也算）写它。经草稿接口交改动、上传、改范围、同步、解决冲突、合入、放弃、恢复，以及开叠在它上面的草稿，对所有调用方（包括建它的钥匙、管理员）回 423 `FROZEN`，`details` 是 `ref: draft/<草稿>`、`reason`，`next` 是 `hum draft show <草稿>`，草稿不动；草稿离开这次提交（两列清掉，比如留下冲突交给主人）以后照常。不加新码，复用 `FROZEN`：423 是"暂时锁住"，退出码 7 是"等状态变化"，正是这里的意思；`DRAFT_CLOSED`（草稿没关，`next` 会叫人去恢复）、`OP_FORBIDDEN`（换钥匙也没用）都会把人引错。叠草稿也拦，是因为提交放弃临时草稿时不发事件、也不处理叠在上面的草稿。草稿只会从"进行中"变成"不在进行中"、不会反过来，所以这项检查不用等行锁。
   - **其它细则**：`resolve: true` 回 400 `INVALID_ARGUMENT`；另一个同键请求接手后草稿被推进或已关闭（`REV_MISMATCH`、`DRAFT_CLOSED`）回 `IDEM_IN_PROGRESS`，所以 `/commit` 不会回 412；同一个键、不同请求体同时到，后建的撞上唯一约束后也回 `IDEM_IN_PROGRESS`，不放弃先建的草稿（#204 评审，sosonawang 提）；幂等记录已有最终结果时什么都不建；`on_conflict: abandon` 的 `next` 是 `hum draft restore <草稿>`；出错被拒只记一条 `commit` 操作记录。
-- 迁移编号 0006：绿线（#201，D44）先合进了 main，用 0005，这张接着用 0006。goose 按编号顺序执行、不接受后补的小编号，所以编号跟着合入顺序走。
-- 影响：openapi（`POST /commit`、`CommitRequest`、`CommitResponse`、`DraftKind`、`Draft.kind`、`ConflictDetails.draft_state`、`GET /drafts?kind=`、草稿写接口的 423 `FROZEN`）、迁移 0006、`core.Committer`、`docs/errors.md` 在契约 PR 里一起改，路由先回 503；pgcore 实现和接入层（路由、`Client.Commit`、`hum commit`）随后。设计稿 6.6、7.8、9.2、9.7 随这一条改了。
+- 迁移编号 0007：绿线（#201，D44）用了 0005，硬删除的 `purges` 表（#256）用了 0006，都先合进了 main，这张接着用 0007。goose 按编号顺序执行、不接受后补的小编号，所以编号跟着合入顺序走。
+- 影响：openapi（`POST /commit`、`CommitRequest`、`CommitResponse`、`DraftKind`、`Draft.kind`、`ConflictDetails.draft_state`、`GET /drafts?kind=`、草稿写接口的 423 `FROZEN`）、迁移 0007、`core.Committer`、`docs/errors.md` 在契约 PR 里一起改，路由先回 503；pgcore 实现和接入层（路由、`Client.Commit`、`hum commit`）随后。设计稿 6.6、7.8、9.2、9.7 随这一条改了。
 
 ### D49. 合入 `.hum/policy.yaml` 和按级别检查写入的几条细则（K-1 #176，第 1、2、5、6 条 Airing 定，第 3、4 条随实现定，sosonawang 审过）
 
@@ -468,3 +468,17 @@
   5. git 导入还不会编译策略文件。在那之前：导入的提交新增或修改 `/<repo>/.hum/policy.yaml` 回 400 `INVALID_ARGUMENT`；做快照时 legacy 头上有这个文件，或快照会删掉 main 上的这个文件，也回 `INVALID_ARGUMENT`。改策略走普通草稿合入。
   6. `.hum/merge.yaml` 同样固定不自动合并，两边都改过就报冲突。
 - 影响：`internal/core/pgcore` 的 `mergepolicy.go`、`writepolicy.go`、`import.go`，设计稿 13.4。
+
+### D50. 彻底删除（13.9）的几条细则（随实现定，待审）
+
+- 背景：13.9 早就写了流程，一直没人做。实现时碰到下面几处设计没写到、或者写成「待定」的地方。
+- **决定：**
+  1. **接口**：`POST /admin/purge:preview`（只读，不要幂等键）和 `POST /admin/purge`（要幂等键，必须写 `reason`，最多 500 字）。按 `blob`（内容哈希）或 `path` + `ref`（任何版本，包括已被回收的旧版本）指定。要 `admin`，钥匙的 `paths` 要盖住 `/`（内容不属于哪个仓，同一份可以在每个仓里），`max_level` 要够得着这份内容存的每一档；够不着的档有 `conceal` 时回 404，否则 403 带 `need_level`。
+  2. **主线最新版还在用就不删**：回 409 `CONTENT_IN_USE`（新加的码），details 列出路径。先在主线上改掉或删掉再删，主线永远不读出洞。别的线（导入的旧历史）、草稿不拦：删完以后读到 410 `PURGED`；草稿里还拿着这份内容的，合入回 410，要先重写那个文件。
+  3. **删完以后同一份内容又被提交**：设计没写，选「拒绝并说明」。写入、合入、上传、copy、git 导入一律回 410 `PURGED`，`details` 带删除时间和记录编号。不选「当新内容收下」：那样抹掉的东西会被一次误操作原样带回来，而且删除记录就对不上了。
+  4. **记录编号就是那条 `blob.purge` 操作记录的 `audit_log.id`**。新表 `purges`（迁移 0006）每个哈希一行，记谁、什么时候、为什么、编号、对象删完没有；`blobs.purged_at` 照 0001 预留的用法打在这份内容每一档的行上。读到时的 details 不带原因：原因可能本身就写着敏感信息，只有管理员看操作记录或预览时看得到。
+  5. **分三步，第二步不在事务里**：① 一个事务里打标记、写操作记录、发 `blob.purged` 事件、`purges.state = 1`；② 删对象（每一档、两种压缩、开了版本保留的桶连旧版本、暂存区、能找到的冷备 git bundle）；③ 一个事务里 `state = 2`、存幂等结果。第①步一提交，所有读就回 `PURGED`。进程在中间被杀，再发一次删除请求（同一个幂等键或新的）就接着做完；已经做完的再发回原来的记录、`already: true`，另记一条结果为「无改动」的操作记录。
+  6. **和并发写入互相看得见**：写入在提交引用前（`reviveBlobs` 开头、`writeLineFiles` 开头）对内容哈希拿共享的咨询锁再查 `purges`，删除打标记前拿同一把锁的独占。锁按哈希第一个字节分成 16 把，不是每个哈希一把：一次 20 万个文件的提交会把 PG 的锁表撑爆。写入在锁之前就存进对象存储的内容（内联内容、上传暂存），被拒以后在后台再删一遍；`humverify` 的内容检查会报出还留着的对象（`purged_object`），再删一次就清掉。
+  7. **冷备 git bundle 直接删**，不重打：bundle 是整段 git 历史，没有这份内容打不出原来的提交号；13.9 写的「重打」做不到。git 导出遇到要用这份内容的提交回 410 `PURGED`，不导出「缺对象」的仓（设计写的「待定，倾向缺对象」先不做：那样推送会失败）。已经推到 git 远端、留在原托管平台上的那份 hum 删不掉，预览和结果里列出受影响的 git 提交，由人去改写。
+  8. **变更集 kind 5（彻底删除留下的占位）不用**：删除不新增变更集，变更日志一行不改。
+- 影响：迁移 0006、`internal/core/purge.go`（新接口和类型）、`core.FileResult.Purged`、`core.DiffEntry.Purged`、`apierr.ContentInUse`、openapi、`docs/errors.md`、`hum admin purge`、`humverify`、`internal/store/backup`（`purges` 进备份）。设计稿 13.9、6.5、9.2 随这一条改了。
