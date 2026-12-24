@@ -73,6 +73,12 @@ const (
 	workers  = 4
 	repo     = "soak"
 	callWait = 10 * time.Second // HTTP timeout of one call
+	// heldWait is the HTTP timeout of retrying a lost open or write. humd
+	// answers at once unless the key is still held by the killed request;
+	// then it waits for the lease to run out (up to core.IdempotencyLease,
+	// 10 s), and the worker starts over instead of waiting along: four
+	// stuck workers would leave the next kills nothing to hit.
+	heldWait = time.Second
 
 	defaultDuration = 20 * time.Second // what CI runs; HUM_SOAK_DURATION for more
 	// graceAfter is how long after the killing stops the workers keep
@@ -248,7 +254,7 @@ func (l *ledger) giveUp()         { l.mu.Lock(); l.abandoned++; l.mu.Unlock() }
 type shared struct {
 	stop     atomic.Bool  // no new attempts
 	grace    atomic.Int64 // unix ns after which retries stop; 0 while killing
-	inflight atomic.Int32 // merge requests sent and not answered yet
+	inflight atomic.Int32 // merges sent and not answered yet, retries after a lost attempt not counted
 	bg       sync.WaitGroup
 	l        ledger
 }
@@ -296,41 +302,57 @@ func backoff(n int) {
 	time.Sleep(d/2 + mrand.N(d/2+1))
 }
 
+// calls returns the two ways a worker named who calls humd.
+//
+// send runs one call and records it when its outcome was lost. what names
+// the attempt ("#n ..."); send may run on a background merge.
+//
+// retry runs f with backoff while its outcome is lost; it stops after the
+// grace deadline, and when a retry got no answer within heldWait. wasLost
+// tells whether some attempt was lost.
+func (s *shared) calls(who string) (send func(string, func(context.Context) error) error,
+	retry func(string, func(context.Context) error) (wasLost bool, err error)) {
+	sendFor := func(wait time.Duration, what string, f func(context.Context) error) (timedOut bool, err error) {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		err = f(ctx)
+		if err != nil && lost(err) {
+			s.l.addLost(who+" "+what, start, err)
+			timedOut = ctx.Err() != nil
+		}
+		return timedOut, err
+	}
+	send = func(what string, f func(context.Context) error) error {
+		_, err := sendFor(callWait, what, f)
+		return err
+	}
+	retry = func(what string, f func(context.Context) error) (wasLost bool, err error) {
+		wait := callWait
+		for a := 1; ; a++ {
+			timedOut, err := sendFor(wait, what, f)
+			if err == nil || !lost(err) {
+				return wasLost, err
+			}
+			if s.pastGrace() || wasLost && timedOut {
+				return true, err
+			}
+			wasLost, wait = true, heldWait
+			backoff(a)
+		}
+	}
+	return send, retry
+}
+
 // worker opens a draft, adds one file only it writes, merges, and repeats
 // until s.stop is set. Every call is retried with its own Idempotency-Key.
 func worker(id int, c *client.Client, s *shared, runID string) {
 	l := &s.l
 	n := 0
-	// send runs one call and records it when its outcome was lost. what
-	// names the attempt ("#n ..."); send may run on a background merge, so
-	// it does not read n itself.
-	send := func(what string, f func(ctx context.Context) error) error {
-		start := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), callWait)
-		err := f(ctx)
-		cancel()
-		if err != nil && lost(err) {
-			l.addLost(fmt.Sprintf("w%d %s", id, what), start, err)
-		}
-		return err
-	}
-	// retry runs f with backoff while its outcome is lost; it stops after
-	// the grace deadline. wasLost tells whether some attempt was lost.
-	retry := func(what string, f func(ctx context.Context) error) (wasLost bool, err error) {
-		for a := 1; ; a++ {
-			if err = send(what, f); err == nil || !lost(err) {
-				return wasLost, err
-			}
-			wasLost = true
-			if s.pastGrace() {
-				return wasLost, err
-			}
-			backoff(a)
-		}
-	}
+	send, retry := s.calls(fmt.Sprintf("w%d", id))
 	// giveUp drops an attempt before its merge was sent. Only a kill
-	// explains that: a call lost until the grace deadline, or the busy key
-	// (IDEM_IN_PROGRESS) of an attempt lost to a kill.
+	// explains that: a call lost until the grace deadline, or the key of an
+	// attempt lost to a kill, still held (heldWait, IDEM_IN_PROGRESS).
 	giveUp := func(what string, err error, wasLost bool) {
 		if !lost(err) && (!wasLost || code(err) != apierr.IdemInProgress) {
 			l.reject(fmt.Sprintf("w%d #%d: %s: code %q (after a lost attempt: %v): %v", id, n, what, code(err), wasLost, err))
@@ -349,8 +371,8 @@ func worker(id int, c *client.Client, s *shared, runID string) {
 			return err
 		})
 		if err != nil {
-			// IDEM_IN_PROGRESS after a kill: the lease of the dead
-			// request runs 60 s. Start over with a fresh draft.
+			// The dead request's lease holds the key. Start over with a
+			// fresh draft.
 			giveUp("open draft", err, wasLost)
 			continue
 		}
@@ -374,15 +396,16 @@ func worker(id int, c *client.Client, s *shared, runID string) {
 func mergeOnce(id, n int, c *client.Client, s *shared, send func(string, func(context.Context) error) error,
 	draftID string, rev int, path, content string) {
 	mergeKey := client.NewULID()
-	s.mergeLoop(1, false, false, id, n, c, send, mergeKey, draftID, rev, path, content)
+	s.mergeLoop(1, false, id, n, c, send, mergeKey, draftID, rev, path, content)
 }
 
 // mergeLoop is mergeOnce from attempt a on. The worker runs it in the
-// foreground; when the key is busy after a lost attempt (IDEM_IN_PROGRESS,
-// up to the lease of a killed request, core.IdempotencyLease) it hands the rest to a
-// background goroutine, so the worker goes on merging and the next kill
-// still finds merges in flight.
-func (s *shared) mergeLoop(a int, wasLost, background bool, id, n int, c *client.Client,
+// foreground until an attempt is lost; the retries go to a background
+// goroutine, because humd holds them while the killed request's lease runs
+// (up to core.IdempotencyLease). So the worker goes on merging and the next
+// kill still finds fresh merges in flight. inflight counts only those: a
+// held retry is no merge under way, and a kill aimed at one hits nothing new.
+func (s *shared) mergeLoop(a int, wasLost bool, id, n int, c *client.Client,
 	send func(string, func(context.Context) error) error,
 	mergeKey, draftID string, rev int, path, content string) {
 	l := &s.l
@@ -392,8 +415,10 @@ func (s *shared) mergeLoop(a int, wasLost, background bool, id, n int, c *client
 	for ; ; a++ {
 		var m *client.MergeResponse
 		err := send(fmt.Sprintf("#%d merge %s", n, draftID), func(ctx context.Context) (err error) {
-			s.inflight.Add(1)
-			defer s.inflight.Add(-1)
+			if !wasLost {
+				s.inflight.Add(1)
+				defer s.inflight.Add(-1)
+			}
 			m, err = c.Merge(ctx, draftID, rev, mergeKey)
 			return err
 		})
@@ -407,25 +432,24 @@ func (s *shared) mergeLoop(a int, wasLost, background bool, id, n int, c *client
 		}
 		switch cd := code(err); {
 		case lost(err):
-			wasLost = true
 			if !s.pastGrace() {
+				if !wasLost {
+					s.bg.Add(1)
+					go func() {
+						defer s.bg.Done()
+						backoff(a)
+						s.mergeLoop(a+1, true, id, n, c, send, mergeKey, draftID, rev, path, content)
+					}()
+					return
+				}
 				backoff(a)
 				continue
 			}
 			unknownBecause("still lost at the grace deadline: " + err.Error())
 		case cd == apierr.IdemInProgress && wasLost:
 			// The lost attempt may still be running, or humd died under
-			// it and its lease (60 s) keeps the key busy. Wait as told.
+			// it and its lease keeps the key busy. Wait as told.
 			if !s.pastGrace() {
-				if !background {
-					s.bg.Add(1)
-					go func() {
-						defer s.bg.Done()
-						s.retryAfter(err)
-						s.mergeLoop(a+1, true, true, id, n, c, send, mergeKey, draftID, rev, path, content)
-					}()
-					return
-				}
 				s.retryAfter(err)
 				continue
 			}
