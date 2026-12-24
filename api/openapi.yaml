@@ -207,6 +207,18 @@ paths:
         omitted, not reported, and not counted (8.3, 13.3). `depth` > 1 nests
         `children`. The cursor pins the version. Every entry carries its
         current `level`.
+
+        `recursive=true` lists every file at any depth below `path` as one
+        flat page instead: no directory entries, `name` is the path relative
+        to `path` (`a/b.md`), sorted by the UTF-8 bytes of the full path,
+        `depth` ignored. `last_change=true` adds to every file entry the
+        changeset that last changed its content or mode at or before the
+        listed version (`last_change.seq`, `last_change.created_at`), and
+        lists those changesets once each in `changes` (message, author),
+        newest first; directories and pruned files get none. Both read a
+        line version (`main`, `main@N`); on a draft they answer 400
+        INVALID_ARGUMENT. A server without them ignores the parameters, so
+        a client that needs them checks that `changes` is present.
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
@@ -219,6 +231,14 @@ paths:
         - name: depth
           in: query
           schema: { type: integer, minimum: 1, maximum: 8, default: 1 }
+        - name: recursive
+          in: query
+          description: List every file below `path` as one flat, byte-sorted list (names relative to `path`).
+          schema: { type: boolean, default: false }
+        - name: last_change
+          in: query
+          description: Add `last_change` to file entries and the changesets they point at in `changes`.
+          schema: { type: boolean, default: false }
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
       responses:
@@ -403,7 +423,7 @@ paths:
     get:
       tags: [read]
       operationId: fileHistory
-      summary: Change history of a file
+      summary: Change history of a file or a directory
       description: |
         Newest first. v0.1: single files on `main`, continuing into
         `legacy/<repo>` before the import snapshot. Each entry carries session
@@ -415,18 +435,48 @@ paths:
         may not read answers 404 NOT_FOUND; on other levels 403
         PATH_FORBIDDEN, with `need_level` and `path_level` only when the
         key's level (not the agent condition) was the reason (v0.2).
+
+        A `path` ending with `/` (`/` = every repo) is the history of a
+        directory: one entry per changeset on the line that touched a file
+        below it, newest first, with `file_count` (how many of its files
+        below the directory the key can read) and, with `files=true`, those
+        files sorted by path (at most `files_limit`; `files_truncated` when
+        there are more, read them with GET /changesets/{seq}). Files the key
+        cannot read are left out and not counted, and a changeset with none
+        left is left out. Entries are never folded (`expand` is ignored); a
+        read of a reclaimed version still answers 410. `since` and `after`
+        bound the walk from below. A directory on a concealed level the key
+        may not read has an empty history. Servers before this answer a
+        directory path with 400 INVALID_PATH.
       x-hum-ops: [read]
       x-hum-errors: [INVALID_ARGUMENT, INVALID_PATH, UNAUTHENTICATED, KEY_EXPIRED, PATH_FORBIDDEN, OP_FORBIDDEN, NOT_FOUND, RATE_LIMITED, INTERNAL]
       parameters:
         - name: path
           in: query
           required: true
-          schema: { $ref: '#/components/schemas/Path' }
+          description: A file, or a directory ending with `/`.
+          schema: { $ref: '#/components/schemas/PathOrPrefix' }
         - $ref: '#/components/parameters/Ref'
         - name: expand
           in: query
-          description: List pruned changes one by one (provenance only, no content).
+          description: List pruned changes one by one (provenance only, no content). Files only.
           schema: { type: boolean, default: false }
+        - name: since
+          in: query
+          description: Directories only. Only changesets created at or after this time.
+          schema: { $ref: '#/components/schemas/Timestamp' }
+        - name: after
+          in: query
+          description: Directories only. Only changesets after this version on the same line (`main@1043`).
+          schema: { $ref: '#/components/schemas/Version' }
+        - name: files
+          in: query
+          description: Directories only. List the changed files below the directory on each entry.
+          schema: { type: boolean, default: false }
+        - name: files_limit
+          in: query
+          description: Directories only. At most this many files per entry.
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
       responses:
@@ -2699,6 +2749,27 @@ components:
         level:
           allOf: [{ $ref: '#/components/schemas/Level' }]
           description: Current level of the file or directory (v0.2).
+        last_change:
+          description: With `last_change=true`, files only.
+          allOf: [{ $ref: '#/components/schemas/LastChange' }]
+    LastChange:
+      type: object
+      description: The changeset that last changed a file (content or mode) at or before the listed version.
+      required: [seq, created_at]
+      properties:
+        seq: { type: integer, format: int64 }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+    TreeChange:
+      type: object
+      description: A changeset that a tree entry's `last_change` points at.
+      required: [seq, message, by, created_at]
+      properties:
+        seq: { type: integer, format: int64 }
+        message: { type: string }
+        draft_id: { type: [string, 'null'] }
+        draft_rev: { type: [integer, 'null'] }
+        by: { $ref: '#/components/schemas/Provenance' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
     TreeResponse:
       type: object
       required: [ref, seq, path, entries, next_cursor]
@@ -2709,6 +2780,10 @@ components:
         path: { $ref: '#/components/schemas/DirPath' }
         entries: { type: array, items: { $ref: '#/components/schemas/TreeEntry' } }
         next_cursor: { $ref: '#/components/schemas/Cursor' }
+        changes:
+          type: array
+          description: With `last_change=true` only (always present then), newest first.
+          items: { $ref: '#/components/schemas/TreeChange' }
     FileResult:
       type: object
       required: [path, exists]
@@ -2854,6 +2929,9 @@ components:
         `kind: change` entries carry seq, op, blobs, message, by, created_at.
         `kind: pruned` folds consecutive reclaimed versions and
         carries `pruned` only; pass `expand=true` to list them one by one.
+        In a directory history every entry is `kind: change` for a whole
+        changeset: no `op` or blobs, `file_count` and (with `files=true`)
+        `files` instead.
       properties:
         kind: { type: string, enum: [change, pruned] }
         pruned: { $ref: '#/components/schemas/PrunedRange' }
@@ -2867,11 +2945,21 @@ components:
         draft_rev: { type: [integer, 'null'] }
         by: { $ref: '#/components/schemas/Provenance' }
         created_at: { $ref: '#/components/schemas/Timestamp' }
+        file_count:
+          type: integer
+          description: Directory history only. Files below the directory this changeset touched that the key can read.
+        files:
+          type: array
+          description: Directory history with `files=true` only. Sorted by path, at most `files_limit`.
+          items: { $ref: '#/components/schemas/ChangesetFile' }
+        files_truncated:
+          type: boolean
+          description: Directory history only. `files` is shorter than `file_count`.
     HistoryResponse:
       type: object
       required: [path, entries, next_cursor]
       properties:
-        path: { $ref: '#/components/schemas/Path' }
+        path: { $ref: '#/components/schemas/PathOrPrefix' }
         entries: { type: array, items: { $ref: '#/components/schemas/HistoryEntry' } }
         next_cursor: { $ref: '#/components/schemas/Cursor' }
     GitResolution:
