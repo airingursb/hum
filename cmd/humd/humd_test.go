@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/airingursb/hum/internal/apierr"
 	"github.com/airingursb/hum/internal/client"
+	"github.com/airingursb/hum/internal/core"
 )
 
 // freshDB creates a throwaway database on HUM_TEST_PG_DSN and returns its DSN.
@@ -109,6 +111,21 @@ func TestServeEndToEnd(t *testing.T) {
 	if code := run([]string{"repo", "create", "demo"}, env(envm), &out, &errb); code != 0 || !strings.Contains(out.String(), "/demo/") {
 		t.Fatalf("repo create exit %d: %s %s", code, out.String(), errb.String())
 	}
+	// --export-max-level (D43 Q10): an unknown level is a usage error
+	// before core; a configured one reaches core, which refuses it until
+	// it stores repos.export_max_level, rather than make the repo without.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"repo", "create", "lv", "--export-max-level", "vault"}, env(envm), &out, &errb); code != 2 ||
+		!strings.Contains(errb.String(), "public (0), internal (1), restricted (2)") {
+		t.Fatalf("repo create unknown level exit %d: %s %s", code, out.String(), errb.String())
+	}
+	errb.Reset()
+	if code := run([]string{"repo", "create", "lv", "--export-max-level", "internal"}, env(envm), &out, &errb); code != 1 ||
+		!strings.Contains(errb.String(), "export_max_level") || out.Len() != 0 {
+		t.Fatalf("repo create with level exit %d: %s %s", code, out.String(), errb.String())
+	}
+	errb.Reset()
 
 	cfg, err := LoadConfig(env(envm))
 	if err != nil {
@@ -214,4 +231,33 @@ func waitReady(t *testing.T, base string) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatal("humd not ready")
+}
+
+func TestLevelByIDOrName(t *testing.T) {
+	lc := core.DefaultLevelConfig()
+	for v, want := range map[string]core.Level{"0": 0, "public": 0, "1": 1, "restricted": 2} {
+		if got, err := levelByIDOrName(lc, v); err != nil || got != want {
+			t.Fatalf("%s: %d %v", v, got, err)
+		}
+	}
+	for _, v := range []string{"3", "-1", "01", "Public", ""} {
+		var ue usageError
+		if _, err := levelByIDOrName(lc, v); !errors.As(err, &ue) {
+			t.Fatalf("%q: %v", v, err)
+		}
+	}
+}
+
+func TestRepoCreateArgs(t *testing.T) {
+	for _, args := range [][]string{
+		{"repo", "create", "kb", "--export-max-level"},
+		{"repo", "create", "kb", "--export-remote", "r", "--bogus", "x"},
+		{"repo", "create", "kb", "extra"},
+	} {
+		var out, errb bytes.Buffer
+		if code := run(args, env(map[string]string{"HUM_PG_DSN": "postgres://127.0.0.1:1/x", "HUM_FS_DIR": t.TempDir()}), &out, &errb); code != 2 ||
+			!strings.Contains(errb.String(), "unexpected arguments") {
+			t.Fatalf("%v: exit %d: %s", args, code, errb.String())
+		}
+	}
 }

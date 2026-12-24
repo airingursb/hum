@@ -23,8 +23,9 @@ func validRepoName(field, name string) error {
 }
 
 type createRepoReq struct {
-	Name         *string `json:"name"`
-	ExportRemote string  `json:"export_remote"`
+	Name           *string `json:"name"`
+	ExportRemote   string  `json:"export_remote"`
+	ExportMaxLevel *int64  `json:"export_max_level"`
 }
 
 func (rc *reqCtx) createRepo() (writeOp, error) {
@@ -39,6 +40,16 @@ func (rc *reqCtx) createRepo() (writeOp, error) {
 		return writeOp{}, err
 	}
 	in := core.CreateRepoRequest{Name: *req.Name, ExportRemote: req.ExportRemote}
+	if req.ExportMaxLevel != nil {
+		// openapi Level, as max_level of POST /keys. Whether the level is
+		// configured is core's (D43 Q10); null or omitted is the
+		// deployment default.
+		if *req.ExportMaxLevel < 0 || *req.ExportMaxLevel > MaxLevelID {
+			return writeOp{}, badArg("export_max_level must be a level id from 0 to 32767 (GET /levels)")
+		}
+		l := core.Level(*req.ExportMaxLevel)
+		in.ExportMaxLevel = &l
+	}
 	return writeOp{
 		status: http.StatusCreated,
 		run: func(ctx context.Context, idem *core.Idempotency) (any, error) {
@@ -72,6 +83,7 @@ type wireRepo struct {
 	CutoverSeq      *int64  `json:"cutover_seq"`
 	LastExportedSeq *int64  `json:"last_exported_seq"`
 	LastExportedSHA *string `json:"last_exported_sha"`
+	ExportMaxLevel  *int    `json:"export_max_level"`
 	CreatedAt       string  `json:"created_at"`
 }
 
@@ -117,6 +129,7 @@ func toRepo(r core.Repo) wireRepo {
 		CutoverSeq:      int64Ptr(r.CutoverSeq),
 		LastExportedSeq: int64Ptr(r.LastExportedSeq),
 		LastExportedSHA: sha1Ptr(r.LastExportedSHA),
+		ExportMaxLevel:  levelPtr(r.ExportMaxLevel),
 		CreatedAt:       timeStr(r.CreatedAt),
 	}
 }

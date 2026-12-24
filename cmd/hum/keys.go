@@ -94,7 +94,7 @@ func (a *app) keyCreate(ctx context.Context, cmd string, args []string) error {
 			return usagef(cmd, "--out %s already exists; hum never overwrites a key file", *out)
 		}
 	}
-	levelID, levelIsID, err := parseLevelArg(cmd, *maxLevel)
+	levelID, levelIsID, err := parseLevelArg(cmd, "--max-level", *maxLevel)
 	if err != nil {
 		return err
 	}
@@ -193,10 +193,11 @@ func writeSecret(path, secret string) error {
 	return cerr
 }
 
-// parseLevelArg reads --max-level. A number is a level id, sent as is
-// (humd checks that it is configured and not above the caller's); anything
-// else is a level name for GET /levels to resolve. Empty: no --max-level.
-func parseLevelArg(cmd, v string) (id int, isID bool, err error) {
+// parseLevelArg reads a level flag (--max-level, --export-max-level). A
+// number is a level id, sent as is (humd checks that it is configured and,
+// for keys, not above the caller's); anything else is a level name for GET
+// /levels to resolve. Empty: the flag was not given.
+func parseLevelArg(cmd, flag, v string) (id int, isID bool, err error) {
 	if v == "" {
 		return 0, false, nil
 	}
@@ -205,7 +206,7 @@ func parseLevelArg(cmd, v string) (id int, isID bool, err error) {
 		return 0, false, nil
 	}
 	if n < 0 || n > maxLevelID {
-		return 0, false, usagef(cmd, "--max-level %s: a level id is from 0 to %d, or give a level name", v, maxLevelID)
+		return 0, false, usagef(cmd, "%s %s: a level id is from 0 to %d, or give a level name", flag, v, maxLevelID)
 	}
 	return n, true, nil
 }

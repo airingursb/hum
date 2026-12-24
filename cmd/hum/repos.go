@@ -26,6 +26,7 @@ func repoName(cmd, v string) (string, error) {
 func (a *app) repoCreate(ctx context.Context, cmd string, args []string) error {
 	fs, g := a.flags(cmd)
 	exportRemote := fs.String("export-remote", "", "git remote that hum export-git pushes to")
+	exportMaxLevel := fs.String("export-max-level", "", "highest confidentiality level a git export of the repo may contain: a level id or name (GET /levels); default the deployment's default level")
 	pos, err := parse(fs, cmd, args)
 	if err != nil {
 		return err
@@ -37,11 +38,31 @@ func (a *app) repoCreate(ctx context.Context, cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
+	levelID, levelIsID, err := parseLevelArg(cmd, "--export-max-level", *exportMaxLevel)
+	if err != nil {
+		return err
+	}
 	c, err := a.client(g)
 	if err != nil {
 		return err
 	}
-	r, err := c.CreateRepo(ctx, client.CreateRepoRequest{Name: name, ExportRemote: *exportRemote}, g.idemKey)
+	req := client.CreateRepoRequest{Name: name, ExportRemote: *exportRemote}
+	var levels *client.LevelList
+	switch {
+	case levelIsID:
+		req.ExportMaxLevel = &levelID
+	case *exportMaxLevel != "":
+		// A name: GET /levels maps it to the id POST /repos takes.
+		if levels, err = c.Levels(ctx); err != nil {
+			return err
+		}
+		id, err := levels.Lookup(*exportMaxLevel)
+		if err != nil {
+			return usagef(cmd, "--export-max-level: %v", err)
+		}
+		req.ExportMaxLevel = &id
+	}
+	r, err := c.CreateRepo(ctx, req, g.idemKey)
 	if err != nil {
 		return err
 	}
@@ -49,6 +70,12 @@ func (a *app) repoCreate(ctx context.Context, cmd string, args []string) error {
 		return a.emit(r.Raw)
 	}
 	fmt.Fprintf(a.stdout, "created repo %s at %s\n", r.Name, r.Prefix)
+	if r.ExportMaxLevel != nil {
+		if levels == nil {
+			levels = a.levelNames(ctx, c)
+		}
+		fmt.Fprintf(a.stdout, "export_max_level: %s\n", levelText(levels, r.ExportMaxLevel))
+	}
 	fmt.Fprintf(a.stdout, "next: hum draft new <title> --paths %s\n", r.Prefix)
 	fmt.Fprintf(a.stdout, "  or: hum import-git <git url> --to %s --wait\n", r.Prefix)
 	return nil
@@ -75,14 +102,24 @@ func (a *app) repoList(ctx context.Context, cmd string, args []string) error {
 	if !g.human {
 		return a.emit(rl.Raw)
 	}
+	// Level names for EXPORT MAX LEVEL, read only when a repo has one; an
+	// empty cell is the deployment default.
+	var levels *client.LevelList
+	for _, r := range rl.Repos {
+		if r.ExportMaxLevel != nil {
+			levels = a.levelNames(ctx, c)
+			break
+		}
+	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tPREFIX\tMODE\tEXPORT REMOTE\tLAST EXPORT")
+	fmt.Fprintln(tw, "NAME\tPREFIX\tMODE\tEXPORT REMOTE\tLAST EXPORT\tEXPORT MAX LEVEL")
 	for _, r := range rl.Repos {
 		last := ""
 		if r.LastExportedSeq != nil {
 			last = fmt.Sprintf("main@%d", *r.LastExportedSeq)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", r.Name, r.Prefix, r.Mode, deref(r.ExportRemote), last)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", r.Name, r.Prefix, r.Mode, deref(r.ExportRemote), last,
+			levelText(levels, r.ExportMaxLevel))
 	}
 	_ = tw.Flush()
 	return nil

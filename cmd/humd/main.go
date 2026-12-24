@@ -91,7 +91,7 @@ const usage = `usage:
   humd migrate down <version>       roll back to <version> (development only)
   humd bootstrap --principal user:<name> --author-name <name> --author-email <email> [--name <key name>]
                                     create the first admin key (only when there is none) and print it once
-  humd repo create <name> [--export-remote <remote>]
+  humd repo create <name> [--export-remote <remote>] [--export-max-level <level>]
                                     create a repo with the admin key in HUM_KEY / HUM_KEY_FILE
   humd health [<url>]               exit 0 when <url> (default: /readyz on HUM_LISTEN) answers 200;
                                     for container health checks

@@ -52,7 +52,7 @@
 | 钥匙和仓 | `hum key create` | 签一把钥匙：路径范围、能做的操作（`--ops read,write,merge,…`）、过期时间、最高保密级别（`--max-level`，v0.2）。`--can-merge=false` 是简写，等于 `--ops read,write`（见 D6）。钥匙明文只打印这一次 | `hum key create --paths /hum/docs/ --can-merge=false --ttl 12h --out ~/.hum/keys/docs` | 有 |
 | 钥匙和仓 | `hum key list` / `show` / `revoke` | 列出、查看、吊销（连同它签出的钥匙）。`hum key show` 不带钥匙号时看当前这把 | `hum key show`<br>`hum key revoke k_01JF…` | 有 |
 | 钥匙和仓 | `hum key resume` | 恢复被限流暂停的会话钥匙 | `hum key resume k_01JF…` | 后面 |
-| 钥匙和仓 | `hum repo create` / `list` | 建仓（命名空间里的一个顶层目录）、列仓 | `hum repo create hum` | 有 |
+| 钥匙和仓 | `hum repo create` / `list` | 建仓（命名空间里的一个顶层目录）、列仓。`--export-max-level` 是这个仓导出到 git 时允许的最高保密级别（v0.2，D43 Q10） | `hum repo create hum`<br>`hum repo create hr --export-max-level internal` | 有 |
 | git 桥 | `hum import-git` | 把一个 git 仓连全部历史导进来（第十二节）。v0.1 由服务端自己去拉，只收服务端访问得到的地址（https 或服务器上的路径），拉取凭据放服务端的部署配置（见 D22）；加 `--as-draft` 时把一个分支相对主线的累计改动变成一个草稿 | `hum import-git https://github.com/airingursb/hum.git --to /hum/`<br>`hum import-git ./repo --branch feat/x --as-draft` | 有（从本地目录导、`--as-draft` 后面） |
 | git 桥 | `hum export-git` | 把一个仓的主线确定性地导出成 git 提交，推到指定远端；`--bundle` 打成一个 git bundle 文件 | `hum export-git /hum/ --push git@github.com:airingursb/hum.git` | 有（`--bundle` 后面） |
 | git 桥 | `hum git-shell` | 在工作区里建或重建本地 git 外壳（10.7） | `hum git-shell init` | 后面 |
@@ -66,6 +66,8 @@
 `hum audit verify` 的输出和退出码：标准输出是 `POST /audit:verify` 的报告原样（报告里本来就有 `ok`，不再另加）。链完好时退出码 0。有一处对不上时，报告的 `ok` 是 `false`，命令行再加两项：`next`（下一步去看哪：操作记录链是 `hum audit list --after <编号-1> --limit 2 -H`，变更集链是 `hum show <线>@<号>`，外加一句「和库外的锚点核对、找管理员」，13.10），和 `record`（操作记录链出错时，用 `GET /audit` 读出的那一条现在库里的样子；读不到就不加）；退出码 1。接口本身出错（没权限、连不上）照 9.10 的错误对象和退出码走。
 
 `hum key create` 不给 `--ops` 也不给 `--can-merge` 时，操作是 `read,write,merge`（`--can-merge=false` 才去掉 `merge`，D6）；`--ops` 和 `--can-merge` 不能同时给。种类默认 `person`，带 `--session` 时默认 `session`（会话钥匙必须带 `--ttl`）。`--ttl` 收 Go 的时长写法，外加 `7d` 这样的整天数，最少 1 分钟。给了 `--out` 时明文写进这个新文件（权限 600，文件已存在就拒绝、不覆盖），标准输出里不带 `secret`，换成 `secret_file`。`--principal user:<名>|app:<名>` 是钥匙给谁（不给就是签发人自己，给别人签要 `admin`）；`--author-name`、`--author-email` 是这把钥匙合入的变更集和导出的 git 提交上的作者（不给就沿用签发人的，带了 `--principal` 也一样）。管理员给别人签钥匙时三个都要给，不然那人的合入在操作记录和导出里都算管理员的。`--max-level <级别>` 是这把钥匙能读写的最高保密级别（13.3「签钥匙」、13.4，v0.2）：给数字就当级别编号原样放进 `POST /keys` 的 `max_level`（0 到 32767，超出是参数错误，不发请求；配没配这一档、是不是高于签发人的由服务端判）；给名字先读 `GET /levels` 换成编号，名字不认识报 `INVALID_ARGUMENT`（退出码 2），说明里列出部署配置的全部级别名，不签钥匙。只给编号时不读 `GET /levels`，所以没有 `read` 的签发钥匙也能用编号。不给就不带 `max_level`，服务端取签发人和部署 `key_default` 里小的那个。命令行不收 `labels`，签出的钥匙照接口默认继承父钥匙的 labels。
+
+`hum repo create --export-max-level <级别>` 照 `hum key create --max-level` 的规矩：给数字就当级别编号原样放进 `POST /repos` 的 `export_max_level`（0 到 32767，超出是参数错误，不发请求；配没配这一档由服务端判），给名字先读 `GET /levels` 换成编号，名字不认识报 `INVALID_ARGUMENT`（退出码 2），不建仓。不给就不带，导出时取部署默认级别。JSON 输出是接口返回原样（`export_max_level` 是编号，没设是 `null`）；`-H` 时多一行 `export_max_level: internal (1)`，`hum repo list -H` 多一列 `EXPORT MAX LEVEL`（没设的空着，即部署默认）。服务端的 `humd repo create <名> --export-max-level <级别>` 收同样的编号或名字，按 humd 自己的级别配置换成编号。
 
 `hum key create`、`hum key show`、`hum key list`、`hum whoami`（`hum auth status`）的 JSON 输出是接口返回原样，钥匙里带 `max_level`（级别编号）。`-H` 时多一行 `max_level: internal (1)`（`hum key list` 多一列 `MAX_LEVEL`），名字从 `GET /levels` 读；读不到（老的 humd、钥匙没有 `read`）就只打编号，不报错。
 

@@ -64,7 +64,7 @@ Usage:
   hum key list [--principal P] [--include-revoked] [--limit N] [--cursor C]
   hum key show [<key>]
   hum key revoke <key> [--reason R]
-  hum repo create <name> [--export-remote R]
+  hum repo create <name> [--export-remote R] [--export-max-level <level id or name>]
   hum repo list
   hum import-git <git url> --to /<repo>/ [--branch B] [--wait]
   hum export-git /<repo>/ [--push <remote>|--no-push] [--wait]
