@@ -126,6 +126,15 @@ type LeaseTTLer interface {
 	LeaseTTL() time.Duration
 }
 
+// JobYielder is a JobStore that can hand a running job back before its
+// lease runs out: YieldJob ends holder's lease now, so another instance's
+// next ClaimJob resumes the job from its progress instead of waiting out
+// the lease. A Runner whose context is cancelled (the process is stopping)
+// yields the job it was running. Without it the job waits for its lease.
+type JobYielder interface {
+	YieldJob(ctx context.Context, id, holder string, now time.Time) error
+}
+
 // DefaultLeaseRenew is how often a Runner renews a job's lease when the
 // store does not say how long leases last.
 const DefaultLeaseRenew = time.Minute
@@ -393,11 +402,24 @@ func (r *Runner) RunOnce(ctx context.Context) (ran bool, err error) {
 	default:
 	}
 	now := r.now().UTC()
+	// The outcome is written even when ctx ended meanwhile: a job that
+	// finished must not run again elsewhere.
+	fctx := context.WithoutCancel(ctx)
+	if jerr != nil && ctx.Err() != nil {
+		// Stopping (rolling restart): the job did not finish; hand it to
+		// another instance now rather than when the lease runs out.
+		if y, ok := r.store.(JobYielder); ok {
+			if err := y.YieldJob(fctx, j.ID, r.holder, now); err != nil && !errors.Is(err, ErrLeaseLost) {
+				return true, err
+			}
+		}
+		return true, ctx.Err()
+	}
 	if jerr != nil {
 		code, msg := jobError(jerr)
-		return true, r.store.FinishJob(ctx, j.ID, r.holder, JobFailed, result, code, msg, now)
+		return true, r.store.FinishJob(fctx, j.ID, r.holder, JobFailed, result, code, msg, now)
 	}
-	return true, r.store.FinishJob(ctx, j.ID, r.holder, JobSucceeded, result, "", "", now)
+	return true, r.store.FinishJob(fctx, j.ID, r.holder, JobSucceeded, result, "", "", now)
 }
 
 // keepLease renews the job's lease until ctx ends; on ErrLeaseLost it calls
@@ -649,6 +671,17 @@ func (m *MemJobStore) FinishJob(_ context.Context, id, holder string, state JobS
 	t := now
 	j.FinishedAt = &t
 	j.UpdatedAt = now
+	return nil
+}
+
+// YieldJob: see JobYielder.
+func (m *MemJobStore) YieldJob(_ context.Context, id, holder string, now time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.held(id, holder); err != nil {
+		return err
+	}
+	m.leases[id] = memJobLease{holder: holder, until: now}
 	return nil
 }
 
