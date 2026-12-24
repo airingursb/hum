@@ -426,11 +426,11 @@ func TestIdemInProgress(t *testing.T) {
 	done := make(chan resp)
 	go func() { done <- h.do("POST", "/api/v1/drafts", secretAdmin, "slow", body) }()
 	<-entered
-	h.advance(15 * time.Second)
+	h.advance(4 * time.Second)
 	r := h.do("POST", "/api/v1/drafts", secretAdmin, "slow", body)
 	r.errObj(t, 409, apierr.IdemInProgress)
-	if ra := r.header.Get("Retry-After"); ra != "45" {
-		t.Fatalf("Retry-After %q, want 45 (60 s lease - 15 s)", ra)
+	if ra := r.header.Get("Retry-After"); ra != "6" {
+		t.Fatalf("Retry-After %q, want 6 (10 s lease - 4 s)", ra)
 	}
 	close(release)
 	if first := <-done; first.status != 201 {
@@ -452,7 +452,7 @@ func TestIdemLeaseTakeover(t *testing.T) {
 		t.Fatal("reserve")
 	}
 	h.do("POST", "/api/v1/drafts", secretAdmin, "dead", body).errObj(t, 409, apierr.IdemInProgress)
-	h.advance(61 * time.Second)
+	h.advance(core.IdempotencyLease + time.Second)
 	if r := h.do("POST", "/api/v1/drafts", secretAdmin, "dead", body); r.status != 201 || r.header.Get("Idempotent-Replayed") != "" {
 		t.Fatalf("takeover: %d %v %s", r.status, r.header, r.body)
 	}
