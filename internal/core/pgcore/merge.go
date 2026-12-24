@@ -335,25 +335,14 @@ func (s *Service) nameConflicts(ctx context.Context, tx q, refID int16, seq int6
 		v.overlay[d.pathID] = o // checkNames looks ancestors up by id
 		v.byPath[d.path] = o
 	}
+	names := indexOverlay(v)
 	for _, d := range ds {
 		if d.drop || d.conflict != nil || !d.out.exists || d.cur.exists {
 			continue
 		}
-		e := entries[pathKey(d.path, false)]
-		pend := []pendingFile{{path: d.path, newSt: d.out}}
-		for _, o := range ds {
-			if o.path != d.path && !o.drop && o.conflict == nil && o.out.exists {
-				pend = append(pend, pendingFile{path: o.path, newSt: o.out})
-			}
-		}
-		err := s.checkNames(ctx, tx, v, entries, pend[:1])
-		if err == nil {
-			for _, g := range pend[1:] {
-				if parentDir(g.path) == parentDir(d.path) && nameFold(baseName(g.path)) == e.fold && g.path < d.path {
-					err = withDetails(cerr(apierr.CaseCollision, ""), &core.CollisionDetails{Path: d.path, OtherPath: g.path})
-				}
-			}
-		}
+		// v holds every decision, so this also finds two new names that
+		// collide with each other.
+		err := s.checkNames(ctx, tx, v, names, entries, []pendingFile{{path: d.path, newSt: d.out}})
 		if err != nil {
 			ce, ok := err.(*core.Error)
 			if !ok {
@@ -1070,15 +1059,31 @@ func outBlobs(ds []decision) []core.Hash {
 // case must be closed before the new name opens (dir_versions is unique on
 // the folded name).
 func (s *Service) applyDirDeltas(ctx context.Context, tx q, refID int16, entries map[string]pathEntry, delta map[string]int, h, seq int64) error {
+	var level []string // directories left at the depth being worked on
 	for len(delta) > 0 {
-		deepest, dep := "", -1
-		for d := range delta {
-			n := depthOf(d)
-			loses, best := delta[d] < 0, delta[deepest] < 0
-			if n > dep || (n == dep && (loses && !best || loses == best && d < deepest)) {
-				deepest, dep = d, n
+		if len(level) == 0 {
+			dep := -1
+			for d := range delta {
+				dep = max(dep, depthOf(d))
 			}
+			for d := range delta {
+				if depthOf(d) == dep {
+					level = append(level, d)
+				}
+			}
+			slices.SortFunc(level, func(a, b string) int {
+				if la, lb := delta[a] < 0, delta[b] < 0; la != lb {
+					if la {
+						return -1
+					}
+					return 1
+				}
+				return strings.Compare(a, b)
+			})
 		}
+		// Working on a directory only changes its parent, one level up.
+		deepest := level[0]
+		level = level[1:]
 		dlt := delta[deepest]
 		delete(delta, deepest)
 		if deepest == "/" || dlt == 0 {

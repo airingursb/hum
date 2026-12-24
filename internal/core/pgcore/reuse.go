@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/jackc/pgx/v5"
@@ -167,15 +168,17 @@ func (s *Service) reviveBlobs(ctx context.Context, tx pgx.Tx, rs []reuse) error 
 	if err != nil {
 		return err
 	}
-	byHash := func(m map[blobAt]rowState, h core.Hash) []blobAt {
-		var ats []blobAt
+	// Indexed once: an import looks up every hash of a commit, and a scan of
+	// the whole map per hash is quadratic (a first commit of 200k files spent
+	// over 10 s between statements and lost its transaction).
+	byHash := func(m map[blobAt]rowState) map[core.Hash][]blobAt {
+		out := make(map[core.Hash][]blobAt, len(m))
 		for at := range m {
-			if at.h == h {
-				ats = append(ats, at)
-			}
+			out[at.h] = append(out[at.h], at)
 		}
-		return ats
+		return out
 	}
+	liveOf := byHash(before)
 	// What needs the lock: an exact row that is marked or reclaimed; for
 	// anyLevel, a hash none of whose live rows is unmarked.
 	lock := map[blobAt]bool{}
@@ -190,7 +193,7 @@ func (s *Service) reviveBlobs(ctx context.Context, tx pgx.Tx, rs []reuse) error 
 			continue
 		}
 		clean := false
-		live := byHash(before, r.at.h)
+		live := liveOf[r.at.h]
 		for _, at := range live {
 			if st := before[at]; !st.reclaimed && !st.marked {
 				clean = true
@@ -236,8 +239,9 @@ func (s *Service) reviveBlobs(ctx context.Context, tx pgx.Tx, rs []reuse) error 
 			check[r.at] = true
 		}
 	}
+	heldOf := byHash(held)
 	for _, r := range anyLv {
-		for _, at := range byHash(held, r.at.h) {
+		for _, at := range heldOf[r.at.h] {
 			if st := held[at]; !st.reclaimed && st.marked {
 				check[at] = true
 			}
@@ -287,7 +291,7 @@ func (s *Service) reviveBlobs(ctx context.Context, tx pgx.Tx, rs []reuse) error 
 		done[r.at] = true
 	}
 	for _, r := range anyLv {
-		ats := byHash(held, r.at.h)
+		ats := slices.Clone(heldOf[r.at.h])
 		// The copy a read of the reference uses (blobMetasAt): the level
 		// asked for, then the highest.
 		sort.Slice(ats, func(i, j int) bool {

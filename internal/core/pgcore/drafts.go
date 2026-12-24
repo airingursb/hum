@@ -1012,7 +1012,8 @@ func (s *Service) writeChanges(ctx context.Context, c core.Caller, req core.Writ
 				return err
 			}
 		}
-		if err := s.checkNames(ctx, tx, v.withDeletes(entries, pend, cur), entries, pend); err != nil {
+		after := v.withDeletes(entries, pend, cur)
+		if err := s.checkNames(ctx, tx, after, indexOverlay(after), entries, pend); err != nil {
 			return err
 		}
 		rev := d.rev + 1
@@ -1200,7 +1201,7 @@ func (v *view) withDeletes(entries map[string]pathEntry, pend []pendingFile, cur
 
 // checkNames rejects writes that would put two names differing only by case
 // in one directory, or a file where a directory is (and the other way).
-func (s *Service) checkNames(ctx context.Context, tx q, v *view, entries map[string]pathEntry, pend []pendingFile) error {
+func (s *Service) checkNames(ctx context.Context, tx q, v *view, names *overlayNames, entries map[string]pathEntry, pend []pendingFile) error {
 	for _, f := range pend {
 		if !f.newSt.exists {
 			continue
@@ -1227,7 +1228,7 @@ func (s *Service) checkNames(ctx context.Context, tx q, v *view, entries map[str
 			}
 		}
 		// a live directory at this path
-		if n, err := s.liveUnder(ctx, tx, v, f.path+"/"); err != nil {
+		if n, err := s.liveUnder(ctx, tx, v, names, f.path); err != nil {
 			return err
 		} else if n > 0 {
 			return withDetails(cerrf(apierr.FileDirConflict, "%s is a directory", f.path), &core.CollisionDetails{Path: f.path, OtherPath: f.path + "/"})
@@ -1265,8 +1266,8 @@ func (s *Service) checkNames(ctx context.Context, tx q, v *view, entries map[str
 			}
 			return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", f.path, o), &core.CollisionDetails{Path: f.path, OtherPath: o})
 		}
-		for p, o := range v.byPath {
-			if p != f.path && o.newBlob != nil && parentDir(p) == parentDir(f.path) && nameFold(baseName(p)) == e.fold {
+		for _, p := range names.live[parentDir(f.path)+"/"+e.fold] {
+			if p != f.path {
 				return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", f.path, p), &core.CollisionDetails{Path: f.path, OtherPath: p})
 			}
 		}
@@ -1282,27 +1283,46 @@ func (s *Service) checkNames(ctx context.Context, tx q, v *view, entries map[str
 	return nil
 }
 
-// liveUnder counts files below a directory prefix in a view.
-func (s *Service) liveUnder(ctx context.Context, tx q, v *view, prefix string) (int, error) {
+// overlayNames indexes a view's overlay for checkNames, which runs once per
+// written file: scanning the overlay each time is quadratic in the size of
+// the change set.
+type overlayNames struct {
+	live  map[string][]string // directory + "/" + folded name -> live overlay files with that name
+	delta map[string]int      // directory -> files the overlay adds below it, minus those it deletes
+}
+
+func indexOverlay(v *view) *overlayNames {
+	n := &overlayNames{live: map[string][]string{}, delta: map[string]int{}}
+	for p, o := range v.byPath {
+		if o.newBlob != nil {
+			k := parentDir(p) + "/" + nameFold(baseName(p))
+			n.live[k] = append(n.live[k], p)
+		}
+		d := 0
+		switch b, nw := o.baseBlob != nil, o.newBlob != nil; {
+		case b && !nw:
+			d = -1
+		case !b && nw:
+			d = 1
+		default:
+			continue
+		}
+		for _, a := range ancestorDirs(p) {
+			n.delta[a] += d
+		}
+	}
+	return n
+}
+
+// liveUnder counts files below a directory (no trailing slash) in a view.
+func (s *Service) liveUnder(ctx context.Context, tx q, v *view, names *overlayNames, dir string) (int, error) {
 	var n int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
 	  WHERE pv.ref_id = $1 AND p.path LIKE $2 AND pv.from_seq <= $3 AND (pv.to_seq IS NULL OR pv.to_seq > $3)`,
-		v.rv.RefID, likePrefix(prefix), v.rv.Seq).Scan(&n); err != nil {
+		v.rv.RefID, likePrefix(dir+"/"), v.rv.Seq).Scan(&n); err != nil {
 		return 0, internal(err, "count files")
 	}
-	for p, o := range v.byPath {
-		if !strings.HasPrefix(p, prefix) {
-			continue
-		}
-		b, nw := o.baseBlob != nil, o.newBlob != nil
-		switch {
-		case b && !nw:
-			n--
-		case !b && nw:
-			n++
-		}
-	}
-	return n, nil
+	return n + names.delta[dir], nil
 }
 
 // applyFiles upserts draft_files and records draft_file_revs for rev.
