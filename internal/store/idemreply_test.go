@@ -74,3 +74,12 @@ func (cw *crashWindow) complete(status int, body []byte) {
 		cw.t.Fatal(err)
 	}
 }
+
+// lose drops the placeholder before the store's write, as when the HTTP
+// layer released it or another attempt took the key over and finished.
+func (cw *crashWindow) lose() {
+	cw.t.Helper()
+	if err := cw.idem.Release(context.Background(), cw.rec.ScopeHash, cw.lease.LockedUntil); err != nil {
+		cw.t.Fatal(err)
+	}
+}
