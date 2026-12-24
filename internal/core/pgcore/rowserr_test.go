@@ -47,6 +47,28 @@ func (f *queryFaults) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data 
 
 func (f *queryFaults) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+// TraceBatchStart does the same to a query sent in a batch: the first that
+// matches is replaced by one the server fails, the others stay as they are.
+func (f *queryFaults) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.match == "" || f.fired {
+		return ctx
+	}
+	for _, q := range data.Batch.QueuedQueries {
+		if strings.Contains(q.SQL, f.match) {
+			f.fired = true
+			q.SQL, q.Arguments = "SELECT (1 / (random() * 0)::int)::text", nil
+			break
+		}
+	}
+	return ctx
+}
+
+func (f *queryFaults) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+
+func (f *queryFaults) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
 // withFault runs call with the tracer armed for match until the fault fires
 // (the pool may hand out a connection that has not run the query yet) and
 // returns that call's error.

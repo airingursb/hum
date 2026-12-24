@@ -1202,85 +1202,188 @@ func (v *view) withDeletes(entries map[string]pathEntry, pend []pendingFile, cur
 // checkNames rejects writes that would put two names differing only by case
 // in one directory, or a file where a directory is (and the other way).
 func (s *Service) checkNames(ctx context.Context, tx q, v *view, names *overlayNames, entries map[string]pathEntry, pend []pendingFile) error {
-	for _, f := range pend {
+	bad, err := s.checkEachName(ctx, tx, v, names, entries, pend)
+	if err != nil {
+		return err
+	}
+	near := indexPending(pend)
+	for i, f := range pend {
+		if bad[i] != nil {
+			return bad[i]
+		}
+		if f.newSt.exists {
+			if err := near.collision(pend, f); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkEachName is checkNames for each file on its own, against the view
+// only: the i-th result is why pend[i] cannot be there, nil if it can.
+func (s *Service) checkEachName(ctx context.Context, tx q, v *view, names *overlayNames, entries map[string]pathEntry, pend []pendingFile) ([]error, error) {
+	bad := make([]error, len(pend))
+	var at []int // the files that will exist
+	var anc []string
+	seen := map[string]bool{}
+	for i, f := range pend {
 		if !f.newSt.exists {
 			continue
 		}
-		e := entries[pathKey(f.path, false)]
-		// a file at an ancestor path
-		anc := ancestorDirs(f.path)
-		ids, err := s.pathIDsOf(ctx, tx, anc)
-		if err != nil {
-			return err
-		}
-		var aids []int64
-		for _, id := range ids {
-			aids = append(aids, id)
-		}
-		sts, err := v.states(ctx, tx, aids)
-		if err != nil {
-			return err
-		}
-		for p, id := range ids {
-			if sts[id].exists || sts[id].pruned != nil { // a pruned version was a file too
-				return withDetails(cerrf(apierr.FileDirConflict, "%s is a file, so %s cannot be created below it", p, f.path),
-					&core.CollisionDetails{Path: f.path, OtherPath: p})
+		at = append(at, i)
+		for _, a := range ancestorDirs(f.path) {
+			if !seen[a] {
+				seen[a] = true
+				anc = append(anc, a)
 			}
 		}
-		// a live directory at this path
-		if n, err := s.liveUnder(ctx, tx, v, names, f.path); err != nil {
-			return err
-		} else if n > 0 {
-			return withDetails(cerrf(apierr.FileDirConflict, "%s is a directory", f.path), &core.CollisionDetails{Path: f.path, OtherPath: f.path + "/"})
+	}
+	if len(at) == 0 {
+		return bad, nil
+	}
+	ids, err := s.pathIDsOf(ctx, tx, anc)
+	if err != nil {
+		return nil, err
+	}
+	var aids []int64
+	for _, id := range ids {
+		aids = append(aids, id)
+	}
+	sts, err := v.states(ctx, tx, aids)
+	if err != nil {
+		return nil, err
+	}
+	// What the line has for each: the number of files below a directory of
+	// that path, and the live names with the same folded name next to it.
+	under := make([]int, len(at))
+	others := make([][]string, len(at))
+	err = sendMany(ctx, tx, 2*len(at), func(b *pgx.Batch, i int) {
+		f := pend[at[i/2]]
+		if i%2 == 0 {
+			b.Queue(`SELECT count(*) FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
+	  WHERE pv.ref_id = $1 AND p.path LIKE $2 AND pv.from_seq <= $3 AND (pv.to_seq IS NULL OR pv.to_seq > $3)`,
+				v.rv.RefID, likePrefix(f.path+"/"), v.rv.Seq)
+			return
 		}
-		// same folded name in the directory
-		rows, err := tx.Query(ctx, `SELECT p.path FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
+		e := entries[pathKey(f.path, false)]
+		b.Queue(`SELECT p.path FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
 		  WHERE pv.ref_id = $1 AND pv.parent_id = $2 AND pv.name_fold = $3 AND pv.path_id <> $4
 		    AND pv.from_seq <= $5 AND (pv.to_seq IS NULL OR pv.to_seq > $5)
 		  UNION ALL
 		  SELECT p.path FROM dir_versions dv JOIN paths p ON p.path_id = dv.dir_id
 		  WHERE dv.ref_id = $1 AND dv.parent_id = $2 AND dv.name_fold = $3 AND dv.live_children > 0
 		    AND dv.from_seq <= $5 AND (dv.to_seq IS NULL OR dv.to_seq > $5)`, v.rv.RefID, e.parentID, e.fold, e.id, v.rv.Seq)
-		if err != nil {
-			return internal(err, "check names")
+	}, func(br pgx.BatchResults, i int) error {
+		if i%2 == 0 {
+			return br.QueryRow().Scan(&under[i/2])
 		}
-		var others []string
+		rows, err := br.Query()
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
 		for rows.Next() {
 			var p string
 			if err := rows.Scan(&p); err != nil {
-				rows.Close()
-				return internal(err, "scan name")
+				return err
 			}
-			others = append(others, p)
+			others[i/2] = append(others[i/2], p)
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return internal(err, "check names")
+		return rows.Err()
+	}, func(i int, err error) error {
+		if i%2 == 0 {
+			return internal(err, "count files")
 		}
-		for _, o := range others {
-			if ov, ok := v.byPath[o]; ok && ov.newBlob == nil {
-				continue // deleted in the draft
-			}
-			if o == strings.TrimSuffix(f.path, "/") {
-				continue
-			}
-			return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", f.path, o), &core.CollisionDetails{Path: f.path, OtherPath: o})
+		return internal(err, "check names")
+	})
+	if err != nil {
+		return nil, err
+	}
+	for k, i := range at {
+		bad[i] = nameCollision(v, names, entries, pend[i].path, ids, sts, under[k], others[k])
+	}
+	return bad, nil
+}
+
+func nameCollision(v *view, names *overlayNames, entries map[string]pathEntry, path string, ids map[string]int64, sts map[int64]fileState, under int, others []string) error {
+	// a file at an ancestor path
+	for _, p := range ancestorDirs(path) {
+		id, ok := ids[p]
+		if ok && (sts[id].exists || sts[id].pruned != nil) { // a pruned version was a file too
+			return withDetails(cerrf(apierr.FileDirConflict, "%s is a file, so %s cannot be created below it", p, path),
+				&core.CollisionDetails{Path: path, OtherPath: p})
 		}
-		for _, p := range names.live[parentDir(f.path)+"/"+e.fold] {
-			if p != f.path {
-				return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", f.path, p), &core.CollisionDetails{Path: f.path, OtherPath: p})
-			}
+	}
+	// a live directory at this path
+	if under+names.delta[path] > 0 {
+		return withDetails(cerrf(apierr.FileDirConflict, "%s is a directory", path), &core.CollisionDetails{Path: path, OtherPath: path + "/"})
+	}
+	// same folded name in the directory
+	differs := func(o string) error {
+		return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", path, o), &core.CollisionDetails{Path: path, OtherPath: o})
+	}
+	for _, o := range others {
+		if ov, ok := v.byPath[o]; ok && ov.newBlob == nil {
+			continue // deleted in the draft
 		}
-		for _, g := range pend {
-			if g.path != f.path && g.newSt.exists && parentDir(g.path) == parentDir(f.path) && nameFold(baseName(g.path)) == e.fold {
-				return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", f.path, g.path), &core.CollisionDetails{Path: f.path, OtherPath: g.path})
-			}
-			if g.newSt.exists && strings.HasPrefix(g.path, f.path+"/") {
-				return withDetails(cerrf(apierr.FileDirConflict, "%s cannot be both a file and a directory", f.path), &core.CollisionDetails{Path: f.path, OtherPath: g.path})
-			}
+		if o == strings.TrimSuffix(path, "/") {
+			continue
+		}
+		return differs(o)
+	}
+	for _, p := range names.live[parentDir(path)+"/"+entries[pathKey(path, false)].fold] {
+		if p != path {
+			return differs(p)
 		}
 	}
 	return nil
+}
+
+// pendingNames finds the files of one batch that are in each other's way
+// without comparing every pair.
+type pendingNames struct {
+	siblings map[string][]int // directory + "/" + folded name -> files with that name
+	below    map[string]int   // directory -> the first file below it
+}
+
+func indexPending(pend []pendingFile) *pendingNames {
+	n := &pendingNames{siblings: map[string][]int{}, below: map[string]int{}}
+	for i, g := range pend {
+		if !g.newSt.exists {
+			continue
+		}
+		k := parentDir(g.path) + "/" + nameFold(baseName(g.path))
+		n.siblings[k] = append(n.siblings[k], i)
+		for _, a := range ancestorDirs(g.path) {
+			if _, ok := n.below[a]; !ok {
+				n.below[a] = i
+			}
+		}
+	}
+	return n
+}
+
+// collision reports the first file of the batch f cannot stand next to.
+func (n *pendingNames) collision(pend []pendingFile, f pendingFile) error {
+	first, below := -1, false
+	for _, i := range n.siblings[parentDir(f.path)+"/"+nameFold(baseName(f.path))] {
+		if pend[i].path != f.path {
+			first = i
+			break
+		}
+	}
+	if i, ok := n.below[f.path]; ok && (first < 0 || i < first) {
+		first, below = i, true
+	}
+	if first < 0 {
+		return nil
+	}
+	det := &core.CollisionDetails{Path: f.path, OtherPath: pend[first].path}
+	if below {
+		return withDetails(cerrf(apierr.FileDirConflict, "%s cannot be both a file and a directory", f.path), det)
+	}
+	return withDetails(cerrf(apierr.CaseCollision, "%s differs from %s only by case", f.path, pend[first].path), det)
 }
 
 // overlayNames indexes a view's overlay for checkNames, which runs once per
@@ -1314,17 +1417,6 @@ func indexOverlay(v *view) *overlayNames {
 	return n
 }
 
-// liveUnder counts files below a directory (no trailing slash) in a view.
-func (s *Service) liveUnder(ctx context.Context, tx q, v *view, names *overlayNames, dir string) (int, error) {
-	var n int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM path_versions pv JOIN paths p ON p.path_id = pv.path_id
-	  WHERE pv.ref_id = $1 AND p.path LIKE $2 AND pv.from_seq <= $3 AND (pv.to_seq IS NULL OR pv.to_seq > $3)`,
-		v.rv.RefID, likePrefix(dir+"/"), v.rv.Seq).Scan(&n); err != nil {
-		return 0, internal(err, "count files")
-	}
-	return n + names.delta[dir], nil
-}
-
 // applyFiles upserts draft_files and records draft_file_revs for rev.
 func (s *Service) applyFiles(ctx context.Context, tx q, v *view, d draftRow, rev int, entries map[string]pathEntry, pend []pendingFile, conflicted map[string]conflictRow) ([]core.DraftFile, error) {
 	var ids []int64
@@ -1336,6 +1428,7 @@ func (s *Service) applyFiles(ctx context.Context, tx q, v *view, d draftRow, rev
 		return nil, err
 	}
 	var out []core.DraftFile
+	rows := make([]overlayRow, 0, len(pend))
 	for _, f := range pend {
 		id := entries[pathKey(f.path, false)].id
 		base := line[id]
@@ -1355,41 +1448,52 @@ func (s *Service) applyFiles(ctx context.Context, tx q, v *view, d draftRow, rev
 		if f.newSt.exists {
 			o.newMode = f.newSt.mode
 		}
-		if err := putDraftFile(ctx, tx, d.id, o, false); err != nil {
-			return nil, err
-		}
+		rows = append(rows, o)
 		out = append(out, o.draftFile())
 	}
-	return out, nil
+	return out, putDraftFiles(ctx, tx, d.id, rows, nil)
 }
 
 // putDraftFile records o in draft_file_revs and in draft_files; reverted =
 // the path is back to the draft's base, so its draft_files row goes away.
 func putDraftFile(ctx context.Context, tx q, draftID string, o overlayRow, reverted bool) error {
-	var bm, nm *int16
-	if o.baseBlob != nil {
-		m := int16(o.baseMode)
-		bm = &m
-	}
-	if o.newBlob != nil {
-		m := int16(o.newMode)
-		nm = &m
-	}
-	if _, err := tx.Exec(ctx, `INSERT INTO draft_file_revs (draft_id, rev, path_id, base_blob, base_mode, new_blob, new_mode)
+	return putDraftFiles(ctx, tx, draftID, []overlayRow{o}, []bool{reverted})
+}
+
+// putDraftFiles is putDraftFile for many files; reverted nil = none are.
+func putDraftFiles(ctx context.Context, tx q, draftID string, os []overlayRow, reverted []bool) error {
+	// Two statements a file: even = its revision row, odd = its current row.
+	return execMany(ctx, tx, 2*len(os), func(b *pgx.Batch, i int) {
+		o := os[i/2]
+		var bm, nm *int16
+		if o.baseBlob != nil {
+			m := int16(o.baseMode)
+			bm = &m
+		}
+		if o.newBlob != nil {
+			m := int16(o.newMode)
+			nm = &m
+		}
+		switch {
+		case i%2 == 0:
+			b.Queue(`INSERT INTO draft_file_revs (draft_id, rev, path_id, base_blob, base_mode, new_blob, new_mode)
 	  VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (draft_id, path_id, rev) DO UPDATE
 	  SET base_blob = EXCLUDED.base_blob, base_mode = EXCLUDED.base_mode, new_blob = EXCLUDED.new_blob, new_mode = EXCLUDED.new_mode`,
-		draftID, o.rev, o.pathID, hashBytes(o.baseBlob), bm, hashBytes(o.newBlob), nm); err != nil {
-		return internal(err, "record draft file revision")
-	}
-	if reverted {
-		_, err := tx.Exec(ctx, `DELETE FROM draft_files WHERE draft_id = $1 AND path_id = $2`, draftID, o.pathID)
-		return internal(err, "drop draft file")
-	}
-	_, err := tx.Exec(ctx, `INSERT INTO draft_files (draft_id, path_id, base_blob, base_mode, new_blob, new_mode, rev)
+				draftID, o.rev, o.pathID, hashBytes(o.baseBlob), bm, hashBytes(o.newBlob), nm)
+		case reverted != nil && reverted[i/2]:
+			b.Queue(`DELETE FROM draft_files WHERE draft_id = $1 AND path_id = $2`, draftID, o.pathID)
+		default:
+			b.Queue(`INSERT INTO draft_files (draft_id, path_id, base_blob, base_mode, new_blob, new_mode, rev)
 	  VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (draft_id, path_id) DO UPDATE
 	  SET base_blob = EXCLUDED.base_blob, base_mode = EXCLUDED.base_mode, new_blob = EXCLUDED.new_blob, new_mode = EXCLUDED.new_mode, rev = EXCLUDED.rev`,
-		draftID, o.pathID, hashBytes(o.baseBlob), bm, hashBytes(o.newBlob), nm, o.rev)
-	return internal(err, "write draft file")
+				draftID, o.pathID, hashBytes(o.baseBlob), bm, hashBytes(o.newBlob), nm, o.rev)
+		}
+	}, func(i int, err error) error {
+		if i%2 == 0 {
+			return internal(err, "record draft file revision")
+		}
+		return internal(err, "write draft file")
+	})
 }
 
 func (s *Service) addRevision(ctx context.Context, tx q, d draftRow, rev int, kind core.RevisionKind, c core.Caller, baseSeq int64, msg string, idem *core.Idempotency, now time.Time) error {
