@@ -2,6 +2,7 @@ package gitbridge
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -94,12 +95,13 @@ func checkName(prefix, path string) string {
 //     of the same fold is live at that point: one the commit leaves alone,
 //     or one inserted before it.
 //  2. Then the directories whose count of live children changed, deepest
-//     first, siblings in path order. Each is closed and, if still live,
+//     first; within one depth those that lose children go before those that
+//     gain some, each in path order. Each is closed and, if still live,
 //     re-inserted on its own; it collides with a sibling of the same fold
 //     that is already re-inserted, that the commit leaves alone, or that is
 //     still waiting with its old live row. So a directory emptied by the
-//     commit still collides with a later-sorting new sibling of the same
-//     fold.
+//     commit is gone before a new sibling of the same fold comes in, and
+//     the one that collides always gains children.
 //
 // Only the directories a commit changes are walked (identical subtrees are
 // skipped, as in diff). A subtree that is new as a whole is location-free
@@ -181,8 +183,9 @@ func fileBefore(a, b string) bool {
 	}
 }
 
-// dirBefore is the order core updates directories in (applyDirDeltas):
-// deepest first, then by path.
+// dirBefore is the order core updates the directories that gain children
+// in (applyDirDeltas): deepest first, then by path. The ones that lose some
+// go before them and never collide (see nameCheck).
 func dirBefore(a, b string) bool {
 	da, db := strings.Count(a, "/"), strings.Count(b, "/")
 	if da != db {
@@ -410,6 +413,17 @@ func (nc *nameCheck) collide(sides []side) found {
 		}
 	}
 	for _, g := range nc.groups(dirs) {
+		// the order core reaches them in: those that lose children first
+		slices.SortStableFunc(g, func(a, b side) int {
+			la, lb := a.newLive < a.oldLive, b.newLive < b.oldLive
+			switch {
+			case la == lb:
+				return 0
+			case la:
+				return -1
+			}
+			return 1
+		})
 	group:
 		for k, s := range g {
 			if s.newLive == 0 || s.newLive == s.oldLive {
