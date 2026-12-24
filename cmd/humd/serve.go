@@ -109,7 +109,7 @@ func serve(ctx context.Context, cfg Config, log *slog.Logger) error {
 	feat.addRetention(cfg, pool, svc, log)
 
 	apiCfg := api.Config{
-		Core: svc, Idem: store.NewIdemStore(pool), Version: version, Logger: log,
+		Core: svc, Idem: store.NewIdemStore(pool), IdemWait: api.DefaultIdemWait, Version: version, Logger: log,
 		PingDB: func(ctx context.Context) error { return store.Ready(ctx, pool) },
 		PingObjectStore: func(ctx context.Context) error {
 			_, err := objects.Exists(ctx, "readyz/probe")

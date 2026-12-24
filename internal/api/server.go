@@ -51,6 +51,15 @@ type Config struct {
 	// MemoryIdem allows a nil Idem and uses an in-memory store instead. It is
 	// only correct for a single process (tests, local runs).
 	MemoryIdem bool
+	// IdemWait is how long a write whose Idempotency-Key is held by another
+	// request still in progress waits for that request (polling the row)
+	// before it answers 409 IDEM_IN_PROGRESS: when the other request
+	// finishes, this one replays its result; when its process died and the
+	// lease runs out, this one takes over and runs. A retry sent to another
+	// instance right after a crash or a cancelled request then succeeds
+	// without the client handling 409. 0 does not wait (tests);
+	// DefaultIdemWait covers a whole lease.
+	IdemWait time.Duration
 	// Version is sent as Hum-Server-Version and in /healthz.
 	Version string
 	// Ready backs /readyz: each probe returns nil when its dependency is
@@ -94,16 +103,20 @@ const DefaultMaxBodyBytes = 32 << 20
 
 // Server is the HTTP layer. Create it with New and serve Handler().
 type Server struct {
-	core    Core
-	idem    IdemStore
-	version string
-	pingDB  func(ctx context.Context) error
-	pingObj func(ctx context.Context) error
-	maxBody int64
-	now     func() time.Time
-	rand    io.Reader
-	log     *slog.Logger
-	handler http.Handler
+	core     Core
+	idem     IdemStore
+	idemWait time.Duration
+	// idemRenewEvery is how often a running write renews its placeholder:
+	// a third of core.IdempotencyLease (tests shorten it).
+	idemRenewEvery time.Duration
+	version        string
+	pingDB         func(ctx context.Context) error
+	pingObj        func(ctx context.Context) error
+	maxBody        int64
+	now            func() time.Time
+	rand           io.Reader
+	log            *slog.Logger
+	handler        http.Handler
 	// lastPolicy is the last policy read for masking a log line, reused for
 	// policyTTL and when the next read fails (logmask.go).
 	lastPolicy    atomic.Pointer[cachedPolicy]
@@ -139,15 +152,16 @@ func New(cfg Config) *Server {
 		panic("api.New: Config.Idem is nil; pass a store shared by all instances (store.NewIdemStore), or set MemoryIdem for a single-process server")
 	}
 	s := &Server{
-		core:    cfg.Core,
-		idem:    cfg.Idem,
-		version: cfg.Version,
-		pingDB:  cfg.PingDB,
-		pingObj: cfg.PingObjectStore,
-		maxBody: cfg.MaxBodyBytes,
-		now:     cfg.Now,
-		rand:    cfg.Rand,
-		log:     cfg.Logger,
+		core:     cfg.Core,
+		idem:     cfg.Idem,
+		idemWait: cfg.IdemWait,
+		version:  cfg.Version,
+		pingDB:   cfg.PingDB,
+		pingObj:  cfg.PingObjectStore,
+		maxBody:  cfg.MaxBodyBytes,
+		now:      cfg.Now,
+		rand:     cfg.Rand,
+		log:      cfg.Logger,
 
 		events:   cfg.Events,
 		webhooks: cfg.Webhooks,
@@ -168,6 +182,7 @@ func New(cfg Config) *Server {
 	if s.idem == nil {
 		s.idem = NewMemIdemStore(s.now)
 	}
+	s.idemRenewEvery = core.IdempotencyLease / 3
 	if s.maxBody <= 0 {
 		s.maxBody = DefaultMaxBodyBytes
 	}

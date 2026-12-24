@@ -454,7 +454,7 @@ mode numbers: 1 normal, 2 executable, 3 symlink, 4 gitlink (external submodule)
 | principal, method, route, idem_key | text | 非空 | 明文存一份，排查用 |
 | request_sha256 | bytea | 非空 | 请求体规范化后的 sha256 |
 | state | smallint | 非空 | 1 处理中（占位），2 已完成 |
-| locked_until | timestamptz | 可空 | 处理中的占位最多占到什么时候（建议 60 秒）；过了就当上一次处理已经死掉，可以接手 |
+| locked_until | timestamptz | 可空 | 处理中的占位最多占到什么时候（10 秒，请求还在跑就每三分之一续一次）；过了就当上一次处理已经死掉，可以接手 |
 | status_code | smallint | 可空 | 当时返回的 HTTP 状态 |
 | response | bytea | 可空 | 当时返回的响应体，按接口层发出的原样字节存，重放时逐字节相同（0001 写的是 jsonb，会重排键、去空白，0002 改成 bytea，见 D37）。只存成功和确定性的 4xx；`REF_MOVED`、`IDEM_IN_PROGRESS`、`RATE_LIMITED`、5xx 不存 |
 | created_at | timestamptz | 非空 | 所有写入一律保留 14 天（和草稿过期时间一样长），之后由每天的清理作业删（见 D1） |

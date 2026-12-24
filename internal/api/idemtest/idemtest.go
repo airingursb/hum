@@ -58,6 +58,7 @@ func Run(t *testing.T, newStore NewStore) {
 		{"ExpiredRecordIsAbsent", expiredRecord},
 		{"ScopesAreIndependent", scopes},
 		{"ConcurrentReserve", concurrentReserve},
+		{"Renew", renew},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -294,5 +295,39 @@ func concurrentReserve(t *testing.T, s api.IdemStore, _ *Clock) {
 	}
 	if won != 1 {
 		t.Fatalf("%d of %d concurrent Reserve calls won", won, n)
+	}
+}
+
+// renew: the holder moves its lease and the new locked_until is the token
+// from then on; a renewed row is not taken over when the old lease would
+// have ended; a stale token, a done row or a missing row renew nothing.
+func renew(t *testing.T, s api.IdemStore, clk *Clock) {
+	ctx := context.Background()
+	rec := record("k1", `{"a":1}`)
+	first := mustReserve(t, s, rec, true)
+	clk.Add(lease / 2)
+	next, ok, err := s.Renew(ctx, rec.ScopeHash, first.LockedUntil, lease)
+	if err != nil || !ok || !next.Equal(clk.Now().Add(lease)) {
+		t.Fatalf("Renew = %v %v %v", next, ok, err)
+	}
+	if _, ok, _ := s.Renew(ctx, rec.ScopeHash, first.LockedUntil, lease); ok {
+		t.Fatal("renewed with the old token")
+	}
+	clk.Add(lease/2 + time.Second) // past the first lease, inside the renewed one
+	if got := mustReserve(t, s, rec, false); !got.LockedUntil.Equal(next) {
+		t.Fatalf("renewed row = %+v", got)
+	}
+	if err := s.Complete(ctx, rec.ScopeHash, next, 200, []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustReserve(t, s, rec, false); got.State != api.IdemDone {
+		t.Fatalf("Complete with the renewed token: %+v", got)
+	}
+	if _, ok, err := s.Renew(ctx, rec.ScopeHash, next, lease); ok || err != nil {
+		t.Fatalf("renewed a done row: %v %v", ok, err)
+	}
+	missing := record("k2", `{}`)
+	if _, ok, err := s.Renew(ctx, missing.ScopeHash, clk.Now(), lease); ok || err != nil {
+		t.Fatalf("renewed a missing row: %v %v", ok, err)
 	}
 }
