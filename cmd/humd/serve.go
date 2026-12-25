@@ -164,6 +164,8 @@ func newService(cfg Config, pool *pgxpool.Pool, objects core.ObjectStore, ids co
 		Merger: merge.Merger{}, ConfigParser: merge.ConfigParser{},
 		Notifier:  notify,
 		Retention: retentionConfig(cfg.Retention),
+
+		MergeMaxTextBytes: cfg.MergeMaxTextBytes,
 	})
 }
 

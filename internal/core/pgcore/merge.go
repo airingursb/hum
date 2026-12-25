@@ -205,20 +205,40 @@ func (s *Service) decide(ctx context.Context, rule pathRule, d decision) (decisi
 		default: // none, and the reserved ast strategy
 			return conflict(core.ConflictBothModified, nil, allTakes())
 		}
-		bb, bm, err := s.contentOf(ctx, s.pool, base.blob)
+		// Decide from the blobs rows before reading anything (#85): binary
+		// content is a conflict whatever its size, and text over the merge
+		// limit is not read into memory but merges as strategy none.
+		metas, err := blobMetas(ctx, s.pool, []core.Hash{base.blob, cur.blob, mine.blob})
 		if err != nil {
 			return d, reclaimedAt(err, d.path, d.versions[0])
 		}
-		cb, cm, err := s.contentOf(ctx, s.pool, cur.blob)
+		var ms [3]blobMeta
+		for i, h := range []core.Hash{base.blob, cur.blob, mine.blob} {
+			m, ok := metas[h]
+			if !ok {
+				return d, internal(fmt.Errorf("blob %x not registered", h[:4]), "read blob")
+			}
+			ms[i] = m
+		}
+		bm, cm, mm := ms[0], ms[1], ms[2]
+		if !bm.isText || !cm.isText || !mm.isText {
+			return conflict(core.ConflictBinary, nil, allTakes())
+		}
+		if limit := s.mergeMaxText(); bm.size > limit || cm.size > limit || mm.size > limit {
+			strategy = core.StrategyNone // reported in the conflict, so the reason is visible
+			return conflict(core.ConflictBothModified, nil, allTakes())
+		}
+		bb, err := s.readBlob(ctx, base.blob, bm)
+		if err != nil {
+			return d, reclaimedAt(err, d.path, d.versions[0])
+		}
+		cb, err := s.readBlob(ctx, cur.blob, cm)
 		if err != nil {
 			return d, reclaimedAt(err, d.path, d.versions[1])
 		}
-		mb, mm, err := s.contentOf(ctx, s.pool, mine.blob)
+		mb, err := s.readBlob(ctx, mine.blob, mm)
 		if err != nil {
 			return d, reclaimedAt(err, d.path, d.versions[2])
-		}
-		if !bm.isText || !cm.isText || !mm.isText {
-			return conflict(core.ConflictBinary, nil, allTakes())
 		}
 		if s.merger == nil {
 			return d, notImplemented("three-way merge (no FileMerger configured)")

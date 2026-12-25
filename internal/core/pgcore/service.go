@@ -69,6 +69,22 @@ type Config struct {
 	// jobs run through core (the reclassify job). "" means a name made of
 	// the host name and a random suffix, unique per process.
 	LeaseHolder string
+	// MergeMaxTextBytes is the largest file a three-way text merge reads
+	// (HUM_MERGE_MAX_TEXT_BYTES). When base, main or the draft is bigger,
+	// both sides having changed it is a conflict, as with strategy none.
+	// 0 means DefaultMergeMaxTextBytes.
+	MergeMaxTextBytes int64
+}
+
+// DefaultMergeMaxTextBytes is MergeMaxTextBytes when it is not set (#85).
+const DefaultMergeMaxTextBytes = 16 << 20
+
+// mergeMaxText is the size limit of a three-way text merge.
+func (s *Service) mergeMaxText() int64 {
+	if s.mergeMax > 0 {
+		return s.mergeMax
+	}
+	return DefaultMergeMaxTextBytes
 }
 
 // Service implements core.Service.
@@ -81,7 +97,9 @@ type Service struct {
 	notify  core.Notifier
 	clock   core.Clock
 	rand    io.Reader
-	ret     RetentionConfig
+	// mergeMax is Config.MergeMaxTextBytes; read it with mergeMaxText.
+	mergeMax int64
+	ret      RetentionConfig
 	// retentionHook runs inside PruneBatch ("prune:locked") and ReclaimBlobs
 	// ("reclaim:locked") after their locking reads (tests).
 	retentionHook func(stage string)
@@ -129,14 +147,15 @@ func New(cfg Config) (*Service, error) {
 		return nil, errors.New("pgcore: Config.Pool is required")
 	}
 	s := &Service{
-		pool:    cfg.Pool,
-		objects: cfg.Objects,
-		ids:     cfg.IDs,
-		merger:  cfg.Merger,
-		parser:  cfg.ConfigParser,
-		notify:  cfg.Notifier,
-		clock:   cfg.Clock,
-		rand:    cfg.Rand,
+		pool:     cfg.Pool,
+		objects:  cfg.Objects,
+		ids:      cfg.IDs,
+		merger:   cfg.Merger,
+		parser:   cfg.ConfigParser,
+		notify:   cfg.Notifier,
+		clock:    cfg.Clock,
+		rand:     cfg.Rand,
+		mergeMax: cfg.MergeMaxTextBytes,
 	}
 	if s.rand == nil {
 		s.rand = rand.Reader

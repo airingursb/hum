@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/airingursb/hum/internal/core/pgcore"
+	"github.com/airingursb/hum/internal/merge"
 )
 
 // Config is humd's deployment configuration, read from the environment so
@@ -62,6 +63,13 @@ import (
 //	HUM_WEBHOOK_ALLOW_INTERNAL=true lets webhooks reach loopback, private,
 //	                     link-local and other internal addresses (15.4);
 //	                     default refused
+//
+// Merging:
+//
+//	HUM_MERGE_MAX_TEXT_BYTES the largest file a three-way text merge reads,
+//	                     default 16777216 (16 MiB), at most merge.MaxTextBytes;
+//	                     bigger files changed on both sides are a conflict,
+//	                     as with strategy none
 //
 // Retention prune job (6.13, D42):
 //
@@ -131,9 +139,10 @@ type Config struct {
 	WebhookAllowHTTP     bool
 	WebhookAllowInternal bool
 
-	Retention       RetentionEnv
-	Reclassify      bool          // HUM_RECLASSIFY
-	ReclassifyEvery time.Duration // HUM_RECLASSIFY_INTERVAL
+	MergeMaxTextBytes int64 // 0 = pgcore.DefaultMergeMaxTextBytes
+	Retention         RetentionEnv
+	Reclassify        bool          // HUM_RECLASSIFY
+	ReclassifyEvery   time.Duration // HUM_RECLASSIFY_INTERVAL
 
 	LogLevel        slog.Level
 	DrainDelay      time.Duration
@@ -199,6 +208,18 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 			bad("HUM_PG_MAX_CONNS", "must be a whole number >= 0")
 		}
 		c.PGMaxConns = int32(n)
+	}
+	if v := getenv("HUM_MERGE_MAX_TEXT_BYTES"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		switch {
+		case err != nil || n < 1:
+			bad("HUM_MERGE_MAX_TEXT_BYTES", "must be a whole number of bytes >= 1")
+		case n > merge.MaxTextBytes:
+			// the line merge itself treats bigger sides as a whole-file
+			// conflict, so a higher value would only read more for nothing
+			bad("HUM_MERGE_MAX_TEXT_BYTES", fmt.Sprintf("must be at most %d, the largest file the line merge takes", merge.MaxTextBytes))
+		}
+		c.MergeMaxTextBytes = n
 	}
 	switch m := or(getenv("HUM_MIGRATE"), "auto"); m {
 	case "auto":

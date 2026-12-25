@@ -8,9 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/airingursb/hum/internal/merge"
 )
 
 func env(m map[string]string) func(string) string {
@@ -23,20 +26,29 @@ func TestLoadConfigDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.Listen != ":8080" || c.PublicURL != "http://127.0.0.1:8080" || !c.Migrate ||
-		c.LogLevel != slog.LevelInfo || c.ShutdownTimeout != 20*time.Second || c.DrainDelay != 5*time.Second || c.MasterKey != nil || c.S3 != nil {
+		c.LogLevel != slog.LevelInfo || c.ShutdownTimeout != 20*time.Second || c.DrainDelay != 5*time.Second || c.MasterKey != nil || c.S3 != nil ||
+		c.MergeMaxTextBytes != 0 {
 		t.Fatalf("defaults: %+v", c)
+	}
+	c, err = LoadConfig(env(map[string]string{"HUM_PG_DSN": "postgres://x", "HUM_FS_DIR": "/tmp/o", "HUM_MERGE_MAX_TEXT_BYTES": "1048576"}))
+	if err != nil || c.MergeMaxTextBytes != 1<<20 {
+		t.Fatalf("HUM_MERGE_MAX_TEXT_BYTES: %d %v", c.MergeMaxTextBytes, err)
+	}
+	_, err = LoadConfig(env(map[string]string{"HUM_PG_DSN": "postgres://x", "HUM_FS_DIR": "/tmp/o", "HUM_MERGE_MAX_TEXT_BYTES": strconv.Itoa(merge.MaxTextBytes + 1)}))
+	if err == nil || !strings.Contains(err.Error(), "HUM_MERGE_MAX_TEXT_BYTES") {
+		t.Fatalf("a limit over merge.MaxTextBytes was accepted: %v", err)
 	}
 }
 
 func TestLoadConfigReportsEveryProblem(t *testing.T) {
 	_, err := LoadConfig(env(map[string]string{
 		"HUM_PG_MAX_CONNS": "-1", "HUM_MIGRATE": "maybe", "HUM_MASTER_KEY": "short",
-		"HUM_LOG_LEVEL": "loud", "HUM_SHUTDOWN_TIMEOUT": "soon", "HUM_DRAIN_DELAY": "-1s",
+		"HUM_LOG_LEVEL": "loud", "HUM_SHUTDOWN_TIMEOUT": "soon", "HUM_DRAIN_DELAY": "-1s", "HUM_MERGE_MAX_TEXT_BYTES": "0",
 	}))
 	if err == nil {
 		t.Fatal("want errors")
 	}
-	for _, name := range []string{"HUM_PG_DSN", "HUM_PG_MAX_CONNS", "HUM_MIGRATE", "HUM_S3_ENDPOINT", "HUM_MASTER_KEY", "HUM_LOG_LEVEL", "HUM_SHUTDOWN_TIMEOUT", "HUM_DRAIN_DELAY"} {
+	for _, name := range []string{"HUM_PG_DSN", "HUM_PG_MAX_CONNS", "HUM_MIGRATE", "HUM_S3_ENDPOINT", "HUM_MASTER_KEY", "HUM_LOG_LEVEL", "HUM_SHUTDOWN_TIMEOUT", "HUM_DRAIN_DELAY", "HUM_MERGE_MAX_TEXT_BYTES"} {
 		if !strings.Contains(err.Error(), name) {
 			t.Errorf("error does not mention %s:\n%v", name, err)
 		}
